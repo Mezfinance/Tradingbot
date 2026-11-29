@@ -180,11 +180,20 @@ def verify_one(fire: dict, gate: dict, tier: str = "1", flurry_min: int = 3, hel
             fwd = (exitp / entry - 1.0) if (entry and exitp) else None
             m_np1 = (abs(price_np1 / entry - 1.0) if (entry and price_np1) else None)  # the move IN the entry slot N+1
             ret = (max(-1.0, min(RET_CAP, fwd - COST_PCT)) if fwd is not None else None)  # mid-to-mid scalp net of cost
+            pull_slot = flow.get("pull_slot")
+            guard = fl.pull_guard(slots, slot, slot + hold)   # SOL-reserve guard (fl.PULL_GUARD, CLI default on)
+            if pull_slot is not None and slot < pull_slot <= slot + hold:
+                guard = "pull"                                 # an LP withdrawal inside the hold window
+            if guard in ("pull", "trap"):
+                ret = -1.0                                     # trapped: a pull/collapse is a loss, never a big move
+            elif guard == "skip":
+                ret = None                                     # near-empty pool: no tradeable price
             at = {"sym": r["sym"], "m2": r["m2"], "m3": r["m3"], "eta": round(e, 4), "fires": hit,
                   "abs_move": round(float(r["f"].get("abs_move", 0.0)), 4),
                   "abs_move_np1": (round(m_np1, 4) if m_np1 is not None else None),
                   "fwd_move": (round(fwd, 4) if fwd is not None else None),
                   "ret": (round(ret, 4) if ret is not None else None),
+                  "guard": guard, "sol_n": fl._sol_at(slots, slot),
                   "usd": (round(STAKE_USD * ret, 2) if ret is not None else None)}
     if at is None and _is_truncated(slot, flow, reached):
         res["status"] = "truncated"
