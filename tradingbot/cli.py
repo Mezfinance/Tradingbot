@@ -220,6 +220,8 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--min-liq-usd", type=float, default=0.0, help="flurry-study --frontrun (and the other flow modes): keep only capture pools whose scorer-recorded liquidity at second 4 (watch_launch_live.liq_usd) is >= this, matching the LIVE bot's model_book_min_liq_usd. A WS-only/LocalShred capture has no liquidity floor, so sub-$5k pools (where the raw reserve ratio is most inflated and genuine moves largest) otherwise swamp the ceiling. 0 = off. Pools with no scorer liq record are dropped. Use 5000 for the honest 'what we can bank' read.")
     parser.add_argument("--replay", action="store_true", help="frontrun-verify --replay --flows <merged capture> --gate <gate.json>: score the FIXED gate on every slot of a localshred-merge output (our shred counts + Helius reserves; no fetch, no credits) and scalp each fire front of N+1 for holds 1/2/3/5, with and without the pull guard")
     parser.add_argument("--replay-vis", action="store_true", help="frontrun-verify --replay: use --gate-vis instead of the gate's stamped vis")
+    parser.add_argument("--min-sol-res", type=float, default=None, help="pull guard: skip a decision on a pool whose SOL reserve at N is under this many SOL (default 5; the live absfast floor was MIN_LIQ_SOL=20)")
+    parser.add_argument("--pull-drop", type=float, default=None, help="pull guard: a SOL-reserve fall of this fraction or more between N and the exit = -100%% (default 0.5)")
     parser.add_argument("--no-pull-guard", action="store_true", help="flurry-study --frontrun/--discover and frontrun-verify: turn OFF the pull guard (default ON: a scalp whose pool SOL reserve falls by half or more between the decision slot and the exit counts as -100%%, and a decision on a pool under 5 SOL reserve is skipped). Off only for comparison with pre-11-29 runs.")
     parser.add_argument("--keep-artifacts", action="store_true", help="flurry-study --frontrun/--discover/--discover-econ: KEEP reserve-collapse artifact slots (a near-full buy empties the token side for one tx -> the reserve ratio/price explodes). Default drops them entirely (token reserve < 15%% of the pool median, or price-only: price > 1/0.15 x the pool median) so the discover/logit TARGET counts only genuine, tradeable up-moves -- a cap bounds an artifact's effect on the mean but still lets it count as an up-move, so only dropping it stops discovery honing on artifacts. Pass this to restore the old (capped-but-kept) behaviour for comparison.")
     parser.add_argument("--gate-hold", type=int, default=2, help="flurry-study --export-gate: slots to hold after entering front of N+1 (default 2, the paying cell).")
@@ -821,6 +823,10 @@ def main(argv: list[str] | None = None) -> None:
                 print("frontrun-verify --replay needs --flows <merged capture JSONL>", file=sys.stderr)
                 return
             _rp_fl.PULL_GUARD = not args.no_pull_guard
+            if args.min_sol_res is not None:
+                _rp_fl.MIN_SOL_RES = float(args.min_sol_res)
+            if args.pull_drop is not None:
+                _rp_fl.PULL_DROP_FRAC = float(args.pull_drop)
             _, _rp_have = _rp_fl.flows_from_file(args.flows)
             _rp = _fv.replay_gate(_rp_have, _gate, tier=args.tier, flurry_min=args.flurry_min,
                                   cost=args.cost_pct / 100.0, vis=(args.gate_vis if args.replay_vis else None))
@@ -850,6 +856,10 @@ def main(argv: list[str] | None = None) -> None:
             print("aligned to capture %s: %d pools with a first-seen time" % (args.align_capture, len(_st)), flush=True)
         from tradingbot import flurry_study as _fv_fl
         _fv_fl.PULL_GUARD = not args.no_pull_guard
+        if args.min_sol_res is not None:
+            _fv_fl.MIN_SOL_RES = float(args.min_sol_res)
+        if args.pull_drop is not None:
+            _fv_fl.PULL_DROP_FRAC = float(args.pull_drop)
         _out = _fv.verify(_fires, _gate, helius=_fvh, have=_have, tier=args.tier, flurry_min=args.flurry_min, span_s=args.span_s, max_pages=args.pages, box_exact=args.box_exact, hybrid=args.hybrid, ws_only=getattr(args, "ws_only", False), start_ts=_st)
         print(json.dumps(_out, indent=2, default=str) if args.json else _fv.render(_out))
         if not args.json:
@@ -1095,8 +1105,12 @@ def main(argv: list[str] | None = None) -> None:
             _fl.USE_VQ = True
         # drop reserve-collapse artifact slots entirely (not just cap their return) so discover/logit fit on genuine
         # moves; on for the discovery modes by default, --keep-artifacts restores the old behaviour for comparison.
-        _fl.DROP_ARTIFACTS = bool(args.frontrun or args.discover or args.discover_econ) and not args.keep_artifacts
-        _fl.PULL_GUARD = bool(args.frontrun or args.discover or args.discover_econ) and not args.no_pull_guard
+        _fl.DROP_ARTIFACTS = bool(args.frontrun or args.discover or args.discover_econ or args.scalp) and not args.keep_artifacts
+        _fl.PULL_GUARD = bool(args.frontrun or args.discover or args.discover_econ or args.scalp) and not args.no_pull_guard
+        if args.min_sol_res is not None:
+            _fl.MIN_SOL_RES = float(args.min_sol_res)
+        if args.pull_drop is not None:
+            _fl.PULL_DROP_FRAC = float(args.pull_drop)
         if _fl.PULL_GUARD:
             print("pull guard ON: SOL reserve drop >= %.0f%% before exit = -100%%, SOL reserve < %.1f at N = skipped"
                   % (100 * _fl.PULL_DROP_FRAC, _fl.MIN_SOL_RES), flush=True)
