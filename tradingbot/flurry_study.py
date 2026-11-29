@@ -2915,10 +2915,32 @@ def _slot_moves(slots):
                     for i in range(1, len(slots))]
 
 
+# Two-slot target (Jerome, 11-29): FRONT_SPAN=2 makes the event the COMBINED move over slots T and T+1 --
+# end-of-(T+1) price / end-of-(T-1) price - 1 >= move -- instead of the single slot T. The event slot is still T
+# (the first slot of the move), so the ceiling (enter T-k, exit T+j), the lead labels and the gate are unchanged.
+# FRONT_ABS=True counts |move| (up or down) as the event; off = up-moves only (a long front-run profits only up).
+FRONT_SPAN = 1
+FRONT_ABS = False
+
+
 def _up_event_slots(slots, move):
-    """Slot NUMBERS of single-slot up-moves >= `move` -- the T's we want to front-run."""
-    mv = _slot_moves(slots)
-    return [slots[i]["slot"] for i in range(1, len(slots)) if mv[i] >= move]
+    """Slot NUMBERS of the up-moves >= `move` -- the T's we want to front-run. FRONT_SPAN=1 (default): the single
+    slot T's move. FRONT_SPAN>=2: the combined move over T..T+FRONT_SPAN-1 (price at the end of the last slot vs
+    the end of T-1). FRONT_ABS: count the absolute move."""
+    if FRONT_SPAN <= 1 and not FRONT_ABS:
+        mv = _slot_moves(slots)
+        return [slots[i]["slot"] for i in range(1, len(slots)) if mv[i] >= move]
+    out = []
+    for i in range(1, len(slots)):
+        t = slots[i]["slot"]
+        p0 = _price_at(slots, t - 1)
+        p1 = _price_at(slots, t + max(FRONT_SPAN, 1) - 1)
+        if not p0 or not p1:
+            continue
+        m = p1 / p0 - 1.0
+        if (abs(m) if FRONT_ABS else m) >= move:
+            out.append(t)
+    return out
 
 
 def _front_ceiling(flow, move, cost):
@@ -3498,8 +3520,11 @@ def render_frontrun_failed_compare(out_s, out_f):
 
 
 def render_frontrun(out):
-    L = ["FRONT-RUN STUDY  (position BEFORE a >= %.0f%% up-move; enter front of T..%d before T, exit 1-%d after)%s%s"
-         % (out["move"] * 100, FRONT_K[-1] - 1, FRONT_J[-1],
+    L = ["FRONT-RUN STUDY  (position BEFORE a >= %.0f%% %s; enter front of T..%d before T, exit 1-%d after)%s%s"
+         % (out["move"] * 100,
+            ("%s over %d slots (T..T+%d combined)" % ("abs-move" if FRONT_ABS else "up-move", FRONT_SPAN, FRONT_SPAN - 1)
+             if FRONT_SPAN > 1 else ("abs-move" if FRONT_ABS else "up-move")),
+            FRONT_K[-1] - 1, FRONT_J[-1],
             "  [WS-ONLY feed]" if out.get("ws_only") else "",
             "  [UNTHROTTLED: z guard 1.96, no family-wise correction]" if out.get("no_throttle") else "")]
     L.append("  pools %d  active slots %d  up-move events %d (%.2f%% of slots)  cost %.2f%%  vq basis %s"

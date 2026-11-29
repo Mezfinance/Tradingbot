@@ -220,6 +220,8 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--min-liq-usd", type=float, default=0.0, help="flurry-study --frontrun (and the other flow modes): keep only capture pools whose scorer-recorded liquidity at second 4 (watch_launch_live.liq_usd) is >= this, matching the LIVE bot's model_book_min_liq_usd. A WS-only/LocalShred capture has no liquidity floor, so sub-$5k pools (where the raw reserve ratio is most inflated and genuine moves largest) otherwise swamp the ceiling. 0 = off. Pools with no scorer liq record are dropped. Use 5000 for the honest 'what we can bank' read.")
     parser.add_argument("--replay", action="store_true", help="frontrun-verify --replay --flows <merged capture> --gate <gate.json>: score the FIXED gate on every slot of a localshred-merge output (our shred counts + Helius reserves; no fetch, no credits) and scalp each fire front of N+1 for holds 1/2/3/5, with and without the pull guard")
     parser.add_argument("--replay-vis", action="store_true", help="frontrun-verify --replay: use --gate-vis instead of the gate's stamped vis")
+    parser.add_argument("--front-span", type=int, default=1, help="flurry-study --frontrun: the target move spans this many slots combined (2 = end of T+1 vs end of T-1 >= --move-pct); default 1 = the single slot T")
+    parser.add_argument("--front-abs", action="store_true", help="flurry-study --frontrun: the target is the ABSOLUTE combined move (up or down) instead of up-only")
     parser.add_argument("--absmove-grid", type=str, default=None, help="flurry-study --scalp: comma-separated abs_move thresholds for the sweep + bands, e.g. 0.02,0.05,0.1,0.2,0.3 (default 0.0188..0.30, 9 steps)")
     parser.add_argument("--min-sol-res", type=float, default=None, help="pull guard: skip a decision on a pool whose SOL reserve at N is under this many SOL (default 5; the live absfast floor was MIN_LIQ_SOL=20)")
     parser.add_argument("--pull-drop", type=float, default=None, help="pull guard: a SOL-reserve fall of this fraction or more between N and the exit = -100%% (default 0.5)")
@@ -1112,6 +1114,10 @@ def main(argv: list[str] | None = None) -> None:
             _fl.MIN_SOL_RES = float(args.min_sol_res)
         if args.pull_drop is not None:
             _fl.PULL_DROP_FRAC = float(args.pull_drop)
+        _fl.FRONT_SPAN = max(1, int(args.front_span or 1))
+        _fl.FRONT_ABS = bool(args.front_abs)
+        if _fl.FRONT_SPAN > 1 or _fl.FRONT_ABS:
+            print("front-run target: %s move over %d slot(s) combined" % ("abs" if _fl.FRONT_ABS else "up", _fl.FRONT_SPAN), flush=True)
         if args.absmove_grid:
             _fl.ABSMOVE_GRID = tuple(sorted(float(x) for x in args.absmove_grid.split(",") if x.strip()))
             print("abs_move grid: %s" % ", ".join("%g" % x for x in _fl.ABSMOVE_GRID), flush=True)
