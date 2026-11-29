@@ -1701,14 +1701,16 @@ def _moveval(rec: dict, side: str) -> float:
 
 
 def abs_move_sweep(have: dict, metas: list[dict], tgt: dict, cost: float,
-                   holds=MOTIF_HOLDS, seed: int = 0, grid=ABSMOVE_GRID, side: str = "abs") -> dict:
+                   holds=MOTIF_HOLDS, seed: int = 0, grid=None, side: str = "abs") -> dict:
     """Sweep the move ENTRY threshold: fire the scalp (buy front of N+1, sell N+h) on every slot whose move on
     `side` >= t, for an ascending grid of t. side='abs' is the absolute move (both directions); side='down' is
     the SELL-SIDE reversion test (fire after a down-spike, bet on the bounce). The base (0.0188 = abs_move q90)
     is the reference; the sweep answers whether requiring a BIGGER move -- deeper into the tail -- nets a higher
     mean. A fixed threshold is a pre-specified hypothesis (not discovered from the data), so there is nothing to
     overfit: this runs on EVERY pool (more n), no holdout split. `q` per row = the quantile the threshold sits
-    at (share of active slots below it, on this side)."""
+    at (share of active slots below it, on this side). grid=None reads the module ABSMOVE_GRID at call time, so
+    the CLI's --absmove-grid takes effect; the bands are that grid's edges."""
+    grid = tuple(grid if grid is not None else ABSMOVE_GRID)
     pools = []
     for m in metas:
         rec = have.get(m["pool"])
@@ -1753,7 +1755,7 @@ def abs_move_sweep(have: dict, metas: list[dict], tgt: dict, cost: float,
                     control[h].append(r)
     ctrl = {f"h{h}": _agg(control[h]) for h in holds}
     bands = []                                            # non-overlapping ranges: which move SIZE pays, not >=t
-    for lo, hi in ABSMOVE_BANDS:
+    for lo, hi in zip(grid, grid[1:] + (float("inf"),)):
         agg = {h: [] for h in holds}
         fires = 0
         for p in pools:
