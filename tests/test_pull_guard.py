@@ -65,3 +65,25 @@ def test_near_empty_pool_is_skipped(monkeypatch):
     f = _flow(_buys([0.3, 0.3, 0.3, 0.3]))
     assert fl._scalp(f["slots"], None, 0, 2, 0.0) is None
     assert fl.PULL_STATS["skip"] == 1
+
+
+def test_replay_gate_scores_fires_and_traps_a_collapse(monkeypatch):
+    from tradingbot import frontrun_verify as fv
+    from tests.test_frontrun_verify import GATE
+    from tests.test_flurry_study import _cre_front
+    rec = _cre_front(0)
+    monkeypatch.setattr(fl, "PULL_GUARD", True)
+    out = fv.replay_gate({"P": rec}, dict(GATE), tier="1", holds=(2,))
+    assert out["fires"] > 0 and out["pools"] == 1
+    t = out["table"][2]
+    assert t["guard"]["n"] + t["skip"] == t["noguard"]["n"]
+    # collapse the SOL reserve right after the first fire: guarded = -100%, unguarded = whatever the ratio says
+    first = out["rows"][0]["slot"]
+    rows = [list(r) for r in rec["txs"]]
+    for r in rows:
+        if r[1] is not None and r[1] > first:
+            r[6] = (r[6] or 0) * 0.01
+    out2 = fv.replay_gate({"P": {"create_ts": 0.0, "txs": rows}}, dict(GATE), tier="1", holds=(2,))
+    r0 = out2["rows"][0]
+    assert r0["g2"] == -1.0 and r0["guard2"] == "trap"
+    assert "GATE REPLAY" in fv.render_replay(out2)

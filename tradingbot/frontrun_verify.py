@@ -381,3 +381,89 @@ def render(out: dict) -> str:
             if out.get("box_exact") else " -> the live feed reads slots correctly."
         L += ["", "  Every checked box fire reproduces on Helius ground truth" + tail]
     return "\n".join(L)
+
+
+# --- gate replay over a merged capture (11-29) --------------------------------------------------------------------
+REPLAY_HOLDS = (1, 2, 3, 5)
+
+
+def replay_gate(have: dict, gate: dict, tier: str = "1", flurry_min: int = 3, holds=REPLAY_HOLDS,
+                cost: float = COST_PCT, stake: float = STAKE_USD, vis: str | None = None) -> dict:
+    """Score a FIXED exported gate on every slot of an already-merged capture (localshred-merge output: our shred
+    counts + the Helius end-of-slot reserves per slot), with no Helius fetch. A slot fires where precursor_gate.eta
+    clears the tier threshold, exactly as the live box decides (SlotBank over the gate's vis); each fire is scalped
+    front of N+1 -> N+1+hold on the real reserves via flurry_study._scalp, so the pull guard (fl.PULL_GUARD) and the
+    -100% pull trap apply. Every hold in `holds` is scored both with the guard as set and with it OFF, so the table
+    shows how much of the result was pulls / reserve collapses."""
+    thr = (gate.get("threshold") or {}).get(str(tier))
+    if thr is None:
+        raise ValueError("gate has no tier %r (has %s)" % (tier, sorted((gate.get("threshold") or {}))))
+    view = vis or gate.get("vis") or "full"          # as verify (merged rows are all tagged visible)
+    if view not in ("full", "direct", "buyer_plus"):
+        view = "full"                                  # e.g. a ws-only fit: one complete feed
+    fires, n_pools, n_slots = [], 0, 0
+    saved = fl.USE_VQ, fl.CAUSAL_WALLET, fl.DROP_ARTIFACTS, fl.PULL_GUARD
+    guard_on = fl.PULL_GUARD
+    try:
+        fl.USE_VQ, fl.CAUSAL_WALLET, fl.DROP_ARTIFACTS = False, True, True
+        for pool, rec in have.items():
+            if not isinstance(rec, dict) or "txs" not in rec:
+                continue                                       # only merged launch_record recs carry reserves
+            flow = fl.slot_flow(rec, view)
+            if not flow:
+                continue
+            n_pools += 1
+            slots = flow["slots"]
+            n_slots += len(slots)
+            bank = live.SlotBank(flurry_min)
+            for i, s in enumerate(slots):
+                r = bank.push(s)
+                if pg.eta(r, gate) < float(thr):
+                    continue
+                f = {"pool": pool, "slot": s["slot"], "sol_n": fl._sol_at(slots, s["slot"])}
+                for h in holds:
+                    fl.PULL_GUARD = guard_on
+                    f["g%d" % h] = fl._scalp(slots, flow["pull_slot"], i, h, cost)
+                    f["guard%d" % h] = fl.pull_guard(slots, s["slot"], s["slot"] + h) if guard_on else None
+                    fl.PULL_GUARD = False
+                    f["raw%d" % h] = fl._scalp(slots, flow["pull_slot"], i, h, cost)
+                fires.append(f)
+    finally:
+        fl.USE_VQ, fl.CAUSAL_WALLET, fl.DROP_ARTIFACTS, fl.PULL_GUARD = saved
+
+    def agg(key):
+        v = sorted(f[key] for f in fires if f.get(key) is not None)
+        if not v:
+            return {"n": 0}
+        return {"n": len(v), "mean": sum(v) / len(v), "median": v[len(v) // 2],
+                "win": sum(1 for x in v if x > 0) / len(v), "rugged": sum(1 for x in v if x <= -0.999) / len(v),
+                "usd": stake * sum(v)}
+    table = {h: {"guard": agg("g%d" % h), "noguard": agg("raw%d" % h),
+                 "trap": sum(1 for f in fires if f.get("guard%d" % h) == "trap"),
+                 "skip": sum(1 for f in fires if f.get("guard%d" % h) == "skip")} for h in holds}
+    return {"tier": str(tier), "vis": view, "threshold": float(thr), "pools": n_pools, "slots": n_slots,
+            "fires": len(fires), "fire_pools": len({f["pool"] for f in fires}), "guard_on": guard_on,
+            "cost": cost, "stake": stake, "table": table, "rows": fires}
+
+
+def render_replay(out: dict, top: int = 10) -> str:
+    L = ["GATE REPLAY on merged capture  (tier %s = threshold %.4f, vis %s, cost %.1f%%, $%.0f/fire, pull guard %s)"
+         % (out["tier"], out["threshold"], out["vis"], 100 * out["cost"], out["stake"], "ON" if out["guard_on"] else "OFF"),
+         "  pools %d  slots %d  fires %d on %d pools (%.3f%% of slots)"
+         % (out["pools"], out["slots"], out["fires"], out["fire_pools"], 100.0 * out["fires"] / max(out["slots"], 1)), "",
+         "  hold  | WITH GUARD: n   mean   median  win   rugged   $total | NO GUARD: n   mean   median   $total | trap skip"]
+    for h, t in out["table"].items():
+        g, r = t["guard"], t["noguard"]
+        def c(a):
+            return ("%4d %+7.1f%% %+6.1f%% %4.0f%% %5.0f%% %+9.2f" % (a["n"], 100 * a["mean"], 100 * a["median"],
+                    100 * a["win"], 100 * a["rugged"], a["usd"])) if a["n"] else "   0      -       -     -      -          -"
+        def c2(a):
+            return ("%4d %+7.1f%% %+6.1f%% %+9.2f" % (a["n"], 100 * a["mean"], 100 * a["median"], a["usd"])) if a["n"] \
+                else "   0      -       -          -"
+        L.append("  N+%-3d | %s | %s | %4d %4d" % (h, c(g), c2(r), t["trap"], t["skip"]))
+    h2 = 2 if 2 in out["table"] else list(out["table"])[0]
+    best = sorted((f for f in out["rows"] if f.get("g%d" % h2) is not None), key=lambda f: -f["g%d" % h2])[:top]
+    if best:
+        L += ["", "  top %d fires at hold %d (with guard): pool slot sol_at_N ret" % (len(best), h2)]
+        L += ["    %s %d %7.2f %+7.1f%%" % (f["pool"][:8], f["slot"], f["sol_n"] or 0.0, 100 * f["g%d" % h2]) for f in best]
+    return "\n".join(L)
