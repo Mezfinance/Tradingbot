@@ -94,7 +94,8 @@ def _is_truncated(fired_slot: int, flow: dict, reached: bool) -> bool:
 
 def verify_one(fire: dict, gate: dict, tier: str = "1", flurry_min: int = 3, helius=None,
                rec: dict | None = None, span_s: float = 180.0, max_pages: int | None = None,
-               box_exact: bool = False, hybrid: bool = False, ws_only: bool = False) -> dict:
+               box_exact: bool = False, hybrid: bool = False, ws_only: bool = False,
+               start_ts: float | None = None) -> dict:
     """Replay one fired pool through the study's ground-truth path and score the box's gate on every slot.
     `rec` (a launch_record dict) short-circuits the fetch -- used by tests and when the box dumped its own series.
     `box_exact` builds the ground truth with the box's LUT drop replicated (launch_record vis_box_exact), so a
@@ -102,7 +103,12 @@ def verify_one(fire: dict, gate: dict, tier: str = "1", flurry_min: int = 3, hel
     deeper gap than LUT (shred loss); one that vanishes is the drop_lut completeness gap.
     `hybrid` builds the ground truth as flurry_study._hybrid_bank (the box's live architecture: the CURRENT slot
     scored from the DIRECT shred view, the prior slots rebased to the FULL Helius view) instead of a single-vis
-    SlotBank -- so a hybrid-gate box fire is verified against the exact offline hybrid the gate was fit on."""
+    SlotBank -- so a hybrid-gate box fire is verified against the exact offline hybrid the gate was fit on.
+    `start_ts` (the pool's first-seen time from the box --capture, or (first_seen, fired_slot_sec) from
+    capture_align) aligns the fetch to the captured TRADING window as localshred-merge does (history_window from
+    start-30 for max(span_s, fired_sec+30)+60 s, so a late fire is still inside the window) instead of the pool's
+    creation tx. A hand-made pool's trading can start minutes after creation, so a creation-anchored fetch can
+    hold < 3 priced slots ("no flow") or run out of pages before the fire ("truncated")."""
     pool, slot, box = fire["pool"], int(fire["slot"]), fire.get("box") or {}
     is_cap = isinstance(rec, dict) and ("confirmed" in rec or "shred" in rec)   # a box capture, not a launch_record
     ws = ws_only or is_cap                          # single complete feed, no rebase (the box's + study's own path)
@@ -118,8 +124,19 @@ def verify_one(fire: dict, gate: dict, tier: str = "1", flurry_min: int = 3, hel
         if not mint:
             res["status"] = "mint unresolved"
             return res
-        txs, reached, _err = helius.history_from_start(pool, span_s, max_pages or fl.MAX_PAGES)
-        rec = he.launch_record(txs, pool, mint, window_s=span_s, with_vis=(hybrid or (not ws and gate_vis != "full")),
+        pages = max_pages or fl.MAX_PAGES
+        if start_ts:                                # capture-aligned (the merge's window), not creation-anchored
+            t0, fire_sec = (start_ts if isinstance(start_ts, (tuple, list)) else (start_ts, None))
+            span = max(span_s, float(fire_sec) + 30) if fire_sec is not None else span_s   # reach the fired slot
+            res["window"] = [round(float(t0) - 30, 1), round(span + 60, 1)]
+            txs, ok = helius.history_window(pool, float(t0) - 30, span + 60, pages)
+            reached = ok and len(txs) < 100 * pages   # a full last page = page-capped (may stop short of the fire)
+            win = span + 90
+        else:
+            txs, reached, _err = helius.history_from_start(pool, span_s, pages)
+            win = span_s
+        res["aligned"] = bool(start_ts)
+        rec = he.launch_record(txs, pool, mint, window_s=win, with_vis=(hybrid or (not ws and gate_vis != "full")),
                                vis_box_exact=box_exact)
     saved_vq, saved_c, saved_da = fl.USE_VQ, fl.CAUSAL_WALLET, fl.DROP_ARTIFACTS
     try:
@@ -163,11 +180,20 @@ def verify_one(fire: dict, gate: dict, tier: str = "1", flurry_min: int = 3, hel
             fwd = (exitp / entry - 1.0) if (entry and exitp) else None
             m_np1 = (abs(price_np1 / entry - 1.0) if (entry and price_np1) else None)  # the move IN the entry slot N+1
             ret = (max(-1.0, min(RET_CAP, fwd - COST_PCT)) if fwd is not None else None)  # mid-to-mid scalp net of cost
+            pull_slot = flow.get("pull_slot")
+            guard = fl.pull_guard(slots, slot, slot + hold)   # SOL-reserve guard (fl.PULL_GUARD, CLI default on)
+            if pull_slot is not None and slot < pull_slot <= slot + hold:
+                guard = "pull"                                 # an LP withdrawal inside the hold window
+            if guard in ("pull", "trap"):
+                ret = -1.0                                     # trapped: a pull/collapse is a loss, never a big move
+            elif guard == "skip":
+                ret = None                                     # near-empty pool: no tradeable price
             at = {"sym": r["sym"], "m2": r["m2"], "m3": r["m3"], "eta": round(e, 4), "fires": hit,
                   "abs_move": round(float(r["f"].get("abs_move", 0.0)), 4),
                   "abs_move_np1": (round(m_np1, 4) if m_np1 is not None else None),
                   "fwd_move": (round(fwd, 4) if fwd is not None else None),
                   "ret": (round(ret, 4) if ret is not None else None),
+                  "guard": guard, "sol_n": fl._sol_at(slots, slot),
                   "usd": (round(STAKE_USD * ret, 2) if ret is not None else None)}
     if at is None and _is_truncated(slot, flow, reached):
         res["status"] = "truncated"
@@ -188,8 +214,10 @@ def verify_one(fire: dict, gate: dict, tier: str = "1", flurry_min: int = 3, hel
 
 def verify(fires: list[dict], gate: dict, helius=None, have: dict | None = None,
            tier: str = "1", flurry_min: int = 3, span_s: float = 180.0, max_pages: int | None = None,
-           box_exact: bool = False, hybrid: bool = False, ws_only: bool = False) -> dict:
-    """Verify every fire. `have` (pool -> launch_record OR box-capture dict) injects ground truth without Helius.
+           box_exact: bool = False, hybrid: bool = False, ws_only: bool = False,
+           start_ts: dict | None = None) -> dict:
+    """Verify every fire. `start_ts` (pool -> first-seen ts, from capture_start_ts) aligns each fetch to the
+    captured trading window (see verify_one). `have` (pool -> launch_record OR box-capture dict) injects ground truth without Helius.
     ws_only: score the capture's single complete+priced feed (confirmed series) through SlotBank with NO rebase --
     the box's and study's own path, so a train=serve gate reproduces by construction (frontrun-verify is then an
     integration check: did the live fires come from the captured feed, not a hybrid reconstruction)."""
@@ -198,7 +226,8 @@ def verify(fires: list[dict], gate: dict, helius=None, have: dict | None = None,
         pg.compile_gate(gate)
     rows = [verify_one(f, gate, tier, flurry_min, helius=helius,
                        rec=(have or {}).get(f["pool"]), span_s=span_s, max_pages=max_pages,
-                       box_exact=box_exact, hybrid=hybrid, ws_only=ws_only) for f in fires]
+                       box_exact=box_exact, hybrid=hybrid, ws_only=ws_only,
+                       start_ts=_align_for(start_ts, f)) for f in fires]
     ok = [r for r in rows if r.get("status") == "ok"]
     repro = sum(1 for r in ok if r["reproduced"])
     trunc = sum(1 for r in rows if r.get("status") == "truncated")
@@ -207,6 +236,44 @@ def verify(fires: list[dict], gate: dict, helius=None, have: dict | None = None,
             "n_fires": len(fires), "n_checked": len(ok), "n_reproduced": repro, "n_diverged": len(ok) - repro,
             "n_truncated": trunc, "dist": _distance(ok), "rows": rows,
             "usd_total": round(sum(usd), 2), "usd_n": len(usd), "usd_stake": STAKE_USD}
+
+
+def capture_start_ts(path: str) -> dict:
+    """pool -> [(create_ts, {slot: sec}), ...] from a box --capture JSONL: every captured window of the pool (a
+    pool can be closed and re-opened, giving several rows), with each captured slot's offset from first-seen.
+    _align_for picks the window holding the fired slot, so verify fetches the window the fire came from."""
+    out: dict = {}
+    with open(path) as fh:
+        for line in fh:
+            line = line.strip()
+            if not line:
+                continue
+            r = json.loads(line)
+            p = r.get("pool")
+            if not p or not r.get("create_ts"):
+                continue
+            secs = {int(x[1]): float(x[0]) for x in (r.get("slots") or []) if len(x) > 1}
+            out.setdefault(p, []).append((float(r["create_ts"]), secs))
+    return out
+
+
+def _align_for(windows: dict | None, fire: dict):
+    """The (first_seen, fired_slot_sec) fetch anchor for one fire: the capture window that holds the fired slot;
+    else the latest window that opened before it (fire_sec estimated at 0.4 s/slot); else the richest window.
+    None when the pool is not in the capture (falls back to the creation-anchored fetch)."""
+    wins = (windows or {}).get(fire["pool"])
+    if not wins:
+        return None
+    slot = int(fire["slot"])
+    for t0, secs in wins:
+        if slot in secs:
+            return (t0, secs[slot])
+    before = [(min(secs), t0, secs) for t0, secs in wins if secs and min(secs) <= slot]
+    if before:
+        s0, t0, secs = max(before)
+        return (t0, secs[s0] + 0.4 * (slot - s0))
+    t0, secs = max(wins, key=lambda w: len(w[1]))
+    return (t0, None)
 
 
 def _distance(ok: list[dict]) -> dict:
@@ -313,4 +380,90 @@ def render(out: dict) -> str:
         tail = " under BOX-EXACT -> the ONLY gap was the box's LUT drop (drop_lut); resolve LUTs and the box is correct." \
             if out.get("box_exact") else " -> the live feed reads slots correctly."
         L += ["", "  Every checked box fire reproduces on Helius ground truth" + tail]
+    return "\n".join(L)
+
+
+# --- gate replay over a merged capture (11-29) --------------------------------------------------------------------
+REPLAY_HOLDS = (1, 2, 3, 5)
+
+
+def replay_gate(have: dict, gate: dict, tier: str = "1", flurry_min: int = 3, holds=REPLAY_HOLDS,
+                cost: float = COST_PCT, stake: float = STAKE_USD, vis: str | None = None) -> dict:
+    """Score a FIXED exported gate on every slot of an already-merged capture (localshred-merge output: our shred
+    counts + the Helius end-of-slot reserves per slot), with no Helius fetch. A slot fires where precursor_gate.eta
+    clears the tier threshold, exactly as the live box decides (SlotBank over the gate's vis); each fire is scalped
+    front of N+1 -> N+1+hold on the real reserves via flurry_study._scalp, so the pull guard (fl.PULL_GUARD) and the
+    -100% pull trap apply. Every hold in `holds` is scored both with the guard as set and with it OFF, so the table
+    shows how much of the result was pulls / reserve collapses."""
+    thr = (gate.get("threshold") or {}).get(str(tier))
+    if thr is None:
+        raise ValueError("gate has no tier %r (has %s)" % (tier, sorted((gate.get("threshold") or {}))))
+    view = vis or gate.get("vis") or "full"          # as verify (merged rows are all tagged visible)
+    if view not in ("full", "direct", "buyer_plus"):
+        view = "full"                                  # e.g. a ws-only fit: one complete feed
+    fires, n_pools, n_slots = [], 0, 0
+    saved = fl.USE_VQ, fl.CAUSAL_WALLET, fl.DROP_ARTIFACTS, fl.PULL_GUARD
+    guard_on = fl.PULL_GUARD
+    try:
+        fl.USE_VQ, fl.CAUSAL_WALLET, fl.DROP_ARTIFACTS = False, True, True
+        for pool, rec in have.items():
+            if not isinstance(rec, dict) or "txs" not in rec:
+                continue                                       # only merged launch_record recs carry reserves
+            flow = fl.slot_flow(rec, view)
+            if not flow:
+                continue
+            n_pools += 1
+            slots = flow["slots"]
+            n_slots += len(slots)
+            bank = live.SlotBank(flurry_min)
+            for i, s in enumerate(slots):
+                r = bank.push(s)
+                if pg.eta(r, gate) < float(thr):
+                    continue
+                f = {"pool": pool, "slot": s["slot"], "sol_n": fl._sol_at(slots, s["slot"])}
+                for h in holds:
+                    fl.PULL_GUARD = guard_on
+                    f["g%d" % h] = fl._scalp(slots, flow["pull_slot"], i, h, cost)
+                    f["guard%d" % h] = fl.pull_guard(slots, s["slot"], s["slot"] + h) if guard_on else None
+                    fl.PULL_GUARD = False
+                    f["raw%d" % h] = fl._scalp(slots, flow["pull_slot"], i, h, cost)
+                fires.append(f)
+    finally:
+        fl.USE_VQ, fl.CAUSAL_WALLET, fl.DROP_ARTIFACTS, fl.PULL_GUARD = saved
+
+    def agg(key):
+        v = sorted(f[key] for f in fires if f.get(key) is not None)
+        if not v:
+            return {"n": 0}
+        return {"n": len(v), "mean": sum(v) / len(v), "median": v[len(v) // 2],
+                "win": sum(1 for x in v if x > 0) / len(v), "rugged": sum(1 for x in v if x <= -0.999) / len(v),
+                "usd": stake * sum(v)}
+    table = {h: {"guard": agg("g%d" % h), "noguard": agg("raw%d" % h),
+                 "trap": sum(1 for f in fires if f.get("guard%d" % h) == "trap"),
+                 "skip": sum(1 for f in fires if f.get("guard%d" % h) == "skip")} for h in holds}
+    return {"tier": str(tier), "vis": view, "threshold": float(thr), "pools": n_pools, "slots": n_slots,
+            "fires": len(fires), "fire_pools": len({f["pool"] for f in fires}), "guard_on": guard_on,
+            "cost": cost, "stake": stake, "table": table, "rows": fires}
+
+
+def render_replay(out: dict, top: int = 10) -> str:
+    L = ["GATE REPLAY on merged capture  (tier %s = threshold %.4f, vis %s, cost %.1f%%, $%.0f/fire, pull guard %s)"
+         % (out["tier"], out["threshold"], out["vis"], 100 * out["cost"], out["stake"], "ON" if out["guard_on"] else "OFF"),
+         "  pools %d  slots %d  fires %d on %d pools (%.3f%% of slots)"
+         % (out["pools"], out["slots"], out["fires"], out["fire_pools"], 100.0 * out["fires"] / max(out["slots"], 1)), "",
+         "  hold  | WITH GUARD: n   mean   median  win   rugged   $total | NO GUARD: n   mean   median   $total | trap skip"]
+    for h, t in out["table"].items():
+        g, r = t["guard"], t["noguard"]
+        def c(a):
+            return ("%4d %+7.1f%% %+6.1f%% %4.0f%% %5.0f%% %+9.2f" % (a["n"], 100 * a["mean"], 100 * a["median"],
+                    100 * a["win"], 100 * a["rugged"], a["usd"])) if a["n"] else "   0      -       -     -      -          -"
+        def c2(a):
+            return ("%4d %+7.1f%% %+6.1f%% %+9.2f" % (a["n"], 100 * a["mean"], 100 * a["median"], a["usd"])) if a["n"] \
+                else "   0      -       -          -"
+        L.append("  N+%-3d | %s | %s | %4d %4d" % (h, c(g), c2(r), t["trap"], t["skip"]))
+    h2 = 2 if 2 in out["table"] else list(out["table"])[0]
+    best = sorted((f for f in out["rows"] if f.get("g%d" % h2) is not None), key=lambda f: -f["g%d" % h2])[:top]
+    if best:
+        L += ["", "  top %d fires at hold %d (with guard): pool slot sol_at_N ret" % (len(best), h2)]
+        L += ["    %s %d %7.2f %+7.1f%%" % (f["pool"][:8], f["slot"], f["sol_n"] or 0.0, 100 * f["g%d" % h2]) for f in best]
     return "\n".join(L)

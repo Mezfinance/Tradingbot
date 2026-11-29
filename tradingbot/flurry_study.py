@@ -226,7 +226,7 @@ def slot_flow(rec: dict, vis: str = "full", include_failed: bool = False) -> dic
         tok_after, sol_after = r[_TOKA], r[_SOLA]
         kind = classify(r[_TOKD] or 0.0, r[_SOLD] or 0.0)
         s = by_slot.setdefault(slot, {"slot": slot, "n_buys": 0, "buy_sol": 0.0, "n_sells": 0, "sell_sol": 0.0,
-                                      "price": None, "tok": None, "buyers": [], "max_buy": 0.0})
+                                      "price": None, "tok": None, "sol": None, "buyers": [], "max_buy": 0.0})
         visible = vis == "full" or (len(r) > _VIS and bool(r[_VIS]))
         if visible:
             if kind == "buy":
@@ -238,11 +238,13 @@ def slot_flow(rec: dict, vis: str = "full", include_failed: bool = False) -> dic
             elif kind == "sell":
                 s["n_sells"] += 1
                 s["sell_sol"] += -float(r[_SOLD] or 0.0)
-            elif kind == "pull" and pull_slot is None:
-                pull_slot = slot
         elif vis == "buyer_plus" and kind in ("buy", "sell"):
             s["n_buys"] += 1                                  # aggregator trade: payer visible, direction/size not
             s["buyers"].append(r[_PAYER])
+        if kind == "pull" and pull_slot is None:
+            pull_slot = slot                              # a pull is pool state, never filtered by the feed view
+        if sol_after is not None:
+            s["sol"] = float(sol_after)                   # end-of-slot SOL reserve (raw, no vq: the pull guard)
         if tok_after and tok_after > 0:                   # price after this tx = end-of-slot price so far
             s["price"] = (float(sol_after) + vq_sol) / float(tok_after)
             s["tok"] = float(tok_after)                   # end-of-slot token reserve (for the artifact filter)
@@ -278,6 +280,50 @@ RET_CAP = 3.0   # +300%, as every other pumpswap study: bounds reserve-ratio spi
 #               # ~0 tokens for one tx, exploding sol_after/tok_after) so a single artifact can't swamp the mean
 
 
+# Pull guard (Jerome, 2026-11-29): the S.. live fires showed every "big move" was an LP pull or a reserve collapse.
+# When on, a scalp is TRAPPED (-100%) if the pool's SOL reserve falls below (1 - PULL_DROP_FRAC) x its reserve at
+# the decision slot N anywhere in (N, exit], and SKIPPED (None) if the SOL reserve at N is under MIN_SOL_RES (a
+# near-empty pool's reserve ratio is noise, not a tradeable price). It reads the real post-execution SOL reserve
+# per slot (slot_flow's 'sol', from the Helius vault balances), so it also catches a pull done as a big dump or
+# through a router that the one-tx "both leave" pull classifier misses. Off at module level (old studies stay
+# byte-identical); the CLI turns it on for --frontrun/--discover and frontrun-verify (--no-pull-guard to disable).
+PULL_GUARD = False
+PULL_DROP_FRAC = 0.5
+MIN_SOL_RES = 5.0
+PULL_STATS = {"trap": 0, "skip": 0}   # guard trips this run (printed by the CLI)
+
+
+def _sol_at(slots: list[dict], slot: int) -> float | None:
+    """Carry-forward end-of-slot SOL reserve at `slot` (None if no reserve is known yet)."""
+    sol = None
+    for s in slots:
+        if s["slot"] <= slot:
+            if s.get("sol") is not None:
+                sol = s["sol"]
+        else:
+            break
+    return sol
+
+
+def pull_guard(slots: list[dict], s0: int, end: int) -> str | None:
+    """'skip' (SOL reserve at the decision slot s0 under MIN_SOL_RES), 'trap' (SOL reserve fell by PULL_DROP_FRAC
+    or more anywhere in (s0, end]) or None (clean). None too when PULL_GUARD is off or no reserve is known."""
+    if not PULL_GUARD:
+        return None
+    sol0 = _sol_at(slots, s0)
+    if sol0 is None:
+        return None
+    if sol0 < MIN_SOL_RES:
+        PULL_STATS["skip"] += 1
+        return "skip"
+    floor = (1.0 - PULL_DROP_FRAC) * sol0
+    for s in slots:
+        if s0 < s["slot"] <= end and s.get("sol") is not None and s["sol"] < floor:
+            PULL_STATS["trap"] += 1
+            return "trap"
+    return None
+
+
 def _scalp(slots: list[dict], pull_slot, s_idx: int, hold: int, cost: float, entry_offset: int = 1) -> float | None:
     """Return of entering at the FRONT of slot N+entry_offset (N = slots[s_idx]) and selling `hold` slots later:
     exit/entry - 1 - cost, capped to [-1.0, +RET_CAP], or -1.0 if a pull lands in (N, entry_slot+hold]. None if
@@ -294,6 +340,11 @@ def _scalp(slots: list[dict], pull_slot, s_idx: int, hold: int, cost: float, ent
         return None
     if pull_slot is not None and s0 < pull_slot <= e_slot + hold:
         return -1.0                                       # trapped: the LP was pulled before we exit
+    g = pull_guard(slots, s0, e_slot + hold)
+    if g == "skip":
+        return None                                       # near-empty pool: no tradeable price
+    if g == "trap":
+        return -1.0                                       # SOL reserve collapsed before we exit
     exit_price = _price_at(slots, e_slot + hold)
     if not exit_price:
         return None
