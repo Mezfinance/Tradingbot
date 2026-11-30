@@ -82,6 +82,7 @@ DENYLIST = frozenset({
     "8Tww5R7ZqEH1YNULRsPfhodvpePaeWSj7LiQnSiQ413y",  # 0 of 437 pumpswap-referencing txs land a real swap (0 failed)
     "GmEkUmJkcc7bEjkHDymxdsnBaMCHj8qEvGwp7BQiXp3c",  # 0 of 429 pumpswap-referencing txs land a real swap (429 failed)
     "MEViEnscUm6tsQRoGd9h6nLQaQspKj7DB2M5FwM3Xvz",   # 4 of 246 pumpswap-referencing txs land a real swap (135 failed)
+    "GYLVJVVfKTuEKbxcmJnpi1v6ygsRost1sx1pjeoYxoyk",  # 0 of 1000 txs swap: no CPIs, one fee payer, ~55 tx/s (11-30 routerprobe)
 })
 
 
