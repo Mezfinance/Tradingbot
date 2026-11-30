@@ -491,7 +491,7 @@ def filter_by_liq(query, metas, have, floor, extra_liq=None):
 
 
 def merge_capture_flows(cap_rows, helius, span_s: float = DEFAULT_SPAN_S, max_credits: int = 20_000, progress=None,
-                        min_cap_slots: int = 6, min_cap_swaps: int = 12):
+                        min_cap_slots: int = 3, min_cap_swaps: int = 0):
     """Turn run_localshred --capture feature recs (our decode's per-slot buy/sell/buyers) into flurry-study --flows
     recs by backfilling the PRICE path from Helius -- the pool's real move, which defines the >=30% target. So the
     study fits the gate on OUR features with an accurate, feed-independent target. One rec per pool:
@@ -522,8 +522,9 @@ def merge_capture_flows(cap_rows, helius, span_s: float = DEFAULT_SPAN_S, max_cr
             continue
         if mint.endswith("pump"):                          # drop pump.fun graduations: the study is hand-made only
             continue
-        # thin pools rarely have >=3 Helius-priced slots (our count includes failed sniper txs Helius never priced),
-        # so they get fetched then dropped -- wasting credits. Skip them BEFORE the Helius call.
+        # Optional pre-Helius thin skip (credit saver). OFF by default since 2026-11-30 (owner): the live box fires
+        # on thin pools too, so the gate must train on them (what to avoid as well as what to target). The thin
+        # state is a gate FEATURE instead (_slot_bank thin_so_far / cum_swaps / traded_slots).
         if len(cap_slots) < min_cap_slots or sum(s[2] + s[3] for s in cap_slots) < min_cap_swaps:
             continue
         if helius is None or credits + MAX_PAGES * 10 > max_credits:
@@ -986,9 +987,15 @@ NUMERIC_FIELDS = [
     "n_buys", "buy_sol", "max_buy", "net_sol", "n_sells", "sell_sol", "distinct_buyers", "new_buyers",
     "mean_buy", "abs_move", "slots_since_flurry", "age_slots",
     "prev_buys", "prev_buy_sol", "prev_new_buyers", "prev_net_sol",
-    "prev_abs_move", "prev_move",
+    "prev_abs_move", "prev_move", "cum_swaps", "traded_slots",
 ]
-BOOL_FIELDS = ["outside_buy", "dominant_bought", "new_present", "sell_present", "price_up"]
+BOOL_FIELDS = ["outside_buy", "dominant_bought", "new_present", "sell_present", "price_up", "thin_so_far"]
+# Thin-pool state at slot N (causal: counts through N only). Mirrors the old localshred-merge thin skip (<6 slots
+# or <12 buy+sell events) so the gate can LEARN to avoid (or target) thin pools instead of never seeing them.
+# traded_slots counts only slots with >=1 swap, so a merge price-anchor '.' slot (which the live box never closes)
+# does not inflate it. frontrun_live.SlotBank keeps the same constants (parity-tested).
+THIN_MIN_SLOTS = 6
+THIN_MIN_SWAPS = 12
 THRESH_Q = (50, 75, 90)   # quantiles (of the train slice) each numeric is cut at
 DISC_MIN_SUPPORT = 30     # a rule must have >= this many present AND absent slots in BOTH halves
 DISC_TOP = 20             # survivors reported
@@ -1023,11 +1030,15 @@ def _slot_bank(flow: dict, create_ts: float, tgt: dict) -> list[dict]:
     first = slots[0]["slot"]
     recs = []
     prev_sym, prev2_sym, prev = ".", ".", None
+    cum_swaps = traded = 0
     for idx, s in enumerate(slots):
         slot = s["slot"]
         buyers = s.get("buyers") or []
         new_b = [b for b in buyers if b not in seen]
         seen.update(buyers)
+        nsw = int(s["n_buys"]) + int(s["n_sells"])
+        cum_swaps += nsw
+        traded += 1 if nsw > 0 else 0
         if causal:
             run_cnt.update(buyers)                          # include slot N's own buyers (visible as it closes)
             top3 = {w for w, _ in run_cnt.most_common(3)}
@@ -1053,6 +1064,8 @@ def _slot_bank(flow: dict, create_ts: float, tgt: dict) -> list[dict]:
             "prev_new_buyers": (prev["new_buyers"] if prev else 0.0),
             "prev_net_sol": (prev["net_sol"] if prev else 0.0),
             "prev_abs_move": (prev["abs_move"] if prev else 0.0), "prev_move": (prev["move"] if prev else 0.0),
+            "cum_swaps": float(min(cum_swaps, 1000)), "traded_slots": float(min(traded, 1000)),
+            "thin_so_far": 1.0 if (traded < THIN_MIN_SLOTS or cum_swaps < THIN_MIN_SWAPS) else 0.0,
         }
         if s["n_buys"] >= flurry_min:
             sym = "F"
