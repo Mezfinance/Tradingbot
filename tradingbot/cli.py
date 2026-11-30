@@ -218,6 +218,11 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--ws-only", action="store_true", help="flurry-study --frontrun --flows: study a capture using ONLY its Helius-WS ('confirmed') per-slot series as a single complete+priced feed -- no shred, no hybrid rebase, no frontier. The processed WS is same-slot + complete, so this is the one-feed architecture (drops ShredStream). Works on the existing two-feed captures (uses just the confirmed half) and on WS-only captures.")
     parser.add_argument("--mid-slot", action="store_true", help="flurry-study --frontrun: the re-fit for front-of-N+1. A complete slot is only knowable once the NEXT slot starts, so a complete-slot gate tops out at front-of-N+2 (feed-lag 2-3). Fit the gate on the PARTIAL current slot at its FIRST tx (the earliest DURING-slot decision) + completed prior slots, predicting N+1 -- served by frontrun_live.StreamingRunner (first-tx-only), so train == serve. Read the holdout AUC + FRONT-RUN GATE net at the mid-slot decision point. Plain single full-feed path (not --ws-only/--hybrid).")
     parser.add_argument("--min-liq-usd", type=float, default=0.0, help="flurry-study --frontrun (and the other flow modes): keep only capture pools whose scorer-recorded liquidity at second 4 (watch_launch_live.liq_usd) is >= this, matching the LIVE bot's model_book_min_liq_usd. A WS-only/LocalShred capture has no liquidity floor, so sub-$5k pools (where the raw reserve ratio is most inflated and genuine moves largest) otherwise swamp the ceiling. 0 = off. Pools with no scorer liq record are dropped. Use 5000 for the honest 'what we can bank' read.")
+    parser.add_argument("--replay", action="store_true", help="frontrun-verify --replay --flows <merged capture> --gate <gate.json>: score the FIXED gate on every slot of a localshred-merge output (our shred counts + Helius reserves; no fetch, no credits) and scalp each fire front of N+1 for holds 1/2/3/5, with and without the pull guard")
+    parser.add_argument("--replay-vis", action="store_true", help="frontrun-verify --replay: use --gate-vis instead of the gate's stamped vis")
+    parser.add_argument("--min-sol-res", type=float, default=None, help="pull guard: skip a decision on a pool whose SOL reserve at N is under this many SOL (default 5; the live absfast floor was MIN_LIQ_SOL=20)")
+    parser.add_argument("--pull-drop", type=float, default=None, help="pull guard: a SOL-reserve fall of this fraction or more between N and the exit = -100%% (default 0.5)")
+    parser.add_argument("--no-pull-guard", action="store_true", help="flurry-study --frontrun/--discover and frontrun-verify: turn OFF the pull guard (default ON: a scalp whose pool SOL reserve falls by half or more between the decision slot and the exit counts as -100%%, and a decision on a pool under 5 SOL reserve is skipped). Off only for comparison with pre-11-29 runs.")
     parser.add_argument("--keep-artifacts", action="store_true", help="flurry-study --frontrun/--discover/--discover-econ: KEEP reserve-collapse artifact slots (a near-full buy empties the token side for one tx -> the reserve ratio/price explodes). Default drops them entirely (token reserve < 15%% of the pool median, or price-only: price > 1/0.15 x the pool median) so the discover/logit TARGET counts only genuine, tradeable up-moves -- a cap bounds an artifact's effect on the mean but still lets it count as an up-move, so only dropping it stops discovery honing on artifacts. Pass this to restore the old (capped-but-kept) behaviour for comparison.")
     parser.add_argument("--gate-hold", type=int, default=2, help="flurry-study --export-gate: slots to hold after entering front of N+1 (default 2, the paying cell).")
     parser.add_argument("--capture", metavar="PATH", help="localshred-merge: the --capture feature JSONL from run_localshred.py --capture (our decode's per-slot features of each fresh pool)")
@@ -234,6 +239,10 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--routers-file", type=str, default=None, help="router-direction: a JSON {program_id: routed-tx count} (the box's full cpi_routers dump) -- fetch+fit EVERY router (highest volume first, budget-capped) and report volume-weighted coverage of the routed flow")
     parser.add_argument("--per-router", type=int, default=2000, help="router-direction per-router fetch: recent (desc) transactions to read per router, paged in 1000s (~10 credits per 100). Deep enough to see buy AND sell")
     parser.add_argument("--top", type=int, default=0, help="router-direction: only fetch/decode the top-N routers by --routers-file volume (0 = all). The owner's 'top 20 routers'")
+    parser.add_argument("--route-rules", type=str, default=None, help="shred-completeness: router_rules.json -- also score how the box's router rules read each successful routed swap on the same pools/slots, and print the share of real swaps decoded with them")
+    parser.add_argument("--raw-out", type=str, default=None, help="router-direction fetch: also write EVERY fetched tx (label-free compact record, gzip JSONL) here, for offline decoding")
+    parser.add_argument("--diagnose", type=str, default=None, help="router-direction: comma-separated router ids; read ONE page (100 txs, ~10 credits) each and print why its txs were kept/dropped as samples")
+    parser.add_argument("--skip-sampled", nargs="?", const="__default__", default=None, help="router-direction --routers-file: skip routers we already hold enough samples for (>=4 buy AND >=4 sell). Default list = the summary shipped in tradingbot/router_data/router_sampled.json; or pass a summary json / samples JSONL path. Only routers that still need samples are fetched")
     parser.add_argument("--decode", action="store_true", help="router-direction: print a per-router decode worksheet (buy vs sell discriminators + the side-encoding rule) as well as the coverage table")
     parser.add_argument("--dump", action="store_true", help="router-direction: print RAW per-router buy/sell example transactions for hand decoding (no rule-fitting), and save all labeled samples to --samples-out")
     parser.add_argument("--samples-out", type=str, default="/data/router-samples.jsonl", help="router-direction --dump: path to write the raw labeled samples JSONL (download and feed in chunks)")
@@ -245,6 +254,7 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--pages", type=int, default=None, help="frontrun-verify: history pages to fetch per pool (100 txs each; raise for busy pools so a late fired slot is fetched rather than falsely truncated; default 6)")
     parser.add_argument("--sol-usd", type=float, default=83.0, help="frontrun-fill: SOL price in USD for sizing the trade (default 83)")
     parser.add_argument("--hold", type=int, default=2, help="frontrun-fill: slots to hold (sell at N+k+hold); default 2 = exit N+2, dodges the >=2-slot reactive pull")
+    parser.add_argument("--align-capture", metavar="PATH", default=None, help="frontrun-verify: the box --capture JSONL; fetch each fired pool's history from its first-seen time (start-30 s for --span-s+60 s, as localshred-merge does) instead of from the pool's creation tx -- fixes 'no flow' / 'truncated' on hand-made pools whose trading starts after creation. The window is stretched to reach each fired slot (the capture row holding it).")
     parser.add_argument("--box-exact", action="store_true", help="frontrun-verify: build the ground truth with the box's LUT drop replicated (a direct swap whose pool account is LUT-loaded is dropped, as the box does). If MISMATCH rows vanish under this, the cause is the box's drop_lut (resolve LUTs / LocalShred); if they survive, the gap is deeper than LUT.")
     # frontrun-verify --hybrid reuses the --hybrid flag defined above (flurry-study); both are store_true -> args.hybrid.
     parser.add_argument("--usd", type=float, default=2.0, help="canary-smoke: USD to buy and sell back")
@@ -811,6 +821,22 @@ def main(argv: list[str] | None = None) -> None:
             return
         with open(args.gate) as _gh:
             _gate = json.load(_gh)
+        if getattr(args, "replay", False):        # score the gate on every slot of a merged capture (no Helius)
+            from tradingbot import flurry_study as _rp_fl
+            if not args.flows:
+                print("frontrun-verify --replay needs --flows <merged capture JSONL>", file=sys.stderr)
+                return
+            _rp_fl.PULL_GUARD = not args.no_pull_guard
+            if args.min_sol_res is not None:
+                _rp_fl.MIN_SOL_RES = float(args.min_sol_res)
+            if args.pull_drop is not None:
+                _rp_fl.PULL_DROP_FRAC = float(args.pull_drop)
+            _, _rp_have = _rp_fl.flows_from_file(args.flows)
+            _rp = _fv.replay_gate(_rp_have, _gate, tier=args.tier, flurry_min=args.flurry_min,
+                                  cost=args.cost_pct / 100.0, vis=(args.gate_vis if args.replay_vis else None))
+            print(json.dumps({k: v for k, v in _rp.items() if k != "rows"}, indent=2, default=str) if args.json
+                  else _fv.render_replay(_rp))
+            return
         if args.fires:
             with open(args.fires) as _fh:
                 _fires = _fv.parse_fires(_fh.read())
@@ -829,8 +855,24 @@ def main(argv: list[str] | None = None) -> None:
             from tradingbot.data.helius import Helius as _FvHelius
             _fvh = _FvHelius(client=_fv_httpx.Client(timeout=60))  # research (backup) key, never the live key
             _fvh.min_interval_s = 1 / max(args.rps, 0.1)
-        _out = _fv.verify(_fires, _gate, helius=_fvh, have=_have, tier=args.tier, flurry_min=args.flurry_min, span_s=args.span_s, max_pages=args.pages, box_exact=args.box_exact, hybrid=args.hybrid, ws_only=getattr(args, "ws_only", False))
+        _st = _fv.capture_start_ts(args.align_capture) if getattr(args, "align_capture", None) else None
+        if _st is not None:
+            print("aligned to capture %s: %d pools with a first-seen time" % (args.align_capture, len(_st)), flush=True)
+        from tradingbot import flurry_study as _fv_fl
+        _fv_fl.PULL_GUARD = not args.no_pull_guard
+        if args.min_sol_res is not None:
+            _fv_fl.MIN_SOL_RES = float(args.min_sol_res)
+        if args.pull_drop is not None:
+            _fv_fl.PULL_DROP_FRAC = float(args.pull_drop)
+        _out = _fv.verify(_fires, _gate, helius=_fvh, have=_have, tier=args.tier, flurry_min=args.flurry_min, span_s=args.span_s, max_pages=args.pages, box_exact=args.box_exact, hybrid=args.hybrid, ws_only=getattr(args, "ws_only", False), start_ts=_st)
         print(json.dumps(_out, indent=2, default=str) if args.json else _fv.render(_out))
+        if not args.json:
+            _gc: dict = {}
+            for _r in (_out.get("rows") or []):
+                _g = ((_r.get("offline") or {}).get("guard")) or "clean"
+                _gc[_g] = _gc.get(_g, 0) + 1
+            print("pull guard %s: %s" % ("ON" if _fv_fl.PULL_GUARD else "OFF",
+                                         ", ".join("%s %d" % kv for kv in sorted(_gc.items())) or "no priced fires"))
         return
 
     if args.command == "frontrun-fill":  # realistic NET of the live fires, settled on Helius true reserves
@@ -914,8 +956,14 @@ def main(argv: list[str] | None = None) -> None:
         _sc_helius = _ScHelius(client=_sc_httpx.Client(timeout=60))   # research (backup) key, never the live key
         _sc_helius.min_interval_s = 1 / max(args.rps, 0.1)
         _sc_prog = lambda i, n, c: print(f"compare {i}/{n}, {c} credits", file=sys.stderr, flush=True)
+        _sc_cls = None
+        if args.route_rules:
+            from tradingbot import route_rules as _sc_rr
+            _sc_cls, _sc_n = _sc_rr.make_classifier(args.route_rules)
+            print(f"shred-completeness: {_sc_n} router rules from {args.route_rules}", file=sys.stderr)
         _sc_out = _sc.study(_sc_rows, _sc_helius, max_credits=int(args.max_credits or 40_000),
-                            span_s=args.span_s, max_pools=args.max_pools, progress=_sc_prog)
+                            span_s=args.span_s, max_pools=args.max_pools, progress=_sc_prog,
+                            route_classify=_sc_cls)
         print(json.dumps(_sc_out, indent=2) if args.json else _sc.render(_sc_out))
         return
 
@@ -950,8 +998,16 @@ def main(argv: list[str] | None = None) -> None:
         from tradingbot import router_direction as _rd
         import httpx as _rd_httpx
         from tradingbot.data.helius import Helius as _RdHelius
+        if args.diagnose:                                         # why does a router yield no samples? ~10 credits each
+            _h = _RdHelius(client=_rd_httpx.Client(timeout=60))   # research (backup) key, never the live key
+            _h.min_interval_s = 1 / max(args.rps, 0.1)
+            for _prog in [p.strip() for p in args.diagnose.split(",") if p.strip()]:
+                print(json.dumps(_rd.diagnose_router(_h, _prog)), flush=True)
+            print(f"credits used: {_h.credits_used}", file=sys.stderr)
+            return
         if args.from_pumpswap or args.routers or args.routers_file:   # fetch mode: labeled samples from Helius
             _counts = None
+            _raw_f = None
             if args.routers_file:                                 # the box's routed-volume tally = coverage denominator
                 with open(args.routers_file) as f:
                     _counts = {str(k): int(v) for k, v in json.load(f).items()}
@@ -965,7 +1021,13 @@ def main(argv: list[str] | None = None) -> None:
                       f"{len({s['router'] for s in _rd_samples})} routers, {_h.credits_used} credits",
                       file=sys.stderr, flush=True)
             else:
-                if args.routers_file:
+                if args.routers_file and args.skip_sampled:      # top-up: only routers still missing samples
+                    _sp = _rd.SAMPLED_PATH if args.skip_sampled == "__default__" else args.skip_sampled
+                    _have = _rd.load_sampled(_sp)
+                    _progs = _rd.routers_to_fetch(_counts, _have)
+                    print(f"skip-sampled: {len(_have)} routers already held; {len(_progs)} still need samples",
+                          file=sys.stderr, flush=True)
+                elif args.routers_file:
                     _progs = sorted(_counts, key=lambda p: -_counts[p])  # highest routed volume first
                 elif args.routers == "pins":
                     _progs = sorted(_rd.PIN_TARGETS)
@@ -976,16 +1038,33 @@ def main(argv: list[str] | None = None) -> None:
                 _pp = min(1000, max(1, int(args.per_router)))     # per-page follows --per-router (budget spread)
                 _pages = max(1, (int(args.per_router) + _pp - 1) // _pp)
                 _rd_samples, _fetched = [], 0
+                if args.raw_out:
+                    import gzip as _rd_gz
+                    _raw_f = _rd_gz.open(args.raw_out, "at")
                 for _prog in _progs:
                     if _h.credits_used >= _cap:
                         print(f"credit cap {_cap} reached after {_fetched}/{len(_progs)} routers", file=sys.stderr)
                         break
-                    _rd_samples += _rd.fetch_router_samples(_h, _prog, pages=_pages, per_page=_pp)
+                    _sink = (lambda r: _raw_f.write(json.dumps(r, separators=(",", ":")) + "\n")) if _raw_f else None
+                    _rd_samples += _rd.fetch_router_samples(_h, _prog, pages=_pages, per_page=_pp, raw_sink=_sink)
+                    if _raw_f:
+                        _raw_f.flush()
                     _fetched += 1
                     if _fetched % 10 == 0:
                         print(f"fetched {_fetched}/{len(_progs)} routers, {_h.credits_used} credits",
                               file=sys.stderr, flush=True)
+            if args.raw_out and _raw_f:
+                _raw_f.close()
+                print(f"wrote raw txs to {args.raw_out}", file=sys.stderr)
             if args.dump:                                         # raw examples for hand decoding + full JSONL
+                _seen_sigs: set = set()
+                _uniq = []
+                for s in _rd_samples:                             # a tx routed through 2 fetched routers: keep once
+                    if s.get("sig") and (s["router"], s["sig"]) in _seen_sigs:
+                        continue
+                    _seen_sigs.add((s["router"], s.get("sig")))
+                    _uniq.append(s)
+                _rd_samples = _uniq
                 with open(args.samples_out, "w") as f:
                     for s in _rd_samples:
                         f.write(json.dumps({"router": s["router"], "sig": s.get("sig"), "pool": s.get("pool"),
@@ -1067,7 +1146,15 @@ def main(argv: list[str] | None = None) -> None:
             _fl.USE_VQ = True
         # drop reserve-collapse artifact slots entirely (not just cap their return) so discover/logit fit on genuine
         # moves; on for the discovery modes by default, --keep-artifacts restores the old behaviour for comparison.
-        _fl.DROP_ARTIFACTS = bool(args.frontrun or args.discover or args.discover_econ) and not args.keep_artifacts
+        _fl.DROP_ARTIFACTS = bool(args.frontrun or args.discover or args.discover_econ or args.scalp) and not args.keep_artifacts
+        _fl.PULL_GUARD = bool(args.frontrun or args.discover or args.discover_econ or args.scalp) and not args.no_pull_guard
+        if args.min_sol_res is not None:
+            _fl.MIN_SOL_RES = float(args.min_sol_res)
+        if args.pull_drop is not None:
+            _fl.PULL_DROP_FRAC = float(args.pull_drop)
+        if _fl.PULL_GUARD:
+            print("pull guard ON: SOL reserve drop >= %.0f%% before exit = -100%%, SOL reserve < %.1f at N = skipped"
+                  % (100 * _fl.PULL_DROP_FRAC, _fl.MIN_SOL_RES), flush=True)
         from tradingbot.journal import Journal as _FlJournal
         from tradingbot.watcher import WatchStore as _FlWS, watch_db_path as _fl_wdp
         fl_helius = None
