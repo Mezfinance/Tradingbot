@@ -87,3 +87,12 @@ def test_replay_gate_scores_fires_and_traps_a_collapse(monkeypatch):
     r0 = out2["rows"][0]
     assert r0["g2"] == -1.0 and r0["guard2"] == "trap"
     assert "GATE REPLAY" in fv.render_replay(out2)
+
+
+def test_two_slot_front_target_combines_slots(monkeypatch):
+    slots = [{"slot": s, "price": p} for s, p in [(1, 1.0), (2, 1.1), (3, 1.21), (4, 1.21), (5, 1.0)]]
+    assert fl._up_event_slots(slots, 0.15) == []                     # no single slot moves >= 15%
+    monkeypatch.setattr(fl, "FRONT_SPAN", 2)
+    assert fl._up_event_slots(slots, 0.15) == [2]                    # slots 2+3 combined: 1.21/1.0 = +21%
+    monkeypatch.setattr(fl, "FRONT_ABS", True)
+    assert fl._up_event_slots(slots, 0.15) == [2, 4, 5]              # 4..5 and 5..6: 1.0/1.21 = -17% counts as abs
