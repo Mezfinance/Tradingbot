@@ -15,7 +15,8 @@ Live use (per slot N, the signal slot):
 The rec fields a predicate may read (all from flurry_study._slot_bank):
     rec["f"]  numeric dict: n_buys, buy_sol, max_buy, net_sol, n_sells, sell_sol, distinct_buyers,
               new_buyers, mean_buy, slots_since_flurry, age_slots, outside_buy, dominant_bought,
-              new_present, sell_present, prev_buys, prev_buy_sol, prev_new_buyers, prev_net_sol
+              new_present, sell_present, prev_buys, prev_buy_sol, prev_new_buyers, prev_net_sol,
+              cum_swaps, traded_slots, thin_so_far (thin-pool state through N, added 2026-11-30)
               (abs_move/move/price_up exist on the rec but never appear in a precursor gate)
     rec["sym"]  one of F S N O B b .
     rec["m2"]   two-char motif prev_sym + sym

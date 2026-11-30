@@ -31,6 +31,8 @@ except ImportError:                   # noqa: E722 -- box copy sits next to prec
     import precursor_gate
 
 DEFAULT_FLURRY_MIN = 3   # the 'F' symbol threshold flurry_study.frontrun uses (DEFAULT_FLURRY_MIN); only affects sym==F
+THIN_MIN_SLOTS = 6       # == flurry_study.THIN_MIN_SLOTS / THIN_MIN_SWAPS (thin_so_far feature; parity-tested)
+THIN_MIN_SWAPS = 12
 
 
 class SlotBank:
@@ -48,6 +50,8 @@ class SlotBank:
         self.prev2_sym = "."
         self.prev_f = None
         self.prev_price = None
+        self.cum_swaps = 0
+        self.traded = 0
 
     def _build(self, s: dict, commit: bool) -> dict:
         slot = s["slot"]
@@ -68,6 +72,9 @@ class SlotBank:
         sell_sol = float(s["sell_sol"])
         n_sells = float(s["n_sells"])
         net_sol = float(s.get("net_sol", buy_sol - sell_sol))
+        nsw = int(s["n_buys"]) + int(s["n_sells"])
+        cum_swaps = self.cum_swaps + nsw                    # through N (peek does not commit it)
+        traded = self.traded + (1 if nsw > 0 else 0)
         f = {
             "n_buys": nbuys, "buy_sol": buy_sol, "max_buy": float(s["max_buy"]),
             "net_sol": net_sol, "n_sells": n_sells, "sell_sol": sell_sol,
@@ -83,6 +90,8 @@ class SlotBank:
             "prev_net_sol": (self.prev_f["net_sol"] if self.prev_f else 0.0),
             "prev_abs_move": (self.prev_f["abs_move"] if self.prev_f else 0.0),
             "prev_move": (self.prev_f["move"] if self.prev_f else 0.0),
+            "cum_swaps": float(min(cum_swaps, 1000)), "traded_slots": float(min(traded, 1000)),
+            "thin_so_far": 1.0 if (traded < THIN_MIN_SLOTS or cum_swaps < THIN_MIN_SWAPS) else 0.0,
         }
         if nbuys >= self.flurry_min:
             sym = "F"
@@ -105,6 +114,7 @@ class SlotBank:
             self.seen.update(buyers)                         # run_cnt was already advanced in place (rc is self.run_cnt)
             self.prev2_sym, self.prev_sym, self.prev_f = self.prev_sym, sym, f
             self.prev_price = s["price"]
+            self.cum_swaps, self.traded = cum_swaps, traded
             if nbuys >= self.flurry_min:
                 self.last_flurry = slot
         return rec
