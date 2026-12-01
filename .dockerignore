@@ -18,3 +18,10 @@ ourfeed*
 capture*
 peek*
 snap*
+# local data folders and study outputs (12-01): neither Dockerfile copies them
+Router Data
+*.out
+*.tgz
+research
+.venv*
+.DS_Store
