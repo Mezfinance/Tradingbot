@@ -4,6 +4,10 @@ Full dated status history of this repo, moved verbatim out of CLAUDE.md on 2026-
 
 ## Status / history
 
+### 2026-12-01 ~23:45 UTC: live-check passed; Gate dual-mode guard
+
+Jerome's `live-check` on shortbook-paper: keys load for both venues, Bybit equity $700.25 (unified status 5, REGULAR_MARGIN, so `live-setup` is next), Gate futures $301.00, BTC prices read on both. Added a guard: `GateLive.open_short` refuses when the Gate futures account is in dual (hedge) mode, because `positions/{contract}` and the reduce-only cover assume single mode (in dual mode a cover could read "flat" and leave a short open). `live-check` now prints `gate_dual_mode`. Not armed.
+
 ### 2026-12-01 ~23:00 UTC: short book live mirror built (not armed)
 
 `shortbook/live.py` copies the paper book's new shorts to Bybit (Gate fallback) at 10% of live NAV (max $150), 1x isolated, covered with the paper position; DRY unless `SB_LIVE_CONFIRM` is set; `live-stop` kill switch; NAV floor $750. Paper coverage check (`paper_cover.py` on shortbook-paper): Bybit+Gate would have taken all 4 paper trades (CARDS Gate only; HYPE, ON, HAEDAL both); MEXC adds nothing. Paper record so far: 3 closed, +21.9% mean (CARDS +34.7, HYPE +5.4, ON +25.6), HAEDAL open. Client code is tested offline only (mock transport); the first real check is `live-check` with Jerome's keys. Steps in DEPLOY.md.

@@ -51,6 +51,7 @@ def live_check(env=None) -> dict:
                 out["bybit_btc_price"] = v.last_price("BTCUSDT")
             else:
                 out["gate_btc_price"] = float(v.contract("BTC_USDT").get("last_price") or 0)
+                out["gate_dual_mode"] = v.dual_mode()
         except Exception as e:
             out[f"{name}_error"] = str(e)[:300]
     return out

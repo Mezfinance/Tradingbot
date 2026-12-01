@@ -197,6 +197,8 @@ def test_gate_short_in_contracts_with_text_and_signature():
             return httpx.Response(200, json={"quanto_multiplier": "10", "last_price": "0.5", "order_size_min": 1})
         if p.endswith("/orders"):
             return httpx.Response(201, json={"id": 9, "size": -20, "left": 0, "fill_price": "0.499", "finish_as": "filled"})
+        if p.endswith("/accounts"):
+            return httpx.Response(200, json={"total": "300", "in_dual_mode": False})
         if p.endswith("/my_trades"):
             return httpx.Response(200, json=[{"fee": "0.05"}])
         return httpx.Response(200, json={})
@@ -239,3 +241,19 @@ def test_cli_live_commands_without_keys(tmp_path, monkeypatch, capsys):
     assert cli.main(["live-stop"]) == 0
     assert json.loads(capsys.readouterr().out)["halt"] == "live-stop"
     assert cli.main(["live-setup"]) == 1
+
+
+def test_gate_refuses_dual_mode():
+    def handler(req):
+        if req.url.path.endswith("/contracts/FOO_USDT"):
+            return httpx.Response(200, json={"quanto_multiplier": "1", "last_price": "1"})
+        if req.url.path.endswith("/accounts"):
+            return httpx.Response(200, json={"in_dual_mode": True})
+        raise AssertionError("no order may be sent: " + req.url.path)
+
+    g = GateLive("K", "S", client=httpx.Client(transport=httpx.MockTransport(handler)))
+    try:
+        g.open_short("FOO_USDT", 100.0, "sb1o")
+        assert False
+    except LiveError as e:
+        assert "dual" in str(e)

@@ -213,6 +213,9 @@ class GateLive:
     def equity(self) -> float:
         return _f(self._req("GET", "/futures/usdt/accounts").get("total"))
 
+    def dual_mode(self) -> bool:
+        return bool(self._req("GET", "/futures/usdt/accounts").get("in_dual_mode"))
+
     def contract(self, symbol: str) -> dict:
         return self._req("GET", f"/futures/usdt/contracts/{symbol}")
 
@@ -267,6 +270,8 @@ class GateLive:
         qm, px = _f(c.get("quanto_multiplier"), 1.0), _f(c.get("last_price"))
         if px <= 0:
             raise LiveError(f"gate {symbol}: no price")
+        if self.dual_mode():   # positions/{contract} and reduce-only covers assume single (one-way) mode
+            raise LiveError("gate futures account is in dual (hedge) mode: switch it to single mode")
         n = int(usd / (px * qm))
         if n < max(1, int(_f(c.get("order_size_min"), 1))):
             raise LiveError(f"gate {symbol}: ${usd:.2f} is below one contract (${px * qm:.2f})")
