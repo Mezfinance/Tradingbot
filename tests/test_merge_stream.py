@@ -40,7 +40,7 @@ def test_cli_merge_writes_as_it_goes_and_resume_skips_done_pools(tmp_path, monke
     monkeypatch.setattr(he.Helius, "history_window", fake_window)
     out.write_text(json.dumps({"pool": "A", "token_mint": "MA", "create_ts": 1.0, "rec": {"txs": []}}) + "\n"
                    + '{"pool": "B", "tok')                            # B's line was torn by a crash
-    cli.main(["localshred-merge", "--capture", str(cap), "--out", str(out), "--resume", "--max-credits", "1000"])
+    cli.main(["localshred-merge", "--capture", str(cap), "--out", str(out), "--resume", "--max-credits", "1000", "--min-cap-slots", "3", "--min-cap-swaps", "0"])
     assert sorted(calls) == ["B", "C"]                                # A not re-fetched
     pools = []
     for line in out.read_text().splitlines():
@@ -50,6 +50,6 @@ def test_cli_merge_writes_as_it_goes_and_resume_skips_done_pools(tmp_path, monke
             pass
     assert sorted(pools) == ["A", "B", "C"]
     calls.clear()
-    cli.main(["localshred-merge", "--capture", str(cap), "--out", str(out), "--max-credits", "1000"])
+    cli.main(["localshred-merge", "--capture", str(cap), "--out", str(out), "--max-credits", "1000", "--min-cap-slots", "3", "--min-cap-swaps", "0"])
     assert sorted(calls) == ["A", "B", "C"]                           # no --resume: fresh overwrite
     assert len(out.read_text().splitlines()) == 3
