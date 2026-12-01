@@ -31,6 +31,7 @@ import json
 import random
 import statistics
 from collections import Counter
+from collections.abc import Mapping
 
 import numpy as np
 
@@ -430,24 +431,84 @@ def flows_from_file(path: str) -> tuple[list[dict], dict]:
     'confirmed'/'shred' keys). create_ts = the pool's first-seen wall-clock, so the time split is a true prospective
     live walk-forward (early-session pools train, later-session pools test). Route #1 (live)."""
     with open(path) as fh:
-        text = fh.read().strip()
-    rows = json.loads(text) if text.startswith("[") else [json.loads(x) for x in text.splitlines() if x.strip()]
-    metas, have, seen = [], {}, set()
-    for r in rows:
-        pool, mint = r.get("pool"), r.get("token_mint")
-        if not pool or not mint or pool in seen:
-            continue
-        rec = r.get("rec")
-        is_cap = ("confirmed" in r) or ("shred" in r)
-        if not rec and not is_cap:
-            continue
-        seen.add(pool)
-        ct = r.get("create_ts") or (rec.get("create_ts") if isinstance(rec, dict) else 0) or 0
-        metas.append({"pool": pool, "token_mint": mint, "create_ts": ct})
-        have[pool] = ({"shred": r.get("shred") or [], "confirmed": r.get("confirmed") or [],
-                       "frontier": r.get("frontier") or [], "pull_slot": r.get("pull_slot")}
-                      if is_cap else rec)
-    return metas, have
+        head = fh.read(1)
+        while head and head.isspace():
+            head = fh.read(1)
+    if head == "[":                                          # a JSON list: small legacy files, load in memory
+        with open(path) as fh:
+            rows = json.load(fh)
+        metas, have, seen = [], {}, set()
+        for r in rows:
+            meta = _flow_meta(r)
+            if meta and meta["pool"] not in seen:
+                seen.add(meta["pool"])
+                metas.append(meta)
+                have[meta["pool"]] = _flow_value(r)
+        return metas, have
+    # JSONL: index byte offsets and parse each pool's rec ON DEMAND (12-01). Holding every rec in RAM peaked at
+    # ~4 GB for a 3k-pool merge and wedged the 4 GB Fly machine twice; the lazy map keeps only metas resident.
+    metas, offsets = [], {}
+    with open(path, "rb") as fh:
+        while True:
+            off = fh.tell()
+            line = fh.readline()
+            if not line:
+                break
+            if not line.strip():
+                continue
+            try:
+                r = json.loads(line)
+            except ValueError:
+                continue                                     # a torn tail line
+            meta = _flow_meta(r)
+            if meta and meta["pool"] not in offsets:
+                offsets[meta["pool"]] = off
+                metas.append(meta)
+            del r
+    return metas, LazyFlows(path, offsets)
+
+
+def _flow_meta(r: dict):
+    pool, mint = r.get("pool"), r.get("token_mint")
+    if not pool or not mint:
+        return None
+    rec = r.get("rec")
+    if not rec and not (("confirmed" in r) or ("shred" in r)):
+        return None
+    ct = r.get("create_ts") or (rec.get("create_ts") if isinstance(rec, dict) else 0) or 0
+    return {"pool": pool, "token_mint": mint, "create_ts": ct}
+
+
+def _flow_value(r: dict):
+    if ("confirmed" in r) or ("shred" in r):
+        return {"shred": r.get("shred") or [], "confirmed": r.get("confirmed") or [],
+                "frontier": r.get("frontier") or [], "pull_slot": r.get("pull_slot")}
+    return r.get("rec")
+
+
+class LazyFlows(Mapping):
+    """Read-only {pool: rec} over a flows JSONL: each lookup seeks to the pool's line and parses it, so memory stays
+    at the size of one rec however large the file. Every study only reads recs, so it is a drop-in for the dict."""
+
+    def __init__(self, path: str, offsets: dict):
+        self.path, self.offsets = path, offsets
+        self._fh = None
+
+    def __getitem__(self, pool):
+        off = self.offsets[pool]
+        if self._fh is None:
+            self._fh = open(self.path, "rb")
+        self._fh.seek(off)
+        return _flow_value(json.loads(self._fh.readline()))
+
+    def __iter__(self):
+        return iter(self.offsets)
+
+    def __len__(self):
+        return len(self.offsets)
+
+    def __contains__(self, pool):
+        return pool in self.offsets
 
 
 def scorer_liq(query, pools):
@@ -3417,6 +3478,8 @@ def _frontrun(have, metas, move, cost, leads, seed, flurry_min, vis="full", incl
             #   because the decision (shred/direct) slot set is not positionally aligned with the confirmed/full
             #   price path the scalp enters on (capture: independent feeds; hybrid: direct is a subset of full)
         all_recs.extend(recs)
+        for s_ in flow["slots"]:                            # the recs are built; the scalp/gate price off flow but
+            s_.pop("buyers", None)                           # never read its wallet lists -- drop them (12-01, memory)
 
     out = {"mode": "frontrun", "move": move, "cost": cost, "leads": list(leads), "use_vq": USE_VQ, "vis": vis,
            "include_failed": include_failed, "ws_only": WS_ONLY, "mid_slot": MID_SLOT,
