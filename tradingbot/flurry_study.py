@@ -541,8 +541,30 @@ def filter_by_liq(query, metas, have, floor, extra_liq=None):
     return kept, have2, stats
 
 
+def load_capture_best(path: str) -> tuple[list[dict], int]:
+    """Stream a --capture JSONL and keep ONE rec per pool (the richest, most slots), as merge_capture_flows would.
+    Never holds every raw row: a 26 h capture is tens of thousands of rows, and loading them all at once wedged the
+    4 GB Fly machine on 12-01 (the live bot's journal locked up). Unparsable lines (a half-written tail) are skipped.
+    Returns (one rec per pool, raw row count)."""
+    best: dict = {}
+    n = 0
+    with open(path) as fh:
+        for line in fh:
+            if not line.strip():
+                continue
+            try:
+                cr = json.loads(line)
+            except ValueError:
+                continue
+            n += 1
+            p = cr.get("pool")
+            if p and (p not in best or len(cr.get("slots") or []) > len(best[p].get("slots") or [])):
+                best[p] = cr
+    return list(best.values()), n
+
+
 def merge_capture_flows(cap_rows, helius, span_s: float = DEFAULT_SPAN_S, max_credits: int = 20_000, progress=None,
-                        min_cap_slots: int = 3, min_cap_swaps: int = 0):
+                        min_cap_slots: int = 3, min_cap_swaps: int = 0, sink=None, skip=None):
     """Turn run_localshred --capture feature recs (our decode's per-slot buy/sell/buyers) into flurry-study --flows
     recs by backfilling the PRICE path from Helius -- the pool's real move, which defines the >=30% target. So the
     study fits the gate on OUR features with an accurate, feed-independent target. One rec per pool:
@@ -555,7 +577,11 @@ def merge_capture_flows(cap_rows, helius, span_s: float = DEFAULT_SPAN_S, max_cr
 
     The Helius fetch is ALIGNED to our captured window (history_window from create_ts), not history_from_start:
     a hand-made pool's trading (what we capture) can start minutes after the setup tx creation anchors on, so a
-    creation-window price path shares no slots with ours."""
+    creation-window price path shares no slots with ours.
+
+    `sink(row)`: emit each merged rec as soon as it is built (the CLI appends it to --out and flushes) instead of
+    collecting them -- so a crash or restart keeps every pool already paid for, and memory stays flat. With a sink
+    the returned list is empty. `skip`: pools already merged (--resume); skipped before any Helius call."""
     # Collapse duplicate captures of the same pool (the capture can emit a pool across several windows); keep the
     # RICHEST (most slots) so one Helius fetch covers the best window -- otherwise we pay per duplicate and
     # flows_from_file later keeps only one per pool anyway (the small run fetched 166 recs = 42 unique pools, 4x waste).
@@ -570,6 +596,8 @@ def merge_capture_flows(cap_rows, helius, span_s: float = DEFAULT_SPAN_S, max_cr
         pool, mint = cr.get("pool"), cr.get("token_mint")
         cap_slots = cr.get("slots") or []
         if not pool or not mint or len(cap_slots) < 3:
+            continue
+        if skip and pool in skip:                          # --resume: already merged (and paid for) in a prior run
             continue
         if mint.endswith("pump"):                          # drop pump.fun graduations: the study is hand-made only
             continue
@@ -613,7 +641,11 @@ def merge_capture_flows(cap_rows, helius, span_s: float = DEFAULT_SPAN_S, max_cr
                     rows.append([sec, slot, None, 1e-9, -1e-9, toka, sola, True])    # our sell (count only)
         if len(rows) < 3 or slot_flow({"txs": rows}) is None:   # emit only recs that yield a usable flow (>=3 priced slots)
             continue
-        out.append({"pool": pool, "token_mint": mint, "create_ts": ct, "rec": {"create_ts": ct, "txs": rows}})
+        merged = {"pool": pool, "token_mint": mint, "create_ts": ct, "rec": {"create_ts": ct, "txs": rows}}
+        if sink is not None:
+            sink(merged)
+        else:
+            out.append(merged)
         if progress:
             progress(i + 1, len(cap_rows), credits)
     return out, credits

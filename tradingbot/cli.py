@@ -232,6 +232,7 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--out", metavar="PATH", help="localshred-merge: write the merged --flows JSONL (our features + the Helius price path) here, for flurry-study --frontrun --flows")
     parser.add_argument("--fresh-slots", type=int, default=450, help="capture-fresh: keep a captured pool only if its first captured slot is within this many slots (~450 = ~180 s, the live pool_fresh window) of its creation slot -- i.e. born during the session, caught fresh")
     parser.add_argument("--min-cap-slots", type=int, default=3, help="localshred-merge: skip captured pools with fewer slots than this before the Helius fetch. Default 3 = keep every pool the box tracked (owner, 11-30: the gate must train on thin pools too, since the box fires on them live; thinness is a gate feature). Raise to 6 only to save credits")
+    parser.add_argument("--resume", action="store_true", help="localshred-merge: append to an existing --out and skip every pool already in it (no credits re-spent after a crash/restart). Without it --out is overwritten")
     parser.add_argument("--min-cap-swaps", type=int, default=0, help="localshred-merge: skip captured pools with fewer total buy+sell events than this (default 0 = keep all; the old credit-saving value was 12)")
     parser.add_argument("--include-failed", action="store_true", help="flurry-study --frontrun: failed-inclusive refit A/B -- fit/eval the gate on decision features that COUNT reverted txs (what the live shred feed sees; no status in shreds) vs the success-only training view (vault deltas), on the SAME pools. Tests whether the front-run edge survives and whether re-fitting train=serve fixes the live over-firing. Refetches a superset.")
     parser.add_argument("--gate-vis", choices=["full", "direct", "buyer_plus"], default="direct", help="flurry-study --frontrun: the ShredStream visibility to FIT the gate on. The live box decodes only TOP-LEVEL pumpswap swaps, so 'direct' (default) makes the exported gate fire on the box's own view (the vis-experiment showed direct carries ~89%% of the full edge); 'full' reproduces the historical full-flow study. frontrun-verify reads the gate's stamped vis to replay through the same view.")
@@ -907,16 +908,37 @@ def main(argv: list[str] | None = None) -> None:
             return
         _lm_helius = _LmHelius(client=_lm_httpx.Client(timeout=60))   # research (backup) key, never the live key
         _lm_helius.min_interval_s = 1 / max(args.rps, 0.1)
-        with open(args.capture) as _cf:
-            _cap_rows = [json.loads(x) for x in _cf if x.strip()]
+        # Stream the capture (one rec per pool) and write each merged pool as it lands, so memory stays flat and a
+        # crash keeps everything already paid for. --resume skips pools already in --out and appends (12-01).
+        _cap_rows, _n_raw = _lm.load_capture_best(args.capture)
+        _done = set()
+        import os as _lm_os
+        if args.resume and _lm_os.path.exists(args.out):
+            with open(args.out) as _df:
+                for _x in _df:
+                    try:
+                        _done.add(json.loads(_x)["pool"])
+                    except (ValueError, KeyError):
+                        continue                                  # a half-written last line is re-merged
+        print(f"capture: {_n_raw} rows, {len(_cap_rows)} unique pools; already merged: {len(_done)}", flush=True)
         _lm_prog = lambda i, n, c: print(f"merge {i}/{n}, {c} credits", flush=True)
-        _rows, _cr = _lm.merge_capture_flows(_cap_rows, _lm_helius, span_s=args.span_s,
-                                             max_credits=int(args.max_credits or 20_000), progress=_lm_prog,
-                                             min_cap_slots=args.min_cap_slots, min_cap_swaps=args.min_cap_swaps)
-        with open(args.out, "w") as _of:
-            for _r in _rows:
+        _n_new = [0]
+        with open(args.out, "a" if args.resume else "w") as _of:
+            if args.resume and _of.tell() > 0:
+                with open(args.out, "rb") as _tf:
+                    _tf.seek(-1, 2)
+                    if _tf.read(1) != b"\n":
+                        _of.write("\n")                     # end a torn last line so the next rec starts clean
+            def _lm_sink(_r):
                 _of.write(json.dumps(_r) + "\n")
-        print(f"merged {len(_rows)} of {len(_cap_rows)} captured pools -> {args.out} ({_cr} research credits)")
+                _of.flush()
+                _n_new[0] += 1
+            _rows, _cr = _lm.merge_capture_flows(_cap_rows, _lm_helius, span_s=args.span_s,
+                                                 max_credits=int(args.max_credits or 20_000), progress=_lm_prog,
+                                                 min_cap_slots=args.min_cap_slots, min_cap_swaps=args.min_cap_swaps,
+                                                 sink=_lm_sink, skip=_done)
+        print(f"merged {_n_new[0]} new (+{len(_done)} from before) of {len(_cap_rows)} unique captured pools -> "
+              f"{args.out} ({_cr} credits this run)")
         return
 
     if args.command == "capture-fresh":  # keep only pools caught fresh (born during the capture) + stamp vq
