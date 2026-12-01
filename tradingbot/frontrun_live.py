@@ -33,6 +33,34 @@ except ImportError:                   # noqa: E722 -- box copy sits next to prec
 DEFAULT_FLURRY_MIN = 3   # the 'F' symbol threshold flurry_study.frontrun uses (DEFAULT_FLURRY_MIN); only affects sym==F
 THIN_MIN_SLOTS = 6       # == flurry_study.THIN_MIN_SLOTS / THIN_MIN_SWAPS (thin_so_far feature; parity-tested)
 THIN_MIN_SWAPS = 12
+MULTI_FLAGS = "FSNOB"    # == flurry_study.MULTI_FLAGS: multi-symbol slots (msym / mm2 / mm3 / F3..B3), 12-01
+
+
+def multi_symbol(n_buys, n_sells, new_present, outsider, dominant, flurry_min):
+    """Copy of flurry_study.multi_symbol (flat box module; parity-tested)."""
+    on = {"F": n_buys >= flurry_min, "S": n_sells > n_buys, "N": bool(new_present), "O": bool(outsider),
+          "B": bool(dominant)}
+    ms = "".join(x for x in MULTI_FLAGS if on[x])
+    if not ms:
+        ms = "b" if n_buys > 0 else "."
+    return ms
+
+
+def multi_keys(p2, p1, ms):
+    """Copy of flurry_study.multi_keys."""
+    out = {"msym": ms, "mm2": p1 + "|" + ms, "mm3": p2 + "|" + p1 + "|" + ms}
+    for x in MULTI_FLAGS:
+        out[x + "3"] = ("1" if x in p2 else "0") + ("1" if x in p1 else "0") + ("1" if x in ms else "0")
+    return out
+
+
+def rel_sizes(buy_sol, max_buy, sell_sol, depth):
+    """Copy of flurry_study.rel_sizes: sizes over the SOL reserve before the slot (live needs a reserve stamp)."""
+    d = float(depth or 0.0)
+    if d <= 0:
+        return {"buy_rel": 0.0, "max_buy_rel": 0.0, "sell_rel": 0.0, "net_rel": 0.0}
+    return {"buy_rel": buy_sol / d, "max_buy_rel": max_buy / d, "sell_rel": sell_sol / d,
+            "net_rel": (buy_sol - sell_sol) / d}
 
 
 class SlotBank:
@@ -52,6 +80,9 @@ class SlotBank:
         self.prev_price = None
         self.cum_swaps = 0
         self.traded = 0
+        self.prev_ms = "."
+        self.prev2_ms = "."
+        self.prev_sol = None
 
     def _build(self, s: dict, commit: bool) -> dict:
         slot = s["slot"]
@@ -92,7 +123,10 @@ class SlotBank:
             "prev_move": (self.prev_f["move"] if self.prev_f else 0.0),
             "cum_swaps": float(min(cum_swaps, 1000)), "traded_slots": float(min(traded, 1000)),
             "thin_so_far": 1.0 if (traded < THIN_MIN_SLOTS or cum_swaps < THIN_MIN_SWAPS) else 0.0,
+            "net_sellers": 1.0 if n_sells > nbuys else 0.0,
         }
+        f.update(rel_sizes(buy_sol, float(s["max_buy"]), sell_sol,
+                           self.prev_sol if self.prev_sol is not None else s.get("sol")))
         if nbuys >= self.flurry_min:
             sym = "F"
         elif n_sells > nbuys:
@@ -108,6 +142,8 @@ class SlotBank:
         else:
             sym = "."
         rec = {"f": f, "sym": sym, "m2": self.prev_sym + sym, "m3": self.prev2_sym + self.prev_sym + sym}
+        ms = multi_symbol(nbuys, n_sells, new_b, outsider, dominant, self.flurry_min)
+        rec.update(multi_keys(self.prev2_ms, self.prev_ms, ms))
         if commit:
             if self.first is None:
                 self.first = slot
@@ -115,6 +151,9 @@ class SlotBank:
             self.prev2_sym, self.prev_sym, self.prev_f = self.prev_sym, sym, f
             self.prev_price = s["price"]
             self.cum_swaps, self.traded = cum_swaps, traded
+            self.prev2_ms, self.prev_ms = self.prev_ms, ms
+            if s.get("sol") is not None:
+                self.prev_sol = s["sol"]
             if nbuys >= self.flurry_min:
                 self.last_flurry = slot
         return rec

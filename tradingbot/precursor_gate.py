@@ -49,6 +49,18 @@ def predicate_from_name(name):
     if s.startswith("sym == "):
         x = s[len("sym == "):].split("  (")[0].strip()        # one symbol char; the "  (desc)" is dropped
         return lambda r, _x=x: r.get("sym") == _x
+    if s.startswith("set(N) = "):                             # multi-symbol keys (12-01)
+        mot = s[len("set(N) = "):].strip()
+        return lambda r, _m=mot: r.get("msym") == _m
+    if s.startswith("sets N-1..N = "):
+        mot = s[len("sets N-1..N = "):].strip()
+        return lambda r, _m=mot: r.get("mm2") == _m
+    if s.startswith("sets N-2..N = "):
+        mot = s[len("sets N-2..N = "):].strip()
+        return lambda r, _m=mot: r.get("mm3") == _m
+    if " at N-2,N-1,N = " in s:
+        flag, mot = s.split(" at N-2,N-1,N = ", 1)
+        return lambda r, _k=flag.strip() + "3", _m=mot.strip(): r.get(_k) == _m
     if s.startswith("N-1..N = "):
         mot = s[len("N-1..N = "):].strip()
         return lambda r, _m=mot: r.get("m2") == _m

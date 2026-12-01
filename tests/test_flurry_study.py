@@ -3,6 +3,12 @@ import json
 from tradingbot import flurry_study as fl
 
 
+def _new_at_n(rule: str) -> bool:
+    """A rule that says 'a brand-new wallet bought in N': the single symbol, or its multi-symbol forms (12-01)."""
+    return ("sym == N" in rule or rule.startswith("set(N) = N")
+            or (rule.startswith("N at N-2,N-1,N = ") and rule.endswith("1")))
+
+
 def _buy(res, dsol):
     """One constant-product buy of dsol SOL: SOL enters, tokens leave. Returns (tokΔ<0, solΔ>0)."""
     tok, sol = res
@@ -849,7 +855,9 @@ def test_frontrun_finds_the_precursor_and_it_pays():
         assert out["events"] > 50                                    # the planted spikes are detected
         assert out["ceiling"]["1-1"]["mean"] > 0.10                  # enter T-1 / exit T+1 captures the spike
         surv = [s["rule"] for L in out["leads"] for s in out["survivors"][L]]
-        assert any("sym == N" in r for r in surv)                   # the new-wallet precursor is discovered
+        # the new-wallet precursor is discovered -- as the single symbol or its multi-symbol form (12-01: N at N)
+        is_new_at_n = _new_at_n
+        assert any(is_new_at_n(r) for r in surv)
         assert out["net"], "a surviving indicator should reach the net"
         top = out["net"][0]
         # it fires on the precursor slot and the spike lands in the hold -> beats the random-slot control
@@ -857,7 +865,7 @@ def test_frontrun_finds_the_precursor_and_it_pays():
                    for h in fl.FRONT_HOLDS)
         lg = out["logit"]                                            # the multivariate "regression with confidence"
         assert lg["predictors"] and lg["predictors"][0]["name"] == "intercept"
-        nrow = next(p for p in lg["predictors"] if "sym == N" in p["name"])
+        nrow = next(p for p in lg["predictors"] if is_new_at_n(p["name"]))
         assert nrow["coef"] > 0                                      # precursor points the right way in the joint fit
         assert all(0.0 <= p["p"] <= 1.0 and fl.np.isfinite(p["z"]) for p in lg["predictors"])
         assert lg["auc_hold"] is not None and lg["auc_hold"] > 0.5   # the joint model predicts the up-move out of sample
@@ -955,7 +963,7 @@ def test_frontrun_mid_slot_fits_the_precursor_and_stamps_the_gate():
         out = fl.frontrun(have, metas, move=0.30, cost=0.01)
         assert out["mid_slot"] is True
         surv = [s["rule"] for L in out["leads"] for s in out["survivors"][L]]
-        assert any("sym == N" in r for r in surv)                     # the new-wallet precursor survives the holdout
+        assert any(_new_at_n(r) for r in surv)                     # the new-wallet precursor survives the holdout
         spec = fl.export_gate(out, hold=2)
         assert spec is not None and spec["mid_slot"] is True
         assert "FIRST tx" in spec["entry"]
@@ -1097,9 +1105,9 @@ def test_vis_experiment_direct_loses_the_hidden_precursor_that_buyer_plus_keeps(
             out = fl.frontrun(have, metas, move=0.30, cost=0.01, vis=mode)
             assert out["vis"] == mode                                # the run stamps the view it fit the gate on
             surv[mode] = [s["rule"] for L in out["leads"] for s in out["survivors"][L]]
-        assert any("sym == N" in r for r in surv["full"])           # the precursor is there with full sight
-        assert any("sym == N" in r for r in surv["buyer_plus"])     # and recovered when aggregator buyers are added
-        assert not any("sym == N" in r for r in surv["direct"])     # but invisible to the box's direct-only view
+        assert any(_new_at_n(r) for r in surv["full"])           # the precursor is there with full sight
+        assert any(_new_at_n(r) for r in surv["buyer_plus"])     # and recovered when aggregator buyers are added
+        assert not any(_new_at_n(r) for r in surv["direct"])     # but invisible to the box's direct-only view
         out = fl.vis_experiment(have, metas, move=0.30, cost=0.01)
         assert out["usable_pools"] == 6 and out["tagged_pools"] == 6
         assert set(out["results"]) == {"full", "direct", "buyer_plus"}
@@ -1123,7 +1131,7 @@ def test_vis_experiment_runs_only_on_tagged_pools():
         for mode in ("full", "direct", "buyer_plus"):
             o = fl.frontrun(have, [m for m in metas if fl._has_vis(have[m["pool"]])], move=0.30, cost=0.01, vis=mode)
             surv[mode] = [s["rule"] for L in o["leads"] for s in o["survivors"][L]]
-        assert any("sym == N" in r for r in surv["buyer_plus"])
-        assert not any("sym == N" in r for r in surv["direct"])
+        assert any(_new_at_n(r) for r in surv["buyer_plus"])
+        assert not any(_new_at_n(r) for r in surv["direct"])
     finally:
         fl.USE_VQ = saved

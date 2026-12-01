@@ -261,6 +261,11 @@ def slot_flow(rec: dict, vis: str = "full", include_failed: bool = False) -> dic
     slots = [s for s in slots if s["price"] and s["price"] > 0]
     if len(slots) < 3:
         return None
+    amt = rec.get("amt")
+    if amt is not None:                                   # a merged capture: counts are ours, SIZES are Helius's
+        for s in slots:                                   # (the capture rows carry +-1e-9 placeholders, 12-01)
+            a = amt.get(str(s["slot"]))
+            s["buy_sol"], s["sell_sol"], s["max_buy"] = (a[0], a[1], a[2]) if a else (0.0, 0.0, 0.0)
     for s in slots:
         s["net_sol"] = s["buy_sol"] - s["sell_sol"]
     return {"slots": slots, "pull_slot": pull_slot}
@@ -676,6 +681,7 @@ def merge_capture_flows(cap_rows, helius, span_s: float = DEFAULT_SPAN_S, max_cr
         txs, _ok = helius.history_window(pool, ct - 30, span_s + 60, MAX_PAGES)
         credits += MAX_PAGES * 10
         price_by_slot = {}
+        amt: dict = {}                                              # slot -> [buy_sol, sell_sol, max_buy] (Helius, 12-01)
         for tx in txs:
             if (tx.get("meta") or {}).get("err") is not None:       # success txs only (price must be a real fill)
                 continue
@@ -683,6 +689,15 @@ def merge_capture_flows(cap_rows, helius, span_s: float = DEFAULT_SPAN_S, max_cr
             if toka and toka > 0:
                 sola = he._vault(tx, pool, he.SOL_MINT, "postTokenBalances")
                 price_by_slot[tx.get("slot")] = (toka, sola)        # last tx of a slot wins = end-of-slot reserves
+                # the REAL swap size: this tx's vault deltas (our capture carries counts only, no sizes)
+                dtok = toka - he._vault(tx, pool, mint, "preTokenBalances")
+                dsol = sola - he._vault(tx, pool, he.SOL_MINT, "preTokenBalances")
+                a = amt.setdefault(tx.get("slot"), [0.0, 0.0, 0.0])
+                if dsol > 0 and dtok < 0:                           # SOL in, tokens out = a buy
+                    a[0] += dsol
+                    a[2] = max(a[2], dsol)
+                elif dsol < 0 and dtok > 0:                         # tokens in, SOL out = a sell
+                    a[1] += -dsol
         our = {s[1]: {"sec": s[0], "buyers": s[4], "n_sells": s[3]} for s in cap_slots}
         rows, last = [], None
         for slot in sorted(set(price_by_slot) | set(our)):
@@ -702,7 +717,9 @@ def merge_capture_flows(cap_rows, helius, span_s: float = DEFAULT_SPAN_S, max_cr
                     rows.append([sec, slot, None, 1e-9, -1e-9, toka, sola, True])    # our sell (count only)
         if len(rows) < 3 or slot_flow({"txs": rows}) is None:   # emit only recs that yield a usable flow (>=3 priced slots)
             continue
-        merged = {"pool": pool, "token_mint": mint, "create_ts": ct, "rec": {"create_ts": ct, "txs": rows}}
+        merged = {"pool": pool, "token_mint": mint, "create_ts": ct,
+                  "rec": {"create_ts": ct, "txs": rows,
+                          "amt": {str(k): [round(v, 9) for v in a] for k, a in amt.items() if a[0] or a[1]}}}
         if sink is not None:
             sink(merged)
         else:
@@ -1133,7 +1150,46 @@ NUMERIC_FIELDS = [
     "prev_buys", "prev_buy_sol", "prev_new_buyers", "prev_net_sol",
     "prev_abs_move", "prev_move", "cum_swaps", "traded_slots",
 ]
-BOOL_FIELDS = ["outside_buy", "dominant_bought", "new_present", "sell_present", "price_up", "thin_so_far"]
+BOOL_FIELDS = ["outside_buy", "dominant_bought", "new_present", "sell_present", "price_up", "thin_so_far",
+               "net_sellers"]
+# Multi-symbol slots (owner, 12-01). The single `sym` keeps ONE letter by priority (F > S > N > O > B > b > .), so a
+# slot that is a flurry AND has new wallets reads just "F". `msym` keeps EVERY flag that holds (e.g. "FNO"), and the
+# motifs over it (mm2 / mm3) plus a per-flag 3-slot on/off pattern (F3 .. B3, e.g. N3 == "011" = new wallets in N-1
+# and N, not N-2) let discovery test co-occurrences. frontrun_live.SlotBank builds the same keys (parity-tested), and
+# precursor_gate reads them through its generic motif predicate.
+MULTI_FLAGS = "FSNOB"
+MULTI_KEYS = ("msym", "mm2", "mm3") + tuple(x + "3" for x in MULTI_FLAGS)
+# Real trade sizes relative to pool depth (owner, 12-01): SOL bought / sold this slot over the SOL reserve before it.
+# Needs a merge with sizes (`rec['amt']`, localshred-merge from 12-01); older merges carry placeholders, so these
+# are ~0 there. net_rel is mechanically the slot's price move, so it is a move field (never in the precursor gate).
+NUMERIC_FIELDS += ["buy_rel", "max_buy_rel", "sell_rel", "net_rel"]
+
+
+def multi_symbol(n_buys, n_sells, new_present, outsider, dominant, flurry_min) -> str:
+    """Every flag that holds in the slot, in MULTI_FLAGS order; 'b' = buys but no other buy flag; '.' = none."""
+    on = {"F": n_buys >= flurry_min, "S": n_sells > n_buys, "N": bool(new_present), "O": bool(outsider),
+          "B": bool(dominant)}
+    ms = "".join(x for x in MULTI_FLAGS if on[x])
+    if not ms:
+        ms = "b" if n_buys > 0 else "."
+    return ms
+
+
+def multi_keys(p2: str, p1: str, ms: str) -> dict:
+    """The multi-symbol rec keys at N from the set-symbols of N-2, N-1, N."""
+    out = {"msym": ms, "mm2": p1 + "|" + ms, "mm3": p2 + "|" + p1 + "|" + ms}
+    for x in MULTI_FLAGS:
+        out[x + "3"] = ("1" if x in p2 else "0") + ("1" if x in p1 else "0") + ("1" if x in ms else "0")
+    return out
+
+
+def rel_sizes(buy_sol, max_buy, sell_sol, depth) -> dict:
+    """Trade sizes over the SOL reserve before the slot (0 when depth is unknown)."""
+    d = float(depth or 0.0)
+    if d <= 0:
+        return {"buy_rel": 0.0, "max_buy_rel": 0.0, "sell_rel": 0.0, "net_rel": 0.0}
+    return {"buy_rel": buy_sol / d, "max_buy_rel": max_buy / d, "sell_rel": sell_sol / d,
+            "net_rel": (buy_sol - sell_sol) / d}
 # Thin-pool state at slot N (causal: counts through N only). Mirrors the old localshred-merge thin skip (<6 slots
 # or <12 buy+sell events) so the gate can LEARN to avoid (or target) thin pools instead of never seeing them.
 # traded_slots counts only slots with >=1 swap, so a merge price-anchor '.' slot (which the live box never closes)
@@ -1174,6 +1230,8 @@ def _slot_bank(flow: dict, create_ts: float, tgt: dict) -> list[dict]:
     first = slots[0]["slot"]
     recs = []
     prev_sym, prev2_sym, prev = ".", ".", None
+    prev_ms, prev2_ms = ".", "."
+    prev_sol = None
     cum_swaps = traded = 0
     for idx, s in enumerate(slots):
         slot = s["slot"]
@@ -1210,7 +1268,10 @@ def _slot_bank(flow: dict, create_ts: float, tgt: dict) -> list[dict]:
             "prev_abs_move": (prev["abs_move"] if prev else 0.0), "prev_move": (prev["move"] if prev else 0.0),
             "cum_swaps": float(min(cum_swaps, 1000)), "traded_slots": float(min(traded, 1000)),
             "thin_so_far": 1.0 if (traded < THIN_MIN_SLOTS or cum_swaps < THIN_MIN_SWAPS) else 0.0,
+            "net_sellers": 1.0 if s["n_sells"] > s["n_buys"] else 0.0,
         }
+        f.update(rel_sizes(float(s["buy_sol"]), float(s["max_buy"]), float(s["sell_sol"]),
+                           prev_sol if prev_sol is not None else s.get("sol")))
         if s["n_buys"] >= flurry_min:
             sym = "F"
         elif s["n_sells"] > s["n_buys"]:
@@ -1226,9 +1287,15 @@ def _slot_bank(flow: dict, create_ts: float, tgt: dict) -> list[dict]:
         else:
             sym = "."
         target = _target_hit(slots, by_slot, idx, tgt)
-        recs.append({"f": f, "sym": sym, "m2": prev_sym + sym, "m3": prev2_sym + prev_sym + sym,
-                     "target": target, "create_ts": create_ts})
+        ms = multi_symbol(s["n_buys"], s["n_sells"], new_b, outsider, dominant, flurry_min)
+        rec = {"f": f, "sym": sym, "m2": prev_sym + sym, "m3": prev2_sym + prev_sym + sym,
+               "target": target, "create_ts": create_ts}
+        rec.update(multi_keys(prev2_ms, prev_ms, ms))
+        recs.append(rec)
         prev2_sym, prev_sym, prev = prev_sym, sym, f
+        prev2_ms, prev_ms = prev_ms, ms
+        if s.get("sol") is not None:
+            prev_sol = s["sol"]
         if s["n_buys"] >= flurry_min:
             last_flurry = slot
     return recs
@@ -1409,6 +1476,26 @@ def _bank_for(rec, flow, create_ts, tgt):
     return _slot_bank(flow, create_ts, tgt)
 
 
+def _dedupe_identical(surv: list[dict], specfn: dict, recs: list[dict], limit: int = 10**9) -> list[dict]:
+    """Drop a surviving rule that fires on EXACTLY the same train slots as one already kept (e.g. 'sym == B' and
+    'set(N) = B' when no other flag co-occurs). The multi-symbol keys (12-01) re-express many single-symbol rules;
+    identical copies would only split one coefficient across collinear columns in the joint logit."""
+    seen, out = set(), []
+    for sv in surv:
+        fn = specfn.get(sv["rule"])
+        if fn is None:
+            out.append(sv)
+            continue
+        key = np.packbits(np.fromiter((1 if fn(r) else 0 for r in recs), dtype=np.uint8, count=len(recs))).tobytes()
+        if key in seen:
+            continue
+        seen.add(key)
+        out.append(sv)
+        if len(out) >= limit:
+            break                                           # only the top `limit` are used: stop fingerprinting
+    return out
+
+
 def _build_specs(train: list[dict]) -> list[dict]:
     """Mechanically generate the candidate-rule bank from the TRAIN slice only (no look-ahead): a threshold at
     each quantile of every numeric, each wallet-archetype boolean, each slot symbol, and every 2-/3-slot motif
@@ -1431,12 +1518,16 @@ def _build_specs(train: list[dict]) -> list[dict]:
     for x in sorted(syms):
         specs.append({"rule": f"sym == {x}  ({SYM_DESC.get(x, x)})", "kind": "symbol", "symv": x,
                       "fn": (lambda r, _x=x: r["sym"] == _x)})
-    for key, label in (("m2", "N-1..N"), ("m3", "N-2..N")):
-        counts = Counter(r[key] for r in train)
+    motif_keys = [("m2", "N-1..N"), ("m3", "N-2..N"), ("msym", "set(N)"), ("mm2", "sets N-1..N"),
+                  ("mm3", "sets N-2..N")] + [(x + "3", x + " at N-2,N-1,N") for x in MULTI_FLAGS]
+    for key, label in motif_keys:
+        counts = Counter(r.get(key) for r in train)
         for mot, c in counts.items():
+            if mot is None:
+                continue                                  # a bank without multi-symbol keys (hybrid paths)
             if c >= DISC_MIN_SUPPORT and len(train) - c >= DISC_MIN_SUPPORT:
                 specs.append({"rule": f"{label} = {mot}", "kind": "motif", "mkey": key, "mot": mot,
-                              "fn": (lambda r, _k=key, _m=mot: r[_k] == _m)})
+                              "fn": (lambda r, _k=key, _m=mot: r.get(_k) == _m)})
     return specs
 
 
@@ -3173,7 +3264,7 @@ def _front_logit(tr, ho, specfn, rules, lead, tkey="target_by_lead"):
 FRONT_GATE_PCTS = (80, 90, 95, 98, 99, 99.5, 99.75)   # fire the joint logit only on its top (100-pct)% of scores
 #   (0.5% / 0.25% added to see whether a tighter cut lifts the mean -- fewer, higher-conviction trades = less fee drag;
 #   watch the n / winner count, the tail thins fast)
-FRONT_MOVE_FIELDS = {"abs_move", "move", "price_up", "prev_abs_move", "prev_move"}   # ANY move feature (this slot OR the
+FRONT_MOVE_FIELDS = {"abs_move", "move", "price_up", "prev_abs_move", "prev_move", "net_rel"}   # ANY move feature (this slot OR the
 #   rebased prior slot) means buying INTO an up-move -- the backrun/momentum dance live fills kill. The precursor gate
 #   fires on the wallet SETUP only, never on a move, so none of these can drive a fire.
 
@@ -3531,8 +3622,8 @@ def _frontrun(have, metas, move, cost, leads, seed, flurry_min, vis="full", incl
             profile.setdefault(spec["rule"], {})[L] = cell
             if (etr["lift"] - 1.0) * (eho["lift"] - 1.0) > 0 and eho["lift"] > 1.0 and abs(eho["z"]) >= zc:
                 surv.append({"rule": spec["rule"], **cell})
-        surv.sort(key=lambda s: -s["z"])
-        survivors[L] = surv[:DISC_TOP]
+        surv.sort(key=lambda s: -s["z"])                    # stable: on a tie the older family (sym/m2/m3) leads
+        survivors[L] = _dedupe_identical(surv, specfn, tr, DISC_TOP)
     out["survivors"] = survivors
     out["profile"] = profile
 
