@@ -25,6 +25,16 @@ class Config:
     manage_s: float = 300.0                # price / funding / exit pass
     equity_s: float = 3600.0               # equity snapshot interval
     leverage_profiles: str = "1,2,3,4"     # live leverage profiles on the same shorts (shortbook/leverage.py)
+    # live mirror (shortbook/live.py). live=1 runs DRY unless SB_LIVE_CONFIRM=I_ACCEPT_TOTAL_LOSS_RISK is set
+    live: int = 0
+    live_venues: str = "bybit,gate"        # first venue with the perp wins
+    live_cash_usd: float = 1000.0          # dry-run NAV (real runs use exchange equity)
+    live_trade_pct: float = 10.0           # each live short = this % of live NAV ...
+    live_max_trade_usd: float = 150.0      # ... capped at this many dollars
+    live_gross_cap_pct: float = 100.0      # open live shorts <= this % of live NAV
+    live_min_nav_usd: float = 750.0        # no new shorts below this NAV
+    live_min_trade_usd: float = 10.0
+    live_max_lag_s: float = 1800.0         # copy a paper short only within this long of its entry
     health_port: int = 8080
     watchdog_s: float = 900.0              # /health fails if the loop is older than this
 

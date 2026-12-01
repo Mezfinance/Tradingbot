@@ -1,0 +1,488 @@
+"""Live mirror of the paper short book on Bybit (Gate as fallback). REAL MONEY when armed.
+
+The paper book decides every trade; this module copies its new shorts to an exchange at a small size and covers
+them when the paper position closes (7 days). It never decides anything the paper book didn't.
+
+Modes (config `live`):
+  0  off (default)
+  1  armed. Without SB_LIVE_CONFIRM=I_ACCEPT_TOTAL_LOSS_RISK it runs DRY: it logs and journals what it would
+     trade (status 'dry', no keys needed, no orders). With the confirm string it places real orders.
+
+Venue: Bybit linear when the paper book saw a Bybit perp for the token, else Gate USDT futures, else skip.
+Size: min(live_trade_pct of live NAV, live_max_trade_usd, room under live_gross_cap_pct). Live NAV = exchange
+equity (Bybit unified totalEquity + Gate futures total), so funding and fees are included.
+Guards: only paper shorts opened after arming and at most live_max_lag_s old are copied; one live short per paper
+short (paper_id UNIQUE, a row is written before the order is sent and reconciled by client order id after a
+crash); 1x isolated only (Bybit unified accounts must be in ISOLATED_MARGIN, see `live-setup`); no new shorts
+while NAV < live_min_nav_usd or after `live-stop` (state live_halt); covers are reduce-only market orders.
+Keys come from env only: BYBIT_API_KEY / BYBIT_API_SECRET, GATE_API_KEY / GATE_API_SECRET. Create them with
+withdrawals disabled and an IP allow-list."""
+from __future__ import annotations
+import hashlib, hmac, json, logging, math, os, time
+from urllib.parse import urlencode
+import httpx
+
+log = logging.getLogger("shortbook.live")
+LIVE_CONFIRM = "I_ACCEPT_TOTAL_LOSS_RISK"
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS live_positions (
+  id INTEGER PRIMARY KEY, paper_id INTEGER UNIQUE, base TEXT, venue TEXT, symbol TEXT, status TEXT,
+  usd REAL, qty REAL, units REAL, entry_px REAL, entry_fee REAL, entry_ts REAL, due_ts REAL,
+  exit_px REAL, exit_fee REAL, exit_ts REAL, pnl_usd REAL, link_open TEXT, link_close TEXT, note TEXT);
+"""
+
+
+class LiveError(Exception):
+    pass
+
+
+def _f(x, d=0.0):
+    try:
+        return float(x)
+    except (TypeError, ValueError):
+        return d
+
+
+def floor_step(x: float, step: float) -> float:
+    if step <= 0:
+        return x
+    n = math.floor(x / step + 1e-9)
+    return round(n * step, 12)
+
+
+# ---------------------------------------------------------------- Bybit v5
+class BybitLive:
+    name = "bybit"
+    B = "https://api.bybit.com"
+    RECV = "5000"
+
+    def __init__(self, key: str, secret: str, client=None, now=time.time, sleep=time.sleep):
+        self.key, self.secret = key, secret
+        self.c = client or httpx.Client(timeout=10)
+        self.now, self.sleep = now, sleep
+
+    def _req(self, method: str, path: str, params: dict | None = None, ok=(0,)) -> dict:
+        ts = str(int(self.now() * 1000))
+        if method == "GET":
+            qs = urlencode(params or {})
+            payload, url, body = qs, f"{self.B}{path}" + (f"?{qs}" if qs else ""), None
+        else:
+            body = json.dumps(params or {}, separators=(",", ":"))
+            payload, url = body, f"{self.B}{path}"
+        sign = hmac.new(self.secret.encode(), (ts + self.key + self.RECV + payload).encode(), hashlib.sha256).hexdigest()
+        h = {"X-BAPI-API-KEY": self.key, "X-BAPI-TIMESTAMP": ts, "X-BAPI-RECV-WINDOW": self.RECV, "X-BAPI-SIGN": sign,
+             "Content-Type": "application/json"}
+        r = self.c.request(method, url, headers=h, content=body)
+        try:
+            d = r.json()
+        except Exception:
+            raise LiveError(f"bybit {path}: HTTP {r.status_code} {r.text[:200]}")
+        if d.get("retCode") not in ok:
+            raise LiveError(f"bybit {path}: {d.get('retCode')} {d.get('retMsg')}")
+        return d.get("result") or {}
+
+    # reads
+    def equity(self) -> float:
+        d = self._req("GET", "/v5/account/wallet-balance", {"accountType": "UNIFIED"})
+        return _f((d.get("list") or [{}])[0].get("totalEquity"))
+
+    def account(self) -> dict:
+        return self._req("GET", "/v5/account/info")
+
+    def last_price(self, symbol: str) -> float:
+        d = self._req("GET", "/v5/market/tickers", {"category": "linear", "symbol": symbol})
+        return _f((d.get("list") or [{}])[0].get("lastPrice"))
+
+    def lot(self, symbol: str) -> tuple[float, float, float]:
+        d = self._req("GET", "/v5/market/instruments-info", {"category": "linear", "symbol": symbol})
+        f = ((d.get("list") or [{}])[0].get("lotSizeFilter")) or {}
+        return _f(f.get("qtyStep")), _f(f.get("minOrderQty")), _f(f.get("minNotionalValue"), 5.0)
+
+    def short_qty(self, symbol: str) -> float:
+        d = self._req("GET", "/v5/position/list", {"category": "linear", "symbol": symbol})
+        return sum(_f(p.get("size")) for p in d.get("list") or [] if p.get("side") == "Sell")
+
+    def order(self, link: str) -> dict | None:
+        for path in ("/v5/order/realtime", "/v5/order/history"):
+            d = self._req("GET", path, {"category": "linear", "orderLinkId": link})
+            if d.get("list"):
+                o = d["list"][0]
+                return {"status": o.get("orderStatus"), "qty": _f(o.get("cumExecQty")), "px": _f(o.get("avgPrice")),
+                        "fee": _f(o.get("cumExecFee")), "id": o.get("orderId")}
+        return None
+
+    def find(self, symbol: str, link: str) -> dict | None:
+        o = self.order(link)
+        if o:
+            o["units"] = o["qty"]
+        return o
+
+    # setup
+    def setup(self, symbol: str) -> None:
+        """1x isolated on this symbol. Unified accounts: margin mode is account-wide and must already be
+        ISOLATED_MARGIN (python -m shortbook live-setup); classic accounts switch per symbol."""
+        acct = self.account()
+        if int(_f(acct.get("unifiedMarginStatus"), 1)) <= 1:
+            self._req("POST", "/v5/position/switch-isolated", {"category": "linear", "symbol": symbol, "tradeMode": 1,
+                                                               "buyLeverage": "1", "sellLeverage": "1"}, ok=(0, 110026))
+        elif acct.get("marginMode") != "ISOLATED_MARGIN":
+            raise LiveError(f"bybit margin mode is {acct.get('marginMode')}, not ISOLATED_MARGIN: run live-setup")
+        self._req("POST", "/v5/position/set-leverage", {"category": "linear", "symbol": symbol, "buyLeverage": "1",
+                                                        "sellLeverage": "1"}, ok=(0, 110043))
+
+    def set_isolated(self) -> dict:
+        return self._req("POST", "/v5/account/set-margin-mode", {"setMarginMode": "ISOLATED_MARGIN"})
+
+    # trades
+    def _fill(self, link: str, wait_s: float = 10.0) -> dict:
+        t0 = self.now()
+        while True:
+            o = self.order(link)
+            if o and o["status"] in ("Filled", "PartiallyFilledCanceled", "Cancelled", "Rejected", "Deactivated"):
+                return o
+            if self.now() - t0 > wait_s:
+                return o or {"status": "unknown", "qty": 0.0, "px": 0.0, "fee": 0.0}
+            self.sleep(0.5)
+
+    def open_short(self, symbol: str, usd: float, link: str) -> dict:
+        self.setup(symbol)
+        px = self.last_price(symbol)
+        step, mn, mnot = self.lot(symbol)
+        if px <= 0:
+            raise LiveError(f"bybit {symbol}: no price")
+        qty = floor_step(usd / px, step)
+        if qty < mn or qty * px < mnot:
+            raise LiveError(f"bybit {symbol}: ${usd:.2f} is below the minimum order (qty {mn}, ${mnot})")
+        try:
+            self._req("POST", "/v5/order/create", {"category": "linear", "symbol": symbol, "side": "Sell",
+                                                   "orderType": "Market", "qty": f"{qty:.12g}", "orderLinkId": link,
+                                                   "positionIdx": 0})
+        except LiveError:
+            if not self.order(link):   # sent or not? the client id answers it
+                raise
+        o = self._fill(link)
+        o["units"] = o["qty"]
+        return o
+
+    def cover(self, symbol: str, link: str) -> dict:
+        qty = self.short_qty(symbol)
+        if qty <= 0:
+            return {"status": "flat", "qty": 0.0, "px": 0.0, "fee": 0.0, "units": 0.0}
+        try:
+            self._req("POST", "/v5/order/create", {"category": "linear", "symbol": symbol, "side": "Buy",
+                                                   "orderType": "Market", "qty": f"{qty:.12g}", "reduceOnly": True,
+                                                   "orderLinkId": link, "positionIdx": 0})
+        except LiveError:
+            if not self.order(link):
+                raise
+        o = self._fill(link)
+        o["units"] = o["qty"]
+        return o
+
+
+# ---------------------------------------------------------------- Gate v4 futures
+class GateLive:
+    name = "gate"
+    HOST = "https://api.gateio.ws"
+    P = "/api/v4"
+
+    def __init__(self, key: str, secret: str, client=None, now=time.time, sleep=time.sleep):
+        self.key, self.secret = key, secret
+        self.c = client or httpx.Client(timeout=10)
+        self.now, self.sleep = now, sleep
+
+    def _req(self, method: str, path: str, query: dict | None = None, body: dict | None = None):
+        qs = urlencode(query or {})
+        b = json.dumps(body, separators=(",", ":")) if body is not None else ""
+        ts = str(int(self.now()))
+        s = "\n".join([method, self.P + path, qs, hashlib.sha512(b.encode()).hexdigest(), ts])
+        sign = hmac.new(self.secret.encode(), s.encode(), hashlib.sha512).hexdigest()
+        h = {"KEY": self.key, "Timestamp": ts, "SIGN": sign, "Content-Type": "application/json", "Accept": "application/json"}
+        url = self.HOST + self.P + path + (f"?{qs}" if qs else "")
+        r = self.c.request(method, url, headers=h, content=b or None)
+        try:
+            d = r.json()
+        except Exception:
+            raise LiveError(f"gate {path}: HTTP {r.status_code} {r.text[:200]}")
+        if r.status_code >= 300:
+            raise LiveError(f"gate {path}: HTTP {r.status_code} {d.get('label') if isinstance(d, dict) else ''} "
+                            f"{d.get('message') if isinstance(d, dict) else d}")
+        return d
+
+    def equity(self) -> float:
+        return _f(self._req("GET", "/futures/usdt/accounts").get("total"))
+
+    def contract(self, symbol: str) -> dict:
+        return self._req("GET", f"/futures/usdt/contracts/{symbol}")
+
+    def short_qty(self, symbol: str) -> int:
+        """Open short size in contracts."""
+        try:
+            p = self._req("GET", f"/futures/usdt/positions/{symbol}")
+        except LiveError:
+            return 0
+        sz = int(_f(p.get("size")))
+        return -sz if sz < 0 else 0
+
+    def setup(self, symbol: str) -> None:
+        self._req("POST", f"/futures/usdt/positions/{symbol}/leverage", {"leverage": "1"})   # >0 = isolated
+
+    def order_by_text(self, symbol: str, text: str) -> dict | None:
+        for st in ("finished", "open"):
+            for o in self._req("GET", "/futures/usdt/orders", {"contract": symbol, "status": st, "limit": 100}) or []:
+                if o.get("text") == text:
+                    return o
+        return None
+
+    def find(self, symbol: str, link: str) -> dict | None:
+        o = self.order_by_text(symbol, "t-" + link)
+        return self._result(o, _f(self.contract(symbol).get("quanto_multiplier"), 1.0)) if o else None
+
+    def _fees(self, oid) -> float:
+        try:
+            return sum(abs(_f(t.get("fee"))) for t in self._req("GET", "/futures/usdt/my_trades", {"order": oid}) or [])
+        except LiveError:
+            return 0.0
+
+    def _result(self, o: dict, qm: float) -> dict:
+        filled = abs(int(_f(o.get("size")))) - abs(int(_f(o.get("left"))))
+        return {"status": o.get("finish_as") or o.get("status"), "qty": float(filled), "px": _f(o.get("fill_price")),
+                "fee": self._fees(o.get("id")), "id": o.get("id"), "units": filled * qm}
+
+    def _send(self, symbol: str, size: int, text: str, reduce: bool) -> dict:
+        body = {"contract": symbol, "size": size, "price": "0", "tif": "ioc", "text": text}
+        if reduce:
+            body["reduce_only"] = True
+        try:
+            return self._req("POST", "/futures/usdt/orders", body=body)
+        except LiveError:
+            o = self.order_by_text(symbol, text)
+            if not o:
+                raise
+            return o
+
+    def open_short(self, symbol: str, usd: float, link: str) -> dict:
+        c = self.contract(symbol)
+        qm, px = _f(c.get("quanto_multiplier"), 1.0), _f(c.get("last_price"))
+        if px <= 0:
+            raise LiveError(f"gate {symbol}: no price")
+        n = int(usd / (px * qm))
+        if n < max(1, int(_f(c.get("order_size_min"), 1))):
+            raise LiveError(f"gate {symbol}: ${usd:.2f} is below one contract (${px * qm:.2f})")
+        self.setup(symbol)
+        return self._result(self._send(symbol, -n, "t-" + link, False), qm)
+
+    def cover(self, symbol: str, link: str) -> dict:
+        n = self.short_qty(symbol)
+        if n <= 0:
+            return {"status": "flat", "qty": 0.0, "px": 0.0, "fee": 0.0, "units": 0.0}
+        qm = _f(self.contract(symbol).get("quanto_multiplier"), 1.0)
+        return self._result(self._send(symbol, n, "t-" + link, True), qm)
+
+
+def venues_from_env(env=os.environ, client=None) -> dict:
+    out = {}
+    if env.get("BYBIT_API_KEY") and env.get("BYBIT_API_SECRET"):
+        out["bybit"] = BybitLive(env["BYBIT_API_KEY"], env["BYBIT_API_SECRET"], client=client)
+    if env.get("GATE_API_KEY") and env.get("GATE_API_SECRET"):
+        out["gate"] = GateLive(env["GATE_API_KEY"], env["GATE_API_SECRET"], client=client)
+    return out
+
+
+# ---------------------------------------------------------------- the mirror
+class LiveBook:
+    def __init__(self, cfg, store, venues: dict | None = None, env=os.environ, now=time.time, arm: bool = False):
+        self.cfg, self.s, self.now = cfg, store, now
+        self.real = env.get("SB_LIVE_CONFIRM") == LIVE_CONFIRM
+        self.venues = venues if venues is not None else (venues_from_env(env) if self.real else {})
+        self.order = [v for v in cfg.names("live_venues")]
+        with self.s.lock:
+            self.s.db.executescript(SCHEMA)
+        if arm and self.s.get("live_armed_ts") is None:
+            self.s.put("live_armed_ts", self.now())
+
+    @property
+    def mode(self) -> str:
+        return "real" if self.real else "dry"
+
+    def rows(self, where: str = "1=1", args=()):
+        return self.s.q(f"SELECT * FROM live_positions WHERE {where} ORDER BY id", args)
+
+    def nav(self) -> float | None:
+        if not self.real:
+            closed = sum(r["pnl_usd"] or 0 for r in self.rows("status='dry_closed'"))
+            return self.cfg.live_cash_usd + closed
+        tot = 0.0
+        for name in self.order:
+            v = self.venues.get(name)
+            if v:
+                tot += v.equity()     # raises: no NAV this pass, no new shorts
+        return tot
+
+    def pick(self, perps: dict) -> str | None:
+        for name in self.order:
+            if name in perps and (name in self.venues or not self.real):
+                return name
+        return None
+
+    def halted(self) -> bool:
+        return bool(self.s.get("live_halt"))
+
+    # one pass ----------------------------------------------------------
+    def sync(self) -> None:
+        self._reconcile()
+        self._covers()
+        if self.halted():
+            return
+        try:
+            nav = self.nav()
+        except Exception as e:
+            self.s.event("live_error", step="nav", error=str(e)[:300])
+            log.warning("live nav failed: %s", e)
+            return
+        self.s.put("live_nav", nav)
+        if nav is not None and nav < self.cfg.live_min_nav_usd:
+            self.s.put("live_halt", f"NAV ${nav:,.2f} below ${self.cfg.live_min_nav_usd:,.0f}")
+            self.s.event("live_halt", nav=nav)
+            log.warning("LIVE HALT: NAV %.2f below floor", nav)
+            return
+        self._opens(nav)
+
+    def _opens(self, nav: float) -> None:
+        now = self.now()
+        armed = float(self.s.get("live_armed_ts") or now)
+        known = {r["paper_id"] for r in self.rows()}
+        open_usd = sum(r["usd"] or 0 for r in self.rows("status IN ('open','opening','closing','dry')"))
+        for p in self.s.q("SELECT p.*, l.data AS ld FROM positions p JOIN listings l ON l.id = p.listing_id "
+                          "WHERE p.status='open' ORDER BY p.id"):
+            if p["id"] in known or p["entry_ts"] < armed or now - p["entry_ts"] > self.cfg.live_max_lag_s:
+                continue
+            perps = (json.loads(p["ld"] or "{}").get("perps")) or {}
+            venue = self.pick(perps)
+            room = nav * self.cfg.live_gross_cap_pct / 100 - open_usd
+            usd = min(nav * self.cfg.live_trade_pct / 100, self.cfg.live_max_trade_usd, room)
+            base = dict(paper_id=p["id"], base=p["base"], due=p["due_ts"])
+            if not venue:
+                self._insert(**base, venue=None, symbol=None, status="skipped", usd=0, note="no Bybit/Gate perp")
+                continue
+            sym = perps[venue].get("symbol")
+            if usd < self.cfg.live_min_trade_usd:
+                self._insert(**base, venue=venue, symbol=sym, status="skipped", usd=0, note=f"size ${usd:.2f} too small")
+                continue
+            link = f"sb{p['id']}o"
+            if not self.real:
+                px = (perps[venue].get("price") or p["entry_px"])
+                self._insert(**base, venue=venue, symbol=sym, status="dry", usd=usd, link=link, px=px,
+                             units=usd / px if px else 0, note="dry run: no order")
+                self.s.event("live_dry_open", base=p["base"], venue=venue, symbol=sym, usd=usd)
+                log.info("LIVE DRY short %s $%.2f on %s %s", p["base"], usd, venue, sym)
+                open_usd += usd
+                continue
+            rid = self._insert(**base, venue=venue, symbol=sym, status="opening", usd=usd, link=link)
+            open_usd += usd
+            try:
+                o = self.venues[venue].open_short(sym, usd, link)
+            except Exception as e:
+                self.s.x("UPDATE live_positions SET status='failed', note=? WHERE id=?", (str(e)[:300], rid))
+                self.s.event("live_error", step="open", base=p["base"], venue=venue, error=str(e)[:300])
+                log.warning("LIVE open %s failed: %s", p["base"], e)
+                open_usd -= usd
+                continue
+            self._opened(rid, o)
+
+    def _insert(self, paper_id, base, due, venue, symbol, status, usd, link=None, px=None, units=None, note=None) -> int:
+        return self.s.x("INSERT OR IGNORE INTO live_positions (paper_id, base, venue, symbol, status, usd, units, "
+                        "entry_px, entry_ts, due_ts, link_open, note) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+                        (paper_id, base, venue, symbol, status, usd, units, px, self.now(), due, link, note))
+
+    def _opened(self, rid: int, o: dict) -> None:
+        if not o or o.get("qty", 0) <= 0:
+            self.s.x("UPDATE live_positions SET status='failed', note=? WHERE id=?",
+                     (f"no fill: {json.dumps(o, default=str)[:250]}", rid))
+            self.s.event("live_error", step="open", row=rid, error="no fill")
+            return
+        self.s.x("UPDATE live_positions SET status='open', qty=?, units=?, entry_px=?, entry_fee=?, usd=? WHERE id=?",
+                 (o["qty"], o["units"], o["px"], o["fee"], o["units"] * o["px"], rid))
+        r = self.rows("id=?", (rid,))[0]
+        self.s.event("live_open", base=r["base"], venue=r["venue"], symbol=r["symbol"], px=o["px"], units=o["units"])
+        log.info("LIVE SHORT %s %s %.6g units @ %.6g", r["base"], r["venue"], o["units"], o["px"])
+
+    def _reconcile(self) -> None:
+        """Rows left 'opening' / 'closing' by a crash: ask the venue what happened to the client order id."""
+        for r in self.rows("status IN ('opening','closing')"):
+            v = self.venues.get(r["venue"])
+            if not v:
+                continue
+            try:
+                if r["status"] == "opening":
+                    o = v.find(r["symbol"], r["link_open"])
+                    self._opened(r["id"], o) if o else self.s.x(
+                        "UPDATE live_positions SET status='failed', note='order never reached the venue' WHERE id=?", (r["id"],))
+                else:
+                    self._cover(r)   # reduce-only on whatever is still short
+            except Exception as e:
+                self.s.event("live_error", step="reconcile", row=r["id"], error=str(e)[:300])
+
+    def _covers(self, force: bool = False) -> None:
+        now = self.now()
+        paper = {p["id"]: p for p in self.s.q("SELECT id, status, exit_px FROM positions")}
+        for r in self.rows("status IN ('open','dry')"):
+            p = paper.get(r["paper_id"])
+            if force or now >= (r["due_ts"] or 0) or (p and p["status"] == "closed"):
+                if r["status"] == "dry":
+                    px = (p["exit_px"] if p and p["exit_px"] else r["entry_px"]) or 0
+                    pnl = (r["entry_px"] - px) * (r["units"] or 0) - (r["usd"] or 0) * 0.002 if px else 0
+                    self.s.x("UPDATE live_positions SET status='dry_closed', exit_px=?, exit_ts=?, pnl_usd=? WHERE id=?",
+                             (px, now, pnl, r["id"]))
+                    self.s.event("live_dry_close", base=r["base"], pnl_usd=pnl)
+                    continue
+                self._cover(r)
+
+    def _cover(self, r) -> None:
+        v = self.venues.get(r["venue"])
+        if not v:
+            self.s.event("live_error", step="cover", row=r["id"], error=f"no keys for {r['venue']}")
+            return
+        link = r["link_close"] or f"sb{r['paper_id']}c{int(self.now())}"
+        self.s.x("UPDATE live_positions SET status='closing', link_close=? WHERE id=?", (link, r["id"]))
+        try:
+            o = v.cover(r["symbol"], link)
+        except Exception as e:
+            self.s.event("live_error", step="cover", base=r["base"], error=str(e)[:300])
+            log.warning("LIVE cover %s failed: %s", r["base"], e)
+            self.s.x("UPDATE live_positions SET link_close=NULL WHERE id=?", (r["id"],))   # retry with a fresh id
+            return
+        left = v.short_qty(r["symbol"])
+        if left > 0:
+            self.s.x("UPDATE live_positions SET link_close=NULL, note=? WHERE id=?", (f"partly covered, {left} left", r["id"]))
+            return   # stays 'closing'; the next pass covers the rest
+        units, px = o.get("units") or r["units"] or 0, o.get("px") or 0
+        pnl = (r["entry_px"] - px) * units - (r["entry_fee"] or 0) - (o.get("fee") or 0) if px else None
+        self.s.x("UPDATE live_positions SET status='closed', exit_px=?, exit_fee=?, exit_ts=?, pnl_usd=? WHERE id=?",
+                 (px, o.get("fee"), self.now(), pnl, r["id"]))
+        self.s.event("live_close", base=r["base"], venue=r["venue"], px=px, pnl_usd=pnl)
+        log.info("LIVE COVER %s @ %.6g: %s USD (excl. funding)", r["base"], px, f"{pnl:+.2f}" if pnl is not None else "?")
+
+    # commands ----------------------------------------------------------
+    def stop(self) -> dict:
+        """Kill switch: no new shorts, cover every live short now."""
+        self.s.put("live_halt", "live-stop")
+        self.s.event("live_stop")
+        self._reconcile()
+        self._covers(force=True)
+        return self.status()
+
+    def resume(self) -> dict:
+        self.s.put("live_halt", None)
+        self.s.put("live_armed_ts", self.now())   # never back-fill shorts opened while halted
+        self.s.event("live_resume")
+        return self.status()
+
+    def status(self) -> dict:
+        rows = [dict(r) for r in self.rows()]
+        closed = [r for r in rows if r["status"] in ("closed", "dry_closed") and r["pnl_usd"] is not None]
+        return {"mode": self.mode, "venues": sorted(self.venues), "halt": self.s.get("live_halt"),
+                "nav_usd": self.s.get("live_nav"), "armed_ts": self.s.get("live_armed_ts"),
+                "open": [r for r in rows if r["status"] in ("open", "opening", "closing", "dry")],
+                "closed_pnl_usd_excl_funding": round(sum(r["pnl_usd"] for r in closed), 2), "rows": rows[-50:]}

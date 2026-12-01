@@ -237,6 +237,8 @@ class Book:
                 ("manage", self.cfg.manage_s, self.manage),
                 ("equity", self.cfg.equity_s, self.snapshot),
                 ("marks", self.cfg.manage_s, lambda: market.track(self)))
+        if getattr(self, "live", None) is not None:
+            jobs += (("live", self.cfg.detect_s, self.live.sync),)
         for name, every, fn in jobs:
             if now - last.get(name, 0) >= every:
                 try:

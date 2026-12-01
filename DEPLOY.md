@@ -236,6 +236,31 @@ fly logs -a shortbook-paper                                           # new mark
 The first pass records every existing market as a baseline; only markets that appear after that are traded.
 Settings are `SB_*` env vars (`shortbook/config.py`), e.g. `SB_CASH_USD`, `SB_GROUPS`, `SB_TRADE_PCT`, `SB_OI_CAP_PCT`.
 
+### Live mirror (REAL MONEY, `shortbook/live.py`)
+
+The paper book keeps deciding; `SB_LIVE=1` copies each new paper short to Bybit (Gate if Bybit has no perp) at
+10% of live NAV (max `SB_LIVE_MAX_TRADE_USD`=150), 1x isolated, and covers it when the paper short closes (7 days).
+Without `SB_LIVE_CONFIRM=I_ACCEPT_TOTAL_LOSS_RISK` it is a DRY run: rows with status `dry`, no keys, no orders.
+`M` below is the shortbook machine ID (`fly machine list -a shortbook-paper`). Background every exec that does work.
+
+1. Dry run (no money): `fly secrets set SB_LIVE=1 -a shortbook-paper` (restarts the machine; the paper book resumes
+   from its DB). Logs show `LIVE MIRROR ON (DRY)`; `python -m shortbook live-status` lists dry copies.
+2. Keys: on a dedicated Bybit subaccount (Unified Trading) and a Gate subaccount, create API keys with derivatives
+   orders + positions only, withdrawals and transfers OFF, IP allow-list if the app has a static egress IP. Then
+   `fly secrets set BYBIT_API_KEY=... BYBIT_API_SECRET=... GATE_API_KEY=... GATE_API_SECRET=... -a shortbook-paper`.
+3. Fund the subaccounts (e.g. 700 USDT Bybit, 300 USDT Gate futures), then
+   `fly machine exec M "python -m shortbook live-check" -a shortbook-paper`: equity on both, Bybit margin mode.
+4. If Bybit says `REGULAR_MARGIN`: `fly machine exec M "python -m shortbook live-setup" -a shortbook-paper`
+   (sets the subaccount to ISOLATED_MARGIN; no orders). Re-run `live-check`.
+5. Arm (only after the go-ahead): `fly secrets set SB_LIVE_CONFIRM=I_ACCEPT_TOTAL_LOSS_RISK -a shortbook-paper`.
+   Only paper shorts opened after this restart are copied.
+
+Kill switch: `fly machine exec M "sh -lc 'python -m shortbook live-stop > /tmp/stop 2>&1 & echo started'" -a shortbook-paper`
+then `fly machine exec M "cat /tmp/stop" -a shortbook-paper` (no new shorts, every live short covered reduce-only).
+Fallbacks: close the positions in the Bybit / Gate app; `fly secrets unset SB_LIVE_CONFIRM -a shortbook-paper`
+(back to dry); delete the API keys. `live-resume` clears the halt (shorts opened while halted are never copied).
+No new shorts while live NAV < `SB_LIVE_MIN_NAV_USD`=750.
+
 
 ## Real-money launch canary (canary_rw50_sz)
 

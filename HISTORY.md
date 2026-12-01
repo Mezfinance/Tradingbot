@@ -4,6 +4,10 @@ Full dated status history of this repo, moved verbatim out of CLAUDE.md on 2026-
 
 ## Status / history
 
+### 2026-12-01 ~23:00 UTC: short book live mirror built (not armed)
+
+`shortbook/live.py` copies the paper book's new shorts to Bybit (Gate fallback) at 10% of live NAV (max $150), 1x isolated, covered with the paper position; DRY unless `SB_LIVE_CONFIRM` is set; `live-stop` kill switch; NAV floor $750. Paper coverage check (`paper_cover.py` on shortbook-paper): Bybit+Gate would have taken all 4 paper trades (CARDS Gate only; HYPE, ON, HAEDAL both); MEXC adds nothing. Paper record so far: 3 closed, +21.9% mean (CARDS +34.7, HYPE +5.4, ON +25.6), HAEDAL open. Client code is tested offline only (mock transport); the first real check is `live-check` with Jerome's keys. Steps in DEPLOY.md.
+
 ### 2026-12-01 ~22:30 UTC: short book going live with $1,000 (venues: Bybit, Gate fallback)
 
 Jerome wants Strategy 1 live with $1,000 of real money. There is no live order path yet (paper only, no keys). Jerome has Bybit, Gate and MEXC accounts; Binance futures aren't offered in Australia. He chose **Bybit, with Gate as fallback** (decision card). Backtest coverage on the 268 core-group trades (`data/s1_trades.json.gz`, perp listed by the listing hour; delisted perps are missing from the venue lists, so coverage can only be understated): any perp 245 trades +14.3% net (CI +11.9..+16.6); Bybit 230 +14.1%; Gate 226 +14.2%; MEXC 226 +14.6%; **Bybit+Gate 239 +14.4%, the same 239 as the paper book's Binance+Bybit+Gate**; +MEXC 244 +14.4%; Hyperliquid 108 +10.5%. 2026 only: Bybit+Gate 81 +12.7%. So dropping Binance costs nothing and MEXC adds ~2%. `research/listings/paper_cover.py` (read only, run on `shortbook-paper`) does the same check for the paper book's real trades. Proposed live sizing: 1x, 10% NAV (~$100) per short, gross cap 100%, isolated, 7-day hold, no new entries below $750 NAV, `live-stop` covers everything. Nothing live until Jerome confirms the final plan.

@@ -5,7 +5,14 @@ status  heartbeat, NAV, open positions, pending listings
 report  results by group vs the research expectation, closed trades, skip reasons
 leverage  live 1x/2x/3x/4x return profiles on the book's own shorts
 market  every listing's price path: picks vs skips vs shorting every listing vs buying every listing
-check   which exchange endpoints answer from this machine (run it once after the first deploy)"""
+check   which exchange endpoints answer from this machine (run it once after the first deploy)
+
+Live mirror (shortbook/live.py, REAL MONEY when SB_LIVE=1 and SB_LIVE_CONFIRM are set):
+live-check   keys, equity and margin mode on Bybit / Gate (reads only, no orders)
+live-setup   put the Bybit unified account in ISOLATED_MARGIN (one-off, no orders)
+live-status  live NAV, halt state, open and closed live shorts
+live-stop    KILL SWITCH: no new live shorts, cover every live short now (reduce-only market orders)
+live-resume  clear the halt; shorts the paper book opened while halted are not copied"""
 from __future__ import annotations
 import argparse, collections, json, logging, sys, threading, time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -13,7 +20,7 @@ from .book import Book
 from .config import Config
 from .http import Http
 from .store import Store
-from . import leverage, market
+from . import leverage, market, live as livemod
 from .venues import LISTING, PERPS, SpotAges, BinanceSpot
 
 EXPECTED = {"B upbit": 13.3, "B binance": 16.7, "A upbit": 29.5, "B coinbase": 6.0, "all": 14.3}  # research, % per trade
@@ -23,7 +30,30 @@ def build(cfg: Config, http: Http | None = None) -> Book:
     http = http or Http()
     listing = {n: LISTING[n](http) for n in cfg.names("listing_venues") if n in LISTING}
     perps = {n: PERPS[n](http) for n in cfg.names("perp_venues") if n in PERPS}
-    return Book(cfg, Store(cfg.db_path), listing, perps, ages=SpotAges(http), spot_age=BinanceSpot(http))
+    book = Book(cfg, Store(cfg.db_path), listing, perps, ages=SpotAges(http), spot_age=BinanceSpot(http))
+    book.live = livemod.LiveBook(cfg, book.s, arm=True) if cfg.live else None
+    return book
+
+
+def live_check(env=None) -> dict:
+    import os
+    env = os.environ if env is None else env
+    out = {"confirm_set": env.get("SB_LIVE_CONFIRM") == livemod.LIVE_CONFIRM, "SB_LIVE": env.get("SB_LIVE", "0")}
+    vs = livemod.venues_from_env(env)
+    out["keys"] = sorted(vs) or "none (set BYBIT_API_KEY/SECRET and GATE_API_KEY/SECRET as Fly secrets)"
+    for name, v in vs.items():
+        try:
+            out[f"{name}_equity_usd"] = v.equity()
+            if name == "bybit":
+                a = v.account()
+                out["bybit_margin_mode"] = a.get("marginMode")
+                out["bybit_unified_status"] = a.get("unifiedMarginStatus")
+                out["bybit_btc_price"] = v.last_price("BTCUSDT")
+            else:
+                out["gate_btc_price"] = float(v.contract("BTC_USDT").get("last_price") or 0)
+        except Exception as e:
+            out[f"{name}_error"] = str(e)[:300]
+    return out
 
 
 def _ts(t) -> str:
@@ -248,7 +278,8 @@ def serve(book: Book, port: int):
 
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(prog="shortbook")
-    ap.add_argument("cmd", choices=["run", "status", "report", "market", "leverage", "check"])
+    ap.add_argument("cmd", choices=["run", "status", "report", "market", "leverage", "check",
+                                    "live-check", "live-setup", "live-status", "live-stop", "live-resume"])
     ap.add_argument("--json", action="store_true")
     a = ap.parse_args(argv)
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
@@ -258,11 +289,32 @@ def main(argv=None) -> int:
         for k, v in check(cfg).items():
             print(f"{k:16} {v}")
         return 0
+    if a.cmd == "live-check":
+        print(json.dumps(live_check(), indent=2, default=str))
+        return 0
+    if a.cmd == "live-setup":
+        v = livemod.venues_from_env().get("bybit")
+        if not v:
+            print("no Bybit keys in env")
+            return 1
+        try:
+            print(json.dumps({"set_margin_mode": v.set_isolated(), "account": v.account()}, indent=2, default=str))
+        except Exception as e:
+            print(f"failed: {e}")
+            return 1
+        return 0
+    if a.cmd in ("live-status", "live-stop", "live-resume"):
+        lb = livemod.LiveBook(cfg, Store(cfg.db_path), venues=livemod.venues_from_env())
+        out = lb.stop() if a.cmd == "live-stop" else lb.resume() if a.cmd == "live-resume" else lb.status()
+        print(json.dumps(out, indent=2, default=str))
+        return 0
     book = build(cfg)
     if a.cmd == "run":
         if cfg.health_port:
             serve(book, cfg.health_port)
         logging.info("shortbook paper book: NAV $%s, groups %s", f"{book.nav():,.0f}", cfg.groups)
+        if book.live:
+            logging.warning("LIVE MIRROR ON (%s), venues %s", book.live.mode.upper(), book.live.venues and sorted(book.live.venues))
         book.run_forever()
         return 0
     if a.cmd == "leverage":
