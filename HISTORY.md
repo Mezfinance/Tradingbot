@@ -4,6 +4,10 @@ Full dated status history of this repo, moved verbatim out of CLAUDE.md on 2026-
 
 ## Status / history
 
+### 2026-12-01 ~21:00 UTC: capture C (48 h) for the old-filter study
+
+The A+B old-filter study was skipped in favour of more data (Jerome). B's start line was not in the box's shell history, so it was rebuilt from the head of `cap-1130-0004.log` and `run_localshred.py --help`: `cd /root/ls && set -a; . ~/.shredenv; set +a; TAG=$(date -u +%m%d-%H%M); nohup ~/sv/bin/python -u run_localshred.py --gate prev2/gate_single_sdd.json --tier 1 --fresh-window-slots 450 --route-rules router_rules.json --route-feed --capture ourfeed-full-$TAG.jsonl --span-s 180 --warmup-s 180 --out cap-fires-$TAG.jsonl > cap-$TAG.log 2>&1 &`. Same gate file (fires only to a file), LUT, 75 router rules feeding, span/warm-up 180 s, fresh window 450 slots. Stop after 48 h with `pkill -f "capture ourfeed-full-$TAG"`.
+
 ### 2026-12-01: merge defaults back to the old thin filter
 
 Jerome's call: study on a cleaner set with more data. `localshred-merge` CLI defaults back to `--min-cap-slots 6 --min-cap-swaps 12` (the pre-11-30 rule; keep-all is `--min-cap-slots 3 --min-cap-swaps 0`). `merge_capture_flows` keeps its own 3/0 function defaults for the tests. No re-merge is needed to rebuild the old set from a keep-all merge: the merged rows hold one row per captured buy and one per captured sell (sizes +-1e-9; the box `buyers` list has one entry per buy, so its length equals n_buys), so `/mnt/project-files/study-AB/oldthin.py` recounts slots and swaps from the full merge and copies the passing pools from the windowed file. Edge: captured slots before the first Helius price are not in the merge, so a pool at the margin can count a little thin. Plan: (1) A+B study the old way on the Mac; (2) if still no rule, capture two more days, merge with the old defaults, study.
