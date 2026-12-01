@@ -4,6 +4,10 @@ Full dated status history of this repo, moved verbatim out of CLAUDE.md on 2026-
 
 ## Status / history
 
+### 2026-12-01 ~22:30 UTC: short book going live with $1,000 (venues: Bybit, Gate fallback)
+
+Jerome wants Strategy 1 live with $1,000 of real money. There is no live order path yet (paper only, no keys). Jerome has Bybit, Gate and MEXC accounts; Binance futures aren't offered in Australia. He chose **Bybit, with Gate as fallback** (decision card). Backtest coverage on the 268 core-group trades (`data/s1_trades.json.gz`, perp listed by the listing hour; delisted perps are missing from the venue lists, so coverage can only be understated): any perp 245 trades +14.3% net (CI +11.9..+16.6); Bybit 230 +14.1%; Gate 226 +14.2%; MEXC 226 +14.6%; **Bybit+Gate 239 +14.4%, the same 239 as the paper book's Binance+Bybit+Gate**; +MEXC 244 +14.4%; Hyperliquid 108 +10.5%. 2026 only: Bybit+Gate 81 +12.7%. So dropping Binance costs nothing and MEXC adds ~2%. `research/listings/paper_cover.py` (read only, run on `shortbook-paper`) does the same check for the paper book's real trades. Proposed live sizing: 1x, 10% NAV (~$100) per short, gross cap 100%, isolated, 7-day hold, no new entries below $750 NAV, `live-stop` covers everything. Nothing live until Jerome confirms the final plan.
+
 ### 2026-12-01 ~21:00 UTC: capture C (48 h) for the old-filter study
 
 Jerome moved to step 2 (more data); no A+B old-filter study result reported in the thread. B's start line was not in the box's shell history, so it was rebuilt from the head of `cap-1130-0004.log` and `run_localshred.py --help`: `cd /root/ls && set -a; . ~/.shredenv; set +a; TAG=$(date -u +%m%d-%H%M); nohup ~/sv/bin/python -u run_localshred.py --gate prev2/gate_single_sdd.json --tier 1 --fresh-window-slots 450 --route-rules router_rules.json --route-feed --capture ourfeed-full-$TAG.jsonl --span-s 180 --warmup-s 180 --out cap-fires-$TAG.jsonl > cap-$TAG.log 2>&1 &`. Same gate file (fires only to a file), LUT, 75 router rules feeding, span/warm-up 180 s, fresh window 450 slots. Stop after 48 h with `pkill -f "capture ourfeed-full-$TAG"`.
