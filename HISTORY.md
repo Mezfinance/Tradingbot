@@ -6,7 +6,7 @@ Full dated status history of this repo, moved verbatim out of CLAUDE.md on 2026-
 
 ### 2026-12-01 ~21:00 UTC: capture C (48 h) for the old-filter study
 
-The A+B old-filter study was skipped in favour of more data (Jerome). B's start line was not in the box's shell history, so it was rebuilt from the head of `cap-1130-0004.log` and `run_localshred.py --help`: `cd /root/ls && set -a; . ~/.shredenv; set +a; TAG=$(date -u +%m%d-%H%M); nohup ~/sv/bin/python -u run_localshred.py --gate prev2/gate_single_sdd.json --tier 1 --fresh-window-slots 450 --route-rules router_rules.json --route-feed --capture ourfeed-full-$TAG.jsonl --span-s 180 --warmup-s 180 --out cap-fires-$TAG.jsonl > cap-$TAG.log 2>&1 &`. Same gate file (fires only to a file), LUT, 75 router rules feeding, span/warm-up 180 s, fresh window 450 slots. Stop after 48 h with `pkill -f "capture ourfeed-full-$TAG"`.
+Jerome moved to step 2 (more data); no A+B old-filter study result reported in the thread. B's start line was not in the box's shell history, so it was rebuilt from the head of `cap-1130-0004.log` and `run_localshred.py --help`: `cd /root/ls && set -a; . ~/.shredenv; set +a; TAG=$(date -u +%m%d-%H%M); nohup ~/sv/bin/python -u run_localshred.py --gate prev2/gate_single_sdd.json --tier 1 --fresh-window-slots 450 --route-rules router_rules.json --route-feed --capture ourfeed-full-$TAG.jsonl --span-s 180 --warmup-s 180 --out cap-fires-$TAG.jsonl > cap-$TAG.log 2>&1 &`. Same gate file (fires only to a file), LUT, 75 router rules feeding, span/warm-up 180 s, fresh window 450 slots. Stop after 48 h with `pkill -f "capture ourfeed-full-$TAG"`.
 
 ### 2026-12-01: merge defaults back to the old thin filter
 
