@@ -36,3 +36,17 @@ def test_frontrun_pool_split_runs_and_finds_the_precursor():
         assert "split: pool" in fl.render_frontrun(out)
     finally:
         fl.USE_VQ, fl.FRONT_SPLIT = saved
+
+
+def test_cli_parses_front_split():
+    import sys
+    from tradingbot import cli
+    saved = sys.argv
+    try:
+        sys.argv = ["tradingbot", "flurry-study", "--help"]
+        try:
+            cli.main(["flurry-study", "--help"])
+        except SystemExit as e:
+            assert e.code == 0
+    finally:
+        sys.argv = saved

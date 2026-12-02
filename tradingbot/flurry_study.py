@@ -3500,7 +3500,7 @@ def frontrun(have, metas, move=FRONT_MOVE, cost=DEFAULT_COST_PCT / 100.0, leads=
         globals()["CAUSAL_WALLET"] = _saved_causal
 
 
-FRONT_SPLIT = "time"   # --split: 'time' (later half of pools by first-seen = holdout) or 'pool' (stratified_pool_split)
+FRONT_SPLIT = "time"   # --front-split: 'time' (later half of pools by first-seen = holdout) or 'pool' (stratified_pool_split)
 
 
 def stratified_pool_split(recs, leads, seed=0):
