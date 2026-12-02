@@ -3500,6 +3500,45 @@ def frontrun(have, metas, move=FRONT_MOVE, cost=DEFAULT_COST_PCT / 100.0, leads=
         globals()["CAUSAL_WALLET"] = _saved_causal
 
 
+FRONT_SPLIT = "time"   # --split: 'time' (later half of pools by first-seen = holdout) or 'pool' (stratified_pool_split)
+
+
+def stratified_pool_split(recs, leads, seed=0):
+    """Whole pools to train or holdout, balanced on up-move slots (12-01, owner). The time split can leave the
+    holdout with few up-moves when the hitters bunch in one period; this keeps every slot of a pool on one side
+    (no leakage across halves) and deals the hitter pools so both halves get about the same number of hit slots.
+    Hitter pools (any slot hit at any lead) are shuffled, then sorted by hit-slot count (biggest first) and each
+    goes to the half with fewer hit slots so far; pools with no hit are shuffled and split 50/50.
+    Returns (train_recs, holdout_recs, info)."""
+    by_pool, hits = {}, {}
+    for r in recs:
+        p = r.get("pool")
+        by_pool.setdefault(p, []).append(r)
+        if any(r["target_by_lead"].get(L) for L in leads):
+            hits[p] = hits.get(p, 0) + 1
+    rng = random.Random(seed)
+    hit_pools = [p for p in by_pool if hits.get(p)]
+    rng.shuffle(hit_pools)
+    hit_pools.sort(key=lambda p: -hits[p])                # stable: ties keep the shuffled order
+    sides, load = ([], []), [0, 0]
+    for p in hit_pools:
+        i = 0 if load[0] <= load[1] else 1
+        sides[i].append(p)
+        load[i] += hits[p]
+    cold = [p for p in by_pool if not hits.get(p)]
+    rng.shuffle(cold)
+    half = len(cold) // 2
+    sides[0].extend(cold[:half])
+    sides[1].extend(cold[half:])
+    tr = [r for p in sides[0] for r in by_pool[p]]
+    ho = [r for p in sides[1] for r in by_pool[p]]
+    info = {"train_pools": len(sides[0]), "hold_pools": len(sides[1]),
+            "train_hit_slots": load[0], "hold_hit_slots": load[1],
+            "train_hit_pools": sum(1 for p in sides[0] if hits.get(p)),
+            "hold_hit_pools": sum(1 for p in sides[1] if hits.get(p))}
+    return tr, ho, info
+
+
 def _frontrun(have, metas, move, cost, leads, seed, flurry_min, vis="full", include_failed=False, no_throttle=False, tail=False):
     import math
     globals()["CAUSAL_WALLET"] = True                        # live-valid features for the gate (see frontrun docstring)
@@ -3582,13 +3621,19 @@ def _frontrun(have, metas, move, cost, leads, seed, flurry_min, vis="full", incl
     if len(all_recs) < DISC_MIN_SUPPORT * 2:
         return out
 
-    # time-split by create_ts (discover's discipline); fall back to a random split if a half is too thin.
-    cts = sorted(r["create_ts"] for r in all_recs)
-    split = cts[len(cts) // 2]
-    tr = [r for r in all_recs if r["create_ts"] <= split]
-    ho = [r for r in all_recs if r["create_ts"] > split]
     rng = random.Random(seed)
+    if FRONT_SPLIT == "pool":
+        tr, ho, out["split_info"] = stratified_pool_split(all_recs, leads, seed)
+        out["split"] = "pool"
+    else:
+        # time-split by create_ts (discover's discipline); fall back to a random split if a half is too thin.
+        cts = sorted(r["create_ts"] for r in all_recs)
+        split = cts[len(cts) // 2]
+        tr = [r for r in all_recs if r["create_ts"] <= split]
+        ho = [r for r in all_recs if r["create_ts"] > split]
+        out["split"] = "time"
     if len(tr) < DISC_MIN_SUPPORT * 2 or len(ho) < DISC_MIN_SUPPORT * 2:
+        out["split"] = "random-slot"
         order = list(range(len(all_recs)))
         rng.shuffle(order)
         cut = len(order) // 2
@@ -3726,6 +3771,12 @@ def render_frontrun(out):
             FRONT_K[-1] - 1, FRONT_J[-1],
             "  [WS-ONLY feed]" if out.get("ws_only") else "",
             "  [UNTHROTTLED: z guard 1.96, no family-wise correction]" if out.get("no_throttle") else "")]
+    si = out.get("split_info")
+    L.append("  split: %s%s" % (out.get("split", "time"),
+             ("  (whole pools, balanced on up-move slots: train %d pools / %d hit pools / %d hit slots; "
+              "holdout %d pools / %d hit pools / %d hit slots)"
+              % (si["train_pools"], si["train_hit_pools"], si["train_hit_slots"],
+                 si["hold_pools"], si["hold_hit_pools"], si["hold_hit_slots"])) if si else ""))
     L.append("  pools %d  active slots %d  up-move events %d (%.2f%% of slots)  cost %.2f%%  vq basis %s"
              % (out["pools"], out["slots"], out["events"], out["event_rate"] * 100, out["cost"] * 100,
                 "ON" if out.get("use_vq") else "OFF (raw ratio -- numbers are basis artifacts!)"))

@@ -4,6 +4,10 @@ Full dated status history of this repo, moved verbatim out of CLAUDE.md on 2026-
 
 ## Status / history
 
+### 2026-12-02: stratified whole-pool holdout for the front-run study
+
+Jerome asked for the pool split suggested on 11-30. New `flurry_study.stratified_pool_split(recs, leads, seed)` + module flag `FRONT_SPLIT` (CLI `--split {time,pool}`, default time). Pool mode: hitter pools (any slot hit at any lead) are shuffled, sorted by hit-slot count and each dealt to the half with fewer hit slots so far; no-hit pools split 50/50; every slot of a pool stays on one side. `out['split']` / `out['split_info']` and a `split:` header line in `render_frontrun`. Trade-off: the holdout is no longer later in time, so a rule found this way needs a time-split or new-capture confirmation. Tests `tests/test_pool_split.py`.
+
 ### 2026-12-01 ~23:45 UTC: live-check passed; Gate dual-mode guard
 
 Jerome's `live-check` on shortbook-paper: keys load for both venues, Bybit equity $700.25 (unified status 5, REGULAR_MARGIN, so `live-setup` is next), Gate futures $301.00, BTC prices read on both. Added a guard: `GateLive.open_short` refuses when the Gate futures account is in dual (hedge) mode, because `positions/{contract}` and the reduce-only cover assume single mode (in dual mode a cover could read "flat" and leave a short open). `live-check` now prints `gate_dual_mode`. Not armed.
