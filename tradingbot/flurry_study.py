@@ -607,26 +607,49 @@ def filter_by_liq(query, metas, have, floor, extra_liq=None):
     return kept, have2, stats
 
 
-def load_capture_best(path: str) -> tuple[list[dict], int]:
+class LazyCapture:
+    """One --capture rec per pool (the richest, most slots), parsed from disk only when iterated (12-02).
+    Pass 1 keeps just pool -> (byte offset, slot count); iteration re-reads one line at a time. Capture C's 22 h
+    snapshot was 151 MB gzipped (2,640 pools with long buyer lists): holding every best rec at once risked the 4 GB
+    Fly machine the live bot shares. merge_capture_flows skips its own dedupe for this input (already deduped)."""
+
+    def __init__(self, path: str):
+        self.path = path
+        best: dict = {}
+        self.n_raw = 0
+        with open(path, "rb") as fh:
+            off = 0
+            for line in fh:
+                start, off = off, off + len(line)
+                if not line.strip():
+                    continue
+                try:
+                    cr = json.loads(line)
+                except ValueError:
+                    continue                                   # a half-written tail
+                self.n_raw += 1
+                p = cr.get("pool")
+                ns = len(cr.get("slots") or [])
+                if p and (p not in best or ns > best[p][1]):
+                    best[p] = (start, ns)
+        self._offs = [o for o, _ in best.values()]             # first-seen order of each pool
+
+    def __len__(self):
+        return len(self._offs)
+
+    def __iter__(self):
+        with open(self.path, "rb") as fh:
+            for o in self._offs:
+                fh.seek(o)
+                yield json.loads(fh.readline())
+
+
+def load_capture_best(path: str):
     """Stream a --capture JSONL and keep ONE rec per pool (the richest, most slots), as merge_capture_flows would.
-    Never holds every raw row: a 26 h capture is tens of thousands of rows, and loading them all at once wedged the
-    4 GB Fly machine on 12-01 (the live bot's journal locked up). Unparsable lines (a half-written tail) are skipped.
-    Returns (one rec per pool, raw row count)."""
-    best: dict = {}
-    n = 0
-    with open(path) as fh:
-        for line in fh:
-            if not line.strip():
-                continue
-            try:
-                cr = json.loads(line)
-            except ValueError:
-                continue
-            n += 1
-            p = cr.get("pool")
-            if p and (p not in best or len(cr.get("slots") or []) > len(best[p].get("slots") or [])):
-                best[p] = cr
-    return list(best.values()), n
+    Never holds every raw row (a 26 h capture wedged the 4 GB Fly machine on 12-01), and since 12-02 not even every
+    best rec: returns (LazyCapture, raw row count); the recs are parsed one at a time as the merge iterates."""
+    lc = LazyCapture(path)
+    return lc, lc.n_raw
 
 
 def merge_capture_flows(cap_rows, helius, span_s: float = DEFAULT_SPAN_S, max_credits: int = 20_000, progress=None,
@@ -651,12 +674,13 @@ def merge_capture_flows(cap_rows, helius, span_s: float = DEFAULT_SPAN_S, max_cr
     # Collapse duplicate captures of the same pool (the capture can emit a pool across several windows); keep the
     # RICHEST (most slots) so one Helius fetch covers the best window -- otherwise we pay per duplicate and
     # flows_from_file later keeps only one per pool anyway (the small run fetched 166 recs = 42 unique pools, 4x waste).
-    best: dict = {}
-    for cr in cap_rows:
-        p = cr.get("pool")
-        if p and (p not in best or len(cr.get("slots") or []) > len(best[p].get("slots") or [])):
-            best[p] = cr
-    cap_rows = list(best.values())
+    if not isinstance(cap_rows, LazyCapture):              # a LazyCapture is already one rec per pool
+        best: dict = {}
+        for cr in cap_rows:
+            p = cr.get("pool")
+            if p and (p not in best or len(cr.get("slots") or []) > len(best[p].get("slots") or [])):
+                best[p] = cr
+        cap_rows = list(best.values())
     out, credits = [], 0
     for i, cr in enumerate(cap_rows):
         pool, mint = cr.get("pool"), cr.get("token_mint")

@@ -4,6 +4,10 @@ Full dated status history of this repo, moved verbatim out of CLAUDE.md on 2026-
 
 ## Status / history
 
+### 2026-12-02 ~19:30 UTC: capture C partial merge; lazy capture reader
+
+Capture C snapshot (22 h, `snapC.jsonl`, 151 MB gz / 445 MB raw): 2,640 unique pools, all hand-made, 2,493 pass 6/12 (94%, vs 31% in A) -> ~150k credits for all. Jerome capped the first pass at 60k (~1,000 pools, main key; `--resume` finishes later). Uploaded to Fly `/data/ourfeed-C.jsonl`. To keep the merge off the live bot's memory, `load_capture_best` now returns `flurry_study.LazyCapture` (pass 1 = pool -> byte offset of its richest rec; iteration parses one rec at a time) and `merge_capture_flows` skips its own dedupe for it. Synthetic 1,000-pool / 65 MB capture: peak 39 MB vs 235 MB loading every rec. Size check + window trim for the result: `/mnt/project-files/study-C/trimcheck.py` (prints pools with `rec['amt']`, share of captured slots with a Helius size, buy-SOL quantiles).
+
 ### 2026-12-02: stratified whole-pool holdout for the front-run study
 
 Jerome asked for the pool split suggested on 11-30. New `flurry_study.stratified_pool_split(recs, leads, seed)` + module flag `FRONT_SPLIT` (CLI `--front-split {time,pool}`, default time). Pool mode: hitter pools (any slot hit at any lead) are shuffled, sorted by hit-slot count and each dealt to the half with fewer hit slots so far; no-hit pools split 50/50; every slot of a pool stays on one side. `out['split']` / `out['split_info']` and a `split:` header line in `render_frontrun`. Trade-off: the holdout is no longer later in time, so a rule found this way needs a time-split or new-capture confirmation. Tests `tests/test_pool_split.py`.

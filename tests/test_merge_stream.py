@@ -53,3 +53,13 @@ def test_cli_merge_writes_as_it_goes_and_resume_skips_done_pools(tmp_path, monke
     cli.main(["localshred-merge", "--capture", str(cap), "--out", str(out), "--max-credits", "1000", "--min-cap-slots", "3", "--min-cap-swaps", "0"])
     assert sorted(calls) == ["A", "B", "C"]                           # no --resume: fresh overwrite
     assert len(out.read_text().splitlines()) == 3
+
+
+def test_lazy_capture_reads_one_rec_at_a_time_and_feeds_the_merge(tmp_path):
+    p = tmp_path / "cap.jsonl"
+    p.write_text(json.dumps(_cap("A", "Ma", 3)) + "\n\n" + json.dumps(_cap("B", "Mb", 4)) + "\n"
+                 + json.dumps(_cap("A", "Ma", 6)) + "\n")
+    lc, n = fs.load_capture_best(str(p))
+    assert isinstance(lc, fs.LazyCapture) and n == 3 and len(lc) == 2
+    assert [(r["pool"], len(r["slots"])) for r in lc] == [("A", 6), ("B", 4)]
+    assert [r["pool"] for r in lc] == ["A", "B"]                      # re-iterable
