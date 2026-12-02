@@ -4,6 +4,10 @@ Full dated status history of this repo, moved verbatim out of CLAUDE.md on 2026-
 
 ## Status / history
 
+### 2026-12-02 ~20:30 UTC: capture C first merge (999 pools) and the Helius page cap
+
+999 pools merged for 60k credits (`/data/ourflows-C.jsonl`, of 2,640 unique). `trimcheck.py`: 999/999 carry `rec['amt']`; only 56% of captured slots (171,278/307,410) have a Helius size; buy SOL per slot median 0.005, p90 1.71 (SOL units, wash dust plus real buyers). Cause: `merge_capture_flows` fetches at most `MAX_PAGES`=6 (600 txs) per pool from the start of our window, and busy pools (~300 captured slots on average) run out of pages before the capture ends, so their tail has no Helius price (carried forward = a fake flat tail with no up-moves) and no sizes. A+B merges had the same cap. Free fix: `/mnt/project-files/study-C/trimcheck2.py` cuts each pool at min(last captured slot, last Helius-priced slot). If that cuts too much, the alternative is a re-merge with more pages for busy pools (more credits).
+
 ### 2026-12-02 ~19:30 UTC: capture C partial merge; lazy capture reader
 
 Capture C snapshot (22 h, `snapC.jsonl`, 151 MB gz / 445 MB raw): 2,640 unique pools, all hand-made, 2,493 pass 6/12 (94%, vs 31% in A) -> ~150k credits for all. Jerome capped the first pass at 60k (~1,000 pools, main key; `--resume` finishes later). Uploaded to Fly `/data/ourfeed-C.jsonl`. To keep the merge off the live bot's memory, `load_capture_best` now returns `flurry_study.LazyCapture` (pass 1 = pool -> byte offset of its richest rec; iteration parses one rec at a time) and `merge_capture_flows` skips its own dedupe for it. Synthetic 1,000-pool / 65 MB capture: peak 39 MB vs 235 MB loading every rec. Size check + window trim for the result: `/mnt/project-files/study-C/trimcheck.py` (prints pools with `rec['amt']`, share of captured slots with a Helius size, buy-SOL quantiles).
