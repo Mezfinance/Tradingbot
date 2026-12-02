@@ -1,0 +1,123 @@
+2026-12-02 22:08:08,517 INFO    tradingbot.cli: mode=paper model=claude-opus-5-5
+pull guard ON: SOL reserve drop >= 50% before exit = -100%, SOL reserve < 20.0 at N = skipped
+live flows from ./ourflows-AB-old-win.jsonl: 2931 pools (prospective walk-forward by first-seen)
+FRONT-RUN STUDY  (position BEFORE a >= 0% up-move; enter front of T..2 before T, exit 1-4 after)
+  split: pool  (whole pools, balanced on up-move slots: train 1466 pools / 1365 hit pools / 158011 hit slots; holdout 1465 pools / 1364 hit pools / 158010 hit slots)
+  pools 2931  active slots 850260  up-move events 143532 (16.88% of slots)  cost 1.00%  vq basis ON
+  gate FEATURES fit on the 'full' view  (historical full-flow study; the box sees direct-only) (target/ceiling always FULL flow)
+
+  CEILING -- perfect foresight (enter T-k / exit T+j): is there money if we time it exactly
+  k=before j=after   n mean/median win rug%
+  T-1  exit T+1      n143532   +0.5/  +0.0  51% rug 0
+  T-1  exit T+2      n143532   +0.5/  +0.0  51% rug 0
+  T-1  exit T+3      n143532   +0.6/  +0.0  51% rug 0
+  T-1  exit T+4      n143532   +0.7/  +0.0  51% rug 0
+  T-2  exit T+1      n143416   +0.5/  -0.0  49% rug 0
+  T-2  exit T+2      n143416   +0.5/  -0.0  49% rug 0
+  T-2  exit T+3      n143416   +0.6/  -0.0  49% rug 0
+  T-2  exit T+4      n143416   +0.7/  -0.0  49% rug 0
+  T-3  exit T+1      n143285   +0.6/  -0.0  50% rug 0
+  T-3  exit T+2      n143285   +0.6/  -0.0  49% rug 0
+  T-3  exit T+3      n143285   +0.7/  -0.0  49% rug 0
+  T-3  exit T+4      n143285   +0.8/  -0.0  49% rug 0
+  => CEILING +EV at T-3/exit+4 (0.8% mean) -- a real front-run exists IF an indicator finds T
+
+  INDICATOR LEAD PROFILE -- holdout z of each surviving rule at each lead (z guard 4.19); lead = raw slots the up-move lands within
+  rule                                          L1      L2      L3      L5      L8
+  prev_abs_move >= 0.00423 (q75)            +118.9  +156.7  +171.6  +179.6  +192.3
+  abs_move >= 0.00427 (q75)                 +116.6  +152.7  +166.8  +174.7  +182.0
+  prev_abs_move >= 4.7e-07 (q50)             +93.2  +126.2  +143.6  +161.0  +175.5
+  abs_move >= 4.8e-07 (q50)                  +93.4  +126.2  +143.6  +160.4  +173.1
+  price_up                                   +42.2   +69.5   +90.1  +118.2  +146.1
+  prev_abs_move >= 0.0147 (q90)              +89.7  +113.5  +120.6  +123.5  +128.1
+  abs_move >= 0.0148 (q90)                   +88.2  +113.0  +120.0  +119.4  +120.8
+  prev_move >= 0.00787 (q90)                 +86.5  +110.5  +113.7  +110.3  +110.7
+  prev_move >= 2.35e-06 (q75)                +69.0   +91.5   +98.8  +105.6  +111.2
+  N at N-2,N-1,N = 111                        +9.0   +16.4   +25.5   +42.1   +66.9
+  sets N-1..N = NO|NO                         -0.9    +6.6   +18.0   +38.4   +65.3
+  N-1..N = NN                                 -1.3    +5.8   +16.9   +37.0   +63.3
+  sell_rel >= 8.81e-12 (q75)                 +52.6   +57.6   +53.5   +39.0   +21.6
+  prev_new_buyers >= 1 (q50)                 +16.5   +24.0   +29.5   +40.2   +56.7
+  N-1..N = NS                                +38.1   +43.2   +45.6   +48.1   +56.4
+  set(N) = NO                                 +1.6    +9.5   +19.8   +35.7   +56.1
+  sets N-2..N = NO|NO|NO                      -6.6    -2.1    +8.1   +27.7   +54.7
+  sym == N  (a brand-new wallet bought in     +1.1    +8.6   +18.6   +34.2   +53.9
+  N-2..N = NNS                               +29.3   +35.0   +37.7   +42.2   +53.5
+  N-2..N = NNN                                -7.2    -2.6    +7.1   +26.6   +53.3
+
+  ENTER-ON-SIGNAL NET (lead 3) -- fire the rule, buy front of N+1, hold H slots, minus cost; vs random-slot control
+                                                                hold 2                      hold 3                      hold 4                      hold 5                      hold 6
+  control (random active slot)              n159059   -1.0/  -1.0   8% rug 0  n159059   -0.9/  -1.0  10% rug 0  n159059   -0.9/  -1.0  11% rug 0  n159059   -0.9/  -1.0  13% rug 0  n159059   -0.9/  -1.0  14% rug 0
+  prev_abs_move >= 0.00423 (q75)            n213446   -0.9/  -1.0  17% rug 0  n213446   -0.9/  -1.0  20% rug 0  n213446   -0.8/  -1.0  23% rug 0  n213446   -0.8/  -1.0  26% rug 0  n213446   -0.8/  -1.0  28% rug 0
+  abs_move >= 0.00427 (q75)                 n213473   -0.9/  -1.0  17% rug 0  n213473   -0.9/  -1.0  20% rug 0  n213473   -0.8/  -1.0  23% rug 0  n213473   -0.8/  -1.0  25% rug 0  n213473   -0.7/  -1.0  27% rug 0
+  abs_move >= 4.8e-07 (q50)                 n433558   -0.9/  -1.0  12% rug 0  n433558   -0.9/  -1.0  15% rug 0  n433558   -0.8/  -1.0  17% rug 0  n433558   -0.8/  -1.0  20% rug 0  n433558   -0.8/  -1.0  21% rug 0
+  prev_abs_move >= 4.7e-07 (q50)            n433470   -0.9/  -1.0  12% rug 0  n433470   -0.9/  -1.0  15% rug 0  n433470   -0.8/  -1.0  17% rug 0  n433470   -0.8/  -1.0  19% rug 0  n433470   -0.8/  -1.0  21% rug 0
+  prev_abs_move >= 0.0147 (q90)             n86452   -0.9/  -1.0  20% rug 0  n86452   -0.9/  -1.0  24% rug 0  n86452   -0.8/  -1.0  26% rug 0  n86452   -0.8/  -1.0  29% rug 0  n86452   -0.8/  -1.0  30% rug 0
+  abs_move >= 0.0148 (q90)                  n86442   -0.9/  -1.0  20% rug 0  n86442   -0.8/  -1.0  24% rug 0  n86442   -0.8/  -1.0  26% rug 0  n86442   -0.8/  -1.0  28% rug 0  n86442   -0.7/  -1.0  30% rug 0
+  => NET no surviving indicator's enter-on-signal beats the control on mean AND median -- the lead doesn't pay at the entry
+
+  MULTIVARIATE LOGISTIC (lead 3) -- joint coefficients + Wald z/p; does each indicator add signal CONTROLLING for the others?
+  fit on 429439 train slots (88659 up-moves); holdout AUC 0.802; pseudo-R2 0.199
+  predictor                                    coef      se       z        p  keep
+  intercept                                   -3.76    0.01  -288.3    0.000  *
+  prev_abs_move >= 0.00423 (q75)              +0.49    0.01   +39.4    0.000  BONF
+  abs_move >= 0.00427 (q75)                   +0.48    0.01   +40.7    0.000  BONF
+  abs_move >= 4.8e-07 (q50)                   +0.63    0.01   +44.1    0.000  BONF
+  prev_abs_move >= 4.7e-07 (q50)              +0.82    0.02   +53.7    0.000  BONF
+  prev_abs_move >= 0.0147 (q90)               -0.01    0.01    -0.8    0.452  
+  abs_move >= 0.0148 (q90)                    -0.09    0.01    -6.4    0.000  BONF
+  prev_move >= 0.00787 (q90)                  +0.18    0.02    +9.9    0.000  BONF
+  prev_move >= 2.35e-06 (q75)                 -0.02    0.01    -1.8    0.070  
+  price_up                                    +1.11    0.01   +92.4    0.000  BONF
+  sell_rel >= 8.81e-12 (q75)                  +0.05    0.01    +4.0    0.000  BONF
+  max_buy_rel >= 8.44e-12 (q75)               -0.19    0.01   -14.9    0.000  BONF
+  prev_new_buyers >= 2 (q90)                  +0.32    0.01   +25.9    0.000  BONF
+  N-1..N = NS                                 +0.34    0.02   +16.3    0.000  BONF
+  sets N-1..N = NO|SNO                        +0.20    0.06    +3.6    0.000  BONF
+  sell_rel >= 2.96e-12 (q50)                  +0.81    0.01   +61.2    0.000  BONF
+  new_buyers >= 2 (q90)                       +0.09    0.01    +7.0    0.000  BONF
+  sets N-1..N = SNO|NO                        +0.63    0.04   +14.4    0.000  BONF
+  max_buy_rel >= 5.11e-12 (q50)               +0.25    0.01   +21.5    0.000  BONF
+  set(N) = SNO                                +0.19    0.04    +5.4    0.000  BONF
+  N-2..N = NNS                                +0.13    0.03    +5.1    0.000  BONF
+  => LOGIT independent signal (Bonferroni): prev_abs_move >= 0.00423, abs_move >= 0.00427 (q75, abs_move >= 4.8e-07 (q50, prev_abs_move >= 4.7e-07, abs_move >= 0.0148 (q90), prev_move >= 0.00787 (q9, price_up, sell_rel >= 8.81e-12 (q7, max_buy_rel >= 8.44e-12 , prev_new_buyers >= 2 (q9, N-1..N = NS, sets N-1..N = NO|SNO, sell_rel >= 2.96e-12 (q5, new_buyers >= 2 (q90), sets N-1..N = SNO|NO, max_buy_rel >= 5.11e-12 , set(N) = SNO, N-2..N = NNS -- the joint predictor to fold into the live front-run rule
+
+  LOGIT-GATE ENTER-ON-SIGNAL (all predictors) (out of sample on holdout pools) -- fire only when the JOINT logit
+  score is in its top k% (includes abs_move = continuation/backrun contaminant). Buy front of N+1, hold H, minus cost.
+                                                hold 2                      hold 3                      hold 4                      hold 5                      hold 6
+  control (holdout random)  n79200   -1.0/  -1.0   8% rug 0  n79200   -0.9/  -1.0  10% rug 0  n79200   -0.9/  -1.0  12% rug 0  n79200   -0.9/  -1.0  13% rug 0  n79200   -0.9/  -1.0  15% rug 0
+  top 20% (n84215)          n84020   -0.8/  -1.0  20% rug 0  n84020   -0.7/  -1.0  25% rug 0  n84020   -0.7/  -1.0  27% rug 0  n84020   -0.6/  -1.0  30% rug 0  n84020   -0.5/  -1.0  32% rug 0
+  top 10% (n42083)          n42036   -0.7/  -1.0  25% rug 0  n42036   -0.6/  -1.0  30% rug 0  n42036   -0.4/  -1.0  33% rug 0  n42036   -0.3/  -1.0  36% rug 0  n42036   -0.3/  -0.9  38% rug 0
+  top 5% (n21059)           n21048   -0.6/  -1.0  30% rug 0  n21048   -0.4/  -1.0  35% rug 0  n21048   -0.3/  -0.8  39% rug 0  n21048   -0.2/  -0.7  41% rug 0  n21048   -0.1/  -0.6  43% rug 0
+  top 2% (n8456)            n8454   -0.5/  -1.0  33% rug 0  n8454   -0.3/  -0.7  39% rug 0  n8454   -0.1/  -0.5  43% rug 0  n8454   +0.0/  -0.4  45% rug 0  n8454   +0.1/  -0.3  46% rug 0
+  top 1% (n4213)            n4211   -0.5/  -0.8  36% rug 0  n4211   -0.2/  -0.5  43% rug 0  n4211   +0.0/  -0.3  47% rug 0  n4211   +0.1/  -0.1  49% rug 0  n4211   +0.1/  -0.1  49% rug 0
+  top 0.5% (n2170)          n2169   -0.4/  -0.7  38% rug 0  n2169   -0.1/  -0.5  44% rug 0  n2169   +0.1/  -0.2  48% rug 0  n2169   +0.2/  -0.0  50% rug 0  n2169   +0.2/  +0.0  50% rug 0
+  top 0.25% (n1103)         n1103   -0.4/  -0.7  37% rug 0  n1103   -0.1/  -0.5  43% rug 0  n1103   +0.1/  -0.3  47% rug 0  n1103   +0.3/  -0.1  49% rug 0  n1103   +0.3/  -0.0  50% rug 0
+  => GATE top 0.5% / hold 6 PAYS out of sample: net +0.2% (median +0.0%, win 50%, n2169) -- a BROAD edge, validate LIVE (1-slot NET probe) before any ShredStream build
+
+  FRONT-RUN GATE (precursors only) (out of sample on holdout pools) -- fire only when the JOINT logit
+  score is in its top k% (excludes abs_move/move/price_up -> fires on the wallet SETUP before the move = a true front-run). Buy front of N+1, hold H, minus cost.
+                                                hold 2                      hold 3                      hold 4                      hold 5                      hold 6
+  control (holdout random)  n79200   -1.0/  -1.0   8% rug 0  n79200   -0.9/  -1.0  10% rug 0  n79200   -0.9/  -1.0  12% rug 0  n79200   -0.9/  -1.0  13% rug 0  n79200   -0.9/  -1.0  15% rug 0
+  top 20% (n86000)          n85869   -0.8/  -1.0  15% rug 0  n85869   -0.7/  -1.0  18% rug 0  n85869   -0.7/  -1.0  21% rug 0  n85869   -0.6/  -1.0  22% rug 0  n85869   -0.5/  -1.0  24% rug 0
+  top 10% (n51677)          n51638   -0.8/  -1.0  16% rug 0  n51638   -0.7/  -1.0  20% rug 0  n51638   -0.6/  -1.0  22% rug 0  n51638   -0.6/  -1.0  24% rug 0  n51638   -0.5/  -1.0  26% rug 0
+  top 5% (n21145)           n21129   -0.7/  -1.0  22% rug 0  n21129   -0.5/  -1.0  26% rug 0  n21129   -0.4/  -1.0  29% rug 0  n21129   -0.4/  -1.0  31% rug 0  n21129   -0.3/  -1.0  33% rug 0
+  top 2% (n10905)           n10900   -0.6/  -1.0  25% rug 0  n10900   -0.5/  -1.0  30% rug 0  n10900   -0.3/  -1.0  32% rug 0  n10900   -0.3/  -1.0  35% rug 0  n10900   -0.2/  -1.0  37% rug 0
+  top 1% (n4942)            n4940   -0.5/  -1.0  29% rug 0  n4940   -0.3/  -1.0  35% rug 0  n4940   -0.2/  -1.0  38% rug 0  n4940   -0.1/  -1.0  40% rug 0  n4940   -0.1/  -0.8  42% rug 0
+  top 0.5% (n2591)          n2591   -0.4/  -1.0  34% rug 0  n2591   -0.2/  -0.9  39% rug 0  n2591   +0.0/  -0.7  42% rug 0  n2591   +0.1/  -0.7  44% rug 0  n2591   +0.2/  -0.5  45% rug 0
+  top 0.25% (n1136)         n1136   -0.5/  -1.0  35% rug 0  n1136   -0.2/  -0.8  40% rug 0  n1136   +0.0/  -0.6  43% rug 0  n1136   +0.1/  -0.5  45% rug 0  n1136   +0.2/  -0.4  46% rug 0
+  => FRONT-RUN GATE no cell beats control on mean either -- the wallet setup does not lead the move at the entry; drop ShredStream
+
+  ENTRY-OFFSET SWEEP (decide on COMPLETE slot N, the buy LANDS front of N+k) -- feed-lag means N+1 is
+  usually unfillable, so EACH landing is a full RE-FIT: discover + the precursor logit retrained on the
+  move a front-of-N+k fill actually reads (target anchored on the N+k fill point), then gated + scalped
+  at that offset, vs its OWN offset-matched random control. surv = holdout-confirmed precursors; auc =
+  that landing's logit holdout AUC.
+  land    surv   auc      base cut/hold       n      mean    median   win%   rug%  ctrl mean  edge pts
+  N+1       20  0.63     20.8% top 0.5 h6     2591     +0.2%     -0.5%    45%     0%      -0.9%      +1.1
+  N+2       20  0.63     20.6% top 0.25 h6     1233     -0.1%     -0.8%    42%     0%      -0.9%      +0.8
+  N+3       20  0.63     20.6% top 0.25 h6     1116     -0.2%     -0.7%    46%     0%      -0.9%      +0.7
+  N+4       20  0.62     20.6% top 0.5 h6     2140     -0.3%     -0.9%    42%     0%      -0.9%      +0.6
+  => BEST LANDING N+1: top 0.5% / hold 6, mean +0.2% (+1.1 pts over its control) -- a predictor RE-FIT to the N+1 move; the realistic entry to validate live with a reactive NET probe
+
+  Mid-to-mid on untouched pools (hypothesis only, per the invariant); the live arbiter is a real reactive NET entry.
