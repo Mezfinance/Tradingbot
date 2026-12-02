@@ -3164,6 +3164,43 @@ def _up_event_slots(slots, move):
     return out
 
 
+FRONT_TARGET = "move"   # --front-target: what a hit is. 'move' = the up-move (default); the buy targets (12-02) make the
+#                         hit "slot T brings this much buying": buy_rel / max_buy_rel / net_rel (Helius SOL sizes over
+#                         the SOL reserve before T) or new_buyers (wallets in T never seen earlier in the pool). The gate
+#                         and the net are still priced on the real up-move, so a buy target only pays if the buying moves
+#                         price. Needs a sized merge (rec['amt'], 12-01 on); placeholders give no buy events.
+FRONT_THR = None        # --front-thr: the target threshold (default per target in FRONT_THR_DEFAULT)
+FRONT_TARGETS = ("move", "buy_rel", "max_buy_rel", "net_rel", "new_buyers")
+FRONT_THR_DEFAULT = {"buy_rel": 0.01, "max_buy_rel": 0.01, "net_rel": 0.01, "new_buyers": 3}
+
+
+def _buy_event_slots(slots, target, thr):
+    """Slot NUMBERS T where the buying in T clears `thr` (see FRONT_TARGET). Depth = the SOL reserve at the end of
+    the slot before T (T's own end reserve for the first slot)."""
+    out, seen, prev_sol = [], set(), None
+    for s in slots:
+        depth = prev_sol if prev_sol else s.get("sol")
+        if target == "new_buyers":
+            new = {b for b in (s.get("buyers") or []) if b and b not in seen}
+            val = len(new)
+            seen.update(b for b in (s.get("buyers") or []) if b)
+        else:
+            val = rel_sizes(s.get("buy_sol") or 0.0, s.get("max_buy") or 0.0, s.get("sell_sol") or 0.0,
+                            depth)[target]
+        if val >= thr:
+            out.append(s["slot"])
+        if s.get("sol"):
+            prev_sol = s["sol"]
+    return out
+
+
+def _target_event_slots(slots, move):
+    if FRONT_TARGET == "move":
+        return _up_event_slots(slots, move)
+    thr = FRONT_THR if FRONT_THR is not None else FRONT_THR_DEFAULT[FRONT_TARGET]
+    return _buy_event_slots(slots, FRONT_TARGET, thr)
+
+
 def _front_ceiling(flow, move, cost):
     """Perfect-foresight: enter T-k, exit T+j (T = an up-move slot). Per (k,j), a list of returns.
     -1.0 if an LP pull lands in (T-k, T+j]. The ceiling: is there money even with perfect timing."""
@@ -3569,7 +3606,7 @@ def _frontrun(have, metas, move, cost, leads, seed, flurry_min, vis="full", incl
     base_tgt = _tgt("price", flurry_min, 1, move * 100.0)     # for features/symbols only; target overwritten
     ct = {m["pool"]: (m.get("create_ts") or 0) for m in metas}
     ceiling, all_recs, pool_flows = {}, [], {}
-    n_events = n_slots = n_pools = 0
+    n_events = n_slots = n_pools = n_sized = 0
     for m in metas:
         rec = have.get(m["pool"])
         cap = rec if (isinstance(rec, dict) and ("confirmed" in rec or "shred" in rec)) else None
@@ -3610,7 +3647,9 @@ def _frontrun(have, metas, move, cost, leads, seed, flurry_min, vis="full", incl
         pool_flows[m["pool"]] = flow                         # scalp/net/gate price off FULL ground truth
         for key, rs in _front_ceiling(flow, move, cost).items():
             ceiling.setdefault(key, []).extend(rs)
-        events = _up_event_slots(slots, move)                # the real up-moves we aim to be positioned before
+        events = _target_event_slots(slots, move)            # the real up-moves (or buy events) we aim to be positioned before
+        if rec and isinstance(rec, dict) and rec.get("amt"):
+            n_sized += 1
         n_events += len(events)
         if cap is not None and not WS_ONLY:
             recs = _hybrid_bank_from_capture(cap, ct.get(m["pool"], 0), base_tgt)   # shred current + confirmed prior (frontier-capped)
@@ -3637,7 +3676,9 @@ def _frontrun(have, metas, move, cost, leads, seed, flurry_min, vis="full", incl
 
     out = {"mode": "frontrun", "move": move, "cost": cost, "leads": list(leads), "use_vq": USE_VQ, "vis": vis,
            "include_failed": include_failed, "ws_only": WS_ONLY, "mid_slot": MID_SLOT,
-           "pools": n_pools, "slots": n_slots, "events": n_events,
+           "pools": n_pools, "slots": n_slots, "events": n_events, "sized_pools": n_sized,
+           "front_target": FRONT_TARGET,
+           "front_thr": (FRONT_THR if FRONT_THR is not None else FRONT_THR_DEFAULT.get(FRONT_TARGET)),
            "event_rate": (n_events / n_slots if n_slots else 0.0),
            "ceiling": {f"{k}-{j}": _agg(v) for (k, j), v in sorted(ceiling.items())},
            "survivors": {L: [] for L in leads}, "profile": {}, "net": [], "control": {}, "zc": 3.0,
@@ -3795,6 +3836,12 @@ def render_frontrun(out):
             FRONT_K[-1] - 1, FRONT_J[-1],
             "  [WS-ONLY feed]" if out.get("ws_only") else "",
             "  [UNTHROTTLED: z guard 1.96, no family-wise correction]" if out.get("no_throttle") else "")]
+    if out.get("front_target", "move") != "move":
+        L.append("  TARGET: %s >= %s in slot T (buy event; gate and net still priced on the real up-move). "
+                 "Sized pools (Helius buy/sell SOL): %d of %d%s"
+                 % (out["front_target"], out.get("front_thr"), out.get("sized_pools", 0), out["pools"],
+                    "  <-- NO SIZES: re-merge from 12-01 code" if out["front_target"] != "new_buyers"
+                    and not out.get("sized_pools") else ""))
     si = out.get("split_info")
     L.append("  split: %s%s" % (out.get("split", "time"),
              ("  (whole pools, balanced on up-move slots: train %d pools / %d hit pools / %d hit slots; "

@@ -4,6 +4,10 @@ Full dated status history of this repo, moved verbatim out of CLAUDE.md on 2026-
 
 ## Status / history
 
+### 2026-12-02 ~23:15 UTC: buy targets in the front-run study; A+B re-merged with sizes
+
+A+B re-merged with real sizes and the 6/12 filter into Fly `/data/ourflows-AB2.jsonl` (input `/data/ourfeed-AB.jsonl`, the 11-30 23:41 snapshot that predates B's last ~2.5 h). Jerome's runs: A+B2 + C partial, each cut to Helius coverage (`trimcheck2.py`), combined as `ourflows-ABC-cov.jsonl`; up-only sweep at 20/10/5/2/1.01/0.5% with `--front-split pool` (he corrected an abs-move version: up moves only). Capture C 5% (999 pools, pool split): no gate, best front-run cell top 0.5%/hold 6 mean +0.1%, median -0.3%; size features barely register. New: `FRONT_TARGET` / `FRONT_THR` (CLI `--front-target`, `--front-thr`), `_buy_event_slots` (buy_rel / max_buy_rel / net_rel over the reserve before T, defaults 1%; new_buyers default 3), `_target_event_slots`; `out['front_target'|'front_thr'|'sized_pools']` and a TARGET header line. Tests `tests/test_buy_targets.py`.
+
 ### 2026-12-02 ~20:30 UTC: capture C first merge (999 pools) and the Helius page cap
 
 999 pools merged for 60k credits (`/data/ourflows-C.jsonl`, of 2,640 unique). `trimcheck.py`: 999/999 carry `rec['amt']`; only 56% of captured slots (171,278/307,410) have a Helius size; buy SOL per slot median 0.005, p90 1.71 (SOL units, wash dust plus real buyers). Cause: `merge_capture_flows` fetches at most `MAX_PAGES`=6 (600 txs) per pool from the start of our window, and busy pools (~300 captured slots on average) run out of pages before the capture ends, so their tail has no Helius price (carried forward = a fake flat tail with no up-moves) and no sizes. A+B merges had the same cap. Free fix: `/mnt/project-files/study-C/trimcheck2.py` cuts each pool at min(last captured slot, last Helius-priced slot). If that cuts too much, the alternative is a re-merge with more pages for busy pools (more credits).
