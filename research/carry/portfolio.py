@@ -10,9 +10,18 @@ ap.add_argument("--file", default="/data/carry/basis.jsonl")
 ap.add_argument("--capital", type=float, default=100000); ap.add_argument("--max-usd", type=float, default=20000)
 ap.add_argument("--turn-frac", type=float, default=0.02); ap.add_argument("--oi-frac", type=float, default=0.05)
 ap.add_argument("--cap-mult", type=float, default=1.0); ap.add_argument("--side", default="neg")
+ap.add_argument("--fee", type=float, default=0.25)
+ap.add_argument("--borrow-missing", type=float, default=0.44, help="borrow %%/day for events with no Bybit history (median of the real ones)")
+ap.add_argument("--borrow-floor", type=float, default=0.0, help="stress: borrow %%/day is at least this, real or not")
+ap.add_argument("--min-peak", type=float, default=0.0, help="only events whose peak trailing 24 h funding reached this %%/day (not causal: a filter for reading)")
 a = ap.parse_args()
 ev = [json.loads(l) for l in open(a.file)]
-ev = [e for e in ev if a.side == "both" or (e["sgn"] < 0) == (a.side == "neg")]
+ev = [e for e in ev if (a.side == "both" or (e["sgn"] < 0) == (a.side == "neg")) and e["peak"] >= a.min_peak]
+for e in ev:
+    bd = 0.0 if e["sgn"] > 0 else max(a.borrow_floor, e["borrow_day"] if e.get("borrow_day") is not None else a.borrow_missing)
+    e["net"] = e["got"] - a.fee - bd * e["days"] + e["basis"]
+import statistics as _st
+if ev: print(f"{len(ev)} events: per-event TOTAL mean {_st.mean(e['net'] for e in ev):+.2f}% med {_st.median(e['net'] for e in ev):+.2f}% win {100*sum(e['net']>0 for e in ev)/len(ev):.0f}% (borrow: real where known, else {a.borrow_missing}%/d, floor {a.borrow_floor}%/d)")
 ev.sort(key=lambda e: e["t0"])
 open_, free, rows, mon = [], a.capital, [], collections.defaultdict(lambda: [0.0, 0, 0])
 for e in ev:
