@@ -23,7 +23,10 @@ passing the tracker to Consumer(reserves=tracker).
 """
 import base64
 
-from .data import pumpswap
+try:                                  # in-package and standalone-on-the-box both work
+    from .data import pumpswap
+except ImportError:                   # box-flat copy sits beside pumpswap.py
+    import pumpswap
 
 
 def _to_bytes(account):

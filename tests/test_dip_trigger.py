@@ -1,0 +1,93 @@
+"""12-03: live dip-buy trigger (pure logic)."""
+from tradingbot.dip_trigger import DipTrigger, tracker_feed
+from tradingbot.reserve_tracker import ReserveTracker
+
+SOL = 10**9
+
+
+def _sell(sol, tok, drop):
+    """Constant-product state after a sell that moves the price down by `drop` (k kept)."""
+    k = sol * tok
+    f = (1 - drop) ** 0.5
+    return int(sol * f), int(k / (sol * f))
+
+
+def _mk(**kw):
+    fires, res = [], []
+    t = DipTrigger(fires.append, on_result=res.append, **kw)
+    return t, fires, res
+
+
+def test_fires_on_a_25pct_dip_and_sizes_at_0p2pct():
+    t, fires, res = _mk()
+    t.on_reserve("P", 50 * SOL, 10**12, 100)
+    s, k = _sell(50 * SOL, 10**12, 0.25)
+    f = t.on_reserve("P", s, k, 101)
+    assert f and fires[0]["entry_slot"] == 102 and fires[0]["exit_slot"] == 105
+    assert abs(f["move_fire"] + 0.25) < 1e-6
+    assert f["size_lamports"] == int(0.002 * s)
+    assert t.on_reserve("P", s, k, 101) is None                     # one fire per pool-slot
+
+
+def test_band_edges_and_up_moves_do_not_fire():
+    for drop in (0.15, 0.35):
+        t, fires, _ = _mk()
+        t.on_reserve("P", 50 * SOL, 10**12, 1)
+        t.on_reserve("P", *_sell(50 * SOL, 10**12, drop), 2)
+        assert not fires
+    t, fires, _ = _mk()
+    t.on_reserve("P", 50 * SOL, 10**12, 1)
+    t.on_reserve("P", int(60 * SOL), int(50 * 10**12 / 60), 2)    # up move
+    assert not fires
+
+
+def test_guards_min_sol_pull_and_torn_pair():
+    t, fires, _ = _mk()
+    t.on_reserve("P", 15 * SOL, 10**12, 1)
+    t.on_reserve("P", *_sell(15 * SOL, 10**12, 0.25), 2)
+    assert not fires and t.stats["skip_min_sol"] == 1
+    t, fires, _ = _mk()
+    t.on_reserve("P", 50 * SOL, 10**12, 1)
+    t.on_reserve("P", 20 * SOL, int(10**12 * 0.5), 2)               # LP pull: both sides out, k collapses
+    assert not fires and t.stats["skip_pull"] == 1
+    t, fires, _ = _mk()
+    t.on_reserve("P", 50 * SOL, 10**12, 1)
+    t.on_reserve("P", 42 * SOL, int(1.3 * 10**12), 2)               # torn: k up 9%
+    assert not fires and t.stats["skip_torn"] == 1
+
+
+def test_mid_to_mid_result_and_trap():
+    t, fires, res = _mk(cost=0.01)
+    t.on_reserve("P", 50 * SOL, 10**12, 10)
+    s, k = _sell(50 * SOL, 10**12, 0.25)
+    t.on_reserve("P", s, k, 11)
+    s2, k2 = _sell(s, k, 0.1)                                       # more selling later in slot 11 -> close -32%?
+    t.on_reserve("P", s2, k2, 11)
+    up = (int(s2 * 1.05), int(s2 * k2 / (s2 * 1.05)))               # +10.25% by the end of 14
+    t.on_reserve("P", *up, 13)
+    t.on_reserve("P", *up, 20)                                      # past N+hold: result emitted
+    r = res[0]
+    assert abs(r["move_close"] - (0.75 * 0.9 - 1)) < 1e-6 and r["in_band_at_close"] is False
+    assert abs(r["mid_gross"] - (1.05 ** 2 - 1)) < 1e-3 and not r["trap"]
+    assert abs(r["mid_net"] - (r["mid_gross"] - 0.01)) < 1e-12
+    t, fires, res = _mk()
+    t.on_reserve("P", 50 * SOL, 10**12, 10)
+    s, k = _sell(50 * SOL, 10**12, 0.25)
+    t.on_reserve("P", s, k, 11)
+    t.on_reserve("P", s // 3, k // 3, 12)                           # pull inside the hold
+    t.flush(100)
+    assert res[0]["trap"] and res[0]["mid_net"] == -1.0
+
+
+def test_tracker_feed_waits_for_both_sides_of_the_same_slot():
+    tr = ReserveTracker()
+    tr.watch("P", "SV", "TV")
+    t, fires, _ = _mk()
+    feed = tracker_feed(tr, t)
+    tr.on_vault("SV", 50 * SOL, 1); feed("P")
+    tr.on_vault("TV", 10**12, 1); feed("P")
+    s, k = _sell(50 * SOL, 10**12, 0.25)
+    tr.on_vault("TV", k, 2)
+    assert feed("P") is None                                        # sol side still at slot 1
+    tr.on_vault("SV", s, 2)
+    assert feed("P") is not None and fires
