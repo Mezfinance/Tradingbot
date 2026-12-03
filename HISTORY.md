@@ -4,6 +4,9 @@ Full dated status history of this repo, moved verbatim out of CLAUDE.md on 2026-
 
 ## Status / history
 
+### 2026-12-03: lead check on 5,584 pools: the edge is the DOWN side
+`absmove_lead` on ABC-cov + ourflows-lut + ourflows + ourflows-full + the watch_flurry cache (5,584 pools after dedup), guard on, min SOL 20. Up moves fail: 20-30% up turns negative ex-top-3, 30%+ up is negative and carried by 1-3 pools. Buying after a big DOWN move holds at N+1, hold 5-6: 20-30% down +2.5% mean / +2.5% median, 63 pools, ex-top-3 +1.1%; 30%+ down +3.3% / +3.5%, 74 pools, ex-top-3 +2.8%, top-3 share 17%; survives 0.5 SOL impact and +2% slippage, rug 0. Jerome says his fills land at N+1. Fits the 11-19 reversion thesis (fills favour a dip buy). Proposed next, awaiting Jerome: per-capture consistency check, then a small live dip-buy probe. Still mid-to-mid on untouched pools.
+
 ### 2026-12-03: 20%+ abs-move lead check
 Guarded `--scalp` on ourflows-ABC-cov.jsonl: abs-move bands of 20%+ positive on mean and median (20-30%: +3 to +5% mean, +2 to +3% median, 54-67% wins at holds 3-6, n39; 30%+: +2% mean, +2% median at holds 5-6, n37). All bands under 20% lose; the flurry (`--multibuy`) study found nothing. On ~76 trades, so `tradingbot/absmove_lead.py` checks breadth (pools, tokens, top-pool share, ex-top-3 mean), splits up vs down (the abs band mixes both; Jerome trades long only), and tests entry at N+2/N+3 for feed lag. Also merging the rest of capture C on Fly (`--resume`, main key) to grow the sample.
 Fees (Jerome asked): every study return is net of a flat 1% round-trip cost (`DEFAULT_COST_PCT`; pool fee ~0.6% + tip) but mid-to-mid, no slippage or impact. `absmove_lead` now prints a STRESS table (+1/2/3% slippage, 0.1/0.25/0.5 SOL constant-product impact on the entry and exit reserves).
