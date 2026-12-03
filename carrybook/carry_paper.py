@@ -2,7 +2,9 @@
 Negative-funding carry on Bybit: when a USDT perp's trailing 24 h funding sum is <= -ENTRY %/day and the coin is
 borrowable on Bybit spot margin, paper-open long perp (at the ask) + borrow-and-sell spot (at the bid), equal USD.
 Each poll books every new funding settlement (long receives -rate x perp notional), accrues borrow at Bybit's public
-hourly rate for the VIP level, and exits when the trailing 24 h sum rises above -ENTRY x EXIT_FRAC or after CAP_DAYS
+hourly rate for the VIP level, and exits at once when the latest settlement is positive, when the borrow rate
+(%/day) reaches the latest settlement's funding income (%/day), when the trailing 24 h sum rises above
+-ENTRY x EXIT_FRAC, or after CAP_DAYS
 (perp at the bid, spot bought back at the ask). Fees: FEE % round trip on the size, half at each end.
 Size = min(MAX_USD, TURN_FRAC x spot 24 h turnover, OI_FRAC x perp OI, max borrow x spot bid, free capital / CAP_MULT).
 Single file, stdlib only, so it runs on shortbook-paper beside the shortbook without a deploy:
@@ -147,6 +149,8 @@ class Book:
         if not ask or not sbid:
             return
         rate_h, max_qty = self.borrow_map[base]
+        if rate_h * 2400 >= -tr:
+            self.ev("pass", perp=s, trailing=round(tr, 3), why=f"borrow {rate_h*2400:.2f}%/d >= funding"); return
         used = sum(p["size_usd"] for p in self.open_pos()) * self.c["CAP_MULT"]
         nav = self.c["CAPITAL"] + self.realized()
         lims = {"max": self.c["MAX_USD"], "turnover": self.c["TURN_FRAC"] * (f(st.get("turnover24h"), 0) or 0),
@@ -179,7 +183,14 @@ class Book:
         self.db.execute("""UPDATE positions SET funding_usd=funding_usd+?, borrow_usd=borrow_usd+?, last_fund_ts=?,
             last_borrow_ts=?, last_perp=?, last_spot=? WHERE id=?""", (fund, borrow, last_t, now, last_perp, last_spot, p["id"]))
         held_d = (now - p["opened"]) / 86400
-        reason = ("funding cooled" if tr > -self.c["ENTRY"] * self.c["EXIT_FRAC"] else
+        settled = [(t, r) for t, r in rows if t <= now]
+        last_rate = settled[-1][1] if settled else None
+        ih = f(pt.get("fundingIntervalHour"), 8.0) or 8.0
+        fund_day = -last_rate * 100 * 24 / ih if last_rate is not None else None   # %/day the long earns now
+        borrow_day = rate_h * 2400
+        reason = ("funding turned positive" if last_rate is not None and last_rate > 0 else
+                  "borrow exceeds funding" if fund_day is not None and borrow_day >= fund_day else
+                  "funding cooled" if tr > -self.c["ENTRY"] * self.c["EXIT_FRAC"] else
                   "hold cap" if held_d >= self.c["CAP_DAYS"] else None)
         if reason:
             self.close(p["id"], reason, f(pt.get("bid1Price")) or last_perp, f(st.get("ask1Price")) or last_spot, now, tr)

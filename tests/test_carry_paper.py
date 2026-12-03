@@ -69,3 +69,37 @@ def test_size_limited_by_free_capital(tmp_path):
         api.rates["XUSDT"].append((api.t - 20 * 3600 + k * 4 * 3600, -0.01))
     b.cycle()
     assert abs(b.open_pos()[0]["size_usd"] - 5000) < 1e-6   # both legs: capital / 2
+
+
+def _open(tmp_path):
+    b, api = make(tmp_path)
+    for k in range(6):
+        api.rates["XUSDT"].append((api.t - 20 * 3600 + k * 4 * 3600, -0.01))
+    b.cycle()
+    assert len(b.open_pos()) == 1
+    return b, api
+
+
+def test_closes_at_once_when_a_settlement_turns_positive(tmp_path):
+    b, api = _open(tmp_path)
+    api.t += 4 * 3600; api.rates["XUSDT"].append((api.t - 1, 0.0001))
+    b.cycle()
+    assert not b.open_pos()
+    assert b.db.execute("SELECT reason FROM positions").fetchone()[0] == "funding turned positive"
+
+
+def test_closes_when_borrow_exceeds_funding_income(tmp_path):
+    b, api = _open(tmp_path)
+    api.t += 4 * 3600; api.rates["XUSDT"].append((api.t - 1, -0.0001))   # 0.06%/d at 4 h interval
+    b.borrow_map["X"] = (0.0001, 1e9)                                     # 0.24%/d
+    b.cycle()
+    assert b.db.execute("SELECT reason FROM positions").fetchone()[0] == "borrow exceeds funding"
+
+
+def test_no_entry_when_borrow_costs_more_than_funding(tmp_path):
+    b, api = make(tmp_path)
+    api.borrow = lambda vip: {"X": (0.03, 1e9)}                           # 72%/d
+    for k in range(6):
+        api.rates["XUSDT"].append((api.t - 20 * 3600 + k * 4 * 3600, -0.01))
+    b.cycle()
+    assert not b.open_pos()
