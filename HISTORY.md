@@ -4,6 +4,10 @@ Full dated status history of this repo, moved verbatim out of CLAUDE.md on 2026-
 
 ## Status / history
 
+### 2026-12-03: --split-seed; net_rel robustness check
+
+Results so far on `ourflows-ABC-cov.jsonl` (pool split, seed 0): the up 1% rerun with a top 0.1% cut gave nothing; the only lead is the buy target `net_rel >= 0.02`, top 0.25%, holds 4-6, landing N+2: mean +0.2%, median ~0, 644 trades. New CLI `--split-seed` (passed to `frontrun(seed=)`, used by `stratified_pool_split` and the random fallback; `split_info['seed']` on the split line). Jerome approved rerunning net_rel at thresholds 0.02 / 0.03 with `--gate-cuts 2,1,0.5,0.25,0.1` on seeds 1-3: a real lead should hold across holdouts.
+
 ### 2026-12-03: --gate-cuts for the front-run gate tables
 
 Jerome asked for a top 0.1% cut on the up 1% (`--move-pct 1.01`) pool-split study of `ourflows-ABC-cov.jsonl`. `FRONT_GATE_PCTS` was hard-coded (top 20..0.25%); new CLI `--gate-cuts` (comma-separated top-%), `front_gate_tail` now reads the list at call time, and the exported gate's threshold keys are rounded (`str(round(100 - pct, 4))`). Caveats: 0.1% of the holdout is a few hundred fires at most, and tied logit scores can make the tighter cut identical to the looser one. Tests `tests/test_gate_cuts.py`.

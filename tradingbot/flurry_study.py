@@ -3596,7 +3596,7 @@ def stratified_pool_split(recs, leads, seed=0):
     sides[1].extend(cold[half:])
     tr = [r for p in sides[0] for r in by_pool[p]]
     ho = [r for p in sides[1] for r in by_pool[p]]
-    info = {"train_pools": len(sides[0]), "hold_pools": len(sides[1]),
+    info = {"seed": seed, "train_pools": len(sides[0]), "hold_pools": len(sides[1]),
             "train_hit_slots": load[0], "hold_hit_slots": load[1],
             "train_hit_pools": sum(1 for p in sides[0] if hits.get(p)),
             "hold_hit_pools": sum(1 for p in sides[1] if hits.get(p))}
@@ -3847,9 +3847,9 @@ def render_frontrun(out):
                     and not out.get("sized_pools") else ""))
     si = out.get("split_info")
     L.append("  split: %s%s" % (out.get("split", "time"),
-             ("  (whole pools, balanced on up-move slots: train %d pools / %d hit pools / %d hit slots; "
+             ("  (seed %s; whole pools, balanced on hit slots: train %d pools / %d hit pools / %d hit slots; "
               "holdout %d pools / %d hit pools / %d hit slots)"
-              % (si["train_pools"], si["train_hit_pools"], si["train_hit_slots"],
+              % (si.get("seed", 0), si["train_pools"], si["train_hit_pools"], si["train_hit_slots"],
                  si["hold_pools"], si["hold_hit_pools"], si["hold_hit_slots"])) if si else ""))
     L.append("  pools %d  active slots %d  up-move events %d (%.2f%% of slots)  cost %.2f%%  vq basis %s"
              % (out["pools"], out["slots"], out["events"], out["event_rate"] * 100, out["cost"] * 100,

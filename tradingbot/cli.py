@@ -214,6 +214,7 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--vq", action="store_true", help="flurry-study: price on the effective (virtual_quote-aware) reserve basis, matching the live WS stream, instead of the raw vault ratio (which inflates early-life moves into basis artifacts). Needs --fetch to populate vq. Off by default so other modes stay reproducible; --frontrun forces it on.")
     parser.add_argument("--export-gate", metavar="PATH", help="flurry-study --frontrun: write the fitted precursor front-run gate (joint-logit intercept + non-move predictor coefficients + top-k%% eta thresholds) to a JSON the live box runner loads via tradingbot.precursor_gate.")
     parser.add_argument("--no-vq", action="store_true", help="flurry-study --frontrun: force the RAW reserve-ratio basis instead of the effective (vq-aware) one. Overrides --frontrun's automatic vq, so the header reads 'OFF'. NOTE: on a localshred-merge capture vq is already inert (rec['vq'] is never populated), so this only makes the basis explicit -- the numbers are unchanged.")
+    parser.add_argument("--split-seed", type=int, default=0, help="flurry-study --frontrun: seed for the holdout split (--front-split pool deals a different set of pools to the holdout per seed; also the random fallback split). Rerun a lead with 1, 2, ... to check it isn't one lucky split")
     parser.add_argument("--gate-cuts", type=str, default=None, help="flurry-study --frontrun: comma-separated top-%% cut-offs for the logit gate tables, e.g. 20,10,5,2,1,0.5,0.25,0.1 (default 20,10,5,2,1,0.5,0.25)")
     parser.add_argument("--front-target", choices=["move", "buy_rel", "max_buy_rel", "net_rel", "new_buyers"], default="move", help="flurry-study --frontrun: what a hit is. move (default) = the --move-pct up-move; buy_rel / max_buy_rel / net_rel = slot T's Helius buy SOL / largest buy / buys minus sells over the SOL reserve before T >= --front-thr; new_buyers = wallets in T never seen earlier in the pool >= --front-thr. The gate and net are still priced on the real up-move. Buy sizes need a merge from 12-01 on")
     parser.add_argument("--front-thr", type=float, default=None, help="flurry-study --front-target: the threshold (defaults: 0.01 for the *_rel targets = 1%% of pool SOL, 3 for new_buyers)")
@@ -1302,16 +1303,16 @@ def main(argv: list[str] | None = None) -> None:
                 _mv = args.move_pct / 100.0 if abs(args.move_pct - 1.0) > 1e-9 else _fl.FRONT_MOVE
                 if args.include_failed:   # failed-inclusive refit A/B: success-only vs failed-inclusive (same pools)
                     _o_s = _fl.frontrun(_have, _metas, move=_mv, cost=args.cost_pct / 100.0,
-                                        flurry_min=args.flurry_min, vis=args.gate_vis, include_failed=False,
+                                        flurry_min=args.flurry_min, vis=args.gate_vis, seed=args.split_seed, include_failed=False,
                                         no_throttle=args.no_throttle, tail=args.tail)
                     _o_f = _fl.frontrun(_have, _metas, move=_mv, cost=args.cost_pct / 100.0,
-                                        flurry_min=args.flurry_min, vis=args.gate_vis, include_failed=True,
+                                        flurry_min=args.flurry_min, vis=args.gate_vis, seed=args.split_seed, include_failed=True,
                                         no_throttle=args.no_throttle, tail=args.tail)
                     print(json.dumps({"success_only": _o_s, "failed_inclusive": _o_f}, indent=2, default=str)
                           if args.json else _fl.render_frontrun_failed_compare(_o_s, _o_f))
                     return
                 out = _fl.frontrun(_have, _metas, move=_mv, cost=args.cost_pct / 100.0,
-                                   flurry_min=args.flurry_min, vis=args.gate_vis, no_throttle=args.no_throttle,
+                                   flurry_min=args.flurry_min, vis=args.gate_vis, seed=args.split_seed, no_throttle=args.no_throttle,
                                    tail=args.tail)
                 print(json.dumps(out, indent=2, default=str) if args.json else _fl.render_frontrun(out))
                 if args.export_gate:   # write the fitted precursor gate for the live box runner (precursor_gate.load)

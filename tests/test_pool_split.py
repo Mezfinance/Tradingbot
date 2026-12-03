@@ -50,3 +50,11 @@ def test_cli_parses_front_split():
             assert e.code == 0
     finally:
         sys.argv = saved
+
+
+def test_split_seed_changes_the_holdout_pools():
+    recs = _recs()
+    a = {r["pool"] for r in fl.stratified_pool_split(recs, [1, 2], seed=0)[1]}
+    others = [{r["pool"] for r in fl.stratified_pool_split(recs, [1, 2], seed=s)[1]} for s in (1, 2, 3, 4)]
+    assert any(o != a for o in others)
+    assert fl.stratified_pool_split(recs, [1, 2], seed=3)[2]["seed"] == 3
