@@ -4,6 +4,9 @@ Full dated status history of this repo, moved verbatim out of CLAUDE.md on 2026-
 
 ## Status / history
 
+### 2026-12-03: momentum studies with the rug guard
+Jerome asked to redo the momentum studies (abs moves and buy flurries) with the rug guard on, since he believes live momentum lost on rug artifacts. Audit: `pull_guard` was on for `--frontrun`, `--discover`, `--discover-econ` and `--scalp` (so the abs-move sweep has been guarded since 11-29), but `--multibuy`, `--creation` and `--slot0` ran unguarded with artifacts kept. `cli.py` now turns PULL_GUARD and DROP_ARTIFACTS on for all of them (`tests/test_momentum_guard.py`). Jerome defined the guard as 'exit SOL 50% or less of entry SOL'; the trap comparison changed from `<` to `<=`. The check runs on every slot of the hold (stricter than exit only). Runs queued for his Mac on ourflows-ABC-cov.jsonl: `--scalp --absmove-grid ... --max-hold 6 --min-sol-res 20` and `--multibuy --min-sol-res 20`.
+
 ### 2026-12-03: --split-seed; net_rel robustness check
 
 Results so far on `ourflows-ABC-cov.jsonl` (pool split, seed 0): the up 1% rerun with a top 0.1% cut gave nothing; the only lead is the buy target `net_rel >= 0.02`, top 0.25%, holds 4-6, landing N+2: mean +0.2%, median ~0, 644 trades. New CLI `--split-seed` (passed to `frontrun(seed=)`, used by `stratified_pool_split` and the random fallback; `split_info['seed']` on the split line). Jerome approved rerunning net_rel at thresholds 0.02 / 0.03 with `--gate-cuts 2,1,0.5,0.25,0.1` on seeds 1-3: a real lead should hold across holdouts.

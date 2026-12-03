@@ -324,7 +324,7 @@ def pull_guard(slots: list[dict], s0: int, end: int) -> str | None:
         return "skip"
     floor = (1.0 - PULL_DROP_FRAC) * sol0
     for s in slots:
-        if s0 < s["slot"] <= end and s.get("sol") is not None and s["sol"] < floor:
+        if s0 < s["slot"] <= end and s.get("sol") is not None and s["sol"] <= floor:
             PULL_STATS["trap"] += 1
             return "trap"
     return None

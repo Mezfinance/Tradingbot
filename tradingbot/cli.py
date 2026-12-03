@@ -1181,8 +1181,12 @@ def main(argv: list[str] | None = None) -> None:
             _fl.USE_VQ = True
         # drop reserve-collapse artifact slots entirely (not just cap their return) so discover/logit fit on genuine
         # moves; on for the discovery modes by default, --keep-artifacts restores the old behaviour for comparison.
-        _fl.DROP_ARTIFACTS = bool(args.frontrun or args.discover or args.discover_econ or args.scalp) and not args.keep_artifacts
-        _fl.PULL_GUARD = bool(args.frontrun or args.discover or args.discover_econ or args.scalp) and not args.no_pull_guard
+        # 12-03: the momentum studies (--multibuy / --creation / --slot0) get the guard + artifact drop too -- they
+        # ran unguarded, so a reserve collapse or LP pull inside the hold counted as a momentum win
+        _fl_guarded = bool(args.frontrun or args.discover or args.discover_econ or args.scalp
+                           or args.multibuy or args.creation or args.slot0)
+        _fl.DROP_ARTIFACTS = _fl_guarded and not args.keep_artifacts
+        _fl.PULL_GUARD = _fl_guarded and not args.no_pull_guard
         if args.min_sol_res is not None:
             _fl.MIN_SOL_RES = float(args.min_sol_res)
         if args.pull_drop is not None:
