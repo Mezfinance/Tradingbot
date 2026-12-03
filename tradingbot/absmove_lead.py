@@ -7,6 +7,11 @@ This answers, for the same trades (same guard, same artifact drop, same cost):
      with the top 1 and top 3 pools left out, and the pool-weighted mean (each pool's mean counted once).
   2. Direction: the abs band mixes up-spikes and down-spikes; each row is split up / down.
   3. Feed lag: entry at the front of N+1 (study), N+2 and N+3, with the guard window anchored at the decision N.
+  4. Cost stress: every return already pays the study's flat round-trip cost (--cost-pct, default 1%), but it is
+     mid-to-mid. The STRESS table adds (a) a flat extra slippage of 1/2/3% per round trip and (b) constant-product
+     price impact for a buy of 0.1/0.25/0.5 SOL against the pool's SOL reserve at entry, and the matching sell
+     against the reserve at exit (buy pays mid x (1 + x/S_entry); the sell of the position, worth x x gross, gets
+     mid / (1 + x x gross / S_exit)). Rug trades stay -100%.
 Mid-to-mid on untouched pools, so a hypothesis only (see CLAUDE.md conventions).
 
 python -m tradingbot.absmove_lead --flows ourflows-ABC-cov.jsonl [--bands 0.2,0.3] [--offsets 1,2,3]
@@ -22,7 +27,8 @@ from . import flurry_study as fl
 
 
 def collect(have, metas, bands, offsets, holds, cost):
-    """trades[(band, dir, off, hold)] = list of (pool, mint, ret). A trade is a slot whose |move| sits in the band."""
+    """trades[(band, dir, off, hold)] = list of (pool, mint, ret, leg). A trade is a slot whose |move| sits in the
+    band. leg = (gross exit/entry, SOL reserve at entry, SOL reserve at exit) for the stress table, None on a rug."""
     tgt = fl._tgt()
     trades = defaultdict(list)
     fires = defaultdict(set)                              # (band, dir) -> {(pool, slot)}
@@ -43,8 +49,16 @@ def collect(have, metas, bands, offsets, holds, cost):
             for off in offsets:
                 for h in holds:
                     r = fl._scalp(slots, pull, i, h, cost, entry_offset=off)
-                    if r is not None:
-                        trades[(band, d, off, h)].append((m["pool"], m.get("token_mint"), r))
+                    if r is None:
+                        continue
+                    leg = None
+                    if r > -0.999:
+                        e_slot = slots[i]["slot"] + off - 1
+                        pe, px = fl._price_at(slots, e_slot), fl._price_at(slots, e_slot + h)
+                        se, sx = fl._sol_at(slots, e_slot), fl._sol_at(slots, e_slot + h)
+                        if pe and px and se and sx:
+                            leg = (px / pe, se, sx)
+                    trades[(band, d, off, h)].append((m["pool"], m.get("token_mint"), r, leg))
     return trades, fires
 
 
@@ -52,19 +66,19 @@ def breadth(rows):
     """Concentration of a cell's trades across pools."""
     if not rows:
         return {"n": 0}
-    rets = [r for _, _, r in rows]
+    rets = [t[2] for t in rows]
     by_pool = defaultdict(list)
-    for p, _, r in rows:
+    for p, _, r, *_ in rows:
         by_pool[p].append(r)
     sums = sorted(((sum(v), p) for p, v in by_pool.items()), reverse=True)
     pos = sum(s for s, _ in sums if s > 0)
 
     def _drop(k):
         keep = {p for _, p in sums[k:]}
-        rr = [r for p, _, r in rows if p in keep]
+        rr = [t[2] for t in rows if t[0] in keep]
         return statistics.fmean(rr) if rr else None
 
-    return {"n": len(rets), "pools": len(by_pool), "tokens": len({t for _, t, _ in rows}),
+    return {"n": len(rets), "pools": len(by_pool), "tokens": len({t[1] for t in rows}),
             "mean": statistics.fmean(rets), "median": statistics.median(rets),
             "win": 100.0 * sum(1 for r in rets if r > 0) / len(rets),
             "rug": 100.0 * sum(1 for r in rets if r <= -0.999) / len(rets),
@@ -74,11 +88,58 @@ def breadth(rows):
             "ex_top1": _drop(1), "ex_top3": _drop(3), "top_pools": [(p, s, len(by_pool[p])) for s, p in sums[:3]]}
 
 
+SLIPS = (0.01, 0.02, 0.03)
+SIZES = (0.1, 0.25, 0.5)
+
+
+def stressed(rows, cost, slip=0.0, size=None):
+    """Returns under extra flat slippage or constant-product impact for a `size` SOL trade. A trade with no
+    reserve read (leg None and not a rug) is dropped from the impact scenarios."""
+    out = []
+    for _, _, r, leg in rows:
+        if r <= -0.999:
+            out.append(-1.0)
+            continue
+        if size is None:
+            out.append(max(-1.0, min(r - slip, fl.RET_CAP)))
+            continue
+        if leg is None:
+            continue
+        g, se, sx = leg
+        out.append(max(-1.0, min(g / ((1 + size / se) * (1 + size * g / sx)) - 1.0 - cost, fl.RET_CAP)))
+    return out
+
+
+def _mm(rets):
+    if not rets:
+        return "      -      "
+    return f"{statistics.fmean(rets) * 100:+5.1f}/{statistics.median(rets) * 100:+5.1f}"
+
+
+def render_stress(trades, bands, offsets, holds, cost):
+    hdr = ("band   dir  entry hold    n   base mean/med " + " ".join(f" +{s*100:.0f}% slip  " for s in SLIPS)
+           + " " + " ".join(f"{z:g} SOL impact" for z in SIZES))
+    out = ["", f"STRESS (mean/median %, all after the {cost*100:g}% round-trip cost; rugs stay -100%)", hdr]
+    for band in bands:
+        lab = f"{band[0]*100:.0f}-{'inf' if band[1] == float('inf') else f'{band[1]*100:.0f}'}%"
+        for d in ("up", "down", "all"):
+            dirs = ("up", "down") if d == "all" else (d,)
+            for off in offsets:
+                for h in holds:
+                    rows = [t for x in dirs for t in trades.get((band, x, off, h), [])]
+                    if not rows:
+                        continue
+                    cells = [_mm(stressed(rows, cost))] + [_mm(stressed(rows, cost, slip=s)) for s in SLIPS] \
+                        + [_mm(stressed(rows, cost, size=z)) for z in SIZES]
+                    out.append(f"{lab:6} {d:4} N+{off}   h{h:<3} {len(rows):4d}  " + "  ".join(cells))
+    return out
+
+
 def _pct(x):
     return "   -  " if x is None else f"{x * 100:+6.1f}"
 
 
-def render(trades, fires, bands, offsets, holds, n_pools):
+def render(trades, fires, bands, offsets, holds, n_pools, cost=fl.DEFAULT_COST_PCT / 100.0):
     out = [f"ABS-MOVE LEAD CHECK  pools {n_pools}  guard: pull_guard {'ON' if fl.PULL_GUARD else 'OFF'} "
            f"(min SOL {fl.MIN_SOL_RES:g}, trap <= {1 - fl.PULL_DROP_FRAC:.0%} of SOL at N), artifact drop "
            f"{'ON' if fl.DROP_ARTIFACTS else 'OFF'}  |  mid-to-mid, untouched pools: hypothesis only"]
@@ -106,9 +167,11 @@ def render(trades, fires, bands, offsets, holds, n_pools):
         if b["n"]:
             out.append(f"top pools at N+{offsets[0]} h{holds[-1]} (pool, summed ret, trades): "
                        + "; ".join(f"{p[:8]}.. {s * 100:+.0f}% x{k}" for p, s, k in b["top_pools"]))
+    out += render_stress(trades, bands, offsets, holds, cost)
     out.append("")
     out.append("Read: a lead is broad if poolavg and ex-top3 stay positive and top3% is well under 100; it survives "
-               "feed lag if N+2/N+3 keep a positive median.")
+               "feed lag if N+2/N+3 keep a positive median; it is "
+               "tradable at a size only if that SOL-impact column keeps a positive median.")
     return "\n".join(out)
 
 
@@ -138,7 +201,7 @@ def main(argv=None):
         fl.PULL_GUARD, fl.DROP_ARTIFACTS, fl.MIN_SOL_RES = (not a.no_pull_guard), True, a.min_sol_res
         metas, have = fl.flows_from_file(a.flows)
         trades, fires = collect(have, metas, bands, offsets, holds, a.cost_pct / 100.0)
-        text = render(trades, fires, bands, offsets, holds, len(metas))
+        text = render(trades, fires, bands, offsets, holds, len(metas), a.cost_pct / 100.0)
     finally:
         fl.PULL_GUARD, fl.DROP_ARTIFACTS, fl.MIN_SOL_RES = saved
     print(text, flush=True)

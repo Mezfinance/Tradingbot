@@ -23,3 +23,12 @@ def test_main_reports_bands_directions_and_offsets(tmp_path):
     assert "pull_guard ON" in text and "N+3   h2" in text
     up30 = text.split("band 30-inf%  UP")[1].split("==")[1]
     assert "in 4 pools" in "band 30-inf%  UP" + text.split("band 30-inf%  UP")[1].split("\n")[0]
+
+
+def test_stress_impact_and_slippage():
+    rows = [("A", "a", 0.09, (1.10, 20.0, 20.0)), ("B", "b", -1.0, None)]
+    s = al.stressed(rows, 0.01, slip=0.02)
+    assert abs(s[0] - 0.07) < 1e-12 and s[1] == -1.0
+    imp = al.stressed(rows, 0.01, size=0.5)
+    assert imp[1] == -1.0 and 0.0 < imp[0] < 0.09          # 1.10 / (1.025 * 1.0275) - 1.01 ~ +3.4%
+    assert abs(imp[0] - (1.10 / (1.025 * (1 + 0.55 / 20)) - 1.01)) < 1e-12
