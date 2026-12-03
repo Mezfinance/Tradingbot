@@ -214,6 +214,7 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--vq", action="store_true", help="flurry-study: price on the effective (virtual_quote-aware) reserve basis, matching the live WS stream, instead of the raw vault ratio (which inflates early-life moves into basis artifacts). Needs --fetch to populate vq. Off by default so other modes stay reproducible; --frontrun forces it on.")
     parser.add_argument("--export-gate", metavar="PATH", help="flurry-study --frontrun: write the fitted precursor front-run gate (joint-logit intercept + non-move predictor coefficients + top-k%% eta thresholds) to a JSON the live box runner loads via tradingbot.precursor_gate.")
     parser.add_argument("--no-vq", action="store_true", help="flurry-study --frontrun: force the RAW reserve-ratio basis instead of the effective (vq-aware) one. Overrides --frontrun's automatic vq, so the header reads 'OFF'. NOTE: on a localshred-merge capture vq is already inert (rec['vq'] is never populated), so this only makes the basis explicit -- the numbers are unchanged.")
+    parser.add_argument("--gate-cuts", type=str, default=None, help="flurry-study --frontrun: comma-separated top-%% cut-offs for the logit gate tables, e.g. 20,10,5,2,1,0.5,0.25,0.1 (default 20,10,5,2,1,0.5,0.25)")
     parser.add_argument("--front-target", choices=["move", "buy_rel", "max_buy_rel", "net_rel", "new_buyers"], default="move", help="flurry-study --frontrun: what a hit is. move (default) = the --move-pct up-move; buy_rel / max_buy_rel / net_rel = slot T's Helius buy SOL / largest buy / buys minus sells over the SOL reserve before T >= --front-thr; new_buyers = wallets in T never seen earlier in the pool >= --front-thr. The gate and net are still priced on the real up-move. Buy sizes need a merge from 12-01 on")
     parser.add_argument("--front-thr", type=float, default=None, help="flurry-study --front-target: the threshold (defaults: 0.01 for the *_rel targets = 1%% of pool SOL, 3 for new_buyers)")
     parser.add_argument("--front-split", choices=["time", "pool"], default="time", help="flurry-study --frontrun: holdout split. 'time' (default) = later half of pools by first-seen; 'pool' = whole pools dealt to train/holdout balanced on up-move slots (more hits in the holdout when they bunch in time)")
@@ -1169,6 +1170,8 @@ def main(argv: list[str] | None = None) -> None:
         from tradingbot import flurry_study as _fl
         _fl.HYBRID = bool(getattr(args, "hybrid", False))   # box live arch: shred current slot + Helius-rebased history
         _fl.WS_ONLY = bool(getattr(args, "ws_only", False))   # WS-only capture: the confirmed series is the single feed
+        if getattr(args, "gate_cuts", None):            # --gate-cuts 0.1,0.25,1 = top-% gate cells (12-03)
+            _fl.FRONT_GATE_PCTS = tuple(sorted(round(100.0 - float(x), 4) for x in args.gate_cuts.split(",") if x.strip()))
         _fl.FRONT_TARGET = getattr(args, "front_target", "move") or "move"   # buy targets (12-02)
         _fl.FRONT_THR = getattr(args, "front_thr", None)
         _fl.FRONT_SPLIT = getattr(args, "front_split", "time") or "time"   # --front-split pool: stratified whole-pool holdout

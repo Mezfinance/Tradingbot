@@ -4,6 +4,10 @@ Full dated status history of this repo, moved verbatim out of CLAUDE.md on 2026-
 
 ## Status / history
 
+### 2026-12-03: --gate-cuts for the front-run gate tables
+
+Jerome asked for a top 0.1% cut on the up 1% (`--move-pct 1.01`) pool-split study of `ourflows-ABC-cov.jsonl`. `FRONT_GATE_PCTS` was hard-coded (top 20..0.25%); new CLI `--gate-cuts` (comma-separated top-%), `front_gate_tail` now reads the list at call time, and the exported gate's threshold keys are rounded (`str(round(100 - pct, 4))`). Caveats: 0.1% of the holdout is a few hundred fires at most, and tied logit scores can make the tighter cut identical to the looser one. Tests `tests/test_gate_cuts.py`.
+
 ### 2026-12-02 ~23:15 UTC: buy targets in the front-run study; A+B re-merged with sizes
 
 A+B re-merged with real sizes and the 6/12 filter into Fly `/data/ourflows-AB2.jsonl` (input `/data/ourfeed-AB.jsonl`, the 11-30 23:41 snapshot that predates B's last ~2.5 h). Jerome's runs: A+B2 + C partial, each cut to Helius coverage (`trimcheck2.py`), combined as `ourflows-ABC-cov.jsonl`; up-only sweep at 20/10/5/2/1.01/0.5% with `--front-split pool` (he corrected an abs-move version: up moves only). Capture C 5% (999 pools, pool split): no gate, best front-run cell top 0.5%/hold 6 mean +0.1%, median -0.3%; size features barely register. New: `FRONT_TARGET` / `FRONT_THR` (CLI `--front-target`, `--front-thr`), `_buy_event_slots` (buy_rel / max_buy_rel / net_rel over the reserve before T, defaults 1%; new_buyers default 3), `_target_event_slots`; `out['front_target'|'front_thr'|'sized_pools']` and a TARGET header line. Tests `tests/test_buy_targets.py`.

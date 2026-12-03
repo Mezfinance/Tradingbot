@@ -3323,6 +3323,8 @@ def _front_logit(tr, ho, specfn, rules, lead, tkey="target_by_lead"):
 
 
 FRONT_GATE_PCTS = (80, 90, 95, 98, 99, 99.5, 99.75)   # fire the joint logit only on its top (100-pct)% of scores
+#   (CLI --gate-cuts sets the top-% list, 12-03; ties: the logit score is a sum of binary rules, so a tighter cut can
+#    fire on exactly the same slots as the next looser one when many slots share the top score)
 #   (0.5% / 0.25% added to see whether a tighter cut lifts the mean -- fewer, higher-conviction trades = less fee drag;
 #   watch the n / winner count, the tail thins fast)
 FRONT_MOVE_FIELDS = {"abs_move", "move", "price_up", "prev_abs_move", "prev_move", "net_rel"}   # ANY move feature (this slot OR the
@@ -3443,12 +3445,13 @@ def _front_offset_study(tr, ho, specs, specfn, pool_flows, cost, zc, offset):
             "survivors": surv, "logit": lg, "gate": gate}
 
 
-def front_gate_tail(ho, pool_flows, specfn, lg, cost, pcts=FRONT_GATE_PCTS, holds=FRONT_HOLDS):
+def front_gate_tail(ho, pool_flows, specfn, lg, cost, pcts=None, holds=FRONT_HOLDS):
     """Tail-concentration of a gate cell: is the mean a BROAD edge (many distinct winning pools) or a few spikes?
     For each (top-k%, hold) it re-scores the holdout with the fitted logit `lg`, fires the top-k%, and over the
     fires reports: distinct winning POOLS vs winners (a broad tail has ~one winner per pool, not 10 wins in 2 pools),
     the CAPPED mean vs the UNCAPPED (raw, no +300% ceiling) mean (raw >> capped = a reserve-ratio spike carries it),
     and the top-5 / top-20 share of the summed positive (uncapped) return (high share = fragile)."""
+    pcts = FRONT_GATE_PCTS if pcts is None else pcts      # read at call time (--gate-cuts sets it)
     preds = (lg or {}).get("predictors") or []
     if len(preds) < 1 or not ho:
         return {}
@@ -3522,7 +3525,7 @@ def export_gate(out, hold: int = 2):
     meta = out.get("specmeta") or {}
     predictors = [{"name": p["name"], "coef": float(p["coef"]), "predicate": meta.get(p["name"])}
                   for p in preds[1:]]
-    threshold = {str(100 - r["pct"]): float(r["thr"]) for r in rows if "thr" in r}
+    threshold = {str(round(100 - r["pct"], 4)): float(r["thr"]) for r in rows if "thr" in r}
     mid = bool(out.get("mid_slot", False))
     return {
         "kind": "frontrun_precursor",
