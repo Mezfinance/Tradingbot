@@ -72,3 +72,30 @@ def test_band_sweep_runs_and_ranks(tmp_path):
     assert "30-inf%" in text and "per file, top" in text
     down = al.main(["--flows", str(p), "--band-sweep"])
     assert "side DOWN" in down
+
+
+def test_dip_filters_features_and_render(tmp_path):
+    # pool: trades at slots 0..4, then a 25% down move at 10, another at 12; quiet after
+    def tx(slot, sol, tok, dtok=-1.0, dsol=0.1):
+        return [0, slot, "w", dtok, dsol, tok, sol]
+    sol, tok = 100.0, 1000.0
+    txs = [tx(s, sol, tok) for s in range(5)]
+    # price = sol/tok; a 25% drop keeping k: sol*0.866, tok/0.866
+    f = 0.75 ** 0.5
+    txs.append(tx(10, sol * f, tok / f, dtok=1.0, dsol=-1.0))
+    txs.append(tx(12, sol * f * f, tok / f / f, dtok=1.0, dsol=-1.0))
+    txs.append(tx(20, sol * f * f, tok / f / f))
+    rec = {"create_ts": 1.0, "txs": txs}
+    saved = (fl.PULL_GUARD, fl.DROP_ARTIFACTS, fl.MIN_SOL_RES)
+    try:
+        fl.PULL_GUARD, fl.DROP_ARTIFACTS, fl.MIN_SOL_RES = True, True, 20.0
+        ev = al.collect_dips({"P": rec}, [{"pool": "P", "token_mint": "M", "create_ts": 1.0}], 0.2, 0.3, (2, 3), 0.01)
+    finally:
+        fl.PULL_GUARD, fl.DROP_ARTIFACTS, fl.MIN_SOL_RES = saved
+    assert [e["gap"] for e in ev] == [None, 2]
+    assert ev[0]["act"] == {5: 0, 10: 5, 20: 5}         # slots 0-4 traded, nothing in 5..9
+    assert ev[1]["act"][5] == 1                          # the first dip's slot 10
+    assert ev[0]["flat"][2] is False and ev[1]["flat"][3] is True
+    lines = al.dip_filters(ev, (3,), 0.01, file_of={"P": "f"}, files=("f",))
+    text = "\n".join(lines)
+    assert "(a) traded slots in the 10 slots before N" in text and "first dip" in text and "flat hold" in text

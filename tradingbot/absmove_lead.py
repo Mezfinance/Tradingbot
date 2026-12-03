@@ -310,6 +310,115 @@ def sized_abs(rows, cost, sol):
     return out
 
 
+ACT_KS = (5, 10, 20)
+ACT_BUCKETS = ((0, 0, "0"), (1, 2, "1-2"), (3, 5, "3-5"), (6, 10**9, "6+"))
+GAP_BUCKETS = ((1, 20, "<=20"), (21, 60, "21-60"), (61, 200, "61-200"), (201, 10**12, ">200"))
+
+
+def _traded(s):
+    return (s.get("n_buys") or 0) + (s.get("n_sells") or 0) > 0
+
+
+def collect_dips(have, metas, lo, hi, holds, cost, ks=ACT_KS):
+    """Down moves of lo..hi at N, entry N+1 (the live dip rule), with two causal pre-N features per event:
+    act[K] = traded slots in [N-K, N-1] (recent activity), gap = slots since the previous down move >= lo in the
+    same pool (None = first dip). Also flat[h] = no traded slot in (N, N+h] (the live run's -1% flat holds).
+    Returns dicts {pool, mint, mv, res: {h: (ret, leg)}, act, gap, flat}."""
+    tgt = fl._tgt()
+    out = []
+    for m in metas:
+        rec = have.get(m["pool"])
+        flow = fl.slot_flow(rec) if rec else None
+        if not flow:
+            continue
+        bank = fl._slot_bank(flow, m.get("create_ts") or 0.0, tgt)
+        slots, pull = flow["slots"], flow["pull_slot"]
+        traded = [s["slot"] for s in slots if _traded(s)]
+        last_dip = None
+        for i, b in enumerate(bank):
+            mv = fl._moveval(b, "down")
+            if mv < lo:
+                continue
+            n = slots[i]["slot"]
+            gap = None if last_dip is None else n - last_dip
+            last_dip = n
+            if mv >= hi:
+                continue
+            res, flat = {}, {}
+            for h in holds:
+                r = fl._scalp(slots, pull, i, h, cost, entry_offset=1)
+                if r is None:
+                    continue
+                leg = None
+                if r > -0.999:
+                    pe, px = fl._price_at(slots, n), fl._price_at(slots, n + h)
+                    se, sx = fl._sol_at(slots, n), fl._sol_at(slots, n + h)
+                    if pe and px and se and sx:
+                        leg = (px / pe, se, sx)
+                res[h] = (r, leg)
+                flat[h] = not any(n < x <= n + h for x in traded)
+            if not res:
+                continue
+            act = {k: sum(1 for x in traded if n - k <= x < n) for k in ks}
+            out.append({"pool": m["pool"], "mint": m.get("token_mint"), "mv": mv, "res": res, "act": act,
+                        "gap": gap, "flat": flat})
+    return out
+
+
+def _filter_rows(title, groups, h, cost, file_of, files):
+    """groups: [(label, [event])] -> table lines for hold h."""
+    out = [f"-- {title} --",
+           "bucket        n pools   mean  median  win% flat%  ex-top3  0.1SOL mean/med  half A med  B med"]
+    for lab, evs in groups:
+        evs = [e for e in evs if h in e["res"]]
+        rows = [(e["pool"], e["mint"], e["res"][h][0], e["res"][h][1]) for e in evs]
+        if not rows:
+            out.append(f"{lab:11} {0:5d}")
+            continue
+        b = breadth(rows)
+        ha = [r for p, _, r, _ in rows if _half(p) == 0]
+        hb = [r for p, _, r, _ in rows if _half(p) == 1]
+        ma = statistics.median(ha) * 100 if ha else float("nan")
+        mb = statistics.median(hb) * 100 if hb else float("nan")
+        flat = 100.0 * sum(1 for e in evs if e["flat"].get(h)) / len(evs)
+        out.append(f"{lab:11} {b['n']:5d} {b['pools']:5d} {_pct(b['mean'])} {_pct(b['median'])} {b['win']:5.0f} "
+                   f"{flat:5.0f}  {_pct(b['ex_top3'])}  {_mm(sized_abs(rows, cost, 0.1)):>13}   {ma:+6.1f}   {mb:+6.1f}")
+        if file_of and files:
+            parts = []
+            for f in files:
+                g = [r for p, _, r, _ in rows if file_of.get(p) == f]
+                if g:
+                    parts.append(f"{f.rsplit('/', 1)[-1]} n{len(g)} {_mm(g).strip()}")
+            out.append("      per file: " + " | ".join(parts))
+    return out
+
+
+def dip_filters(events, holds, cost, ks=ACT_KS, file_of=None, files=()):
+    """The two filters Jerome approved 12-03 after the first 23 live dips: (a) recent activity before the dip,
+    (b) a second dip shortly after a previous one. Plus the flat-hold split (not causal: shows what the flat
+    holds cost)."""
+    out = ["DIP FILTERS (down move at N, entry N+1; mean/median % after the "
+           f"{cost*100:g}% round-trip cost; flat% = no trade in (N, N+h], the live run's -1% holds)",
+           "Both filters use only slots before N, so a live rule can use them. Trust a bucket only if both "
+           "halves A/B and the files agree."]
+    for h in holds:
+        out.append("")
+        out.append(f"== hold {h} ==")
+        out += _filter_rows("all dips", [("all", events)], h, cost, None, ())
+        for k in ks:
+            groups = [(lab, [e for e in events if a <= e["act"][k] <= b]) for a, b, lab in ACT_BUCKETS]
+            out += _filter_rows(f"(a) traded slots in the {k} slots before N", groups, h, cost, file_of, files)
+        groups = [("first dip", [e for e in events if e["gap"] is None])]
+        groups += [(lab, [e for e in events if e["gap"] is not None and a <= e["gap"] <= b])
+                   for a, b, lab in GAP_BUCKETS]
+        out += _filter_rows("(b) slots since the previous down move >= the band floor", groups, h, cost,
+                            file_of, files)
+        groups = [("flat hold", [e for e in events if e["flat"].get(h)]),
+                  ("traded hold", [e for e in events if h in e["flat"] and not e["flat"][h]])]
+        out += _filter_rows("flat vs traded hold (look-ahead, for reading only)", groups, h, cost, None, ())
+    return out
+
+
 def _pct(x):
     return "   -  " if x is None else f"{x * 100:+6.1f}"
 
@@ -373,6 +482,10 @@ def main(argv=None):
     ap.add_argument("--sweep-holds", default="2,3")
     ap.add_argument("--min-n", type=int, default=40)
     ap.add_argument("--min-pools", type=int, default=25)
+    ap.add_argument("--dip-filters", action="store_true",
+                    help="recent-activity and repeat-dip filters on the down band --dip-band (entry N+1)")
+    ap.add_argument("--dip-band", default="0.2,0.3", help="lo,hi of the down move for --dip-filters")
+    ap.add_argument("--dip-holds", default="2,3")
     a = ap.parse_args(argv)
     if a.export_cache:
         if not a.out:
@@ -396,6 +509,18 @@ def main(argv=None):
                   f"(min SOL {fl.MIN_SOL_RES:g})  |  mid-to-mid, untouched pools: hypothesis only\n" \
                 + "\n".join(band_sweep(ev, hs, a.cost_pct / 100.0, a.min_n, a.min_pools, 5, comb.file_of,
                                        [p for p, _, _ in comb.per_file]))
+            print(text, flush=True)
+            return text
+        if a.dip_filters:
+            lo, hi = (float(x) for x in a.dip_band.split(","))
+            hs = _holds(a.dip_holds)
+            ev = collect_dips(comb, comb.metas, lo, hi, hs, a.cost_pct / 100.0)
+            text = "\n".join(f"flows {p}: {n} pools, {k} new" for p, n, k in comb.per_file) + "\n" \
+                + f"DOWN {_band_label(lo, hi)}  pools {len(comb.metas)}  dips {len(ev)}  guard " \
+                  f"{'ON' if fl.PULL_GUARD else 'OFF'} (min SOL {fl.MIN_SOL_RES:g})  |  mid-to-mid, untouched " \
+                  f"pools: hypothesis only\n" \
+                + "\n".join(dip_filters(ev, hs, a.cost_pct / 100.0, ACT_KS, comb.file_of,
+                                        [p for p, _, _ in comb.per_file]))
             print(text, flush=True)
             return text
         trades, fires = collect(comb, comb.metas, bands, offsets, holds, a.cost_pct / 100.0)
