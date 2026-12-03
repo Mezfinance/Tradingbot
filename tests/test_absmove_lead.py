@@ -59,3 +59,16 @@ def test_export_cache(tmp_path):
     assert al.main(["--export-cache", str(db), "--out", str(out)]) == 1
     text = al.main(["--flows", str(out), "--holds", "1"])
     assert "1 pools, 1 new" in text
+
+
+def test_band_sweep_runs_and_ranks(tmp_path):
+    p = tmp_path / "flows.jsonl"
+    p.write_text("".join(json.dumps({"pool": "P%d" % i, "token_mint": "M%d" % i, "create_ts": float(i),
+                                     "rec": _cre_front(i)}) + "\n" for i in range(4)))
+    saved = (fl.PULL_GUARD, fl.DROP_ARTIFACTS, fl.MIN_SOL_RES)
+    text = al.main(["--flows", str(p), "--band-sweep", "--sweep-side", "up", "--min-n", "1", "--min-pools", "1"])
+    assert (fl.PULL_GUARD, fl.DROP_ARTIFACTS, fl.MIN_SOL_RES) == saved
+    assert "BAND SWEEP" in text and "== hold 2:" in text and "== hold 3:" in text
+    assert "30-inf%" in text and "per file, top" in text
+    down = al.main(["--flows", str(p), "--band-sweep"])
+    assert "side DOWN" in down

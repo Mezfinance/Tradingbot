@@ -20,6 +20,12 @@ Several --flows files are combined (12-03, Jerome: momentum needs only the price
 earlier merge counts): a pool in more than one file is taken from the FIRST file that has it, and every capture
 merge is cut at its last Helius-priced slot (`trim_rec`, the trimcheck2 rule) so a page-capped pool's fake flat
 tail can't enter. Helius-only recs (no capture rows) are left as they are.
+python -m tradingbot.absmove_lead --flows ... --band-sweep [--sweep-side down] [--sweep-holds 2,3]
+    (12-03, Jerome: 0-20/20-30/30+ are arbitrary) every lo-hi band from SWEEP_LO x SWEEP_HI on one side, entry
+    N+1, ranked by median among cells with n >= --min-n and pools >= --min-pools; columns as the lead check plus
+    0.1 SOL impact, a split-half check (pools halved by hash: both halves should keep a positive median) and a
+    per-file check for the top bands. Picking the best of ~60 bands overfits: read the top as a region, not a
+    point, and trust it only if neighbouring bands and both halves agree.
 python -m tradingbot.absmove_lead --export-cache /data/watch.db --out /data/flows-cache.jsonl
     writes the watch.db `watch_flurry` cache (scorer pools, first 180 s from creation, Helius) as a flows file.
 """
@@ -58,13 +64,14 @@ class Combined:
     """{pool: trimmed rec} over several flows files; the first file holding a pool wins."""
 
     def __init__(self, paths):
-        self.metas, self._src, self.per_file = [], {}, []
+        self.metas, self._src, self.per_file, self.file_of = [], {}, [], {}
         for path in paths:
             metas, have = fl.flows_from_file(path)
             new = 0
             for m in metas:
                 if m["pool"] not in self._src:
                     self._src[m["pool"]] = have
+                    self.file_of[m["pool"]] = path
                     self.metas.append(m)
                     new += 1
             self.per_file.append((path, len(metas), new))
@@ -202,6 +209,107 @@ def render_stress(trades, bands, offsets, holds, cost):
     return out
 
 
+SWEEP_LO = (0.05, 0.08, 0.10, 0.12, 0.15, 0.18, 0.20, 0.25, 0.30, 0.40)
+SWEEP_HI = (0.15, 0.20, 0.25, 0.30, 0.40, 0.50, float("inf"))
+
+
+def collect_side(have, metas, side, holds, cost, lo_min):
+    """Every slot whose move on `side` ('down'/'up') is >= lo_min: list of (pool, move, {hold: (ret, leg)}), entry
+    N+1. One pass, so each band of the sweep is a filter over it."""
+    tgt = fl._tgt()
+    out = []
+    for m in metas:
+        rec = have.get(m["pool"])
+        flow = fl.slot_flow(rec) if rec else None
+        if not flow:
+            continue
+        bank = fl._slot_bank(flow, m.get("create_ts") or 0.0, tgt)
+        slots, pull = flow["slots"], flow["pull_slot"]
+        for i, b in enumerate(bank):
+            mv = fl._moveval(b, side)
+            if mv < lo_min:
+                continue
+            res = {}
+            for h in holds:
+                r = fl._scalp(slots, pull, i, h, cost, entry_offset=1)
+                if r is None:
+                    continue
+                leg = None
+                if r > -0.999:
+                    e = slots[i]["slot"]
+                    pe, px = fl._price_at(slots, e), fl._price_at(slots, e + h)
+                    se, sx = fl._sol_at(slots, e), fl._sol_at(slots, e + h)
+                    if pe and px and se and sx:
+                        leg = (px / pe, se, sx)
+                res[h] = (r, leg)
+            if res:
+                out.append((m["pool"], m.get("token_mint"), mv, res))
+    return out
+
+
+def _half(pool):
+    import hashlib
+    return hashlib.md5(pool.encode()).digest()[0] & 1
+
+
+def _band_label(lo, hi):
+    return f"{lo*100:g}-{'inf' if hi == float('inf') else f'{hi*100:g}'}%"
+
+
+def band_sweep(events, holds, cost, min_n=40, min_pools=25, top=5, file_of=None, files=()):
+    out = [f"BAND SWEEP (entry N+1; mean/median % after the {cost*100:g}% round-trip cost; ranked by median among "
+           f"cells with n >= {min_n} and pools >= {min_pools})",
+           "WARNING: the best of ~60 overlapping bands is optimistic by selection. Trust a band only if its "
+           "neighbours agree and both random halves (A/B) keep a positive median."]
+    for h in holds:
+        cells = []
+        for lo in SWEEP_LO:
+            for hi in SWEEP_HI:
+                if hi <= lo:
+                    continue
+                rows = [(p, t, res[h][0], res[h][1]) for p, t, mv, res in events if h in res and lo <= mv < hi]
+                if not rows:
+                    continue
+                b = breadth(rows)
+                imp = sized_abs(rows, cost, 0.1)
+                ha = [r for p, _, r, _ in rows if _half(p) == 0]
+                hb = [r for p, _, r, _ in rows if _half(p) == 1]
+                cells.append({"lo": lo, "hi": hi, "rows": rows, "b": b, "imp": imp, "ha": ha, "hb": hb})
+        ok = [c for c in cells if c["b"]["n"] >= min_n and c["b"]["pools"] >= min_pools]
+        ok.sort(key=lambda c: c["b"]["median"], reverse=True)
+        out.append("")
+        out.append(f"== hold {h}: {len(ok)} of {len(cells)} bands pass the n/pools floor ==")
+        out.append("band          n pools   mean  median  win% rug%  ex-top3 top3%  0.1SOL mean/med   half A med  B med")
+        for c in ok:
+            b = c["b"]
+            ma = statistics.median(c["ha"]) * 100 if c["ha"] else float("nan")
+            mb = statistics.median(c["hb"]) * 100 if c["hb"] else float("nan")
+            out.append(f"{_band_label(c['lo'], c['hi']):11} {b['n']:5d} {b['pools']:5d} {_pct(b['mean'])} "
+                       f"{_pct(b['median'])} {b['win']:5.0f} {b['rug']:4.0f}  {_pct(b['ex_top3'])} {b['top3_share']:5.0f}"
+                       f"  {_mm(c['imp']):>13}    {ma:+6.1f}   {mb:+6.1f}")
+        if file_of and ok:
+            out.append(f"per file, top {min(top, len(ok))} bands at hold {h} (n, mean/median):")
+            for c in ok[:top]:
+                parts = []
+                for f in files:
+                    g = [r for p, _, r, _ in c["rows"] if file_of.get(p) == f]
+                    parts.append(f"{f.rsplit('/', 1)[-1]} n{len(g)} {_mm(g)}")
+                out.append(f"  {_band_label(c['lo'], c['hi']):11} " + " | ".join(parts))
+    return out
+
+
+def sized_abs(rows, cost, sol):
+    """Returns with a fixed `sol` SOL buy priced on the entry/exit reserves (constant product both legs)."""
+    out = []
+    for _, _, r, leg in rows:
+        if r <= -0.999:
+            out.append(-1.0)
+        elif leg is not None:
+            g, se, sx = leg
+            out.append(max(-1.0, min(g / ((1 + sol / se) * (1 + sol * g / sx)) - 1.0 - cost, fl.RET_CAP)))
+    return out
+
+
 def _pct(x):
     return "   -  " if x is None else f"{x * 100:+6.1f}"
 
@@ -260,6 +368,11 @@ def main(argv=None):
     ap.add_argument("--min-sol-res", type=float, default=20.0)
     ap.add_argument("--cost-pct", type=float, default=fl.DEFAULT_COST_PCT)
     ap.add_argument("--no-pull-guard", action="store_true")
+    ap.add_argument("--band-sweep", action="store_true", help="sweep lo-hi move bands on one side (entry N+1)")
+    ap.add_argument("--sweep-side", choices=("down", "up"), default="down")
+    ap.add_argument("--sweep-holds", default="2,3")
+    ap.add_argument("--min-n", type=int, default=40)
+    ap.add_argument("--min-pools", type=int, default=25)
     a = ap.parse_args(argv)
     if a.export_cache:
         if not a.out:
@@ -275,6 +388,16 @@ def main(argv=None):
     try:
         fl.PULL_GUARD, fl.DROP_ARTIFACTS, fl.MIN_SOL_RES = (not a.no_pull_guard), True, a.min_sol_res
         comb = Combined(a.flows)
+        if a.band_sweep:
+            hs = _holds(a.sweep_holds)
+            ev = collect_side(comb, comb.metas, a.sweep_side, hs, a.cost_pct / 100.0, min(SWEEP_LO))
+            text = "\n".join(f"flows {p}: {n} pools, {k} new" for p, n, k in comb.per_file) + "\n" \
+                + f"side {a.sweep_side.upper()}  pools {len(comb.metas)}  guard {'ON' if fl.PULL_GUARD else 'OFF'} " \
+                  f"(min SOL {fl.MIN_SOL_RES:g})  |  mid-to-mid, untouched pools: hypothesis only\n" \
+                + "\n".join(band_sweep(ev, hs, a.cost_pct / 100.0, a.min_n, a.min_pools, 5, comb.file_of,
+                                       [p for p, _, _ in comb.per_file]))
+            print(text, flush=True)
+            return text
         trades, fires = collect(comb, comb.metas, bands, offsets, holds, a.cost_pct / 100.0)
         text = "\n".join(f"flows {p}: {n} pools, {k} new" for p, n, k in comb.per_file) + "\n" \
             + render(trades, fires, bands, offsets, holds, len(comb.metas), a.cost_pct / 100.0)

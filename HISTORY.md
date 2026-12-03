@@ -4,6 +4,9 @@ Full dated status history of this repo, moved verbatim out of CLAUDE.md on 2026-
 
 ## Status / history
 
+### 2026-12-03: dip-buy band sweep, then the live runner
+Jerome's constraints: fills land at N+1, holds of 2-3 slots at most. At N+1 hold 3 only 20-30% down survives (+1.7% mean / +0.8% median, 55% wins); positive at a fixed 0.1 SOL, negative at 0.5 SOL. He asked for a live dip-buy runner (20-30% down at N, land N+1, sell 3 slots later, >= 20 SOL, guard, 0.25% of pool SOL capped at 0.1 SOL), reusing the box's `absfast_tight.py` (box-only; asked him to upload it). Before that: `absmove_lead --band-sweep` checks other down bands (lo 5..40 x hi 15..inf, holds 2-3, ranked by median, n >= 40, pools >= 25, split-half and per-file checks).
+
 ### 2026-12-03: lead check on 5,584 pools: the edge is the DOWN side
 `absmove_lead` on ABC-cov + ourflows-lut + ourflows + ourflows-full + the watch_flurry cache (5,584 pools after dedup), guard on, min SOL 20. Up moves fail: 20-30% up turns negative ex-top-3, 30%+ up is negative and carried by 1-3 pools. Buying after a big DOWN move holds at N+1, hold 5-6: 20-30% down +2.5% mean / +2.5% median, 63 pools, ex-top-3 +1.1%; 30%+ down +3.3% / +3.5%, 74 pools, ex-top-3 +2.8%, top-3 share 17%; survives 0.5 SOL impact and +2% slippage, rug 0. Jerome says his fills land at N+1. Fits the 11-19 reversion thesis (fills favour a dip buy). Proposed next, awaiting Jerome: per-capture consistency check, then a small live dip-buy probe. Still mid-to-mid on untouched pools.
 
