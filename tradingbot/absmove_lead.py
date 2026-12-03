@@ -14,16 +14,83 @@ This answers, for the same trades (same guard, same artifact drop, same cost):
      mid / (1 + x x gross / S_exit)). Rug trades stay -100%.
 Mid-to-mid on untouched pools, so a hypothesis only (see CLAUDE.md conventions).
 
-python -m tradingbot.absmove_lead --flows ourflows-ABC-cov.jsonl [--bands 0.2,0.3] [--offsets 1,2,3]
-    [--holds 1-6] [--min-sol-res 20] [--cost-pct 1.0]
+python -m tradingbot.absmove_lead --flows ourflows-ABC-cov.jsonl [more.jsonl ...] [--bands 0.2,0.3]
+    [--offsets 1,2,3] [--holds 1-6] [--min-sol-res 20] [--cost-pct 1.0]
+Several --flows files are combined (12-03, Jerome: momentum needs only the price path + SOL reserve, so every
+earlier merge counts): a pool in more than one file is taken from the FIRST file that has it, and every capture
+merge is cut at its last Helius-priced slot (`trim_rec`, the trimcheck2 rule) so a page-capped pool's fake flat
+tail can't enter. Helius-only recs (no capture rows) are left as they are.
+python -m tradingbot.absmove_lead --export-cache /data/watch.db --out /data/flows-cache.jsonl
+    writes the watch.db `watch_flurry` cache (scorer pools, first 180 s from creation, Helius) as a flows file.
 """
 from __future__ import annotations
 
 import argparse
+import json
 import statistics
 from collections import defaultdict
 
 from . import flurry_study as fl
+
+
+def trim_rec(rec):
+    """Cut a capture-merge rec at min(last captured slot, last Helius price anchor). Capture rows carry a nonzero
+    token delta; Helius anchors are price-only rows (token delta 0, no payer). A rec without anchors (a Helius
+    history rec) is returned unchanged. None if fewer than 3 captured slots remain."""
+    if not isinstance(rec, dict):
+        return rec
+    txs = rec.get("txs") or []
+    anchors = [t[1] for t in txs if t[3] == 0.0 and t[2] is None]
+    if not anchors:
+        return rec
+    ours = sorted({t[1] for t in txs if t[3] != 0.0})
+    if not ours:
+        return None
+    lo, hi = ours[0], min(ours[-1], max(anchors))
+    if sum(1 for x in ours if lo <= x <= hi) < 3:
+        return None
+    out = dict(rec)
+    out["txs"] = [t for t in txs if lo <= t[1] <= hi]
+    return out
+
+
+class Combined:
+    """{pool: trimmed rec} over several flows files; the first file holding a pool wins."""
+
+    def __init__(self, paths):
+        self.metas, self._src, self.per_file = [], {}, []
+        for path in paths:
+            metas, have = fl.flows_from_file(path)
+            new = 0
+            for m in metas:
+                if m["pool"] not in self._src:
+                    self._src[m["pool"]] = have
+                    self.metas.append(m)
+                    new += 1
+            self.per_file.append((path, len(metas), new))
+
+    def get(self, pool):
+        have = self._src.get(pool)
+        return trim_rec(have.get(pool)) if have is not None else None
+
+
+def export_cache(db, out):
+    import sqlite3
+    con = sqlite3.connect(f"file:{db}?mode=ro", uri=True)
+    n = 0
+    with open(out, "w") as fh:
+        for pool, data in con.execute("SELECT pool, data FROM watch_flurry"):
+            try:
+                rec = json.loads(data)
+            except (TypeError, ValueError):
+                continue
+            if not isinstance(rec, dict) or not rec.get("txs"):
+                continue
+            fh.write(json.dumps({"pool": pool, "token_mint": rec.get("token_mint") or pool,
+                                 "create_ts": rec.get("create_ts") or 0, "rec": rec}) + "\n")
+            n += 1
+    print(f"exported {n} cached pools -> {out}", flush=True)
+    return n
 
 
 def collect(have, metas, bands, offsets, holds, cost):
@@ -184,7 +251,9 @@ def _holds(s):
 
 def main(argv=None):
     ap = argparse.ArgumentParser(prog="python -m tradingbot.absmove_lead", description=__doc__.split("\n")[0])
-    ap.add_argument("--flows", required=True)
+    ap.add_argument("--flows", nargs="+", help="one or more merged flows files (first file wins on a shared pool)")
+    ap.add_argument("--export-cache", metavar="WATCH_DB", help="write watch.db's watch_flurry cache to --out")
+    ap.add_argument("--out")
     ap.add_argument("--bands", default="0.2,0.3", help="band edges; last band is open (0.2,0.3 = 20-30%%, 30%%+)")
     ap.add_argument("--offsets", default="1,2,3", help="entry at the front of N+k")
     ap.add_argument("--holds", default="1-6")
@@ -192,6 +261,12 @@ def main(argv=None):
     ap.add_argument("--cost-pct", type=float, default=fl.DEFAULT_COST_PCT)
     ap.add_argument("--no-pull-guard", action="store_true")
     a = ap.parse_args(argv)
+    if a.export_cache:
+        if not a.out:
+            ap.error("--export-cache needs --out")
+        return export_cache(a.export_cache, a.out)
+    if not a.flows:
+        ap.error("--flows is required")
     edges = sorted(float(x) for x in a.bands.split(",") if x.strip())
     bands = list(zip(edges, edges[1:] + [float("inf")]))
     offsets = tuple(int(x) for x in a.offsets.split(","))
@@ -199,9 +274,10 @@ def main(argv=None):
     saved = (fl.PULL_GUARD, fl.DROP_ARTIFACTS, fl.MIN_SOL_RES)
     try:
         fl.PULL_GUARD, fl.DROP_ARTIFACTS, fl.MIN_SOL_RES = (not a.no_pull_guard), True, a.min_sol_res
-        metas, have = fl.flows_from_file(a.flows)
-        trades, fires = collect(have, metas, bands, offsets, holds, a.cost_pct / 100.0)
-        text = render(trades, fires, bands, offsets, holds, len(metas), a.cost_pct / 100.0)
+        comb = Combined(a.flows)
+        trades, fires = collect(comb, comb.metas, bands, offsets, holds, a.cost_pct / 100.0)
+        text = "\n".join(f"flows {p}: {n} pools, {k} new" for p, n, k in comb.per_file) + "\n" \
+            + render(trades, fires, bands, offsets, holds, len(comb.metas), a.cost_pct / 100.0)
     finally:
         fl.PULL_GUARD, fl.DROP_ARTIFACTS, fl.MIN_SOL_RES = saved
     print(text, flush=True)

@@ -32,3 +32,30 @@ def test_stress_impact_and_slippage():
     imp = al.stressed(rows, 0.01, size=0.5)
     assert imp[1] == -1.0 and 0.0 < imp[0] < 0.09          # 1.10 / (1.025 * 1.0275) - 1.01 ~ +3.4%
     assert abs(imp[0] - (1.10 / (1.025 * (1 + 0.55 / 20)) - 1.01)) < 1e-12
+
+
+def test_combined_first_file_wins_and_trims_capture_tails(tmp_path):
+    a, b = tmp_path / "a.jsonl", tmp_path / "b.jsonl"
+    cap = {"create_ts": 1.0, "txs": [[0, s, "w", 1e-9, 0, 1, 1] for s in range(10)]
+           + [[0, s, None, 0.0, 0, 1, 1] for s in range(6)]}          # Helius anchors stop at slot 5
+    a.write_text(json.dumps({"pool": "P0", "token_mint": "M0", "create_ts": 1.0, "rec": cap}) + "\n")
+    b.write_text("".join(json.dumps({"pool": p, "token_mint": "M", "create_ts": 2.0, "rec": _cre_front(2)}) + "\n"
+                         for p in ("P0", "P1")))
+    c = al.Combined([str(a), str(b)])
+    assert [m["pool"] for m in c.metas] == ["P0", "P1"] and c.per_file[1][2] == 1
+    assert max(t[1] for t in c.get("P0")["txs"]) == 5                  # cut at the last anchor
+    assert c.get("P1")["txs"] == _cre_front(2)["txs"]                   # Helius-only rec untouched
+
+
+def test_export_cache(tmp_path):
+    import sqlite3
+    db = tmp_path / "watch.db"
+    con = sqlite3.connect(db)
+    con.execute(fl.SCHEMA)
+    con.execute("INSERT INTO watch_flurry VALUES(?,?,?)", ("PX", json.dumps(_cre_front(3)), 0))
+    con.execute("INSERT INTO watch_flurry VALUES(?,?,?)", ("PY", json.dumps({"txs": []}), 0))
+    con.commit()
+    out = tmp_path / "cache.jsonl"
+    assert al.main(["--export-cache", str(db), "--out", str(out)]) == 1
+    text = al.main(["--flows", str(out), "--holds", "1"])
+    assert "1 pools, 1 new" in text
