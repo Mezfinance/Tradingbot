@@ -4,6 +4,9 @@ Full dated status history of this repo, moved verbatim out of CLAUDE.md on 2026-
 
 ## Status / history
 
+### 2026-12-03: 20%+ abs-move lead check
+Guarded `--scalp` on ourflows-ABC-cov.jsonl: abs-move bands of 20%+ positive on mean and median (20-30%: +3 to +5% mean, +2 to +3% median, 54-67% wins at holds 3-6, n39; 30%+: +2% mean, +2% median at holds 5-6, n37). All bands under 20% lose; the flurry (`--multibuy`) study found nothing. On ~76 trades, so `tradingbot/absmove_lead.py` checks breadth (pools, tokens, top-pool share, ex-top-3 mean), splits up vs down (the abs band mixes both; Jerome trades long only), and tests entry at N+2/N+3 for feed lag. Also merging the rest of capture C on Fly (`--resume`, main key) to grow the sample.
+
 ### 2026-12-03: momentum studies with the rug guard
 Jerome asked to redo the momentum studies (abs moves and buy flurries) with the rug guard on, since he believes live momentum lost on rug artifacts. Audit: `pull_guard` was on for `--frontrun`, `--discover`, `--discover-econ` and `--scalp` (so the abs-move sweep has been guarded since 11-29), but `--multibuy`, `--creation` and `--slot0` ran unguarded with artifacts kept. `cli.py` now turns PULL_GUARD and DROP_ARTIFACTS on for all of them (`tests/test_momentum_guard.py`). Jerome defined the guard as 'exit SOL 50% or less of entry SOL'; the trap comparison changed from `<` to `<=`. The check runs on every slot of the hold (stricter than exit only). Runs queued for his Mac on ourflows-ABC-cov.jsonl: `--scalp --absmove-grid ... --max-hold 6 --min-sol-res 20` and `--multibuy --min-sol-res 20`.
 
