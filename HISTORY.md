@@ -4,6 +4,10 @@ Full dated status history of this repo, moved verbatim out of CLAUDE.md on 2026-
 
 ## Status / history
 
+### 2026-12-03 (later): HAEDAL borrow results; borrow_amount.py
+
+`borrow_check.py HAEDAL` on shortbook-paper: paper short $87,304 on Binance from 2026-11-27 03:25 UTC, funding -10.75% over 38 settlements (min -1.81%) = $8,225 paid; Bybit -10.71% and Gate -10.83% over the same window, so no venue was cheaper. Bybit spot-margin borrow was available the whole hold: 152 hourly rates, flat 0.0058%/h (~0.14%/day, ~0.8% over the hold). Gate isolated margin HAEDAL_USDT enabled at 3x, lending market up to 1.2M HAEDAL per lender. Read: a short via borrowed spot would have paid ~0.8% instead of ~10.7% funding. Added `research/listings/borrow_amount.py <BASE>` (read only, uses shortbook.live's signers): Bybit public max per account by VIP level, our account's `collateral-info` availableToBorrow and `max-borrowable`, Gate `margin/uni/borrowable` and `unified/borrowable`.
+
 ### 2026-12-03: borrow check for spot-margin hedging (HAEDAL)
 
 Jerome asked whether HAEDAL was borrowable while the paper book held its HAEDAL short (~$8,000 funding paid), for a funding-carry idea: hedge with borrowed-and-sold spot instead of a perp. The sandbox can't reach Bybit/Gate/OKX, so `research/listings/borrow_check.py <BASE>` (read only, run on shortbook-paper) prints the paper position window and its funding, Bybit spot-margin availability now plus hourly borrow-rate history (signed with the live key, a read), Gate margin pair + lending market now, OKX lending-rate history, and Bybit / Binance / Gate funding over the window. Results pending.
