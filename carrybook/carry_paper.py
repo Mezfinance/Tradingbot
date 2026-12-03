@@ -13,7 +13,9 @@ Single file, stdlib only, so it runs on shortbook-paper beside the shortbook wit
   python carry_paper.py report   # open + closed positions, NAV
 Env (all optional): CARRY_DB=/data/carry/paper.db CARRY_CAPITAL=100000 CARRY_MAX_USD=20000 CARRY_TURN_FRAC=0.02
 CARRY_OI_FRAC=0.05 CARRY_CAP_MULT=2 CARRY_ENTRY=2 CARRY_EXIT_FRAC=0.5 CARRY_FEE=0.25 CARRY_CAP_DAYS=30
-CARRY_POLL_S=300 CARRY_BORROW_FALLBACK=0.44 (%/day) CARRY_VIP="No VIP" CARRY_MIN_USD=500"""
+CARRY_POLL_S=300 CARRY_BORROW_FALLBACK=0.44 (%/day) CARRY_VIP="No VIP" CARRY_MIN_USD=500 CARRY_COOLDOWN_H=6
+After any close the perp is blocked until its trailing sum has cooled above the exit level AND COOLDOWN_H has passed
+(the backtest's re-arm rule); entry also needs the latest settlement's funding per day above the borrow rate."""
 from __future__ import annotations
 import json, os, sqlite3, sys, time, urllib.request
 from urllib.parse import urlencode
@@ -24,7 +26,7 @@ CFG = dict(DB=_e("DB", "/data/carry/paper.db"), CAPITAL=_e("CAPITAL", 100000.0),
            TURN_FRAC=_e("TURN_FRAC", 0.02), OI_FRAC=_e("OI_FRAC", 0.05), CAP_MULT=_e("CAP_MULT", 2.0),
            ENTRY=_e("ENTRY", 2.0), EXIT_FRAC=_e("EXIT_FRAC", 0.5), FEE=_e("FEE", 0.25), CAP_DAYS=_e("CAP_DAYS", 30.0),
            POLL_S=_e("POLL_S", 300.0), BORROW_FALLBACK=_e("BORROW_FALLBACK", 0.44), VIP=_e("VIP", "No VIP"),
-           MIN_USD=_e("MIN_USD", 500.0))
+           MIN_USD=_e("MIN_USD", 500.0), COOLDOWN_H=_e("COOLDOWN_H", 6.0))
 API = "https://api.bybit.com"
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS positions (id INTEGER PRIMARY KEY, base TEXT, perp TEXT, spot TEXT, opened REAL, size_usd REAL,
@@ -34,6 +36,7 @@ CREATE TABLE IF NOT EXISTS positions (id INTEGER PRIMARY KEY, base TEXT, perp TE
 CREATE TABLE IF NOT EXISTS funding (pos_id INTEGER, ts REAL, rate REAL, usd REAL, PRIMARY KEY (pos_id, ts));
 CREATE TABLE IF NOT EXISTS equity (ts REAL PRIMARY KEY, nav REAL, realized REAL, unrealized REAL, open_n INTEGER, used REAL);
 CREATE TABLE IF NOT EXISTS events (ts REAL, kind TEXT, data TEXT);
+CREATE TABLE IF NOT EXISTS blocked (perp TEXT PRIMARY KEY, since REAL);
 """
 
 def norm(b: str) -> str:
@@ -90,6 +93,13 @@ class Bybit:
         if r is None: return None
         return sorted((int(x["fundingRateTimestamp"]) / 1000, float(x["fundingRate"])) for x in r.get("list") or [])
 
+def fund_day(rows, now, pt):
+    """%/day the long earns at the latest settled rate (None if nothing settled)."""
+    settled = [r for t, r in rows if t <= now]
+    if not settled: return None
+    ih = f(pt.get("fundingIntervalHour"), 8.0) or 8.0
+    return -settled[-1] * 100 * 24 / ih
+
 def trailing(rows, now):
     """Sum of settled funding rates in the last 24 h, in % (negative = longs receive)."""
     return sum(r for t, r in rows if now - 86400 < t <= now) * 100
@@ -125,7 +135,7 @@ class Book:
             self.ev("skip", why="tickers unavailable"); return
         held = {p["perp"]: p for p in self.open_pos()}
         # candidates: held perps + any perp whose current predicted rate is extreme enough to matter
-        cands = set(held)
+        cands = set(held) | {r[0] for r in self.db.execute("SELECT perp FROM blocked")}  # blocked ones too, to re-arm
         for s, t in lin.items():
             r, ih = f(t.get("fundingRate")), f(t.get("fundingIntervalHour"), 8.0) or 8.0
             if s in self.perp_map and r is not None and r * 100 * 24 / ih <= -self.c["ENTRY"] / 2:
@@ -138,19 +148,25 @@ class Book:
             pt, st = lin.get(s) or {}, spot.get(f"{base}USDT") or {}
             if s in held:
                 self.mark(held[s], rows, tr, pt, st, now)
-            elif tr <= -self.c["ENTRY"]:
-                self.try_open(s, base, tr, pt, st, now)
+            else:
+                blk = self.db.execute("SELECT since FROM blocked WHERE perp=?", (s,)).fetchone()
+                if blk and tr > -self.c["ENTRY"] * self.c["EXIT_FRAC"] and now - blk[0] >= self.c["COOLDOWN_H"] * 3600:
+                    self.db.execute("DELETE FROM blocked WHERE perp=?", (s,)); blk = None   # cooled: re-armed
+                if tr <= -self.c["ENTRY"] and not blk:
+                    self.try_open(s, base, tr, pt, st, now, rows)
         self.equity(lin, spot, now)
 
-    def try_open(self, s, base, tr, pt, st, now):
+    def try_open(self, s, base, tr, pt, st, now, rows=()):
         if base not in self.borrow_map or not st:
             self.ev("pass", perp=s, trailing=round(tr, 3), why="no spot" if not st else "not borrowable"); return
         ask, sbid = f(pt.get("ask1Price")) or f(pt.get("lastPrice")), f(st.get("bid1Price")) or f(st.get("lastPrice"))
         if not ask or not sbid:
             return
         rate_h, max_qty = self.borrow_map[base]
-        if rate_h * 2400 >= -tr:
-            self.ev("pass", perp=s, trailing=round(tr, 3), why=f"borrow {rate_h*2400:.2f}%/d >= funding"); return
+        fd = fund_day(rows, now, pt)   # same test as the exit: the latest settlement's funding per day
+        if fd is None or rate_h * 2400 >= fd:
+            self.ev("pass", perp=s, trailing=round(tr, 3), why=f"borrow {rate_h*2400:.2f}%/d >= latest funding "
+                    f"{'n/a' if fd is None else f'{fd:.2f}'}%/d"); return
         used = sum(p["size_usd"] for p in self.open_pos()) * self.c["CAP_MULT"]
         nav = self.c["CAPITAL"] + self.realized()
         lims = {"max": self.c["MAX_USD"], "turnover": self.c["TURN_FRAC"] * (f(st.get("turnover24h"), 0) or 0),
@@ -185,11 +201,10 @@ class Book:
         held_d = (now - p["opened"]) / 86400
         settled = [(t, r) for t, r in rows if t <= now]
         last_rate = settled[-1][1] if settled else None
-        ih = f(pt.get("fundingIntervalHour"), 8.0) or 8.0
-        fund_day = -last_rate * 100 * 24 / ih if last_rate is not None else None   # %/day the long earns now
+        fdd = fund_day(rows, now, pt)
         borrow_day = rate_h * 2400
         reason = ("funding turned positive" if last_rate is not None and last_rate > 0 else
-                  "borrow exceeds funding" if fund_day is not None and borrow_day >= fund_day else
+                  "borrow exceeds funding" if fdd is not None and borrow_day >= fdd else
                   "funding cooled" if tr > -self.c["ENTRY"] * self.c["EXIT_FRAC"] else
                   "hold cap" if held_d >= self.c["CAP_DAYS"] else None)
         if reason:
@@ -200,6 +215,7 @@ class Book:
         fee = p["fee_usd"] + p["size_usd"] * self.c["FEE"] / 200
         legs = p["perp_qty"] * (perp_bid - p["perp_px"]) + p["spot_qty"] * (p["spot_px"] - spot_ask)
         pnl = legs + p["funding_usd"] - p["borrow_usd"] - fee
+        self.db.execute("INSERT OR REPLACE INTO blocked VALUES (?,?)", (p["perp"], now))   # no re-entry until it cools
         self.db.execute("""UPDATE positions SET status='closed', closed=?, exit_perp_px=?, exit_spot_px=?, fee_usd=?,
             pnl_usd=?, reason=? WHERE id=?""", (now, perp_bid, spot_ask, fee, pnl, reason, pid))
         self.ev("close", perp=p["perp"], reason=reason, days=round((now - p["opened"]) / 86400, 2), pnl=round(pnl, 2),

@@ -103,3 +103,39 @@ def test_no_entry_when_borrow_costs_more_than_funding(tmp_path):
         api.rates["XUSDT"].append((api.t - 20 * 3600 + k * 4 * 3600, -0.01))
     b.cycle()
     assert not b.open_pos()
+
+
+def test_no_churn_after_borrow_exit(tmp_path):
+    """12-03 bug: MEME reopened every poll (trailing still extreme) and closed at once on borrow > latest funding."""
+    b, api = _open(tmp_path)
+    api.t += 4 * 3600; api.rates["XUSDT"].append((api.t - 1, -0.0001))
+    b.borrow_map["X"] = (0.0001, 1e9)
+    b.cycle()
+    assert not b.open_pos()
+    for _ in range(5):                       # trailing still <= -2%/d: must not reopen
+        api.t += 300; b.cycle()
+    assert b.db.execute("SELECT COUNT(*) FROM positions").fetchone()[0] == 1
+
+
+def test_entry_needs_latest_settlement_above_borrow(tmp_path):
+    b, api = make(tmp_path)
+    for k in range(5):
+        api.rates["XUSDT"].append((api.t - 20 * 3600 + k * 4 * 3600, -0.01))
+    api.rates["XUSDT"].append((api.t - 1, -0.0001))   # trailing -4%/d but the latest pays 0.06%/d < 0.24%/d borrow
+    b.cycle()
+    assert not b.open_pos()
+
+
+def test_rearms_after_cooling_and_cooldown(tmp_path):
+    b, api = _open(tmp_path)
+    api.t += 4 * 3600; api.rates["XUSDT"].append((api.t - 1, 0.0001))   # positive -> close, blocked
+    b.cycle()
+    assert not b.open_pos()
+    api.t += 30 * 3600                                                    # cools (no settlements), cooldown passed
+    b.cycle()
+    assert b.db.execute("SELECT COUNT(*) FROM blocked").fetchone()[0] == 0
+    for k in range(6):                                                    # a new extreme episode
+        api.rates["XUSDT"].append((api.t + 1 + k * 4 * 3600, -0.01))
+    api.t += 21 * 3600
+    b.cycle()
+    assert len(b.open_pos()) == 1
