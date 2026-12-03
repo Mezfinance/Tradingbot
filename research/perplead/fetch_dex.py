@@ -42,7 +42,7 @@ class Rpc:
         if self.status_filter:
             filters["status"] = "succeeded"
         opts = {"transactionDetails": "full", "sortOrder": "asc", "limit": 100, "encoding": "json",
-                "maxSupportedTransactionVersion": 0, "filters": filters}
+                "maxSupportedTransactionVersion": 1, "filters": filters}
         if token:
             opts["paginationToken"] = token
         body = json.dumps({"jsonrpc": "2.0", "id": 1, "method": "getTransactionsForAddress",
@@ -65,7 +65,8 @@ class Rpc:
                 continue
             self.credits += CREDITS_PER_CALL
             if res.get("error"):
-                if self.status_filter:  # older API without the status filter: drop it, skip failed txs ourselves
+                msg = str(res["error"]).lower()
+                if self.status_filter and ("status" in msg or "filter" in msg):  # API without the status filter: drop it, skip failed txs ourselves
                     print(f"  status filter refused ({res['error']}); filtering failed txs locally", file=sys.stderr)
                     self.status_filter = False
                     return self.page(address, gte, lt, token)
