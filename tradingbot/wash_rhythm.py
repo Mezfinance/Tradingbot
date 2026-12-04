@@ -646,7 +646,10 @@ def capture_segments(ts_list, gap=SEG_GAP_S):
     return [tuple(x) for x in segs]
 
 
-def drill(comb, rule, lo, hi, holds, cost, files):
+def drill(comb, rule, lo, hi, holds, cost, files, bands=None):
+    """One rule, one or several predicted-leg bands [(lo, hi)] (collected once at the lowest edge)."""
+    bands = bands or [(lo, hi)]
+    lo, hi = min(b[0] for b in bands), max(b[1] for b in bands)
     rows = defaultdict(list)                              # h -> [dict]
     span = defaultdict(list)                              # file -> every pool's first-sight time
     meta_ts = {m["pool"]: m.get("create_ts") or 0.0 for m in comb.metas}
@@ -669,13 +672,22 @@ def drill(comb, rule, lo, hi, holds, cost, files):
             for h in holds:
                 t = ser.trade(n, h, cost)
                 if t is not None:
-                    rows[h].append({"pool": m["pool"], "n": n, "ret": t[0], "leg": t[1], "gap": gap,
+                    rows[h].append({"pool": m["pool"], "n": n, "ret": t[0], "leg": t[1], "gap": gap, "pred": pred,
                                     "sol": ser.sol_at(n), "file": comb.file_of.get(m["pool"]),
                                     "ts": meta_ts.get(m["pool"], 0.0), "real": next_up_leg(ser, n, h)})
 
     def med(xs):
         return statistics.median(xs) * 100 if xs else float("nan")
 
+    out = []
+    for blo, bhi in bands:
+        out += [""] if out else []
+        out += _drill_band(rule, blo, bhi, {h: [x for x in rows.get(h, []) if blo <= x["pred"] < bhi] for h in holds},
+                           span, holds, cost, files, med)
+    return out
+
+
+def _drill_band(rule, lo, hi, rows, span, holds, cost, files, med):
     out = [f"DRILL  rule '{rule}', predicted leg {_band_label(lo, hi)}  (entry front of N+1, {cost * 100:g}% cost)"]
     for h in holds:
         g = rows.get(h) or []
@@ -759,6 +771,7 @@ def main(argv=None):
     ap.add_argument("--lp-fee-bps", type=float, default=20.0, help="LP share of the swap fee (assumed 20 bps)")
     ap.add_argument("--drill", metavar="RULE", help="robustness drill-down of one rule, e.g. 'clock buys'")
     ap.add_argument("--drill-band", default="0.05,inf", help="predicted-leg band lo,hi for --drill")
+    ap.add_argument("--drill-bands", help="several bands, e.g. 0.02-0.03,0.03-0.04,0.04-0.05,0.05-inf,0.03-inf,0.04-inf")
     a = ap.parse_args(argv)
     holds = al._holds(a.holds)
     saved = (fl.PULL_GUARD, fl.DROP_ARTIFACTS, fl.MIN_SOL_RES)
@@ -771,7 +784,9 @@ def main(argv=None):
                     f"  |  mid-to-mid on untouched pools: hypothesis only")
         if a.drill:
             lo, hi = (float(x) for x in a.drill_band.split(","))
-            body = drill(comb, a.drill, lo, hi, holds, a.cost_pct / 100.0, files)
+            bands = [tuple(float(x) for x in b.split("-")) for b in a.drill_bands.split(",")] if a.drill_bands \
+                else None
+            body = drill(comb, a.drill, lo, hi, holds, a.cost_pct / 100.0, files, bands)
         else:
             body = size_report(comb, holds, a.cost_pct / 100.0, files, a.lp_fee_bps / 1e4) if a.size \
                 else run(comb, holds, a.cost_pct / 100.0, files)
