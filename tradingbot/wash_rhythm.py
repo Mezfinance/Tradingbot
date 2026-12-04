@@ -48,6 +48,7 @@ import statistics
 from collections import defaultdict
 
 from . import absmove_lead as al
+from .absmove_lead import _band_label
 from . import flurry_study as fl
 
 MIN_EVENTS = 8
@@ -619,6 +620,106 @@ def size_report(comb, holds, cost, files, lp_fee):
     return out
 
 
+# ---------------------------------------------------------------- --drill: robustness of one rule x bucket
+# (12-04: clock buys with a predicted leg of 5%+ showed +6.1% median at hold 3 on n 99 / 34 pools, 91 in one file.)
+
+def _seed_half(pool, seed):
+    import hashlib
+    return hashlib.md5(f"{seed}:{pool}".encode()).digest()[0] & 1
+
+
+def drill(comb, rule, lo, hi, holds, cost, files):
+    rows = defaultdict(list)                              # h -> [dict]
+    span = {}                                             # file -> (min create_ts, max create_ts)
+    meta_ts = {m["pool"]: m.get("create_ts") or 0.0 for m in comb.metas}
+    for m in comb.metas:
+        f = comb.file_of.get(m["pool"])
+        ts = m.get("create_ts") or 0.0
+        if ts:
+            a, b = span.get(f, (ts, ts))
+            span[f] = (min(a, ts), max(b, ts))
+        rec = comb.get(m["pool"])
+        flow = fl.slot_flow(rec) if rec else None
+        if not flow:
+            continue
+        ser = Series(flow)
+        fires = pool_fires(ser, rec)
+        for n in fires.get(rule, ()):
+            pred = predicted_impact(ser, n)
+            if pred is None or not lo <= pred < hi:
+                continue
+            gap = next((lab for *_x, lab in GAP_BUCKETS if n in fires.get(f"{rule} {lab}", ())), "?")
+            for h in holds:
+                t = ser.trade(n, h, cost)
+                if t is not None:
+                    rows[h].append({"pool": m["pool"], "n": n, "ret": t[0], "leg": t[1], "gap": gap,
+                                    "sol": ser.sol_at(n), "file": comb.file_of.get(m["pool"]),
+                                    "ts": meta_ts.get(m["pool"], 0.0), "real": next_up_leg(ser, n, h)})
+
+    def med(xs):
+        return statistics.median(xs) * 100 if xs else float("nan")
+
+    out = [f"DRILL  rule '{rule}', predicted leg {_band_label(lo, hi)}  (entry front of N+1, {cost * 100:g}% cost)"]
+    for h in holds:
+        g = rows.get(h) or []
+        out.append("")
+        out.append(f"== hold {h}: n {len(g)}, pools {len({x['pool'] for x in g})} ==")
+        if not g:
+            continue
+        rets = [x["ret"] for x in g]
+        by_pool = defaultdict(list)
+        for x in g:
+            by_pool[x["pool"]].append(x["ret"])
+        contrib = sorted(by_pool, key=lambda p: -sum(by_pool[p]))
+        ex = lambda k: [x["ret"] for x in g if x["pool"] not in contrib[:k]]
+        out.append(f"median {med(rets):+.1f}  mean {statistics.fmean(rets) * 100:+.1f}  win "
+                   f"{100 * sum(r > 0 for r in rets) / len(rets):.0f}%  traps {sum(r <= -0.999 for r in rets)}  "
+                   f"ex-top1 pool {med(ex(1)):+.1f}  ex-top3 {med(ex(3)):+.1f}  ex-top5 {med(ex(5)):+.1f}  "
+                   f"pool-weighted median {statistics.median(statistics.median(v) for v in by_pool.values()) * 100:+.1f}"
+                   f"  pools with a positive median {sum(statistics.median(v) > 0 for v in by_pool.values())}"
+                   f"/{len(by_pool)}")
+        for fr in (0.002, 0.005, 0.01, 0.02):
+            sz = al.sized_frac([(x["pool"], None, x["ret"], x["leg"]) for x in g], cost, fr)
+            out.append(f"  size {fr * 100:.1f}% of pool: median {med(sz):+.1f}  mean "
+                       f"{(statistics.fmean(sz) * 100 if sz else float('nan')):+.1f}")
+        out.append("  seed halves (median A / B): " + "  ".join(
+            f"s{sd} {med([x['ret'] for x in g if _seed_half(x['pool'], sd) == 0]):+.1f}/"
+            f"{med([x['ret'] for x in g if _seed_half(x['pool'], sd) == 1]):+.1f}" for sd in range(5)))
+        parts = []
+        for f in files:
+            gf = [x for x in g if x["file"] == f]
+            if not gf:
+                continue
+            a, b = span.get(f, (0, 0))
+            days = max((b - a) / 86400.0, 1e-9)
+            ts = sorted(x["ts"] for x in gf)
+            t1, t2 = ts[len(ts) // 3], ts[2 * len(ts) // 3]
+            thirds = [[x["ret"] for x in gf if x["ts"] < t1], [x["ret"] for x in gf if t1 <= x["ts"] < t2],
+                      [x["ret"] for x in gf if x["ts"] >= t2]]
+            parts.append(f"  {f.rsplit('/', 1)[-1]}: n {len(gf)} pools {len({x['pool'] for x in gf})} median "
+                         f"{med([x['ret'] for x in gf]):+.1f}; file spans {days:.1f} d of pool first-sight -> "
+                         f"{len(gf) / days:.1f} fires/day, {len({x['pool'] for x in gf}) / days:.1f} pools/day; "
+                         f"time thirds {' / '.join(f'{med(t):+.1f} (n{len(t)})' for t in thirds)}")
+        out += parts
+        out.append("  by predicted gap: " + "  ".join(
+            f"{lab} n{len(v)} {med(v):+.1f}" for lab in [b[2] for b in GAP_BUCKETS] + ["?"]
+            for v in [[x["ret"] for x in g if x["gap"] == lab]] if v))
+        sols = sorted(x["sol"] for x in g if x["sol"])
+        if sols:
+            out.append(f"  pool SOL at N: p10 {sols[len(sols) // 10]:.0f}  p50 {sols[len(sols) // 2]:.0f}  "
+                       f"p90 {sols[9 * len(sols) // 10]:.0f}")
+        real = [x["real"] for x in g if x["real"] is not None]
+        out.append(f"  realised next up leg: {len(real)} of {len(g)}, p50 {med(real):.1f}%")
+        out.append("  top pools by summed return (pool, file, n, median, SOL at N):")
+        for p in contrib[:10]:
+            xs = [x for x in g if x["pool"] == p]
+            out.append(f"    {p[:10]}  {xs[0]['file'].rsplit('/', 1)[-1]:22} n {len(xs):3d}  "
+                       f"{med([x['ret'] for x in xs]):+6.1f}  {xs[0]['sol'] or 0:6.0f}")
+        per = sorted(len(v) for v in by_pool.values())
+        out.append(f"  fires per pool: median {per[len(per) // 2]}  max {per[-1]}")
+    return out
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(prog="python -m tradingbot.wash_rhythm", description=__doc__.split("\n")[0])
     ap.add_argument("--flows", nargs="+", required=True, help="flows files (first file wins on a shared pool)")
@@ -629,6 +730,8 @@ def main(argv=None):
     ap.add_argument("--size", action="store_true",
                     help="size the alternatives: big-predicted-leg buckets and LP fee capture vs IL/rugs")
     ap.add_argument("--lp-fee-bps", type=float, default=20.0, help="LP share of the swap fee (assumed 20 bps)")
+    ap.add_argument("--drill", metavar="RULE", help="robustness drill-down of one rule, e.g. 'clock buys'")
+    ap.add_argument("--drill-band", default="0.05,inf", help="predicted-leg band lo,hi for --drill")
     a = ap.parse_args(argv)
     holds = al._holds(a.holds)
     saved = (fl.PULL_GUARD, fl.DROP_ARTIFACTS, fl.MIN_SOL_RES)
@@ -639,8 +742,12 @@ def main(argv=None):
         head = [f"flows {p}: {n} pools, {k} new" for p, n, k in comb.per_file]
         head.append(f"pools {len(comb.metas)}  guard {'ON' if fl.PULL_GUARD else 'OFF'} (min SOL {fl.MIN_SOL_RES:g})"
                     f"  |  mid-to-mid on untouched pools: hypothesis only")
-        body = size_report(comb, holds, a.cost_pct / 100.0, files, a.lp_fee_bps / 1e4) if a.size \
-            else run(comb, holds, a.cost_pct / 100.0, files)
+        if a.drill:
+            lo, hi = (float(x) for x in a.drill_band.split(","))
+            body = drill(comb, a.drill, lo, hi, holds, a.cost_pct / 100.0, files)
+        else:
+            body = size_report(comb, holds, a.cost_pct / 100.0, files, a.lp_fee_bps / 1e4) if a.size \
+                else run(comb, holds, a.cost_pct / 100.0, files)
         text = "\n".join(head + [""] + body)
     finally:
         fl.PULL_GUARD, fl.DROP_ARTIFACTS, fl.MIN_SOL_RES = saved
