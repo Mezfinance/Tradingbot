@@ -4,6 +4,14 @@ Full dated status history of this repo, moved verbatim out of CLAUDE.md on 2026-
 
 ## Status / history
 
+### 2026-12-04 ~09:40 UTC: wash-bot rhythm study built (`tradingbot/wash_rhythm.py`)
+
+Jerome: "see if you can pick washbot rhythm for these pools, that was the original idea"; goal a 2-3 slot hold in hand-made pumpswap pools that could scale toward $6k/day. New read-only study on the same five flows files as the dip work (`Combined`, trim, guard on, artifacts dropped, min SOL 20).
+- Data check: capture merges (ABC-cov, lut, ourflows, full) hold Helius end-of-slot reserves, per-slot Helius buy/sell SOL (`amt`, 12-01+ merges), and our decode's BUYER wallets; sells are count-only with no wallet and no per-swap size. flows-cache (watch_flurry `launch_record`) has every swap with fee payer and signed size, first 180 s from creation only. So legs are read at slot level everywhere (direction = price sign, size = SOL reserve change), per-payer cadence only on flows-cache, buyer-wallet cadence on all.
+- Part 1 DETECT: alternation, gap repeat, size repeat, B->S pair match per pool vs 10 within-pool shuffles; payer gap/size CV and own alternation; buyer-wallet gap CV.
+- Part 2 TRADE: causal rules (ctrl all, ctrl sell, alt4, alt6, alt4 size, clock pair, clock buys, wallet clock, clock rules by predicted gap), entry front of N+1, holds 2 and 3, hit%, mean/median, medians at 0.2/0.5/1/2% of pool SOL, halves A/B, per file.
+- Command (Mac): `nohup python -u -m tradingbot.wash_rhythm --flows ./ourflows-ABC-cov.jsonl ./ourflows-lut.jsonl ./ourflows.jsonl ./ourflows-full.jsonl ./flows-cache.jsonl --min-sol-res 20 > rhythm.out 2>&1 &`. Result pending.
+
 ### 2026-12-04 — carry paper book assumes the VIP tier its own capital and volume earn
 
 Jerome: positions were held to $2-2.5k by the No-VIP max borrow; assume the VIP tier that matches the capital in use, and move up the volume tiers as the book trades. `carrybook/carry_paper.py` now recomputes the tier each poll as the highest of: balance tier from NAV (CAPITAL + realized; Bybit VIP page: $100k VIP 1, $250k VIP 2, $500k VIP 3, $1M VIP 4, $2M VIP 5), 30-day spot volume (1M/5M/10M/25M/50M) and 30-day derivatives volume (10M/25M/50M/100M/250M); each open and close adds the size to both. Not modelled: the 30-day average net-borrow track and the API-share split (VIP 4/5 volume needs API <= 20%, else Pro tiers). The tier picks that level's borrow caps and hourly rates from `/v5/spot-margin-trade/data` (all levels fetched hourly) and taker fees from `TIER_FEES` (Datawallet table, unverified against Bybit: VIP 0 0.10% spot + 0.055% perp per side ... VIP 1 0.08% + 0.04% = 0.24% round trip). Tier changes log a `tier` event; opens and passes carry the tier; `report` prints the tier, NAV, 30-day volume and next thresholds. `CARRY_VIP="No VIP"` / `CARRY_FEE=0.25` restore the old behaviour. 10 tests pass. Commands: step 13 in `/mnt/project-files/carry/step8_paper.txt`.

@@ -1,0 +1,454 @@
+"""Wash-bot rhythm study (12-04, Jerome: "see if you can pick washbot rhythm for these pools, that was the original
+idea"). Read only, no Helius. Same flows files, dedup, trim, pull guard and artifact drop as `absmove_lead`.
+
+Question: do the bots that trade hand-made pumpswap pools run on a rhythm (fixed slot spacing, alternating buy/sell
+legs, fixed leg sizes, a wallet buying on a clock) that predicts the NEXT leg well enough to buy ahead of a buy leg
+at the front of N+1 and sell 2-3 slots later (hold 3 is the max) after the 1% round trip and size impact?
+
+What the files carry (checked 12-04):
+  * capture merges (ourflows-ABC-cov / -lut / ourflows / -full): per slot, the Helius end-of-slot reserves (price,
+    SOL), Helius per-slot buy/sell SOL sums (`amt`, 12-01+ merges only), and from our shred decode the BUYER wallet
+    of each buy (fee payer) but sells only as a count (no wallet) and no per-swap size.
+  * flows-cache (watch_flurry, Helius launch_record): one row per swap with fee payer, signed token and SOL size;
+    first 180 s from creation only.
+So the slot-level rhythm (net leg direction = sign of the price change, net leg size = SOL reserve change) is read
+on every pool; per-wallet cadence + size is read on the per-swap recs, and buyer-wallet cadence on both.
+
+Part 1 DETECT (per pool with >= MIN_EVENTS price-changing slots, each against the same pool shuffled SHUFFLES times,
+so a stat only counts as rhythm where it beats its own shuffle):
+  alternation   share of consecutive legs with opposite direction (wash: B S B S)
+  gap repeat    share of consecutive inter-leg gaps within 1 slot of each other (a clock)
+  size repeat   share of consecutive legs whose |SOL change| is within 10% (fixed-size legs)
+  pair match    share of B->S pairs whose sizes are within 10% (a round trip that nets to zero)
+  wallets       per-swap recs: payers with >= 4 legs in a pool, their gap CV / size CV / alternation; buyer wallets
+                (both kinds) with >= 4 buy slots and their gap CV.
+Part 2 TRADE (causal: each rule reads only slots <= the decision slot N; entry front of N+1, holds 2 and 3):
+  ctrl all       every leg (decide on the leg's slot)
+  ctrl sell      every SELL leg (the baseline any "buy after the sell leg" rule must beat)
+  alt4 / alt6    last 4 / 6 legs alternate and the last is a sell (next leg should be a buy)
+  alt4 size      alt4 and the last 4 legs' sizes within 15% of their median (a fixed-size wash pair)
+  clock pair     last 4 legs evenly spaced (gaps within 1), alternating, last a sell -> next buy predicted at
+                 last + gap; decide at that slot - 1 (land just before it), only if no leg came in between
+  clock buys     last 4 legs evenly spaced and all buys (a buy bot on a clock) -> next buy at last + gap
+  wallet clock   a buyer wallet whose last 3 buys are evenly spaced -> its next buy at last + gap
+Clock rules are also split by the predicted gap (1, 2-3, 4-10, 11+ slots). hit% = an up leg lands in (N, N+h]
+before any down leg (did the predicted buy come?). Returns: mid-to-mid and with a buy of 0.2/0.5/1/2% of the pool's
+SOL (constant-product impact on both legs, same formula as the dip size sweep), split halves A/B, per file.
+Mid-to-mid on untouched pools: a hypothesis only (CLAUDE.md conventions).
+
+python -m tradingbot.wash_rhythm --flows a.jsonl [b.jsonl ...] [--min-sol-res 20] [--holds 2,3] [--cost-pct 1.0]
+"""
+from __future__ import annotations
+
+import argparse
+import bisect
+import math
+import random
+import statistics
+from collections import defaultdict
+
+from . import absmove_lead as al
+from . import flurry_study as fl
+
+MIN_EVENTS = 8
+SHUFFLES = 10
+SIZE_TOL = math.log(1.10)            # sizes "equal" within 10%
+SIZE_TOL_RULE = 0.15                 # alt4 size: within 15% of the median
+MIN_LEGS_WALLET = 4
+CLOCK_CV = 0.25                      # gap CV at or under this = clockwork
+FIXED_CV = 0.05                      # size CV at or under this = fixed size
+FRACS = (0.002, 0.005, 0.01, 0.02)
+GAP_BUCKETS = ((1, 1, "g1"), (2, 3, "g2-3"), (4, 10, "g4-10"), (11, 10 ** 9, "g11+"))
+EPS = 1e-7
+
+
+class Series:
+    """One pool's slot path with O(log n) carry-forward lookups and its legs (price-changing slots)."""
+
+    def __init__(self, flow):
+        slots = flow["slots"]
+        self.pull = flow["pull_slot"]
+        self.s = [x["slot"] for x in slots]
+        self.p = [x["price"] for x in slots]
+        sol, last = [], None
+        for x in slots:
+            if x.get("sol") is not None:
+                last = x["sol"]
+            sol.append(last)
+        self.sol = sol
+        self.legs = []                                   # (slot, sign, |rel|, dsol)
+        for i in range(1, len(slots)):
+            rel = self.p[i] / self.p[i - 1] - 1.0
+            if abs(rel) < EPS:
+                continue
+            ds = (sol[i] - sol[i - 1]) if sol[i] is not None and sol[i - 1] is not None else None
+            self.legs.append((self.s[i], 1 if rel > 0 else -1, abs(rel), ds))
+        self.leg_slots = [lg[0] for lg in self.legs]
+
+    def _i(self, slot):
+        return bisect.bisect_right(self.s, slot) - 1
+
+    def price(self, slot):
+        i = self._i(slot)
+        return self.p[i] if i >= 0 else None
+
+    def sol_at(self, slot):
+        i = self._i(slot)
+        return self.sol[i] if i >= 0 else None
+
+    def trade(self, n, h, cost):
+        """fl._scalp at decision slot n (entry front of n+1, exit end of n+h) with the same pull guard.
+        Returns (ret, leg) with leg = (gross, SOL at entry, SOL at exit) or None on a rug; None if untradable."""
+        entry = self.price(n)
+        if not entry:
+            return None
+        if self.pull is not None and n < self.pull <= n + h:
+            return (-1.0, None)
+        if fl.PULL_GUARD:
+            s0 = self.sol_at(n)
+            if s0 is not None:
+                if s0 < fl.MIN_SOL_RES:
+                    return None
+                floor = (1.0 - fl.PULL_DROP_FRAC) * s0
+                j = bisect.bisect_right(self.s, n)
+                while j < len(self.s) and self.s[j] <= n + h:
+                    if self.sol[j] is not None and self.sol[j] <= floor:
+                        return (-1.0, None)
+                    j += 1
+        px = self.price(n + h)
+        if not px:
+            return None
+        r = max(-1.0, min(px / entry - 1.0 - cost, fl.RET_CAP))
+        se, sx = self.sol_at(n), self.sol_at(n + h)
+        return (r, (px / entry, se, sx) if se and sx else None)
+
+    def hit(self, n, h):
+        """True if the first leg in (n, n+h] is an up leg; False if it is down or none comes."""
+        j = bisect.bisect_right(self.leg_slots, n)
+        return j < len(self.legs) and self.legs[j][0] <= n + h and self.legs[j][1] > 0
+
+
+# ---------------------------------------------------------------- per-swap / buyer extraction
+
+def swap_legs(rec):
+    """Per-swap legs [(slot, payer, +1 buy / -1 sell, SOL size)] when the rec carries real sizes (a Helius
+    launch_record), else []. Capture rows carry +-1e-9 placeholders and anonymous sells, so they give []."""
+    out = []
+    for r in rec.get("txs") or []:
+        if len(r) > fl._FAILED and r[fl._FAILED]:
+            continue
+        slot, payer, td, sd = r[fl._SLOT], r[fl._PAYER], r[fl._TOKD] or 0.0, r[fl._SOLD] or 0.0
+        if slot is None or payer is None or abs(sd) < 1e-6:
+            continue
+        k = fl.classify(td, sd)
+        if k in ("buy", "sell"):
+            out.append((slot, payer, 1 if k == "buy" else -1, abs(sd)))
+    return out
+
+
+def buyer_slots(rec):
+    """{wallet: sorted buy slots} from every row that is a buy with a payer (capture buyers and Helius buys)."""
+    by = defaultdict(set)
+    for r in rec.get("txs") or []:
+        if len(r) > fl._FAILED and r[fl._FAILED]:
+            continue
+        if r[fl._SLOT] is None or r[fl._PAYER] is None:
+            continue
+        if fl.classify(r[fl._TOKD] or 0.0, r[fl._SOLD] or 0.0) == "buy":
+            by[r[fl._PAYER]].add(r[fl._SLOT])
+    return {w: sorted(v) for w, v in by.items()}
+
+
+# ---------------------------------------------------------------- part 1: detection
+
+def _alt(signs):
+    return sum(a != b for a, b in zip(signs, signs[1:])) / (len(signs) - 1)
+
+
+def _gap_rep(gaps):
+    return sum(abs(a - b) <= 1 for a, b in zip(gaps, gaps[1:])) / (len(gaps) - 1) if len(gaps) > 1 else None
+
+
+def _size_rep(sizes):
+    pairs = [(a, b) for a, b in zip(sizes, sizes[1:]) if a and b]
+    return sum(abs(math.log(b / a)) <= SIZE_TOL for a, b in pairs) / len(pairs) if pairs else None
+
+
+def _pair_match(signs, sizes):
+    pairs = [(a, b) for (sa, a), (sb, b) in zip(zip(signs, sizes), zip(signs[1:], sizes[1:]))
+             if sa > 0 > sb and a and b]
+    return sum(abs(math.log(b / a)) <= SIZE_TOL for a, b in pairs) / len(pairs) if pairs else None
+
+
+def pool_stats(ser, seed):
+    """{stat: (observed, shuffled mean)} for one pool, or None if too few legs."""
+    if len(ser.legs) < MIN_EVENTS:
+        return None
+    signs = [lg[1] for lg in ser.legs]
+    gaps = [b - a for a, b in zip(ser.leg_slots, ser.leg_slots[1:])]
+    sizes = [abs(lg[3]) if lg[3] else None for lg in ser.legs]
+    rng = random.Random(seed)
+    out = {}
+    for name, fn, arg in (("alternation", _alt, signs), ("gap repeat", _gap_rep, gaps),
+                          ("size repeat", _size_rep, sizes)):
+        obs = fn(arg)
+        if obs is None:
+            continue
+        null = []
+        for _ in range(SHUFFLES):
+            sh = list(arg)
+            rng.shuffle(sh)
+            v = fn(sh)
+            if v is not None:
+                null.append(v)
+        out[name] = (obs, statistics.fmean(null) if null else obs)
+    obs = _pair_match(signs, sizes)
+    if obs is not None:
+        null = []
+        for _ in range(SHUFFLES):
+            sh = list(zip(signs, sizes))
+            rng.shuffle(sh)
+            v = _pair_match([a for a, _ in sh], [b for _, b in sh])
+            if v is not None:
+                null.append(v)
+        out["pair match"] = (obs, statistics.fmean(null) if null else obs)
+    return out
+
+
+def _cv(xs):
+    if len(xs) < 2:
+        return None
+    m = statistics.fmean(xs)
+    return statistics.pstdev(xs) / m if m > 0 else None
+
+
+def wallet_stats(legs):
+    """Per payer with >= MIN_LEGS_WALLET legs: (n legs, gap CV, size CV, alternation)."""
+    by = defaultdict(list)
+    for slot, payer, side, size in legs:
+        by[payer].append((slot, side, size))
+    out = {}
+    for w, xs in by.items():
+        if len(xs) < MIN_LEGS_WALLET:
+            continue
+        xs.sort()
+        gaps = [b[0] - a[0] for a, b in zip(xs, xs[1:])]
+        out[w] = (len(xs), _cv(gaps), _cv([x[2] for x in xs]), _alt([x[1] for x in xs]))
+    return out
+
+
+def render_detect(stats_by_pool, file_of, files, wallets, buyers, n_swap_pools):
+    out = ["PART 1  DETECT  (per pool with >= %d legs; each stat vs the same pool shuffled %d times)"
+           % (MIN_EVENTS, SHUFFLES),
+           "stat          pools  obs mean  shuffled  excess   pools obs-shuf>=0.2   per file (pools excess)"]
+    for name in ("alternation", "gap repeat", "size repeat", "pair match"):
+        rows = [(p, s[name]) for p, s in stats_by_pool.items() if name in s]
+        if not rows:
+            out.append(f"{name:13} {0:5d}")
+            continue
+        obs = statistics.fmean(v[0] for _, v in rows)
+        nul = statistics.fmean(v[1] for _, v in rows)
+        big = sum(1 for _, v in rows if v[0] - v[1] >= 0.2)
+        parts = []
+        for f in files:
+            g = [v for p, v in rows if file_of.get(p) == f]
+            if g:
+                parts.append(f"{f.rsplit('/', 1)[-1].replace('.jsonl', '')} {len(g)} "
+                             f"{statistics.fmean(a - b for a, b in g):+.3f}")
+        out.append(f"{name:13} {len(rows):5d}  {obs:8.3f}  {nul:8.3f}  {obs - nul:+.3f}   "
+                   f"{big:5d} ({100 * big / len(rows):4.1f}%)   " + " | ".join(parts))
+    both = [p for p, s in stats_by_pool.items()
+            if s.get("alternation", (0, 0))[0] >= 0.8 and s.get("gap repeat", (0, 0))[0] >= 0.5]
+    out.append(f"pools with alternation >= 0.8 AND gap repeat >= 0.5 (wash on a clock): {len(both)} of "
+               f"{len(stats_by_pool)}")
+    out.append("")
+    out.append(f"WALLETS  per-swap recs: {n_swap_pools} pools")
+    ws = [v for pool in wallets.values() for v in pool.values()]
+    if ws:
+        clock = [v for v in ws if v[1] is not None and v[1] <= CLOCK_CV]
+        fixed = [v for v in ws if v[2] is not None and v[2] <= FIXED_CV]
+        both_w = [v for v in clock if v[2] is not None and v[2] <= FIXED_CV]
+        alt = [v for v in ws if v[3] >= 0.8]
+        pools_clock = sum(1 for pool in wallets.values()
+                          if any(v[1] is not None and v[1] <= CLOCK_CV for v in pool.values()))
+        out.append(f"  payers with >= {MIN_LEGS_WALLET} legs: {len(ws)} (median {statistics.median(v[0] for v in ws):g}"
+                   f" legs); gap CV <= {CLOCK_CV}: {len(clock)}; size CV <= {FIXED_CV}: {len(fixed)}; both: "
+                   f"{len(both_w)}; own legs alternate >= 0.8: {len(alt)}; pools with a clockwork payer: "
+                   f"{pools_clock}")
+    else:
+        out.append("  no per-swap recs (only flows-cache / Helius launch_record recs carry per-swap wallets + sizes)")
+    bs = [v for pool in buyers.values() for v in pool]
+    if bs:
+        clock = sum(1 for v in bs if v is not None and v <= CLOCK_CV)
+        out.append(f"  buyer wallets with >= {MIN_LEGS_WALLET} buy slots (all files): {len(bs)}; gap CV <= "
+                   f"{CLOCK_CV}: {clock} ({100 * clock / len(bs):.1f}%); pools with one: "
+                   f"{sum(1 for pool in buyers.values() if any(v is not None and v <= CLOCK_CV for v in pool))}")
+    return out
+
+
+# ---------------------------------------------------------------- part 2: rules
+
+def _even(gaps):
+    return gaps and min(gaps) >= 1 and max(gaps) - min(gaps) <= 1
+
+
+def _gap_label(g):
+    return next(lab for lo, hi, lab in GAP_BUCKETS if lo <= g <= hi)
+
+
+def pool_fires(ser, rec):
+    """{rule: set of decision slots N} for one pool (causal)."""
+    fires = defaultdict(set)
+    L, ls = ser.legs, ser.leg_slots
+    for j, (slot, sign, _rel, _ds) in enumerate(L):
+        fires["ctrl all"].add(slot)
+        if sign < 0:
+            fires["ctrl sell"].add(slot)
+        for k in (4, 6):
+            if j >= k - 1 and sign < 0:
+                sg = [L[x][1] for x in range(j - k + 1, j + 1)]
+                if all(a != b for a, b in zip(sg, sg[1:])):
+                    fires[f"alt{k}"].add(slot)
+                    if k == 4:
+                        sz = [abs(L[x][3]) if L[x][3] else 0.0 for x in range(j - 3, j + 1)]
+                        med = statistics.median(sz)
+                        if med > 0 and all(abs(z / med - 1.0) <= SIZE_TOL_RULE for z in sz):
+                            fires["alt4 size"].add(slot)
+        if j >= 3:
+            sl = ls[j - 3:j + 1]
+            gaps = [b - a for a, b in zip(sl, sl[1:])]
+            if _even(gaps):
+                g = int(statistics.median(gaps))
+                n = slot + g - 1                              # land at the front of the predicted leg's slot
+                nxt = ls[j + 1] if j + 1 < len(ls) else None
+                if nxt is None or nxt > n:                    # nothing new seen by the decision slot
+                    sg = [L[x][1] for x in range(j - 3, j + 1)]
+                    if sign < 0 and all(a != b for a, b in zip(sg, sg[1:])):
+                        fires["clock pair"].add(n)
+                        fires[f"clock pair {_gap_label(g)}"].add(n)
+                    if all(x > 0 for x in sg):
+                        fires["clock buys"].add(n)
+                        fires[f"clock buys {_gap_label(g)}"].add(n)
+    for _w, bs in buyer_slots(rec).items():
+        for j in range(2, len(bs)):
+            gaps = [bs[j - 1] - bs[j - 2], bs[j] - bs[j - 1]]
+            if not _even(gaps):
+                continue
+            g = int(statistics.median(gaps))
+            n = bs[j] + g - 1
+            if j + 1 < len(bs) and bs[j + 1] <= n:
+                continue
+            fires["wallet clock"].add(n)
+            fires[f"wallet clock {_gap_label(g)}"].add(n)
+    return fires
+
+
+RULE_ORDER = ["ctrl all", "ctrl sell", "alt4", "alt6", "alt4 size", "clock pair"] \
+    + [f"clock pair {lab}" for *_x, lab in GAP_BUCKETS] + ["clock buys"] \
+    + [f"clock buys {lab}" for *_x, lab in GAP_BUCKETS] + ["wallet clock"] \
+    + [f"wallet clock {lab}" for *_x, lab in GAP_BUCKETS]
+
+
+def render_trade(trades, holds, cost, file_of, files):
+    """trades[(rule, h)] = [(pool, ret, leg, hit)]."""
+    out = [f"PART 2  TRADE  (entry front of N+1; mean/median % after the {cost * 100:g}% round trip; size = % of "
+           f"pool SOL at entry, constant-product impact both legs)",
+           "A rule is worth a live test only if it beats 'ctrl sell' on hit% AND median, keeps a positive median "
+           "at a real size in both halves A/B, and the files agree."]
+    for h in holds:
+        out.append("")
+        out.append(f"== hold {h} ==")
+        out.append("rule                    n pools  hit%   mean  median  win%   0.2%    0.5%    1%     2%    "
+                   "half A  B med")
+        for rule in RULE_ORDER:
+            rows = trades.get((rule, h)) or []
+            if not rows:
+                out.append(f"{rule:20} {0:5d}")
+                continue
+            rets = [r for _, r, _, _ in rows]
+            hit = 100.0 * sum(1 for *_x, ht in rows if ht) / len(rows)
+            sized = []
+            for fr in FRACS:
+                s = al.sized_frac([(p, None, r, lg) for p, r, lg, _ in rows], cost, fr)
+                sized.append(f"{statistics.median(s) * 100:+6.1f}" if s else "   -  ")
+            ha = [r for p, r, _, _ in rows if al._half(p) == 0]
+            hb = [r for p, r, _, _ in rows if al._half(p) == 1]
+            ma = statistics.median(ha) * 100 if ha else float("nan")
+            mb = statistics.median(hb) * 100 if hb else float("nan")
+            out.append(f"{rule:20} {len(rows):5d} {len({p for p, *_x in rows}):5d} {hit:5.1f} "
+                       f"{statistics.fmean(rets) * 100:+6.1f}  {statistics.median(rets) * 100:+6.1f} "
+                       f"{100 * sum(r > 0 for r in rets) / len(rets):5.0f}  " + "  ".join(sized)
+                       + f"   {ma:+6.1f} {mb:+6.1f}")
+            if files and len(files) > 1 and not rule.startswith(("clock pair g", "clock buys g", "wallet clock g")):
+                parts = []
+                for f in files:
+                    g = [(r, ht) for p, r, _, ht in rows if file_of.get(p) == f]
+                    if g:
+                        rr = [r for r, _ in g]
+                        parts.append(f"{f.rsplit('/', 1)[-1].replace('.jsonl', '')} n{len(g)} "
+                                     f"hit {100 * sum(ht for _, ht in g) / len(g):.0f}% "
+                                     f"{statistics.fmean(rr) * 100:+.1f}/{statistics.median(rr) * 100:+.1f}")
+                out.append("      per file: " + " | ".join(parts))
+    return out
+
+
+# ---------------------------------------------------------------- driver
+
+def run(comb, holds, cost, files):
+    stats_by_pool, wallets, buyers, trades = {}, {}, {}, defaultdict(list)
+    n_swap = 0
+    for m in comb.metas:
+        pool = m["pool"]
+        rec = comb.get(pool)
+        flow = fl.slot_flow(rec) if rec else None
+        if not flow:
+            continue
+        ser = Series(flow)
+        st = pool_stats(ser, pool)
+        if st:
+            stats_by_pool[pool] = st
+        legs = swap_legs(rec)
+        if legs:
+            n_swap += 1
+            ws = wallet_stats(legs)
+            if ws:
+                wallets[pool] = ws
+        bcv = [_cv([b - a for a, b in zip(v, v[1:])]) for v in buyer_slots(rec).values() if len(v) >= MIN_LEGS_WALLET]
+        if bcv:
+            buyers[pool] = bcv
+        for rule, ns in pool_fires(ser, rec).items():
+            for n in ns:
+                for h in holds:
+                    t = ser.trade(n, h, cost)
+                    if t is not None:
+                        trades[(rule, h)].append((pool, t[0], t[1], ser.hit(n, h)))
+    return (render_detect(stats_by_pool, comb.file_of, files, wallets, buyers, n_swap)
+            + [""] + render_trade(trades, holds, cost, comb.file_of, files))
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(prog="python -m tradingbot.wash_rhythm", description=__doc__.split("\n")[0])
+    ap.add_argument("--flows", nargs="+", required=True, help="flows files (first file wins on a shared pool)")
+    ap.add_argument("--holds", default="2,3", help="hold slots (Jerome's max is 3)")
+    ap.add_argument("--min-sol-res", type=float, default=20.0)
+    ap.add_argument("--cost-pct", type=float, default=fl.DEFAULT_COST_PCT)
+    ap.add_argument("--no-pull-guard", action="store_true")
+    a = ap.parse_args(argv)
+    holds = al._holds(a.holds)
+    saved = (fl.PULL_GUARD, fl.DROP_ARTIFACTS, fl.MIN_SOL_RES)
+    try:
+        fl.PULL_GUARD, fl.DROP_ARTIFACTS, fl.MIN_SOL_RES = (not a.no_pull_guard), True, a.min_sol_res
+        comb = al.Combined(a.flows)
+        files = [p for p, _, _ in comb.per_file]
+        head = [f"flows {p}: {n} pools, {k} new" for p, n, k in comb.per_file]
+        head.append(f"pools {len(comb.metas)}  guard {'ON' if fl.PULL_GUARD else 'OFF'} (min SOL {fl.MIN_SOL_RES:g})"
+                    f"  |  mid-to-mid on untouched pools: hypothesis only")
+        text = "\n".join(head + [""] + run(comb, holds, a.cost_pct / 100.0, files))
+    finally:
+        fl.PULL_GUARD, fl.DROP_ARTIFACTS, fl.MIN_SOL_RES = saved
+    print(text, flush=True)
+    return text
+
+
+if __name__ == "__main__":
+    main()

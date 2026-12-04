@@ -1,0 +1,109 @@
+"""12-04: wash-bot rhythm study (detection vs shuffle, causal rules, per-swap wallets)."""
+import json
+import random
+
+from tradingbot import flurry_study as fl
+from tradingbot import wash_rhythm as wr
+
+
+def _wash_rec(period=3, n_legs=40, size=2.0, sol=100.0, tok=1e6, payer="bot", noise_seed=None):
+    """A constant-product pool where one bot buys `size` SOL then sells the same tokens back every `period`
+    slots (B S B S ...). With noise_seed, sides and gaps are random instead."""
+    rng = random.Random(noise_seed)
+    rows, slot, held = [], 0, 0.0
+    for i in range(n_legs):
+        buy = (i % 2 == 0) if noise_seed is None else rng.random() < 0.5
+        if buy:
+            k = sol * tok
+            new_sol = sol + size
+            dtok = tok - k / new_sol
+            sol, tok, held = new_sol, k / new_sol, held + dtok
+            rows.append([0.0, slot, payer, -dtok, size, tok, sol])
+        else:
+            k = sol * tok
+            q = held if held > 0 else 2000.0
+            new_tok = tok + q
+            dsol = sol - k / new_tok
+            sol, tok, held = k / new_tok, new_tok, max(0.0, held - q)
+            rows.append([0.0, slot, payer, q, -dsol, tok, sol])
+        slot += period if noise_seed is None else rng.randint(1, 7)
+    return {"create_ts": 1.0, "txs": rows}
+
+
+def _guard(fn):
+    saved = (fl.PULL_GUARD, fl.DROP_ARTIFACTS, fl.MIN_SOL_RES)
+    try:
+        fl.PULL_GUARD, fl.DROP_ARTIFACTS, fl.MIN_SOL_RES = True, True, 20.0
+        return fn()
+    finally:
+        fl.PULL_GUARD, fl.DROP_ARTIFACTS, fl.MIN_SOL_RES = saved
+
+
+def test_detect_wash_beats_shuffle_and_noise_does_not():
+    wash = _guard(lambda: wr.pool_stats(wr.Series(fl.slot_flow(_wash_rec())), "P"))
+    noise = _guard(lambda: wr.pool_stats(wr.Series(fl.slot_flow(_wash_rec(noise_seed=7))), "Q"))
+    assert wash["alternation"][0] == 1.0 and wash["alternation"][1] < 0.7
+    assert wash["gap repeat"][0] == 1.0
+    assert wash["pair match"][0] > 0.9
+    assert abs(noise["alternation"][0] - noise["alternation"][1]) < 0.25
+
+
+def test_clock_pair_fires_before_the_buy_leg_and_pays():
+    rec = _wash_rec()
+    ser = _guard(lambda: wr.Series(fl.slot_flow(rec)))
+    fires = wr.pool_fires(ser, rec)
+    # trades at 0,3,6,...; slot 0 is the first price (no leg), sells at 3, 9, 15, ...; clock pair decides 2 slots
+    # after a sell once 4 legs (3, 6, 9, 12, 15 -> the sell at 15) are seen
+    assert 15 + 2 in fires["clock pair"] and 15 + 2 in fires["clock pair g2-3"]
+    assert 9 + 2 not in fires["clock pair"]                         # only 3 legs of history
+    r, leg = _guard(lambda: ser.trade(17, 2, 0.01))
+    assert ser.hit(17, 2) and r > 0.02 and leg is not None           # ~+4% buy leg minus 1%
+    assert all(s % 6 == 3 for s in fires["ctrl sell"])
+    assert "clock buys" not in fires
+
+
+def test_swap_legs_and_wallets_only_on_real_sizes():
+    rec = _wash_rec()
+    legs = wr.swap_legs(rec)
+    assert len(legs) == 40 and {lg[2] for lg in legs} == {1, -1}
+    ws = wr.wallet_stats(legs)
+    n, gcv, scv, alt = ws["bot"]
+    assert n == 40 and gcv == 0.0 and alt == 1.0
+    cap = {"create_ts": 1.0, "txs": [[0, s, "w%d" % (s % 2), -1e-9, 1e-9, 1e6, 100.0, True] for s in range(10)]
+           + [[0, s, None, 1e-9, -1e-9, 1e6, 100.0, True] for s in range(10)]}
+    assert wr.swap_legs(cap) == []
+    assert wr.buyer_slots(cap)["w0"] == [0, 2, 4, 6, 8]
+
+
+def test_wallet_clock_and_main(tmp_path):
+    rec = _wash_rec()
+    ser = _guard(lambda: wr.Series(fl.slot_flow(rec)))
+    f = wr.pool_fires(ser, rec)
+    assert 12 + 5 in f["wallet clock"]                               # buys every 6 slots: 0, 6, 12 -> 18, decide 17
+    p = tmp_path / "flows.jsonl"
+    p.write_text("".join(json.dumps({"pool": "P%d" % i, "token_mint": "M%d" % i, "create_ts": float(i),
+                                     "rec": _wash_rec(noise_seed=i if i % 2 else None)}) + "\n" for i in range(4)))
+    saved = (fl.PULL_GUARD, fl.DROP_ARTIFACTS, fl.MIN_SOL_RES)
+    text = wr.main(["--flows", str(p)])
+    assert (fl.PULL_GUARD, fl.DROP_ARTIFACTS, fl.MIN_SOL_RES) == saved
+    assert "PART 1  DETECT" in text and "PART 2  TRADE" in text and "== hold 3 ==" in text
+    assert "clock pair g2-3" in text and "payers with >= 4 legs" in text
+
+
+def test_rug_guard_on_by_default_traps_and_skips():
+    rec = _wash_rec()
+    rows = rec["txs"]
+    last = rows[-1]
+    rows.append([0.0, last[1] + 1, "op", -1.0, -last[6] * 0.6, last[5] * 0.4, last[6] * 0.4])   # SOL falls to 40%
+    ser = _guard(lambda: wr.Series(fl.slot_flow(rec)))
+    assert _guard(lambda: ser.trade(last[1], 2, 0.01)) == (-1.0, None)          # trapped: -100%
+    small = _guard(lambda: wr.Series(fl.slot_flow(_wash_rec(sol=10.0, size=0.2))))
+    assert _guard(lambda: small.trade(20, 2, 0.01)) is None                     # under 20 SOL: skipped
+    seen = {}
+    orig = wr.run
+    wr.run = lambda comb, holds, cost, files: seen.update(g=fl.PULL_GUARD, m=fl.MIN_SOL_RES) or []
+    try:
+        wr.main(["--flows", "/dev/null"])
+    finally:
+        wr.run = orig
+    assert seen == {"g": True, "m": 20.0}
