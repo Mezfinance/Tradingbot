@@ -75,3 +75,30 @@ def test_clock_patch_on_dip_patched_runner(tmp_path):
     plain = subprocess.run([sys.executable, str(runner), "--dip"], capture_output=True, text=True, cwd=tmp_path,
                            env=run_env, timeout=30)
     assert plain.returncode == 0 and "[clock]" not in plain.stdout and "[dip] ON" in plain.stdout
+
+
+def test_longwatch_patch_on_dip_clock_runner(tmp_path):
+    """12-04 longwatch_patch.sh: needs dip_patch, applies after clock_patch, skips on rerun, starts with the flags."""
+    probe, runner = tmp_path / "probe.py", tmp_path / "run_localshred.py"
+    probe.write_text(FAKE_PROBE)
+    runner.write_text(FAKE_RUNNER)
+    env = dict(os.environ, PY=sys.executable)
+    lw = str(ROOT / "deploy/box-patches/longwatch_patch.sh")
+    r = _sh(lw, str(runner), env=env)
+    assert r.returncode != 0 and "dip_patch.sh is not applied" in r.stderr + r.stdout
+    assert _sh(str(ROOT / "deploy/box-patches/dip_patch.sh"), str(probe), str(runner), env=env).returncode == 0
+    assert _sh(str(ROOT / "deploy/box-patches/clock_patch.sh"), str(runner), env=env).returncode == 0
+    r = _sh(lw, str(runner), env=env)
+    assert r.returncode == 0 and "patched (backup" in r.stdout, r.stderr + r.stdout
+    assert "already patched" in _sh(lw, str(runner), env=env).stdout
+    src = runner.read_text()
+    assert 'if executor is not None and f["trade_ok"]:' in src
+    for f in ("dip_trigger.py", "dip_feed.py", "reserve_ws.py", "reserve_tracker.py", "clock_trigger.py"):
+        shutil.copy(ROOT / "tradingbot" / f, tmp_path / f)
+    shutil.copy(ROOT / "tradingbot" / "data" / "pumpswap.py", tmp_path / "pumpswap.py")
+    run_env = dict(os.environ, HELIUS_API_KEY="test", WS_ENDPOINT="ws://127.0.0.1:9", PYTHONPATH="")
+    ok = subprocess.run([sys.executable, str(runner), "--dip", "--clock", "--dip-ttl", "7200", "--dip-idle", "600",
+                         "--dip-max-live", "400"], capture_output=True, text=True, cwd=tmp_path, env=run_env,
+                        timeout=30)
+    assert ok.returncode == 0, ok.stderr
+    assert "[dip] watch: ttl 7200s idle 600s max_live 400, trade only age <= 240s" in ok.stdout

@@ -365,6 +365,92 @@ def collect_dips(have, metas, lo, hi, holds, cost, ks=ACT_KS):
     return out
 
 
+def collect_multidips(have, metas, lo, hi, spans, holds, cost, window=10):
+    """(12-04, "10x" thread) Drops of lo..hi spread over the last K active slots (K in `spans`) ending at slot N,
+    the slots within `window` real slots, entry N+1 (same guard and cost as the live dip rule). An event is the
+    FIRST slot where the K-slot drop reaches lo (the previous slot's K-slot drop was under lo), so a slide fires
+    once, as a live trigger would. kind 'new' = the single-slot move at N is under lo (the live trigger misses it);
+    'single' = N itself is a lo..hi one-slot dip (the live book's trade, for reference); a one-slot move >= hi is
+    dropped (a crash, not a dip). Events carry the collect_dips fields plus span and kind."""
+    tgt = fl._tgt()
+    out = []
+    for m in metas:
+        rec = have.get(m["pool"])
+        flow = fl.slot_flow(rec) if rec else None
+        if not flow:
+            continue
+        bank = fl._slot_bank(flow, m.get("create_ts") or 0.0, tgt)
+        slots, pull = flow["slots"], flow["pull_slot"]
+        traded = [x["slot"] for x in slots if _traded(x)]
+
+        def drop(i, k):
+            j = i - k
+            if j < 0 or slots[i]["slot"] - slots[j]["slot"] > window:
+                return None
+            pj, pi = slots[j].get("price"), slots[i].get("price")
+            return (1.0 - pi / pj) if pj and pi else None
+
+        for k in spans:
+            for i in range(len(slots)):
+                dd = drop(i, k)
+                if dd is None or not lo <= dd < hi:
+                    continue
+                prev = drop(i - 1, k) if i > 0 else None
+                if prev is not None and prev >= lo:
+                    continue
+                one = fl._moveval(bank[i], "down") if i < len(bank) else 0.0
+                if one >= hi:
+                    continue
+                n = slots[i]["slot"]
+                res, flat = {}, {}
+                for h in holds:
+                    r = fl._scalp(slots, pull, i, h, cost, entry_offset=1)
+                    if r is None:
+                        continue
+                    leg = None
+                    if r > -0.999:
+                        pe, px = fl._price_at(slots, n), fl._price_at(slots, n + h)
+                        se, sx = fl._sol_at(slots, n), fl._sol_at(slots, n + h)
+                        if pe and px and se and sx:
+                            leg = (px / pe, se, sx)
+                    res[h] = (r, leg)
+                    flat[h] = not any(n < x <= n + h for x in traded)
+                if not res:
+                    continue
+                act = {kk: sum(1 for x in traded if n - kk <= x < n) for kk in ACT_KS}
+                out.append({"pool": m["pool"], "mint": m.get("token_mint"), "mv": dd, "res": res, "act": act,
+                            "gap": None, "flat": flat, "sol": fl._sol_at(slots, n), "span": k,
+                            "kind": "single" if one >= lo else "new"})
+    return out
+
+
+def multi_dips(events, spans, holds, cost, file_of=None, files=(), busy_k=10, busy_min=6):
+    """Table for collect_multidips: per span and hold, 'new' events (all and busy pools) beside the one-slot dips,
+    with 0.2% / 0.5% of pool SOL size rows for the new ones. The count line is the trade-count multiplier."""
+    out = ["MULTI-SLOT DIPS (drop over the last K active slots ending at N, entry N+1, mean/median % after the "
+           f"{cost*100:g}% round-trip cost; flat% = no trade in (N, N+h])",
+           "new = the one-slot move at N is under the band floor (the live trigger misses these); single = a "
+           "one-slot dip (the live book's trades, for reference). Trust a row only if halves A/B and the files "
+           "agree."]
+    for k in spans:
+        evk = [e for e in events if e["span"] == k]
+        new = [e for e in evk if e["kind"] == "new"]
+        single = [e for e in evk if e["kind"] == "single"]
+        out.append("")
+        out.append(f"==== span {k} active slots: new {len(new)} events in {len({e['pool'] for e in new})} pools, "
+                   f"single {len(single)} ====")
+        for h in holds:
+            out.append(f"== hold {h} ==")
+            busy = [e for e in new if e["act"].get(busy_k, 0) >= busy_min]
+            out += _filter_rows("events", [("new", new), (f"new busy", busy), ("single", single)], h, cost,
+                                file_of, files)
+            rows = [(e["pool"], e["mint"], e["res"][h][0], e["res"][h][1]) for e in new if h in e["res"]]
+            if rows:
+                out.append("-- new, sized (% of pool SOL) --")
+                out += _size_rows(rows, cost, (0.002, 0.005), file_of, files)
+    return out
+
+
 def _filter_rows(title, groups, h, cost, file_of, files):
     """groups: [(label, [event])] -> table lines for hold h."""
     out = [f"-- {title} --",
@@ -707,6 +793,10 @@ def main(argv=None):
     ap.add_argument("--dip-pool-size", action="store_true",
                     help="dips bucketed by pool SOL at N (20-50/50-100/100-200/200-500/500+), 0.5%% and 1%% size rows")
     ap.add_argument("--dip-bands", help="band edges for --dip-pool-size, e.g. 0.1,0.2,0.3,inf (overrides --dip-band)")
+    ap.add_argument("--multi-dips", action="store_true",
+                    help="drops of --dip-band spread over 2-3 active slots (--dip-spans) ending at N, entry N+1")
+    ap.add_argument("--dip-spans", default="2,3", help="active-slot spans for --multi-dips")
+    ap.add_argument("--dip-window", type=int, default=10, help="max real slots a --multi-dips span may cover")
     ap.add_argument("--dip-size-sweep", action="store_true",
                     help="size as %% of pool SOL (0.2-3%%) for all dips and busy pools, holds --dip-holds")
     a = ap.parse_args(argv)
@@ -760,6 +850,19 @@ def main(argv=None):
                   f"hypothesis only\n" \
                 + "\n".join(dip_pool_size(ev, hs, a.cost_pct / 100.0, (0.005, 0.01), comb.file_of,
                                           [p for p, _, _ in comb.per_file], bands=bands))
+            print(text, flush=True)
+            return text
+        if a.multi_dips:
+            lo, hi = (float(x) for x in a.dip_band.split(","))
+            hs = _holds(a.dip_holds)
+            spans = tuple(int(x) for x in a.dip_spans.split(","))
+            ev = collect_multidips(comb, comb.metas, lo, hi, spans, hs, a.cost_pct / 100.0, a.dip_window)
+            text = "\n".join(f"flows {p}: {n} pools, {k} new" for p, n, k in comb.per_file) + "\n" \
+                + f"DOWN {_band_label(lo, hi)} over {a.dip_spans} active slots (<= {a.dip_window} slots)  pools " \
+                  f"{len(comb.metas)}  guard {'ON' if fl.PULL_GUARD else 'OFF'} (min SOL {fl.MIN_SOL_RES:g})  |  " \
+                  f"mid-to-mid, untouched pools: hypothesis only\n" \
+                + "\n".join(multi_dips(ev, spans, hs, a.cost_pct / 100.0, comb.file_of,
+                                       [p for p, _, _ in comb.per_file]))
             print(text, flush=True)
             return text
         if a.dip_size_sweep:

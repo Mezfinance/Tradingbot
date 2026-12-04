@@ -31,6 +31,12 @@ for i, f in enumerate(fires, 1):
             groups.setdefault("last push <= 2 slots before N" if quiet <= 2 else "last push > 2 slots before N", []).append(net)
         if "prev_dip_gap" in f:
             groups.setdefault("repeat dip <= 50 slots" if gap is not None and gap <= 50 else "first dip or > 50 slots", []).append(net)
+        age = f.get("age_s")
+        if age is not None:                                # longwatch patch (12-04): pool age at the fire
+            lab = ("age <= 4 min" if age <= 240 else "age 4-30 min" if age <= 1800 else
+                   "age 30-120 min" if age <= 7200 else "age > 2 h")
+            groups.setdefault(lab, []).append(net)
+            groups.setdefault("traded (age <= trade cap)" if f.get("trade_ok", True) else "measure only (older)", []).append(net)
         nets.append(net)
         if inb:
             nets_in.append(net)
@@ -47,6 +53,11 @@ agg(nets, "all fires (mid-to-mid, after 1% cost)")
 agg(nets_in, "still 20-30% down at the close of N (the study's own trades)")
 for k in sorted(groups):
     agg(groups[k], "  " + k)
+aged = [f for f in fires if f.get("age_s") is not None]
+if aged:
+    hrs = (max(f["slot"] for f in aged) - min(f["slot"] for f in aged)) * 0.4 / 3600   # ~0.4 s per slot
+    old = sum(f["age_s"] > 240 for f in aged)
+    print("since longwatch: %d fires (%d at age <= 4 min, %d older) over %.1f h" % (len(aged), len(aged) - old, old, hrs))
 print("act10 = active slots in the 10 before N (new fires only, '-' if the pool was watched < 10 slots); "
       "gap = slots since the pool's previous 20%+ down push; quiet = slots since its last push (all fires)")
 print("study reference: 20-30% down, N+1, hold 3 = +1.7% mean / +0.8% median, 55% wins")

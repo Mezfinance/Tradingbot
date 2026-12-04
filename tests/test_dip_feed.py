@@ -65,3 +65,29 @@ def test_feed_subscribes_armed_pools_and_fires_on_a_dip():
 def test_ws_url_from_env():
     assert dfm.ws_url_from_env({"WS_ENDPOINT": "wss://a"}) == "wss://a"
     assert dfm.ws_url_from_env({"HELIUS_API_KEY": "k"}).endswith("api-key=k")
+
+
+def test_feed_long_watch_idle_drop_and_cap():
+    """12-04 long watch: idle pools drop before the TTL, max_live refuses new pools, age_s is wall time watched."""
+    now = [100.0]
+    trig = DipTrigger(lambda f: None)
+    ws = FakeWS()
+    feed = dfm.DipFeed("wss://x", lambda pool: _pool_account(), trig, connect=lambda url: ws,
+                       clock=lambda: now[0], log=lambda *a: None, ttl_s=7200, idle_s=600, max_live=1)
+    hook = feed.add_pool_with(None)
+    hook("P"); hook("Q")
+    feed._open()
+    feed.admit()
+    assert list(feed.vaults) == ["P"] and feed.stats["full"] == 1
+    for m, sid in zip(ws.sent, (11, 12)):
+        feed.handle(json.dumps({"id": m["id"], "result": sid}))
+    now[0] += 500
+    feed.handle(_push(11, 50 * SOL, 5))
+    assert feed.age_s("P") == 500
+    now[0] += 500
+    feed.expire()
+    assert "P" in feed.vaults                                        # last push 500 s ago < idle 600
+    now[0] += 200
+    feed.expire()
+    assert "P" not in feed.vaults and feed.stats["idle"] == 1 and feed.stats["expired"] == 0
+    assert feed.age_s("P") is None and "peak=1" in feed.summary()

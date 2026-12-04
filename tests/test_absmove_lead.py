@@ -169,3 +169,36 @@ def test_backrun_entries_use_intra_slot_order():
     assert e["rest"] < 0 and e["act"][10] == 10
     text = "\n".join(al.dip_backrun(ev, st, (2,), 0.0))
     assert "fell further 100%" in text and "entry right after the sell (same slot): n 1" in text
+
+
+def test_multi_dips_two_slot_slide_fires_once_and_one_slot_dip_is_tagged_single():
+    """12-04: a 12% + 12% two-slot slide (~23%) is a 'new' span-2 event once; a one-slot 25% dip is 'single'."""
+    def tx(slot, sol, tok, dtok=-1.0, dsol=0.1):
+        return [0, slot, "w", dtok, dsol, tok, sol]
+    sol, tok = 100.0, 1000.0
+    txs = [tx(s, sol, tok) for s in range(5)]
+    g = 0.88 ** 0.5                                     # price x0.88 per step, k kept
+    txs.append(tx(10, sol * g, tok / g, dtok=1.0, dsol=-1.0))
+    txs.append(tx(11, sol * g * g, tok / g / g, dtok=1.0, dsol=-1.0))
+    txs.append(tx(12, sol * g * g * 0.99, tok / g / g / 0.99, dtok=1.0, dsol=-1.0))   # keeps sliding a little
+    s2, t2 = sol * g * g * 0.99, tok / g / g / 0.99
+    for s in range(13, 40):
+        txs.append(tx(s, s2, t2))
+    f = 0.75 ** 0.5                                     # one-slot 25% dip at 40
+    txs.append(tx(40, s2 * f, t2 / f, dtok=1.0, dsol=-1.0))
+    txs.append(tx(41, s2 * f, t2 / f))
+    txs.append(tx(45, s2 * f, t2 / f))
+    rec = {"create_ts": 1.0, "txs": txs}
+    saved = (fl.PULL_GUARD, fl.DROP_ARTIFACTS, fl.MIN_SOL_RES)
+    try:
+        fl.PULL_GUARD, fl.DROP_ARTIFACTS, fl.MIN_SOL_RES = True, True, 20.0
+        ev = al.collect_multidips({"P": rec}, [{"pool": "P", "token_mint": "M", "create_ts": 1.0}], 0.2, 0.3,
+                                  (2,), (2, 3), 0.01)
+    finally:
+        fl.PULL_GUARD, fl.DROP_ARTIFACTS, fl.MIN_SOL_RES = saved
+    new = [e for e in ev if e["kind"] == "new"]
+    single = [e for e in ev if e["kind"] == "single"]
+    assert len(new) == 1 and abs(new[0]["mv"] - 0.2256) < 0.001      # fires at slot 11, not again at 12
+    assert len(single) == 1 and abs(single[0]["mv"] - 0.25) < 0.001
+    text = "\n".join(al.multi_dips(ev, (2,), (2, 3), 0.01, file_of={"P": "f"}, files=("f",)))
+    assert "span 2 active slots: new 1 events in 1 pools, single 1" in text and "new, sized" in text

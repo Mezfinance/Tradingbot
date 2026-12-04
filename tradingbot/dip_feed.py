@@ -14,6 +14,11 @@ vault push goes to the tracker, and the pool's pair goes to the trigger once bot
 (dip_trigger.tracker_feed). Subscriptions drop `ttl_s` after the pool is watched (the study's fresh window: the
 captures cover ~180-240 s after first sight). Everything runs on one thread, so the socket is never shared.
 
+Long watch (12-04, "10x" thread): the 240 s TTL meant the live book only ever saw a pool's first 4 minutes. With a
+longer `ttl_s` a pool is also dropped once it has had no vault push for `idle_s` (dead or abandoned pools stop
+costing subscriptions), and `max_live` (0 = no cap) refuses new pools while that many are watched (stat `full`).
+`age_s(pool)` = seconds since the pool was first watched, stamped on fires by the runner.
+
 `connect(url)` returns an object with send(text) and recv(timeout) -> text | None; `ws_connect` adapts either
 websocket-client or the `websockets` sync client, whichever the box has. The WS URL comes from the box env
 (WS_ENDPOINT / HELIUS_WS_URL, else built from HELIUS_API_KEY = the research key); never put a key on the command
@@ -89,9 +94,13 @@ def ws_connect(url):
 class DipFeed:
     def __init__(self, ws_url: str, fetch_account: Callable[[str], Optional[bytes]], trig,
                  is_armed: Optional[Callable[[str], Optional[bool]]] = None, connect=ws_connect,
-                 ttl_s: float = 240.0, log=print, clock=time.time, summary_s: float = 60.0):
+                 ttl_s: float = 240.0, log=print, clock=time.time, summary_s: float = 60.0,
+                 idle_s: float = 0.0, max_live: int = 0):
         self.url, self.fetch, self.trig, self.is_armed = ws_url, fetch_account, trig, is_armed
         self.connect, self.ttl, self.log, self.clock, self.summary_s = connect, ttl_s, log, clock, summary_s
+        self.idle_s, self.max_live = idle_s, max_live
+        self.last_push: dict[str, float] = {}
+        self.peak_live = 0
         self.tracker = ReserveTracker()
         self.subs = rws.SubManager()
         self.feed = tracker_feed(self.tracker, trig)
@@ -100,7 +109,8 @@ class DipFeed:
         self.watch_t: dict[str, float] = {}
         self.max_slot = 0
         self.ws = None
-        self.stats = {"queued": 0, "watched": 0, "not_armed": 0, "no_vaults": 0, "expired": 0, "reconnects": 0}
+        self.stats = {"queued": 0, "watched": 0, "not_armed": 0, "no_vaults": 0, "expired": 0, "reconnects": 0,
+                      "idle": 0, "full": 0}
 
     # -- consumer hook ----------------------------------------------------------------------------------------
     def add_pool(self, pool: str) -> None:
@@ -130,6 +140,9 @@ class DipFeed:
             if not ok:
                 self.stats["not_armed"] += 1
                 continue
+            if self.max_live and len(self.vaults) >= self.max_live:
+                self.stats["full"] += 1
+                continue
             try:
                 v = rws.pool_vaults(self.fetch(pool))
             except Exception as e:                            # a bad read never stops the loop
@@ -142,7 +155,8 @@ class DipFeed:
 
     def watch(self, pool: str, v: dict) -> None:
         self.vaults[pool] = (v["sol_vault"], v["token_vault"])
-        self.watch_t[pool] = self.clock()
+        self.watch_t[pool] = self.last_push[pool] = self.clock()
+        self.peak_live = max(self.peak_live, len(self.vaults))
         self.tracker.watch(pool, v["sol_vault"], v["token_vault"])
         self.trig.mints[pool] = v.get("token_mint")
         self.stats["watched"] += 1
@@ -171,12 +185,18 @@ class DipFeed:
         self.tracker.on_push(vault, data, slot)
         vp = self.tracker._vault.get(vault)
         if vp:
+            self.last_push[vp[0]] = self.clock()
             self.feed(vp[0])
+
+    def age_s(self, pool: str) -> Optional[float]:
+        t = self.watch_t.get(pool)
+        return None if t is None else self.clock() - t
 
     def expire(self) -> None:
         now = self.clock()
         for pool, t in list(self.watch_t.items()):
-            if now - t <= self.ttl:
+            idle = self.idle_s and now - self.last_push.get(pool, t) > self.idle_s
+            if now - t <= self.ttl and not idle:
                 continue
             for sid in self.subs.drop(pool):
                 if self.ws is not None:
@@ -188,15 +208,17 @@ class DipFeed:
             self.tracker.unwatch(pool, sv, tv)
             self.trig.forget(pool)
             self.watch_t.pop(pool, None)
-            self.stats["expired"] += 1
+            self.last_push.pop(pool, None)
+            self.stats["idle" if idle and now - t <= self.ttl else "expired"] += 1
         if self.max_slot:
             self.trig.flush(self.max_slot)
 
     def summary(self) -> str:
         s = self.stats
-        return ("%s | pools queued=%d watched=%d live=%d not_armed=%d no_vaults=%d expired=%d reconnects=%d"
-                % (self.trig.summary(), s["queued"], s["watched"], len(self.vaults), s["not_armed"],
-                   s["no_vaults"], s["expired"], s["reconnects"]))
+        return ("%s | pools queued=%d watched=%d live=%d peak=%d not_armed=%d no_vaults=%d expired=%d idle=%d full=%d "
+                "reconnects=%d" % (self.trig.summary(), s["queued"], s["watched"], len(self.vaults), self.peak_live,
+                                   s["not_armed"], s["no_vaults"], s["expired"], s["idle"], s["full"],
+                                   s["reconnects"]))
 
     def _open(self):
         self.ws = self.connect(self.url)
