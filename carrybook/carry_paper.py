@@ -12,13 +12,16 @@ volume tiers (spot 1M/5M/10M/25M/50M, derivatives 10M/25M/50M/100M/250M; each op
 That tier picks the borrow caps and hourly rates from /v5/spot-margin-trade/data and the taker fees (TIER_FEES, spot +
 perp taker per side; third-party table, check against Bybit's fee page). CARRY_VIP pins a level name instead, and
 CARRY_FEE >= 0 pins a flat round-trip fee %.
-Size = min(MAX_USD, TURN_FRAC x spot 24 h turnover, OI_FRAC x perp OI, max borrow x spot bid, free capital / CAP_MULT).
+Size = min(MAX_USD, TURN_FRAC x spot 24 h turnover, OI_FRAC x perp OI, max borrow x spot bid, free capital / CAP_MULT,
+depth), depth (12-04, Jerome) = the largest size whose round trip walked on the live order books (perp asks + spot
+bids to open, perp bids + spot asks to close) costs <= SLIP_MAX % beyond the touch. Both legs fill at the order-book
+VWAP for their size at open and for the held quantities at close (touch fills only if the books can't be read).
 Single file, stdlib only, so it runs on shortbook-paper beside the shortbook without a deploy:
   python carry_paper.py run      # loop forever (POLL_S)
   python carry_paper.py once     # one cycle, prints what it did
   python carry_paper.py report   # open + closed positions, NAV
 Env (all optional): CARRY_DB=/data/carry/paper.db CARRY_CAPITAL=100000 CARRY_MAX_USD=20000 CARRY_TURN_FRAC=0.02
-CARRY_OI_FRAC=0.05 CARRY_CAP_MULT=2 CARRY_ENTRY=2 CARRY_EXIT_FRAC=0.5 CARRY_FEE=-1 (tier fees) CARRY_CAP_DAYS=30
+CARRY_OI_FRAC=0.05 CARRY_CAP_MULT=2 CARRY_ENTRY=2 CARRY_EXIT_FRAC=0.5 CARRY_FEE=-1 (tier fees) CARRY_SLIP_MAX=0.5 CARRY_CAP_DAYS=30
 CARRY_POLL_S=60 CARRY_BORROW_FALLBACK=0.44 (%/day) CARRY_VIP=auto CARRY_MIN_USD=500 CARRY_COOLDOWN_H=6
 After any close the perp is blocked until its live rate has cooled under the exit level AND COOLDOWN_H has passed,
 except a close on 'funding turned positive': that perp re-arms as soon as live funding is back at ENTRY (borrow is
@@ -33,7 +36,7 @@ CFG = dict(DB=_e("DB", "/data/carry/paper.db"), CAPITAL=_e("CAPITAL", 100000.0),
            TURN_FRAC=_e("TURN_FRAC", 0.02), OI_FRAC=_e("OI_FRAC", 0.05), CAP_MULT=_e("CAP_MULT", 2.0),
            ENTRY=_e("ENTRY", 2.0), EXIT_FRAC=_e("EXIT_FRAC", 0.5), FEE=_e("FEE", -1.0), CAP_DAYS=_e("CAP_DAYS", 30.0),
            POLL_S=_e("POLL_S", 60.0), BORROW_FALLBACK=_e("BORROW_FALLBACK", 0.44), VIP=_e("VIP", "auto"),
-           MIN_USD=_e("MIN_USD", 500.0), COOLDOWN_H=_e("COOLDOWN_H", 6.0))
+           MIN_USD=_e("MIN_USD", 500.0), COOLDOWN_H=_e("COOLDOWN_H", 6.0), SLIP_MAX=_e("SLIP_MAX", 0.5))
 API = "https://api.bybit.com"
 ASSET_TIERS = [100e3, 250e3, 500e3, 1e6, 2e6]          # USD balance for VIP 1..5 (Bybit VIP page, 2026-10)
 SPOT_TIERS = [1e6, 5e6, 10e6, 25e6, 50e6]              # 30-day spot volume for VIP 1..5
@@ -96,6 +99,11 @@ class Bybit:
                     out[s["symbol"]] = norm(s["baseCoin"])
             cur = r.get("nextPageCursor")
             if not cur: return out
+    def orderbook(self, cat, sym):
+        """(asks, bids) as [(price, qty)] best first, or None."""
+        r = self.get("/v5/market/orderbook", {"category": cat, "symbol": sym, "limit": 200 if cat == "spot" else 500})
+        if not r: return None
+        return [(float(a), float(b)) for a, b in r.get("a") or []], [(float(a), float(b)) for a, b in r.get("b") or []]
     def tickers(self, cat):
         r = self.get("/v5/market/tickers", {"category": cat})
         return {t["symbol"]: t for t in (r or {}).get("list") or []} if r is not None else None
@@ -132,6 +140,47 @@ def live_day(pt):
     if r is None: return None
     ih = f(pt.get("fundingIntervalHour"), 8.0) or 8.0
     return -r * 100 * 24 / ih
+
+def walk_usd(levels, usd):
+    """(qty, vwap) to trade `usd` through `levels` (best first); None if the book is too thin."""
+    got = cost = 0.0
+    for px, q in levels:
+        take = min(q, (usd - cost) / px)
+        got += take; cost += take * px
+        if cost >= usd * (1 - 1e-9): return got, cost / got
+    return None
+
+def walk_qty(levels, qty):
+    """vwap to trade `qty` coins through `levels`; None if the book is too thin."""
+    got = cost = 0.0
+    for px, q in levels:
+        take = min(q, qty - got)
+        got += take; cost += take * px
+        if got >= qty * (1 - 1e-9): return cost / got
+    return None
+
+def round_trip_slip(books, usd):
+    """% of size lost beyond the touch on open (buy perp asks, sell spot bids) + close (sell perp bids, buy spot asks)
+    if all four sides were walked on today's books; None if any side can't take it."""
+    (pa, pb), (sa, sb) = books
+    legs = [(pa, +1), (sb, -1), (pb, -1), (sa, +1)]
+    tot = 0.0
+    for lv, sign in legs:
+        if not lv: return None
+        w = walk_usd(lv, usd)
+        if w is None: return None
+        tot += sign * (w[1] / lv[0][0] - 1) * 100
+    return tot
+
+def depth_cap(books, hi, slip_max):
+    """Largest size <= hi (USD) whose round_trip_slip is <= slip_max %."""
+    ok = lambda x: (lambda v: v is not None and v <= slip_max)(round_trip_slip(books, x))
+    if ok(hi): return hi
+    lo = 0.0
+    for _ in range(30):
+        mid = (lo + hi) / 2
+        lo, hi = (mid, hi) if ok(mid) else (lo, mid)
+    return lo
 
 def trailing(rows, now):
     """Sum of settled funding rates in the last 24 h, in % (negative = longs receive)."""
@@ -239,8 +288,15 @@ class Book:
                 "oi": self.c["OI_FRAC"] * (f(pt.get("openInterestValue"), 0) or 0), "borrow": max_qty * sbid if max_qty else 0,
                 "capital": max(0.0, nav - used) / self.c["CAP_MULT"]}
         size, why = min((v, k) for k, v in lims.items())
+        books = self.books(s, f"{base}USDT")
+        if books:                                    # 12-04 Jerome: size to live depth, fill at the book VWAP
+            cap = depth_cap(books, size, self.c["SLIP_MAX"])
+            if cap < size: size, why = cap, "depth"
         if size < self.c["MIN_USD"]:
             self.ev("pass", perp=s, live=round(ld, 3), why=f"size ${size:,.0f} limited by {why}", tier=self.tier); return
+        if books:
+            ask = walk_usd(books[0][0], size)[1]
+            sbid = walk_usd(books[1][1], size)[1]
         fee = self.fee_side(size)
         self.db.execute("""INSERT INTO positions (base, perp, spot, opened, size_usd, perp_qty, perp_px, spot_qty, spot_px,
             entry_trailing, fee_usd, last_fund_ts, last_borrow_ts, last_perp, last_spot, status)
@@ -248,6 +304,12 @@ class Book:
             (base, s, f"{base}USDT", now, size, size / ask, ask, size / sbid, sbid, -ld, fee, now, now, ask, sbid))
         self.ev("open", perp=s, size=round(size), limit=why, tier=self.tier, live_pct_day=round(ld, 3), perp_px=ask, spot_px=sbid,
                 borrow_pct_day=round(rate_h * 2400, 3))
+
+    def books(self, perp, spot):
+        """((perp asks, perp bids), (spot asks, spot bids)) from live order books, or None (then touch fills)."""
+        if not hasattr(self.api, "orderbook"): return None
+        a, b = self.api.orderbook("linear", perp), self.api.orderbook("spot", spot)
+        return (a, b) if a and b and all(a) and all(b) else None
 
     def mark(self, p, rows, pt, st, now):
         last_perp = f(pt.get("markPrice")) or f(pt.get("lastPrice")) or p["last_perp"]
@@ -271,7 +333,12 @@ class Book:
                   "funding cooled" if ld is not None and ld < self.c["ENTRY"] * self.c["EXIT_FRAC"] else
                   "hold cap" if (now - p["opened"]) / 86400 >= self.c["CAP_DAYS"] else None)
         if reason:
-            self.close(p["id"], reason, f(pt.get("bid1Price")) or last_perp, f(st.get("ask1Price")) or last_spot, now,
+            perp_x, spot_x = f(pt.get("bid1Price")) or last_perp, f(st.get("ask1Price")) or last_spot
+            bk = self.books(p["perp"], p["spot"])
+            if bk:                                   # close both legs at the book VWAP for the held quantities
+                perp_x = walk_qty(bk[0][1], p["perp_qty"]) or bk[0][1][-1][0]
+                spot_x = walk_qty(bk[1][0], p["spot_qty"]) or bk[1][0][-1][0]
+            self.close(p["id"], reason, perp_x, spot_x, now,
                        None if ld is None else -ld)
 
     def close(self, pid, reason, perp_bid, spot_ask, now, tr=None):

@@ -154,3 +154,48 @@ def test_positive_funding_close_rearms_without_cooldown_when_funding_flips_back(
     assert not b.open_pos()
     api.pred = -0.005; api.t += 600; b.cycle()            # 'funding cooled' close keeps the 6 h cooldown
     assert not b.open_pos()
+
+
+def test_walk_and_round_trip_slip():
+    asks = [(1.0, 1000), (1.1, 1000)]
+    assert cp.walk_usd(asks, 500) == (500, 1.0)
+    q, px = cp.walk_usd(asks, 1550)
+    assert abs(q - 1500) < 1e-9 and abs(px - 1550 / 1500) < 1e-12
+    assert cp.walk_usd(asks, 5000) is None
+    assert abs(cp.walk_qty(asks, 1500) - 1550 / 1500) < 1e-12
+    flat = ([(1.0, 1e6)], [(1.0, 1e6)])
+    assert cp.round_trip_slip((flat, flat), 10_000) == 0.0
+
+
+class BookApi(FakeApi):
+    """Deep perp book, thin spot book: the spot bid side has $1,000 at 1.00 then $1e6 at 0.95."""
+    def orderbook(self, cat, sym):
+        if cat == "linear":
+            return [(self.perp_px, 1e9)], [(self.perp_px, 1e9)]
+        return [(self.spot_px, 1e9)], [(self.spot_px, 1000.0), (self.spot_px * 0.95, 1e6)]
+
+
+def test_entry_is_capped_by_depth_and_fills_at_the_vwap(tmp_path):
+    cfg = dict(cp.CFG, DB=str(tmp_path / "p.db"), SLIP_MAX=0.5)
+    api = BookApi()
+    b = cp.Book(cfg, api, now=lambda: api.t, log=lambda *a: None)
+    b.cycle()
+    p = b.open_pos()[0]
+    # 0.5% beyond touch on the spot bid side: x with (1000 + 0.95 (x-1000)/0.95 ...) -> size just over $1,000
+    assert 1000 < p["size_usd"] < 1200
+    slip = (1 - p["spot_px"]) * 100
+    assert 0 < slip <= 0.5 + 1e-6
+    ev = [r[0] for r in b.db.execute("SELECT data FROM events WHERE kind='open'")]
+    assert '"limit": "depth"' in ev[0]
+
+
+def test_close_fills_at_the_book_vwap_for_the_held_quantities(tmp_path):
+    cfg = dict(cp.CFG, DB=str(tmp_path / "p.db"))
+    api = BookApi()
+    b = cp.Book(cfg, api, now=lambda: api.t, log=lambda *a: None)
+    b.cycle()
+    p = b.open_pos()[0]
+    api.pred = 0.0001; api.t += 60; b.cycle()        # positive live rate -> close
+    c = b.db.execute("SELECT * FROM positions").fetchone()
+    assert c["status"] == "closed" and c["exit_perp_px"] == 1.0 and c["exit_spot_px"] == 1.0
+    assert abs(c["spot_qty"] - p["spot_qty"]) < 1e-9
