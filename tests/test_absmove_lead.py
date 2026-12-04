@@ -132,3 +132,40 @@ def test_dip_pool_size_crosses_move_bands():
     assert "-- 200-500 SOL: n 1" in b10 and "-- 500-inf SOL: n 1" in b10 and "-- 20-50 SOL: n 0" in b10
     assert "-- 20-50 SOL: n 1" in text.split("DOWN 20-30%")[1].split("== hold")[0]
     assert "DOWN 30-inf%" in text
+
+
+def _sell_to(sol, tok, drop):
+    k = sol * tok
+    f = (1 - drop) ** 0.5
+    return sol * f, k / (sol * f)
+
+
+def test_backrun_entries_use_intra_slot_order():
+    sol, tok = 100.0, 1000.0
+    p0 = sol / tok
+    txs = [[0, s, "w%d" % s, -1.0, 0.01, tok, sol] for s in range(10)]
+    s1, t1 = _sell_to(sol, tok, 0.25)                   # trigger tx: -25%
+    s2, t2 = _sell_to(sol, tok, 0.28)                   # slot keeps falling
+    txs += [[0, 10, "a", 1.0, -1.0, t1, s1], [0, 10, "b", 1.0, -1.0, t2, s2], [0, 10, "c", 1.0, -0.5, t2, s2]]
+    s3, t3 = _sell_to(sol, tok, 0.20)                   # recovers in N+1..
+    txs += [[0, 11, "d", -1.0, 1.0, t3, s3], [0, 12, "e", -1.0, 0.1, t3, s3], [0, 13, "f", -1.0, 0.1, t3, s3]]
+    rec = {"create_ts": 1.0, "txs": txs}
+    saved = (fl.PULL_GUARD, fl.DROP_ARTIFACTS, fl.MIN_SOL_RES)
+    try:
+        fl.PULL_GUARD, fl.DROP_ARTIFACTS, fl.MIN_SOL_RES = True, True, 20.0
+        ev, st = al.collect_backrun({"P": rec}, [{"pool": "P", "token_mint": "M"}], 0.2, 0.3, (2,), 0.0)
+        merge = {"txs": txs + [[0, 5, None, 0.0, 0.0, tok, sol]]}
+        _, st2 = al.collect_backrun({"P": merge}, [{"pool": "P", "token_mint": "M"}], 0.2, 0.3, (2,), 0.0)
+    finally:
+        fl.PULL_GUARD, fl.DROP_ARTIFACTS, fl.MIN_SOL_RES = saved
+    assert st["events"] == 1 and st2["pools_merge"] == 1 and st2["events"] == 0
+    e = ev[0]
+    px = s3 / t3
+    right = e["res"][("right after the sell (same slot)", 2)][0]
+    nplus1 = e["res"][("N+1 (front, = end of N)", 2)][0]
+    later = e["res"][("3 txs later (same slot)", 2)][0]        # only 2 more txs in N -> end of N
+    assert abs(right - (px / (s1 / t1) - 1)) < 1e-9 and abs(nplus1 - (px / (s2 / t2) - 1)) < 1e-9
+    assert later == nplus1 and nplus1 > right                    # the slot kept falling: N+1 was the better entry
+    assert e["rest"] < 0 and e["act"][10] == 10
+    text = "\n".join(al.dip_backrun(ev, st, (2,), 0.0))
+    assert "fell further 100%" in text and "entry right after the sell (same slot): n 1" in text

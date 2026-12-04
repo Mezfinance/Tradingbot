@@ -513,6 +513,128 @@ def dip_pool_size(events, holds, cost, fracs=(0.005, 0.01), file_of=None, files=
     return out
 
 
+BACKRUN_ENTRIES = (("right after the sell (same slot)", 0), ("3 txs later (same slot)", 3), ("N+1 (front, = end of N)", None))
+
+
+def _is_merge(rec):
+    """A capture merge carries Helius price anchors (token delta 0, no payer) and only end-of-slot reserves on its
+    rows, so it has no intra-slot order. Helius history recs (launch_record, the flows cache) are per tx, in block
+    order (getTransactionsForAddress sortOrder asc)."""
+    return any(t[3] == 0.0 and t[2] is None for t in rec.get("txs") or [])
+
+
+def collect_backrun(have, metas, lo, hi, holds, cost, busy_k=10):
+    """(12-04, Jerome: get in right after the sell, in the same slot) The live trigger's own event, per tx: the
+    first tx in slot N whose post-tx price is lo..hi below the previous active slot's end price (min SOL, pull and
+    token-collapse checks as dip_trigger). Entries: right behind that tx, 3 txs later in N (or the end of N if
+    fewer remain), and the front of N+1 (= end of N). Every entry exits at the end of N+h, so the rows differ only
+    in the entry price. Trap (-100%) if the SOL reserve falls to <= half the entry's SOL anywhere from the entry
+    to the exit, or an LP pull lands in [N, N+h]. Capture merges have no intra-slot order and are skipped.
+    Returns (events, stats); event = {pool, mint, act, sol, rest, close_in_band, res: {(entry, h): (ret, leg)}}."""
+    stats = {"pools_per_tx": 0, "pools_merge": 0, "events": 0}
+    out = []
+    for m in metas:
+        rec = have.get(m["pool"])
+        if not rec:
+            continue
+        if _is_merge(rec):
+            stats["pools_merge"] += 1
+            continue
+        flow = fl.slot_flow(rec)
+        if not flow:
+            continue
+        stats["pools_per_tx"] += 1
+        slots, pull = flow["slots"], flow["pull_slot"]
+        kept = {x["slot"] for x in slots}
+        by_slot = defaultdict(list)
+        for t in rec["txs"]:
+            if t[1] is None or (len(t) > 8 and t[8]):
+                continue
+            if t[5] and t[5] > 0 and t[6] is not None:
+                by_slot[t[1]].append((float(t[6]), float(t[5])))         # (sol after, tok after), block order
+        traded = [x["slot"] for x in slots if _traded(x)]
+        for i in range(1, len(slots)):
+            n = slots[i]["slot"]
+            prev = slots[i - 1]
+            if n not in kept or not prev.get("price") or not prev.get("sol") or not prev.get("tok"):
+                continue
+            seq = by_slot.get(n) or []
+            j = None
+            for k, (sol, tok) in enumerate(seq):
+                mv = (sol / tok) / prev["price"] - 1.0
+                if lo <= -mv < hi:
+                    j = k
+                    break
+            if j is None:
+                continue
+            sol_j, tok_j = seq[j]
+            if sol_j < fl.MIN_SOL_RES or sol_j <= fl.PULL_DROP_FRAC * prev["sol"] or tok_j < 0.15 * prev["tok"]:
+                continue
+            p_end = slots[i]["price"]
+            close = p_end / prev["price"] - 1.0
+            res = {}
+            for lab, extra in BACKRUN_ENTRIES:
+                if extra is None:
+                    pe, se, s_from = p_end, slots[i]["sol"], n + 1
+                else:
+                    jj = j + extra
+                    if jj < len(seq):
+                        se, tk = seq[jj]
+                        pe, s_from = se / tk, n
+                    else:
+                        pe, se, s_from = p_end, slots[i]["sol"], n + 1
+                for h in holds:
+                    px, sx = fl._price_at(slots, n + h), fl._sol_at(slots, n + h)
+                    if not px or not se:
+                        continue
+                    trapped = pull is not None and n <= pull <= n + h
+                    if fl.PULL_GUARD and not trapped:
+                        floor = fl.PULL_DROP_FRAC * se
+                        trapped = any(s_from <= x["slot"] <= n + h and x.get("sol") is not None and x["sol"] <= floor
+                                      for x in slots) or (s_from == n and slots[i]["sol"] is not None
+                                                          and slots[i]["sol"] <= floor)
+                    if trapped:
+                        res[(lab, h)] = (-1.0, None)
+                    else:
+                        g = px / pe
+                        res[(lab, h)] = (max(-1.0, min(g - 1.0 - cost, fl.RET_CAP)), (g, se, sx))
+            if not res:
+                continue
+            stats["events"] += 1
+            out.append({"pool": m["pool"], "mint": m.get("token_mint"), "sol": sol_j,
+                        "act": {busy_k: sum(1 for x in traded if n - busy_k <= x < n)},
+                        "rest": p_end / (sol_j / tok_j) - 1.0, "close_in_band": lo <= -close < hi, "res": res})
+    return out, stats
+
+
+def dip_backrun(events, stats, holds, cost, fracs=(0.005, 0.01), file_of=None, files=(), busy_k=10, busy_min=6):
+    out = ["SAME-SLOT ENTRY (backrun) vs N+1. Event = the live trigger's: first tx in slot N whose price is in the "
+           "band vs the previous slot's end. Every entry exits at the end of N+h; size rows = % of pool SOL at entry "
+           f"(constant-product impact both legs) plus the {cost*100:g}% cost; mean/median %.",
+           f"pools with per-tx order {stats['pools_per_tx']}, capture merges skipped (no intra-slot order) "
+           f"{stats['pools_merge']}, events {stats['events']}"]
+    if events:
+        rest = [e["rest"] for e in events]
+        out.append(f"rest of slot N after the trigger tx (end of N / trigger price - 1): mean {statistics.fmean(rest)*100:+.1f}% "
+                   f"median {statistics.median(rest)*100:+.1f}%  fell further {100*sum(r < 0 for r in rest)/len(rest):.0f}%  "
+                   f"bounced {100*sum(r > 0 for r in rest)/len(rest):.0f}%  |  still in band at the close of N "
+                   f"{100*sum(e['close_in_band'] for e in events)/len(events):.0f}%")
+    sets = [("all dips", events),
+            (f"busy pools (>= {busy_min} active slots in the {busy_k} before N)",
+             [e for e in events if e["act"].get(busy_k, 0) >= busy_min])]
+    for h in holds:
+        out.append("")
+        out.append(f"== exit at the end of N+{h} ==")
+        for lab, evs in sets:
+            out.append(f"#### {lab}")
+            for ent, _ in BACKRUN_ENTRIES:
+                rows = [(e["pool"], e["mint"], *e["res"][(ent, h)]) for e in evs if (ent, h) in e["res"]]
+                out.append(f"-- entry {ent}: n {len(rows)}, pools {len({r[0] for r in rows})} --")
+                if rows:
+                    out += _size_rows(rows, cost, fracs, file_of, files)
+    return out
+
+
 def _pct(x):
     return "   -  " if x is None else f"{x * 100:+6.1f}"
 
@@ -580,6 +702,8 @@ def main(argv=None):
                     help="recent-activity and repeat-dip filters on the down band --dip-band (entry N+1)")
     ap.add_argument("--dip-band", default="0.2,0.3", help="lo,hi of the down move for --dip-filters")
     ap.add_argument("--dip-holds", default="2,3")
+    ap.add_argument("--dip-backrun", action="store_true",
+                    help="entry right behind the dip's sell in slot N (and 3 txs later) vs N+1; per-tx recs only")
     ap.add_argument("--dip-pool-size", action="store_true",
                     help="dips bucketed by pool SOL at N (20-50/50-100/100-200/200-500/500+), 0.5%% and 1%% size rows")
     ap.add_argument("--dip-bands", help="band edges for --dip-pool-size, e.g. 0.1,0.2,0.3,inf (overrides --dip-band)")
@@ -608,6 +732,17 @@ def main(argv=None):
                   f"(min SOL {fl.MIN_SOL_RES:g})  |  mid-to-mid, untouched pools: hypothesis only\n" \
                 + "\n".join(band_sweep(ev, hs, a.cost_pct / 100.0, a.min_n, a.min_pools, 5, comb.file_of,
                                        [p for p, _, _ in comb.per_file]))
+            print(text, flush=True)
+            return text
+        if a.dip_backrun:
+            lo, hi = (float(x) for x in a.dip_band.split(","))
+            hs = _holds(a.dip_holds)
+            ev, st = collect_backrun(comb, comb.metas, lo, hi, hs, a.cost_pct / 100.0)
+            text = "\n".join(f"flows {p}: {n} pools, {k} new" for p, n, k in comb.per_file) + "\n" \
+                + f"DOWN {_band_label(lo, hi)}  pools {len(comb.metas)}  guard {'ON' if fl.PULL_GUARD else 'OFF'} " \
+                  f"(min SOL {fl.MIN_SOL_RES:g})  |  untouched pools: hypothesis only\n" \
+                + "\n".join(dip_backrun(ev, st, hs, a.cost_pct / 100.0, (0.005, 0.01), comb.file_of,
+                                        [p for p, _, _ in comb.per_file]))
             print(text, flush=True)
             return text
         if a.dip_pool_size:
