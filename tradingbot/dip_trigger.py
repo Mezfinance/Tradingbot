@@ -23,6 +23,11 @@ Checks before a fire (the live form of the study's guard):
                 swap barely changes k = sol x tok (fees only); a pair whose k moved more than `k_tol` from the
                 previous end is skipped as torn (an LP add/remove moves k too, and those are not dips either).
 
+Pre-N activity (12-04, measure only, never changes a fire): each fire and result carries act5/act10/act20 =
+active slots (slots with a vault push) in [N-K, N-1], `watched_slots` = N - first slot seen for the pool (act is
+undercounted when this is under K), and `prev_dip_gap` = slots since the pool's previous push that was >= `lo` below
+its previous slot end (None = first). The study (`absmove_lead --dip-filters`) had >= 6 of 10 as the best bucket.
+
 Each fire carries `size_lamports` = `size_frac` x the pool's SOL at the fire (Jerome: 0.2% of the pool, no max).
 
 Mid-to-mid tracking: for every fire the trigger later emits a result with the study's own numbers for that trade:
@@ -32,7 +37,10 @@ are in those pushes; at 0.2% of the pool that is ~0.4% per leg. Compare with the
 """
 from __future__ import annotations
 
+import collections
 from typing import Callable, Optional
+
+ACT_KS = (5, 10, 20)
 
 
 class DipTrigger:
@@ -49,6 +57,10 @@ class DipTrigger:
         self._fired: set = set()                           # (pool, slot) already fired
         self._open: dict[str, list[dict]] = {}             # pool -> fires awaiting their mid-to-mid result
         self.mints: dict[str, str] = {}
+        self._slots: dict[str, collections.deque] = {}     # pool -> recent distinct active slots
+        self._first: dict[str, int] = {}                   # pool -> first slot seen
+        self._last_dip: dict[str, int] = {}                # pool -> last slot with a >= lo down push
+        self._gap: dict[str, Optional[int]] = {}          # pool -> prev_dip_gap of its latest dip slot
         self.stats = {"pushes": 0, "fires": 0, "skip_pull": 0, "skip_min_sol": 0, "skip_artifact": 0,
                       "skip_torn": 0, "results": 0}
 
@@ -64,6 +76,10 @@ class DipTrigger:
         if cur is not None and slot > cur[0]:
             self._close(pool, cur)
         self._cur[pool] = (slot, sol, tok)
+        self._first.setdefault(pool, slot)
+        dq = self._slots.setdefault(pool, collections.deque(maxlen=64))
+        if not dq or dq[-1] != slot:
+            dq.append(slot)
         self._track(pool, slot, sol, tok)
         prev = self._prev.get(pool)
         if prev is None or (pool, slot) in self._fired:
@@ -89,7 +105,14 @@ class DipTrigger:
                 self.stats["skip_torn"] += 1
             return None
         move = (sol / tok) / (ps / pt) - 1.0
-        if not (self.lo <= -move < self.hi):
+        if -move >= self.lo:
+            last = self._last_dip.get(pool)
+            if last != slot:
+                self._gap[pool] = None if last is None else slot - last
+                self._last_dip[pool] = slot
+        else:
+            return None
+        if -move >= self.hi:
             return None
         if sol <= self.pull_frac * ps:
             self.stats["skip_pull"] += 1
@@ -105,6 +128,8 @@ class DipTrigger:
         fire = {"pool": pool, "token_mint": self.mints.get(pool), "slot": slot, "entry_slot": slot + 1,
                 "exit_slot": slot + 1 + self.hold, "hold": self.hold, "move_fire": move, "sol": sol, "tok": tok,
                 "prev_slot": prev[0], "sol_prev": ps, "tok_prev": pt, "size_lamports": int(self.size_frac * sol)}
+        fire.update(self.activity(pool, slot))
+        fire["prev_dip_gap"] = self._gap.get(pool)
         self._open.setdefault(pool, []).append(dict(fire, move_close=None, sol_n=sol, p_n=sol / tok,
                                                     min_sol=None, p_exit=None))
         self.on_fire(dict(fire))
@@ -138,7 +163,9 @@ class DipTrigger:
                "move_close": f["move_close"],
                "in_band_at_close": (f["move_close"] is not None and self.lo <= -f["move_close"] < self.hi),
                "mid_gross": gross, "mid_net": -1.0 if trap else gross - self.cost, "trap": trap,
-               "size_lamports": f["size_lamports"]}
+               "size_lamports": f["size_lamports"], "prev_dip_gap": f.get("prev_dip_gap"),
+               "watched_slots": f.get("watched_slots")}
+        res.update({"act%d" % k: f.get("act%d" % k) for k in ACT_KS})
         self.stats["results"] += 1
         if self.on_result:
             self.on_result(res)
@@ -159,8 +186,19 @@ class DipTrigger:
             self._open[pool] = keep
         return out
 
+    def activity(self, pool: str, slot: int) -> dict:
+        """Active slots in [slot-K, slot-1] for K in ACT_KS, and how long the pool has been watched."""
+        dq = self._slots.get(pool, ())
+        out = {"act%d" % k: sum(1 for x in dq if slot - k <= x < slot) for k in ACT_KS}
+        out["watched_slots"] = slot - self._first.get(pool, slot)
+        return out
+
     def forget(self, pool: str) -> None:
         """The pool aged out of the fresh window (its vault subs are dropped)."""
+        self._slots.pop(pool, None)
+        self._first.pop(pool, None)
+        self._last_dip.pop(pool, None)
+        self._gap.pop(pool, None)
         self._cur.pop(pool, None)
         self._prev.pop(pool, None)
         self.mints.pop(pool, None)

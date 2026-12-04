@@ -91,3 +91,21 @@ def test_tracker_feed_waits_for_both_sides_of_the_same_slot():
     assert feed("P") is None                                        # sol side still at slot 1
     tr.on_vault("SV", s, 2)
     assert feed("P") is not None and fires
+
+
+def test_fire_logs_pre_n_activity_and_repeat_dip_gap():
+    t, fires, res = _mk(result_wait_slots=1)
+    sol, tok = 50 * SOL, 10**12
+    for s in (90, 92, 95, 97, 98, 99):                               # 6 active slots in the 10 before 100
+        t.on_reserve("P", sol, tok, s)
+    sol2, tok2 = _sell(sol, tok, 0.25)
+    f = t.on_reserve("P", sol2, tok2, 100)
+    assert f["act5"] == 4 and f["act10"] == 6 and f["act20"] == 6 and f["watched_slots"] == 10
+    assert f["prev_dip_gap"] is None
+    t.on_reserve("P", sol2, tok2, 103)
+    sol3, tok3 = _sell(sol2, tok2, 0.25)
+    g = t.on_reserve("P", sol3, tok3, 104)
+    assert g["prev_dip_gap"] == 4 and g["act5"] == 3                 # slots 99, 100, 103
+    t.flush(200)
+    assert {r["slot"]: r["act10"] for r in res} == {100: 6, 104: g["act10"]}
+    assert all("prev_dip_gap" in r and "watched_slots" in r for r in res)
