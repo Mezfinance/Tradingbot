@@ -55,7 +55,7 @@ def test_books_funding_and_borrow_then_closes_when_live_rate_cools(tmp_path):
     assert not b.open_pos()
     c = b.db.execute("SELECT * FROM positions").fetchone()
     assert c["reason"] == "borrow exceeds funding"
-    assert abs(c["pnl_usd"] - (200 - c["borrow_usd"] - 50)) < 1e-6
+    assert abs(c["pnl_usd"] - (200 - c["borrow_usd"] - 20000 * cp.TIER_FEES[1] / 100 * 2)) < 1e-6   # $100k NAV = VIP 1 fees
 
 
 def test_closes_at_once_on_a_positive_settlement(tmp_path):
@@ -97,3 +97,45 @@ def test_size_limited_by_free_capital(tmp_path):
     b, api = make(tmp_path, CAPITAL=10000.0)
     b.cycle()
     assert abs(b.open_pos()[0]["size_usd"] - 5000) < 1e-6
+
+
+def test_tier_from_balance_and_volume():
+    assert cp.tier_from(99_999, 0, 0) == 0
+    assert cp.tier_from(100_000, 0, 0) == 1
+    assert cp.tier_from(100_000, 5e6, 0) == 2          # spot volume beats the balance tier
+    assert cp.tier_from(0, 0, 50e6) == 3
+    assert cp.tier_from(3e6, 0, 0) == 5
+    assert cp.level_num("No VIP") == 0 and cp.level_num("VIP-2") == 2 and cp.level_num("VIP 5") == 5
+    assert cp.level_num("PRO-1") is None and cp.level_num("Supreme VIP") is None
+
+
+class TieredApi(FakeApi):
+    def borrow_levels(self):
+        return {"No VIP": {"X": (self.brate, 1000.0)}, "VIP-1": {"X": (self.brate, 5000.0)},
+                "VIP-2": {"X": (self.brate, 9000.0)}, "PRO-1": {"X": (self.brate, 1e9)}}
+
+
+def test_book_uses_the_borrow_caps_of_the_tier_it_earns(tmp_path):
+    cfg = dict(cp.CFG, DB=str(tmp_path / "p.db"))
+    api = TieredApi()
+    b = cp.Book(cfg, api, now=lambda: api.t, log=lambda *a: None)
+    b.cycle()
+    p = b.open_pos()[0]
+    assert b.tier == 1 and b.level_name == "VIP-1" and abs(p["size_usd"] - 5000) < 1e-6   # VIP-1 max borrow x $1
+    cfg2 = dict(cfg, DB=str(tmp_path / "q.db"), CAPITAL=50_000.0)
+    b2 = cp.Book(cfg2, TieredApi(), now=lambda: api.t, log=lambda *a: None)
+    b2.cycle()
+    assert b2.tier == 0 and abs(b2.open_pos()[0]["size_usd"] - 1000) < 1e-6
+    b2.db.execute("INSERT INTO positions (base, perp, opened, size_usd, status, closed, pnl_usd) VALUES "
+                  "('Z','ZUSDT',?,2600000,'closed',?,0)", (api.t - 86400, api.t - 3600))
+    b2.set_tier(api.t)                                   # 2 x 2.6M = 5.2M 30-day volume -> VIP 2 by volume
+    assert b2.tier == 2 and b2.level_name == "VIP-2"
+
+
+def test_pinned_vip_and_flat_fee_still_work(tmp_path):
+    cfg = dict(cp.CFG, DB=str(tmp_path / "p.db"), VIP="No VIP", FEE=0.25)
+    api = TieredApi()
+    b = cp.Book(cfg, api, now=lambda: api.t, log=lambda *a: None)
+    b.cycle()
+    p = b.open_pos()[0]
+    assert b.level_name == "No VIP" and abs(p["size_usd"] - 1000) < 1e-6 and abs(p["fee_usd"] - 1.25) < 1e-9

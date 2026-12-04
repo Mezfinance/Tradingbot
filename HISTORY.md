@@ -4,6 +4,10 @@ Full dated status history of this repo, moved verbatim out of CLAUDE.md on 2026-
 
 ## Status / history
 
+### 2026-12-04 — carry paper book assumes the VIP tier its own capital and volume earn
+
+Jerome: positions were held to $2-2.5k by the No-VIP max borrow; assume the VIP tier that matches the capital in use, and move up the volume tiers as the book trades. `carrybook/carry_paper.py` now recomputes the tier each poll as the highest of: balance tier from NAV (CAPITAL + realized; Bybit VIP page: $100k VIP 1, $250k VIP 2, $500k VIP 3, $1M VIP 4, $2M VIP 5), 30-day spot volume (1M/5M/10M/25M/50M) and 30-day derivatives volume (10M/25M/50M/100M/250M); each open and close adds the size to both. Not modelled: the 30-day average net-borrow track and the API-share split (VIP 4/5 volume needs API <= 20%, else Pro tiers). The tier picks that level's borrow caps and hourly rates from `/v5/spot-margin-trade/data` (all levels fetched hourly) and taker fees from `TIER_FEES` (Datawallet table, unverified against Bybit: VIP 0 0.10% spot + 0.055% perp per side ... VIP 1 0.08% + 0.04% = 0.24% round trip). Tier changes log a `tier` event; opens and passes carry the tier; `report` prints the tier, NAV, 30-day volume and next thresholds. `CARRY_VIP="No VIP"` / `CARRY_FEE=0.25` restore the old behaviour. 10 tests pass. Commands: step 13 in `/mnt/project-files/carry/step8_paper.txt`.
+
 ### 2026-12-04 — carry paper book switched to live funding and borrow rates
 
 Jerome saw STABLE on Bybit with borrow at 283.55%/yr (0.78%/d; the 3.35% on that screen is USDT's rate) and funding far more negative, and the book had not opened it. The old entry needed the trailing 24 h funding sum <= -2%/d and the latest settled rate to beat borrow, so it waited one or more settlements before acting. Jerome: pounce as soon as the opportunity exists. `carrybook/carry_paper.py` now:

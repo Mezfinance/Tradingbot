@@ -6,15 +6,20 @@ perp (at the ask) + borrow-and-sell spot (at the bid), equal USD. Each poll book
 receives -rate x perp notional) and accrues borrow at Bybit's public hourly rate for the VIP level. Exits at once on a
 positive settlement after entry or a positive live rate, when live borrow %/day >= live funding %/day, when the live
 rate cools under ENTRY x EXIT_FRAC, or after CAP_DAYS (perp at the bid, spot bought back at the ask).
-Fees: FEE % round trip on the size, half at each end.
+VIP tier (12-04, Jerome): the book assumes the Bybit VIP tier its own numbers would earn, recomputed every poll:
+the highest of the asset-balance tier (NAV = CAPITAL + realized: 100k/250k/500k/1M/2M -> VIP 1-5) and the 30-day
+volume tiers (spot 1M/5M/10M/25M/50M, derivatives 10M/25M/50M/100M/250M; each open and close adds the size to both).
+That tier picks the borrow caps and hourly rates from /v5/spot-margin-trade/data and the taker fees (TIER_FEES, spot +
+perp taker per side; third-party table, check against Bybit's fee page). CARRY_VIP pins a level name instead, and
+CARRY_FEE >= 0 pins a flat round-trip fee %.
 Size = min(MAX_USD, TURN_FRAC x spot 24 h turnover, OI_FRAC x perp OI, max borrow x spot bid, free capital / CAP_MULT).
 Single file, stdlib only, so it runs on shortbook-paper beside the shortbook without a deploy:
   python carry_paper.py run      # loop forever (POLL_S)
   python carry_paper.py once     # one cycle, prints what it did
   python carry_paper.py report   # open + closed positions, NAV
 Env (all optional): CARRY_DB=/data/carry/paper.db CARRY_CAPITAL=100000 CARRY_MAX_USD=20000 CARRY_TURN_FRAC=0.02
-CARRY_OI_FRAC=0.05 CARRY_CAP_MULT=2 CARRY_ENTRY=2 CARRY_EXIT_FRAC=0.5 CARRY_FEE=0.25 CARRY_CAP_DAYS=30
-CARRY_POLL_S=60 CARRY_BORROW_FALLBACK=0.44 (%/day) CARRY_VIP="No VIP" CARRY_MIN_USD=500 CARRY_COOLDOWN_H=6
+CARRY_OI_FRAC=0.05 CARRY_CAP_MULT=2 CARRY_ENTRY=2 CARRY_EXIT_FRAC=0.5 CARRY_FEE=-1 (tier fees) CARRY_CAP_DAYS=30
+CARRY_POLL_S=60 CARRY_BORROW_FALLBACK=0.44 (%/day) CARRY_VIP=auto CARRY_MIN_USD=500 CARRY_COOLDOWN_H=6
 After any close the perp is blocked until its live rate has cooled under the exit level AND COOLDOWN_H has passed."""
 from __future__ import annotations
 import json, os, sqlite3, sys, time, urllib.request
@@ -24,10 +29,25 @@ E = os.environ
 def _e(k, d): return type(d)(E.get("CARRY_" + k, d))
 CFG = dict(DB=_e("DB", "/data/carry/paper.db"), CAPITAL=_e("CAPITAL", 100000.0), MAX_USD=_e("MAX_USD", 20000.0),
            TURN_FRAC=_e("TURN_FRAC", 0.02), OI_FRAC=_e("OI_FRAC", 0.05), CAP_MULT=_e("CAP_MULT", 2.0),
-           ENTRY=_e("ENTRY", 2.0), EXIT_FRAC=_e("EXIT_FRAC", 0.5), FEE=_e("FEE", 0.25), CAP_DAYS=_e("CAP_DAYS", 30.0),
-           POLL_S=_e("POLL_S", 60.0), BORROW_FALLBACK=_e("BORROW_FALLBACK", 0.44), VIP=_e("VIP", "No VIP"),
+           ENTRY=_e("ENTRY", 2.0), EXIT_FRAC=_e("EXIT_FRAC", 0.5), FEE=_e("FEE", -1.0), CAP_DAYS=_e("CAP_DAYS", 30.0),
+           POLL_S=_e("POLL_S", 60.0), BORROW_FALLBACK=_e("BORROW_FALLBACK", 0.44), VIP=_e("VIP", "auto"),
            MIN_USD=_e("MIN_USD", 500.0), COOLDOWN_H=_e("COOLDOWN_H", 6.0))
 API = "https://api.bybit.com"
+ASSET_TIERS = [100e3, 250e3, 500e3, 1e6, 2e6]          # USD balance for VIP 1..5 (Bybit VIP page, 2026-10)
+SPOT_TIERS = [1e6, 5e6, 10e6, 25e6, 50e6]              # 30-day spot volume for VIP 1..5
+DERIV_TIERS = [10e6, 25e6, 50e6, 100e6, 250e6]         # 30-day derivatives volume for VIP 1..5
+TIER_FEES = {0: 0.155, 1: 0.12, 2: 0.115, 3: 0.11, 4: 0.092, 5: 0.082}   # % per side, spot taker + perp taker
+
+def level_num(name):
+    """Bybit vipLevel name -> 0..5 ("No VIP" = 0, "VIP-1"/"VIP 1" = 1 ...); None for Pro/Supreme/unknown."""
+    n = "".join(ch for ch in str(name).lower() if ch.isalnum())
+    if n in ("novip", "vip0"): return 0
+    if n.startswith("vip") and n[3:].isdigit() and int(n[3:]) <= 5: return int(n[3:])
+    return None
+
+def tier_from(nav, spot_vol, perp_vol):
+    t = lambda x, th: sum(x >= v for v in th)
+    return max(t(nav, ASSET_TIERS), t(spot_vol, SPOT_TIERS), t(perp_vol, DERIV_TIERS))
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS positions (id INTEGER PRIMARY KEY, base TEXT, perp TEXT, spot TEXT, opened REAL, size_usd REAL,
   perp_qty REAL, perp_px REAL, spot_qty REAL, spot_px REAL, entry_trailing REAL, fee_usd REAL DEFAULT 0,
@@ -77,16 +97,20 @@ class Bybit:
     def tickers(self, cat):
         r = self.get("/v5/market/tickers", {"category": cat})
         return {t["symbol"]: t for t in (r or {}).get("list") or []} if r is not None else None
-    def borrow(self, vip):
-        """coin -> (hourly rate, max borrow qty per account) at the VIP level, for borrowable coins."""
+    def borrow_levels(self):
+        """{vipLevel name: {coin: (hourly rate, max borrow qty per account)}} for borrowable coins, every level."""
         r = self.get("/v5/spot-margin-trade/data", {})
+        if r is None: return None
         out = {}
-        for lvl in (r or {}).get("vipCoinList") or []:
-            if lvl.get("vipLevel") != vip: continue
+        for lvl in r.get("vipCoinList") or []:
+            m = out.setdefault(lvl.get("vipLevel"), {})
             for c in lvl.get("list") or []:
                 if c.get("borrowable"):
-                    out[c["currency"]] = (f(c.get("hourlyBorrowRate"), 0.0), f(c.get("maxBorrowingAmount"), 0.0))
-        return out if r is not None else None
+                    m[c["currency"]] = (f(c.get("hourlyBorrowRate"), 0.0), f(c.get("maxBorrowingAmount"), 0.0))
+        return out
+    def borrow(self, vip):
+        lv = self.borrow_levels()
+        return None if lv is None else lv.get(vip, {})
     def funding(self, sym, since):
         r = self.get("/v5/market/funding/history", {"category": "linear", "symbol": sym, "startTime": int(since * 1000),
                                                      "endTime": int(time.time() * 1000), "limit": 200})
@@ -119,6 +143,7 @@ class Book:
         self.db.row_factory = sqlite3.Row
         self.db.executescript(SCHEMA)
         self.perp_map, self.borrow_map, self.ref_ts = {}, {}, 0.0
+        self.levels, self.tier, self.level_name = {}, None, None
 
     def ev(self, kind, **d):
         self.db.execute("INSERT INTO events VALUES (?,?,?)", (self.now(), kind, json.dumps(d)))
@@ -127,16 +152,46 @@ class Book:
     def open_pos(self):
         return self.db.execute("SELECT * FROM positions WHERE status='open'").fetchall()
 
+    def volume30(self, now):
+        """30-day (spot, perp) volume in USD: each open and each close trades the size on both legs."""
+        q = "SELECT COALESCE(SUM(size_usd),0) FROM positions WHERE {} >= ?"
+        v = sum(self.db.execute(q.format(c), (now - 30 * 86400,)).fetchone()[0] for c in ("opened", "closed"))
+        return v, v
+
+    def set_tier(self, now):
+        """Pick the VIP tier the book's own balance / volume would earn and the borrow table for it."""
+        sv, pv = self.volume30(now)
+        if self.c["VIP"] != "auto":
+            want, name = level_num(self.c["VIP"]) or 0, self.c["VIP"]
+        else:
+            want = tier_from(self.c["CAPITAL"] + self.realized(), sv, pv)
+            have = sorted((n, k) for k in self.levels for n in [level_num(k)] if n is not None and n <= want)
+            name = have[-1][1] if have else None
+        if name in self.levels and self.levels[name] is not self.borrow_map:
+            self.borrow_map = self.levels[name]
+        if (want, name) != (self.tier, self.level_name):
+            if self.tier is not None or want:
+                self.ev("tier", tier=want, level=name, nav=round(self.c["CAPITAL"] + self.realized()),
+                        spot_vol30=round(sv), perp_vol30=round(pv))
+            self.tier, self.level_name = want, name
+
+    def fee_side(self, size):
+        """Fee for one end (open or close) of a position: flat FEE/2 % if pinned, else the tier's taker fees."""
+        pct = self.c["FEE"] / 2 if self.c["FEE"] >= 0 else TIER_FEES.get(self.tier or 0, TIER_FEES[0])
+        return size * pct / 100
+
     def realized(self):
         return self.db.execute("SELECT COALESCE(SUM(pnl_usd),0) FROM positions WHERE status='closed'").fetchone()[0]
 
     def cycle(self):
         now = self.now()
         if now - self.ref_ts > 3600 or not self.perp_map:
-            pm, bm = self.api.perps(), self.api.borrow(self.c["VIP"])
+            pm = self.api.perps()
             if pm: self.perp_map = pm
-            if bm is not None: self.borrow_map = bm
+            lv = self.api.borrow_levels() if hasattr(self.api, "borrow_levels") else {"No VIP": self.api.borrow("No VIP")}
+            if lv is not None and all(v is not None for v in lv.values()): self.levels = lv
             self.ref_ts = now
+        self.set_tier(now)
         lin, spot = self.api.tickers("linear"), self.api.tickers("spot")
         if not lin or not spot:
             self.ev("skip", why="tickers unavailable"); return
@@ -178,13 +233,13 @@ class Book:
                 "capital": max(0.0, nav - used) / self.c["CAP_MULT"]}
         size, why = min((v, k) for k, v in lims.items())
         if size < self.c["MIN_USD"]:
-            self.ev("pass", perp=s, live=round(ld, 3), why=f"size ${size:,.0f} limited by {why}"); return
-        fee = size * self.c["FEE"] / 200
+            self.ev("pass", perp=s, live=round(ld, 3), why=f"size ${size:,.0f} limited by {why}", tier=self.tier); return
+        fee = self.fee_side(size)
         self.db.execute("""INSERT INTO positions (base, perp, spot, opened, size_usd, perp_qty, perp_px, spot_qty, spot_px,
             entry_trailing, fee_usd, last_fund_ts, last_borrow_ts, last_perp, last_spot, status)
             VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?, 'open')""",
             (base, s, f"{base}USDT", now, size, size / ask, ask, size / sbid, sbid, -ld, fee, now, now, ask, sbid))
-        self.ev("open", perp=s, size=round(size), limit=why, live_pct_day=round(ld, 3), perp_px=ask, spot_px=sbid,
+        self.ev("open", perp=s, size=round(size), limit=why, tier=self.tier, live_pct_day=round(ld, 3), perp_px=ask, spot_px=sbid,
                 borrow_pct_day=round(rate_h * 2400, 3))
 
     def mark(self, p, rows, pt, st, now):
@@ -214,7 +269,7 @@ class Book:
 
     def close(self, pid, reason, perp_bid, spot_ask, now, tr=None):
         p = self.db.execute("SELECT * FROM positions WHERE id=?", (pid,)).fetchone()
-        fee = p["fee_usd"] + p["size_usd"] * self.c["FEE"] / 200
+        fee = p["fee_usd"] + self.fee_side(p["size_usd"])
         legs = p["perp_qty"] * (perp_bid - p["perp_px"]) + p["spot_qty"] * (p["spot_px"] - spot_ask)
         pnl = legs + p["funding_usd"] - p["borrow_usd"] - fee
         self.db.execute("INSERT OR REPLACE INTO blocked VALUES (?,?)", (p["perp"], now))   # no re-entry until it cools
@@ -241,6 +296,12 @@ class Book:
         first = self.db.execute("SELECT MIN(ts) FROM equity").fetchone()[0]
         print(f"MZFq funding carry (paper), capital ${self.c['CAPITAL']:,.0f}, entry <= -{self.c['ENTRY']}%/d, "
               f"exit above -{self.c['ENTRY']*self.c['EXIT_FRAC']}%/d, max ${self.c['MAX_USD']:,.0f}/event")
+        sv, pv = self.volume30(time.time())
+        nav_r = self.c["CAPITAL"] + self.realized()
+        t = tier_from(nav_r, sv, pv) if self.c["VIP"] == "auto" else self.c["VIP"]
+        print(f"assumed VIP tier {t} (NAV ${nav_r:,.0f}, 30 d spot vol ${sv:,.0f}, perp vol ${pv:,.0f}; "
+              f"next tier at NAV ${next((v for v in ASSET_TIERS if v > nav_r), 0):,.0f} or spot ${next((v for v in SPOT_TIERS if v > sv), 0):,.0f} "
+              f"or perp ${next((v for v in DERIV_TIERS if v > pv), 0):,.0f})")
         if e:
             days = max((e["ts"] - first) / 86400, 1e-9)
             print(f"NAV ${e['nav']:,.0f} ({(e['nav']/self.c['CAPITAL']-1)*100:+.2f}% over {days:.1f} d), realized ${e['realized']:+,.0f}, "
