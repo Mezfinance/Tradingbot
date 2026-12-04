@@ -4,6 +4,10 @@ Full dated status history of this repo, moved verbatim out of CLAUDE.md on 2026-
 
 ## Status / history
 
+### 2026-12-04 ~11:00 UTC: clock-buys band drill result
+
+`--drill 'clock buys'` by predicted leg, five files, guard on, entry N+1. Hold 3 (median / mean / ex-top5 / pool-weighted / 0.5% / 1% of pool): 2-3% n 1896 +0.6 / +0.4 / +0.5 / -0.2 / -0.4 / -1.4; 3-4% n 614 +1.5 / +1.3 / +1.2 / +0.3 / +0.5 / -0.5; 4-5% n 177 +3.9 / +3.3 / +2.5 / +2.4 / +2.8 / +1.8; 5%+ n 99 +6.1 / +5.8 / +2.3 / +4.6 / +5.0 / +4.0; 3%+ n 890 +2.3 / +2.2 / +1.4 / +0.4 / +1.2 / +0.2; 4%+ n 276 (88 pools) +4.3 / +4.2 / +2.8 / +2.0 / +3.3 / +2.2, all five seed halves positive, every file positive (ABC-cov +4.9, lut +2.2, ourflows +4.0 n5, flows-cache +4.3 n17). Hold 2 is weaker (4%+ +2.9, +0.8 at 1%). Concentration: in ABC-cov the 11-30 capture holds 151 of 227 4%+ fires in 19 pools (+7.9) while the 12-01 capture has 68 in 35 pools at +0.9; ABC-cov's last time third is +0.9. 92% of 4%+ fires are g = 1 (a buy leg every slot), so the live early-fire path carries it. Rate: 86 fires per 1000 merged ABC-cov pools (~117/day on the merged pools; lut 28 per 1000). Read: 4%+ is the cutoff to watch, 3%+ only pays at <= 0.5% of pool; a single strong capture drives a lot of it, so the live measure decides. Live trigger logs from 2%, `clocksum.py` prints 4%+ beside the other bands.
+
 ### 2026-12-04 ~10:45 UTC: clock-buys live MEASURE trigger + per-band drill
 
 Jerome approved a measure-only live trigger for the 5%+ clock-buys lead and asked for finer bands (2-3, 3-4, 4-5%, 3%+, 4%+) to maximise trades. He also pointed out the drill's fires/day was wrong (ABC-cov's 3.7 d first-sight span vs captures of 6 h + 26 h + part of C): `--drill` now sums capture segments (pool first-sights split at 2 h gaps) and prints a row per segment plus fires per 1000 merged pools (the merge keeps ~31% of captured pools, so the live rate per watched pool is the number to scale). `--drill-bands` runs several bands from one pass.
