@@ -111,3 +111,24 @@ def test_sized_frac_and_dip_size_sweep():
                                        files=("f.jsonl",)))
     assert "busy pools (>= 6 active slots in the 10 before N): n 3" in text
     assert " 2.0%" in text and " 0.0%" in text and "f 6" in text
+
+
+def test_dip_pool_size_buckets_by_sol_at_n():
+    ev = [{"pool": "P%d" % i, "mint": "M", "mv": 0.25, "res": {2: (0.05, (1.06, sol, sol))},
+           "act": {10: 7}, "gap": None, "flat": {2: False}, "sol": sol}
+          for i, sol in enumerate((30.0, 40.0, 150.0, 600.0))]
+    text = "\n".join(al.dip_pool_size(ev, (2,), 0.01))
+    assert "-- 20-50 SOL: n 2, pools 2 --" in text and "-- 100-200 SOL: n 1" in text
+    assert "-- 500-inf SOL: n 1" in text and "-- 50-100 SOL: n 0" in text
+    assert " 0.5%" in text and " 1.0%" in text and "#### busy pools" in text
+
+
+def test_dip_pool_size_crosses_move_bands():
+    ev = [{"pool": "P%d" % i, "mint": "M", "mv": mv, "res": {2: (0.05, (1.06, sol, sol))},
+           "act": {10: 0}, "gap": None, "flat": {2: False}, "sol": sol}
+          for i, (mv, sol) in enumerate(((0.12, 300.0), (0.15, 600.0), (0.25, 30.0), (0.35, 30.0)))]
+    text = "\n".join(al.dip_pool_size(ev, (2,), 0.01, bands=[(0.1, 0.2), (0.2, 0.3), (0.3, float("inf"))]))
+    b10 = text.split("DOWN 10-20%")[1].split("== hold")[0]
+    assert "-- 200-500 SOL: n 1" in b10 and "-- 500-inf SOL: n 1" in b10 and "-- 20-50 SOL: n 0" in b10
+    assert "-- 20-50 SOL: n 1" in text.split("DOWN 20-30%")[1].split("== hold")[0]
+    assert "DOWN 30-inf%" in text
