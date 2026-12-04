@@ -4,6 +4,16 @@ Full dated status history of this repo, moved verbatim out of CLAUDE.md on 2026-
 
 ## Status / history
 
+### 2026-12-04 — carry paper book switched to live funding and borrow rates
+
+Jerome saw STABLE on Bybit with borrow at 283.55%/yr (0.78%/d; the 3.35% on that screen is USDT's rate) and funding far more negative, and the book had not opened it. The old entry needed the trailing 24 h funding sum <= -2%/d and the latest settled rate to beat borrow, so it waited one or more settlements before acting. Jerome: pounce as soon as the opportunity exists. `carrybook/carry_paper.py` now:
+- reads every perp's live predicted funding rate from `/v5/market/tickers` each poll and puts it per day on that perp's own interval (`live_day`: -fundingRate x 100 x 24 / fundingIntervalHour);
+- opens when live funding >= 2%/d for the long and the live borrow %/d is below it (no settlement history needed);
+- closes on a positive settlement after entry or a positive live rate, when borrow >= live funding, when live funding cools under 1%/d, or at 30 d;
+- keeps the blocked table and 6 h cooldown (re-arm when live funding is under the exit level and 6 h have passed);
+- polls every 60 s (was 300).
+Settlements are still booked from funding history, so P&L stays real. Tests rewritten (7 pass). Upgrade commands: step 11 in `/mnt/project-files/carry/step8_paper.txt`.
+
 ### 2026-12-04 ~07:40 UTC: deeper-venue dip study, situation check and scout
 - Jerome approved point 1 only: does the 20-30% down / entry N+1 / hold 2-3 dip pattern hold on deeper venues (Raydium AMM v4 / CPMM / CLMM, Meteora DLMM / DAMM, Orca Whirlpool), where 0.5% of pool SOL is a usable size? Rejected: smaller dip bands, big-pool-only filtering, longer holds, rug-precursor work.
 - What the repo has: no decoder or capture for those venues in the trading stack (the shred decode, `localshred-merge`, `flurry_study` rows are pumpswap only). Two pieces carry over: (1) `research/perplead/fetch_dex.py` is venue-agnostic (Helius `getTransactionsForAddress`, pool balance change per tx from token balances, vault owner auto-detect, 10 credits / 100 txs); (2) watch.db already lists every new Solana pool on every dex (GeckoTerminal new_pools) with liquidity / volume snapshots and 5-min candles for the first 25 h. The sandbox can't reach Helius / GeckoTerminal / DexScreener, so the numbers come from Fly.

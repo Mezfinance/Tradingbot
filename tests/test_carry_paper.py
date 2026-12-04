@@ -1,4 +1,4 @@
-"""Offline tests for the funding-carry paper book (fake Bybit)."""
+"""Offline tests for the funding-carry paper book (fake Bybit). Entry/exit use the live (predicted) funding rate."""
 from carrybook import carry_paper as cp
 
 
@@ -6,12 +6,13 @@ class FakeApi:
     def __init__(self):
         self.t = 1_000_000.0
         self.rates = {"XUSDT": []}      # settled (ts, rate)
-        self.pred = -0.01
+        self.pred = -0.01               # live rate per 4 h period = -6%/day for the short side, +6%/d to the long
         self.perp_px, self.spot_px = 1.0, 1.0
         self.borrowable = True
+        self.brate = 0.0001             # hourly = 0.24%/day
 
     def perps(self): return {"XUSDT": "X", "YUSDT": "Y"}
-    def borrow(self, vip): return {"X": (0.0001, 1e9)} if self.borrowable else {}
+    def borrow(self, vip): return {"X": (self.brate, 1e9)} if self.borrowable else {}
     def tickers(self, cat):
         if cat == "linear":
             return {"XUSDT": {"fundingRate": str(self.pred), "fundingIntervalHour": "4", "ask1Price": str(self.perp_px),
@@ -29,113 +30,70 @@ def make(tmp_path, **over):
     return cp.Book(cfg, api, now=lambda: api.t, log=lambda *a: None), api
 
 
-def test_trailing_counts_last_24h_only():
-    assert abs(cp.trailing([(0, -0.01), (50_000, -0.01), (90_000, -0.005)], 100_000) - (-1.5)) < 1e-9
+def test_live_day_uses_the_perps_own_interval():
+    assert abs(cp.live_day({"fundingRate": "-0.01", "fundingIntervalHour": "4"}) - 6.0) < 1e-9
+    assert abs(cp.live_day({"fundingRate": "-0.02", "fundingIntervalHour": "1"}) - 48.0) < 1e-9
 
 
-def test_opens_on_extreme_funding_books_funding_and_borrow_then_closes(tmp_path):
+def test_opens_at_once_on_the_live_rate_without_any_settlement_history(tmp_path):
     b, api = make(tmp_path)
-    for k in range(6):                       # 6 x -1% over the last 24 h = -6%/d
-        api.rates["XUSDT"].append((api.t - 20 * 3600 + k * 4 * 3600, -0.01))
-    b.cycle()
+    b.cycle()                                   # no settled rows at all: the live rate alone triggers entry
     p = b.open_pos()
-    assert len(p) == 1 and p[0]["size_usd"] == 20000      # capped by MAX_USD
+    assert len(p) == 1 and p[0]["size_usd"] == 20000
+
+
+def test_books_funding_and_borrow_then_closes_when_live_rate_cools(tmp_path):
+    b, api = make(tmp_path)
+    b.cycle()
     api.t += 4 * 3600; api.rates["XUSDT"].append((api.t - 1, -0.01))
     b.cycle()
     p = b.open_pos()[0]
-    assert abs(p["funding_usd"] - 200) < 1e-6              # long receives 1% of $20k
+    assert abs(p["funding_usd"] - 200) < 1e-6
     assert abs(p["borrow_usd"] - 20000 * 0.0001 * 4) < 1e-6
-    api.t += 30 * 3600                                      # nothing new settles: trailing goes to 0 -> exit
-    b.cycle()
+    api.pred = -0.0001                           # live 0.06%/d: below borrow -> exit
+    api.t += 300; b.cycle()
     assert not b.open_pos()
     c = b.db.execute("SELECT * FROM positions").fetchone()
-    assert c["reason"] == "funding cooled"
-    assert abs(c["pnl_usd"] - (200 - c["borrow_usd"] - 50)) < 1e-6   # fees 0.25% of 20k
+    assert c["reason"] == "borrow exceeds funding"
+    assert abs(c["pnl_usd"] - (200 - c["borrow_usd"] - 50)) < 1e-6
 
 
-def test_skips_when_not_borrowable_and_ignores_positive(tmp_path):
+def test_closes_at_once_on_a_positive_settlement(tmp_path):
     b, api = make(tmp_path)
-    api.borrowable = False
-    for k in range(6):
-        api.rates["XUSDT"].append((api.t - 20 * 3600 + k * 4 * 3600, -0.01))
+    b.cycle()
+    api.t += 4 * 3600; api.rates["XUSDT"].append((api.t - 1, 0.0001))
+    b.cycle()
+    assert b.db.execute("SELECT reason FROM positions").fetchone()[0] == "funding turned positive"
+
+
+def test_no_entry_when_borrow_beats_live_funding_or_not_borrowable(tmp_path):
+    b, api = make(tmp_path)
+    api.brate = 0.003                            # 7.2%/d > 6%/d
     b.cycle()
     assert not b.open_pos()
-    assert b.db.execute("SELECT COUNT(*) FROM events WHERE kind='pass'").fetchone()[0] == 1
+    b2, api2 = make(tmp_path / "b")
+    api2.borrowable = False
+    b2.cycle()
+    assert not b2.open_pos()
+
+
+def test_no_churn_after_exit_and_rearm_after_cooling(tmp_path):
+    b, api = make(tmp_path)
+    b.cycle()
+    api.brate = 0.003; b.borrow_map["X"] = (0.003, 1e9)   # borrow jumps above funding -> exit
+    api.t += 300; b.cycle()
+    assert not b.open_pos()
+    api.brate = 0.0001; b.borrow_map["X"] = (0.0001, 1e9)  # attractive again, but blocked (rate still hot)
+    for _ in range(5):
+        api.t += 300; b.cycle()
+    assert b.db.execute("SELECT COUNT(*) FROM positions").fetchone()[0] == 1
+    api.pred = 0.0; api.t += 7 * 3600; b.cycle()           # cools + cooldown passed -> re-armed
+    assert b.db.execute("SELECT COUNT(*) FROM blocked").fetchone()[0] == 0
+    api.pred = -0.01; api.t += 60; b.cycle()               # new episode -> opens
+    assert len(b.open_pos()) == 1
 
 
 def test_size_limited_by_free_capital(tmp_path):
     b, api = make(tmp_path, CAPITAL=10000.0)
-    for k in range(6):
-        api.rates["XUSDT"].append((api.t - 20 * 3600 + k * 4 * 3600, -0.01))
     b.cycle()
-    assert abs(b.open_pos()[0]["size_usd"] - 5000) < 1e-6   # both legs: capital / 2
-
-
-def _open(tmp_path):
-    b, api = make(tmp_path)
-    for k in range(6):
-        api.rates["XUSDT"].append((api.t - 20 * 3600 + k * 4 * 3600, -0.01))
-    b.cycle()
-    assert len(b.open_pos()) == 1
-    return b, api
-
-
-def test_closes_at_once_when_a_settlement_turns_positive(tmp_path):
-    b, api = _open(tmp_path)
-    api.t += 4 * 3600; api.rates["XUSDT"].append((api.t - 1, 0.0001))
-    b.cycle()
-    assert not b.open_pos()
-    assert b.db.execute("SELECT reason FROM positions").fetchone()[0] == "funding turned positive"
-
-
-def test_closes_when_borrow_exceeds_funding_income(tmp_path):
-    b, api = _open(tmp_path)
-    api.t += 4 * 3600; api.rates["XUSDT"].append((api.t - 1, -0.0001))   # 0.06%/d at 4 h interval
-    b.borrow_map["X"] = (0.0001, 1e9)                                     # 0.24%/d
-    b.cycle()
-    assert b.db.execute("SELECT reason FROM positions").fetchone()[0] == "borrow exceeds funding"
-
-
-def test_no_entry_when_borrow_costs_more_than_funding(tmp_path):
-    b, api = make(tmp_path)
-    api.borrow = lambda vip: {"X": (0.03, 1e9)}                           # 72%/d
-    for k in range(6):
-        api.rates["XUSDT"].append((api.t - 20 * 3600 + k * 4 * 3600, -0.01))
-    b.cycle()
-    assert not b.open_pos()
-
-
-def test_no_churn_after_borrow_exit(tmp_path):
-    """12-03 bug: MEME reopened every poll (trailing still extreme) and closed at once on borrow > latest funding."""
-    b, api = _open(tmp_path)
-    api.t += 4 * 3600; api.rates["XUSDT"].append((api.t - 1, -0.0001))
-    b.borrow_map["X"] = (0.0001, 1e9)
-    b.cycle()
-    assert not b.open_pos()
-    for _ in range(5):                       # trailing still <= -2%/d: must not reopen
-        api.t += 300; b.cycle()
-    assert b.db.execute("SELECT COUNT(*) FROM positions").fetchone()[0] == 1
-
-
-def test_entry_needs_latest_settlement_above_borrow(tmp_path):
-    b, api = make(tmp_path)
-    for k in range(5):
-        api.rates["XUSDT"].append((api.t - 20 * 3600 + k * 4 * 3600, -0.01))
-    api.rates["XUSDT"].append((api.t - 1, -0.0001))   # trailing -4%/d but the latest pays 0.06%/d < 0.24%/d borrow
-    b.cycle()
-    assert not b.open_pos()
-
-
-def test_rearms_after_cooling_and_cooldown(tmp_path):
-    b, api = _open(tmp_path)
-    api.t += 4 * 3600; api.rates["XUSDT"].append((api.t - 1, 0.0001))   # positive -> close, blocked
-    b.cycle()
-    assert not b.open_pos()
-    api.t += 30 * 3600                                                    # cools (no settlements), cooldown passed
-    b.cycle()
-    assert b.db.execute("SELECT COUNT(*) FROM blocked").fetchone()[0] == 0
-    for k in range(6):                                                    # a new extreme episode
-        api.rates["XUSDT"].append((api.t + 1 + k * 4 * 3600, -0.01))
-    api.t += 21 * 3600
-    b.cycle()
-    assert len(b.open_pos()) == 1
+    assert abs(b.open_pos()[0]["size_usd"] - 5000) < 1e-6
