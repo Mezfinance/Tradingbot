@@ -4,6 +4,8 @@ Full dated status history of this repo, moved verbatim out of CLAUDE.md on 2026-
 
 ## Status / history
 
+- **2026-12-04 00:10 UTC (carry paper: fix confirmed, book reset):** log shows the fixed code running (MEME passes every poll on 'borrow >= latest funding'); 11 more MEME churn trades had landed before the old loop was stopped. VANA reopened 3 h after an old-code close (the block table only covers new-code closes; valid by the rules). Jerome chose a reset: stop, `mv /data/carry/paper.db /data/carry/paper-bug-1203.db` (kept), restart -> fresh $100k book from 12-04 ~00:10 UTC.
+
 ### 2026-12-04 ~00:15 UTC: dip filters result; live trigger logs pre-N activity
 - `absmove_lead --dip-filters` on the 5,584 pools found only 78 dips (20-30% down, N+1). Hold 3 all: +1.7 / +0.8. (a) Active slots in the 10 before N >= 6: +2.6% mean / +1.7% median, n 34 in 27 pools, halves +1.2 / +2.6, 0.1 SOL +1.0 / +1.5, flat holds 12% vs 22% overall; per file ABC +4.0/+3.0 and cache +1.8/+1.8, lut -0.4/-0.1, ourflows n1. 1-2 active slots was the worst bucket at every K. (b) Repeat dips: n 4-9 per bucket (<= 20 slots 4/4 positive), noise. Flat vs traded hold (look-ahead): flat -1.2 / -1.0, traded +1.0 / +1.5 at hold 2. Live flat holds run ~43% vs the study's 22%.
 - Jerome approved a measure-only log so the live run can test the activity filter: `DipTrigger` now adds `act5/act10/act20`, `watched_slots`, `prev_dip_gap` to every fire and mid result (never changes which pools fire). `dipsum.py` shows act10 / gap / quiet (slots since the last push, from `prev_slot`, works on the earlier fires too) and splits totals by each. Box: copy the new `dip_trigger.py` into `/root/ls/prev2/` and restart the measure run (same command; dip-fires.jsonl is appended).
