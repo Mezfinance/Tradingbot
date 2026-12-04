@@ -426,6 +426,199 @@ def run(comb, holds, cost, files):
             + [""] + render_trade(trades, holds, cost, comb.file_of, files))
 
 
+# ---------------------------------------------------------------- --size: two other ways to use the wash legs
+# (12-04, after the first run: clock buys hit 72-89% but the median sat at -1.0, so the predicted legs move price
+# less than the 1% round trip.) (a) Trade only when the predicted leg is big: bucket each fire by the median |move|
+# of the pool's last 4 up legs at the decision slot (causal) and show the realised next up leg. (b) Earn the wash
+# volume as an LP instead of taking direction: deposit at a pool's first slot with >= min SOL, hold W slots, return
+# = sqrt(price ratio) - 1 (constant-product LP value in SOL) + LP fee share - cost; a SOL-reserve trap in the hold
+# (<= 50% of the SOL at entry, the rug guard) = -50% (the 11-10 real LP rug recovered -51%, the SOL half).
+
+IMPACT_BUCKETS = ((0.0, 0.005, "<0.5%"), (0.005, 0.01, "0.5-1%"), (0.01, 0.02, "1-2%"), (0.02, 0.05, "2-5%"),
+                  (0.05, float("inf"), "5%+"))
+SIZE_RULES = ("ctrl sell", "alt4", "clock pair", "clock buys", "wallet clock")
+LP_HOLDS = (75, 150, 300, 450)        # slots (~30 s, 1, 2, 3 min at ~2.5 slots/s)
+SLOTS_PER_HOUR = 9000
+
+
+def predicted_impact(ser, n, k=4):
+    """Median |move| of the last k up legs at or before slot n (None if fewer than 2)."""
+    j = bisect.bisect_right(ser.leg_slots, n) - 1
+    ups = []
+    while j >= 0 and len(ups) < k:
+        if ser.legs[j][1] > 0:
+            ups.append(ser.legs[j][2])
+        j -= 1
+    return statistics.median(ups) if len(ups) >= 2 else None
+
+
+def next_up_leg(ser, n, h):
+    """|move| of the first leg in (n, n+h] if it is an up leg, else None."""
+    j = bisect.bisect_right(ser.leg_slots, n)
+    if j < len(ser.legs) and ser.legs[j][0] <= n + h and ser.legs[j][1] > 0:
+        return ser.legs[j][2]
+    return None
+
+
+def slot_volume(rec, flow):
+    """{slot: SOL traded both sides}: per-swap sizes where the rec has them, else the merge's Helius `amt`
+    (via slot_flow's buy_sol/sell_sol). None if the rec carries no sizes at all."""
+    legs = swap_legs(rec)
+    if legs:
+        v = defaultdict(float)
+        for slot, _p, _s, size in legs:
+            v[slot] += size
+        return dict(v)
+    if rec.get("amt") is None:
+        return None
+    return {x["slot"]: x["buy_sol"] + x["sell_sol"] for x in flow["slots"] if x["buy_sol"] or x["sell_sol"]}
+
+
+def lp_trade(ser, vol, w, cost, lp_fee):
+    """LP deposit at the end of the first slot with SOL >= MIN_SOL_RES, withdrawn W slots later.
+    Returns (ret, fee part, trapped, n0) or None (no eligible slot / no exit price)."""
+    n0 = next((s for s, so in zip(ser.s, ser.sol) if so is not None and so >= fl.MIN_SOL_RES), None)
+    if n0 is None:
+        return None
+    s0, p0 = ser.sol_at(n0), ser.price(n0)
+    if ser.s[-1] < n0 + w:
+        return None                                       # window too short to hold W slots
+    fee, trapped = 0.0, False
+    j = bisect.bisect_right(ser.s, n0)
+    while j < len(ser.s) and ser.s[j] <= n0 + w:
+        so = ser.sol[j]
+        if so is not None and so <= (1.0 - fl.PULL_DROP_FRAC) * s0:
+            trapped = True
+            break
+        v = vol.get(ser.s[j], 0.0)
+        if v and so:
+            fee += lp_fee * v / (2.0 * so)
+        j += 1
+    if ser.pull is not None and n0 < ser.pull <= n0 + w:
+        trapped = True
+    if trapped:
+        return (-0.5, fee, True, n0)
+    px = ser.price(n0 + w)
+    if not px or not p0:
+        return None
+    return (math.sqrt(px / p0) - 1.0 + fee - cost, fee, False, n0)
+
+
+def size_report(comb, holds, cost, files, lp_fee):
+    fires_by = defaultdict(list)                          # (rule, h) -> [(pool, ret, leg, pred, realised)]
+    lp = defaultdict(list)                                # w -> [(pool, ret, fee, trapped)]
+    fee_rate, fee_sol_hr, n_vol, n_novol = [], [], 0, 0
+    for m in comb.metas:
+        pool = m["pool"]
+        rec = comb.get(pool)
+        flow = fl.slot_flow(rec) if rec else None
+        if not flow:
+            continue
+        ser = Series(flow)
+        fires = pool_fires(ser, rec)
+        for rule in SIZE_RULES:
+            for n in fires.get(rule, ()):
+                pred = predicted_impact(ser, n)
+                for h in holds:
+                    t = ser.trade(n, h, cost)
+                    if t is not None:
+                        fires_by[(rule, h)].append((pool, t[0], t[1], pred, next_up_leg(ser, n, h)))
+        vol = slot_volume(rec, flow)
+        if vol is None:
+            n_novol += 1
+            continue
+        n_vol += 1
+        span = max(1, ser.s[-1] - ser.s[0])
+        tot, fsum = 0.0, 0.0
+        for slot, v in vol.items():
+            so = ser.sol_at(slot)
+            if so and so >= fl.MIN_SOL_RES:
+                fsum += lp_fee * v / (2.0 * so)
+                tot += v
+        if tot:
+            fee_rate.append(fsum / span * SLOTS_PER_HOUR)
+            fee_sol_hr.append(lp_fee * tot / span * SLOTS_PER_HOUR)
+        for w in LP_HOLDS:
+            r = lp_trade(ser, vol, w, cost, lp_fee)
+            if r is not None:
+                lp[w].append((pool, r[0], r[1], r[2]))
+
+    def q(xs, p):
+        xs = sorted(xs)
+        return xs[min(len(xs) - 1, int(p * len(xs)))] if xs else float("nan")
+
+    out = ["SIZE (a)  TRADE ONLY BIG PREDICTED LEGS  (predicted = median |move| of the pool's last 4 up legs at N, "
+           "causal; realised = the next leg if it is up and lands in the hold)"]
+    for h in holds:
+        out.append("")
+        out.append(f"== hold {h} ==")
+        for rule in SIZE_RULES:
+            rows = fires_by.get((rule, h)) or []
+            if not rows:
+                continue
+            real = [x[4] for x in rows if x[4] is not None]
+            out.append(f"-- {rule}: n {len(rows)}; realised up leg in hold: {len(real)} "
+                       f"(p50 {q(real, .5) * 100:.2f}%  p90 {q(real, .9) * 100:.2f}%  >=1%: "
+                       f"{100 * sum(r >= 0.01 for r in real) / max(1, len(real)):.1f}%  >=2%: "
+                       f"{100 * sum(r >= 0.02 for r in real) / max(1, len(real)):.1f}%) --")
+            out.append("predicted      n pools  hit%   mean  median  win%   0.5%    1%    half A  B med   per file")
+            for lo, hi, lab in IMPACT_BUCKETS:
+                g = [x for x in rows if x[3] is not None and lo <= x[3] < hi]
+                if not g:
+                    out.append(f"{lab:10} {0:5d}")
+                    continue
+                rets = [x[1] for x in g]
+                s5 = al.sized_frac([(p, None, r, lg) for p, r, lg, *_ in g], cost, 0.005)
+                s10 = al.sized_frac([(p, None, r, lg) for p, r, lg, *_ in g], cost, 0.01)
+                ha = [x[1] for x in g if al._half(x[0]) == 0]
+                hb = [x[1] for x in g if al._half(x[0]) == 1]
+                parts = []
+                for f in files:
+                    gf = [x[1] for x in g if comb.file_of.get(x[0]) == f]
+                    if gf:
+                        parts.append(f"{f.rsplit('/', 1)[-1].replace('.jsonl', '')} {len(gf)} "
+                                     f"{statistics.median(gf) * 100:+.1f}")
+                out.append(f"{lab:10} {len(g):5d} {len({x[0] for x in g}):5d} "
+                           f"{100 * sum(x[4] is not None for x in g) / len(g):5.1f} "
+                           f"{statistics.fmean(rets) * 100:+6.1f}  {statistics.median(rets) * 100:+6.1f} "
+                           f"{100 * sum(r > 0 for r in rets) / len(rets):5.0f}  "
+                           f"{(statistics.median(s5) * 100 if s5 else float('nan')):+6.1f} "
+                           f"{(statistics.median(s10) * 100 if s10 else float('nan')):+6.1f}   "
+                           f"{(statistics.median(ha) * 100 if ha else float('nan')):+6.1f} "
+                           f"{(statistics.median(hb) * 100 if hb else float('nan')):+6.1f}   " + " | ".join(parts))
+    out.append("")
+    out.append(f"SIZE (b)  LP THE WASH VOLUME  (LP fee {lp_fee * 1e4:g} bps assumed, check the pool's global config; "
+               f"deposit at the first slot with >= {fl.MIN_SOL_RES:g} SOL; cost {cost * 100:g}% round trip; "
+               f"trap = -50%)")
+    out.append(f"pools with sizes: {n_vol}  (no sizes: {n_novol}; pre-12-01 merges carry no amt)")
+    if fee_rate:
+        out.append(f"fee yield to LPs, % of LP value per hour of trading (pool's own window, extrapolated): "
+                   f"p25 {q(fee_rate, .25) * 100:.2f}  p50 {q(fee_rate, .5) * 100:.2f}  p75 {q(fee_rate, .75) * 100:.2f}"
+                   f"  p90 {q(fee_rate, .9) * 100:.2f}")
+        out.append(f"fees paid to ALL LPs, SOL per pool-hour: p50 {q(fee_sol_hr, .5):.3f}  p90 {q(fee_sol_hr, .9):.3f}  "
+                   f"(a pool's whole fee pot; we only get our share of the liquidity)")
+    out.append("hold slots    n  trap%   mean  median  win%   fee p50  half A  B med   per file (n median)")
+    for w in LP_HOLDS:
+        rows = lp.get(w) or []
+        if not rows:
+            out.append(f"{w:6d}     {0:5d}")
+            continue
+        rets = [x[1] for x in rows]
+        ha = [x[1] for x in rows if al._half(x[0]) == 0]
+        hb = [x[1] for x in rows if al._half(x[0]) == 1]
+        parts = []
+        for f in files:
+            gf = [x[1] for x in rows if comb.file_of.get(x[0]) == f]
+            if gf:
+                parts.append(f"{f.rsplit('/', 1)[-1].replace('.jsonl', '')} {len(gf)} {statistics.median(gf) * 100:+.1f}")
+        out.append(f"{w:6d}     {len(rows):5d} {100 * sum(x[3] for x in rows) / len(rows):5.1f} "
+                   f"{statistics.fmean(rets) * 100:+6.1f}  {statistics.median(rets) * 100:+6.1f} "
+                   f"{100 * sum(r > 0 for r in rets) / len(rets):5.0f}   {q([x[2] for x in rows], .5) * 100:5.2f}%  "
+                   f"{(statistics.median(ha) * 100 if ha else float('nan')):+6.1f} "
+                   f"{(statistics.median(hb) * 100 if hb else float('nan')):+6.1f}   " + " | ".join(parts))
+    return out
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(prog="python -m tradingbot.wash_rhythm", description=__doc__.split("\n")[0])
     ap.add_argument("--flows", nargs="+", required=True, help="flows files (first file wins on a shared pool)")
@@ -433,6 +626,9 @@ def main(argv=None):
     ap.add_argument("--min-sol-res", type=float, default=20.0)
     ap.add_argument("--cost-pct", type=float, default=fl.DEFAULT_COST_PCT)
     ap.add_argument("--no-pull-guard", action="store_true")
+    ap.add_argument("--size", action="store_true",
+                    help="size the alternatives: big-predicted-leg buckets and LP fee capture vs IL/rugs")
+    ap.add_argument("--lp-fee-bps", type=float, default=20.0, help="LP share of the swap fee (assumed 20 bps)")
     a = ap.parse_args(argv)
     holds = al._holds(a.holds)
     saved = (fl.PULL_GUARD, fl.DROP_ARTIFACTS, fl.MIN_SOL_RES)
@@ -443,7 +639,9 @@ def main(argv=None):
         head = [f"flows {p}: {n} pools, {k} new" for p, n, k in comb.per_file]
         head.append(f"pools {len(comb.metas)}  guard {'ON' if fl.PULL_GUARD else 'OFF'} (min SOL {fl.MIN_SOL_RES:g})"
                     f"  |  mid-to-mid on untouched pools: hypothesis only")
-        text = "\n".join(head + [""] + run(comb, holds, a.cost_pct / 100.0, files))
+        body = size_report(comb, holds, a.cost_pct / 100.0, files, a.lp_fee_bps / 1e4) if a.size \
+            else run(comb, holds, a.cost_pct / 100.0, files)
+        text = "\n".join(head + [""] + body)
     finally:
         fl.PULL_GUARD, fl.DROP_ARTIFACTS, fl.MIN_SOL_RES = saved
     print(text, flush=True)

@@ -4,6 +4,10 @@ Full dated status history of this repo, moved verbatim out of CLAUDE.md on 2026-
 
 ## Status / history
 
+### 2026-12-04 ~10:00 UTC: wash-rhythm result (no edge) + `--size` for the two alternatives
+
+Jerome ran `wash_rhythm` on the five files (5,584 pools, guard on, min SOL 20). DETECT: alternation 0.429 vs 0.376 shuffled (+0.053; 6.3% of pools beat their shuffle by 0.2), gap repeat +0.005, size repeat +0.002, pair match +0.017; wash on a clock (alt >= 0.8 and gap repeat >= 0.5) in 9 of 5,524 pools. Wallets (1,331 per-swap pools): 18,667 payers with >= 4 legs, 1,090 with gap CV <= 0.25, 714 with fixed size, 26 with both; 14.3% of buyer wallets with >= 4 buys are clockwork. TRADE: ctrl sell hit 50% / median -1.0; clock buys hit 72% (flows-cache 85%) but median -1.0 and win 7%; clock pair hit 57%, alt4 size (n 413) hit 56%: every rule and size loses at holds 2 and 3. Read: the next leg is predictable, but it moves price less than the 1% round trip. Jerome asked for other ways in; the coordinator proposed (a) trade only when the predicted leg is big and (b) earn the wash volume as an LP. Added `--size` (read only) to size both before anything is built: (a) fires bucketed by predicted impact (median |move| of the last 4 up legs) with realised next-leg quantiles; (b) LP deposit at the first slot with >= 20 SOL, held 75-450 slots, sqrt(price ratio) - 1 + fee share (20 bps LP fee assumed) - 1%, trap = -50%, plus fee yield per hour and each pool's fee pot. Command: `nohup python -u -m tradingbot.wash_rhythm --flows ./ourflows-ABC-cov.jsonl ./ourflows-lut.jsonl ./ourflows.jsonl ./ourflows-full.jsonl ./flows-cache.jsonl --min-sol-res 20 --size > rhythm-size.out 2>&1 &`. Result pending.
+
 ### 2026-12-04 ~09:40 UTC: wash-bot rhythm study built (`tradingbot/wash_rhythm.py`)
 
 Jerome: "see if you can pick washbot rhythm for these pools, that was the original idea"; goal a 2-3 slot hold in hand-made pumpswap pools that could scale toward $6k/day. New read-only study on the same five flows files as the dip work (`Combined`, trim, guard on, artifacts dropped, min SOL 20).

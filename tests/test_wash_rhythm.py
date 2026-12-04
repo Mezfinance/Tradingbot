@@ -107,3 +107,23 @@ def test_rug_guard_on_by_default_traps_and_skips():
     finally:
         wr.run = orig
     assert seen == {"g": True, "m": 20.0}
+
+
+def test_size_mode_buckets_predicted_legs_and_prices_lp(tmp_path):
+    rec = _wash_rec()                                   # 2 SOL legs on ~100 SOL: each up leg ~ +4%
+    ser = _guard(lambda: wr.Series(fl.slot_flow(rec)))
+    assert 0.03 < wr.predicted_impact(ser, 17) < 0.05
+    assert 0.03 < wr.next_up_leg(ser, 17, 2) < 0.05 and wr.next_up_leg(ser, 18, 1) is None
+    vol = wr.slot_volume(rec, fl.slot_flow(rec))
+    assert abs(vol[0] - 2.0) < 1e-9
+    r = _guard(lambda: wr.lp_trade(ser, vol, 75, 0.01, 0.002))
+    ret, fee, trapped, n0 = r
+    assert n0 == 0 and not trapped and 0 < fee < 0.01
+    cap = {"create_ts": 1.0, "txs": [[0, s, "w", -1e-9, 1e-9, 1e6, 100.0, True] for s in range(5)]}
+    assert wr.slot_volume(cap, fl.slot_flow(cap)) is None          # no amt, no per-swap sizes
+    p = tmp_path / "flows.jsonl"
+    p.write_text("".join(json.dumps({"pool": "P%d" % i, "token_mint": "M", "create_ts": 1.0,
+                                     "rec": _wash_rec(n_legs=200)}) + "\n" for i in range(3)))
+    text = wr.main(["--flows", str(p), "--size"])
+    assert "SIZE (a)" in text and "SIZE (b)" in text and "2-5%" in text
+    assert "fee yield to LPs" in text and "   450" in text
