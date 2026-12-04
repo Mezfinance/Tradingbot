@@ -4,6 +4,10 @@ Full dated status history of this repo, moved verbatim out of CLAUDE.md on 2026-
 
 ## Status / history
 
+### 2026-12-04 ~11:50 UTC: first live clock-buys read looks bad; Helius cross-check built
+
+Jerome's `clocksum` after ~2.8 h (measure only): 136 fires in 25 pools (48.8/h), 2%+ median -1.00% / mean -1.05%, win 33%, next leg up 42%, no traps; 2-3% n 111 -1.05; 3-4% n 21 -0.29; 4%+ n 4 -3.27; g1 122 of 136. Study for comparison (five files, hold 3): 2-3% +0.6 (n 1896), 3-4% +1.5, 4%+ +4.3, clock-buys next-leg hit 72-89%. The hit-rate gap is the question: is the live trigger detecting the same setups as the study (WS vault pushes vs merged Helius slot prices, early g=1 fires on an in-slot push, legs split or merged within a slot), or is the market different now? `research/clockcheck/check_live.py` answers it: fetch each fired pool's first 600 s from Helius on Fly (main key, --fetch-only), then on the Mac replay the study rule on it and report (1) how many live fires are study fires at the same N, (2) the live fires priced on Helius next to the live WS result, (3) study fires the live trigger missed. Steps `/mnt/project-files/clockcheck/steps.txt`. Clock trigger stays measure only; nothing armed.
+
 ### 2026-12-04 ~10:25 UTC: clock buys on graduated pumpswap pools (no)
 
 `research/gradflows/fetch_grad.py` fetched 300 graduated pumpswap pools (mint ends 'pump', watch.db, 14 d, first 180 s, main key, ~21,240 credits) -> `/data/gradflows/flows-grad.jsonl`. `wash_rhythm --drill 'clock buys'` (guard on, min SOL 20) on the Mac:
