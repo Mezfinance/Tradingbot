@@ -139,3 +139,18 @@ def test_pinned_vip_and_flat_fee_still_work(tmp_path):
     b.cycle()
     p = b.open_pos()[0]
     assert b.level_name == "No VIP" and abs(p["size_usd"] - 1000) < 1e-6 and abs(p["fee_usd"] - 1.25) < 1e-9
+
+
+def test_positive_funding_close_rearms_without_cooldown_when_funding_flips_back(tmp_path):
+    b, api = make(tmp_path)
+    b.cycle()
+    assert b.open_pos()
+    api.pred = 0.0001; api.t += 60; b.cycle()             # live rate turns positive -> close
+    c = b.db.execute("SELECT reason FROM positions").fetchone()
+    assert c[0] == "funding turned positive" and not b.open_pos()
+    api.pred = -0.005; api.t += 600; b.cycle()            # back to -3%/d ten minutes later: reopen at once
+    assert len(b.open_pos()) == 1
+    api.pred = -0.0001; api.t += 60; b.cycle()            # cools -> closed, blocked with the cooldown
+    assert not b.open_pos()
+    api.pred = -0.005; api.t += 600; b.cycle()            # 'funding cooled' close keeps the 6 h cooldown
+    assert not b.open_pos()

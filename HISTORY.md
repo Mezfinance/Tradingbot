@@ -4,6 +4,10 @@ Full dated status history of this repo, moved verbatim out of CLAUDE.md on 2026-
 
 ## Status / history
 
+### 2026-12-04 ~10:20 UTC — carry paper book: no cooldown after a positive-funding close
+
+STABLE closed at 08:00 UTC on 'funding turned positive', then went back to about -0.5% per 4 h (~-3%/d) with the next settlement ~12:00 UTC, but the 6 h cooldown blocked it until 14:00. Jerome approved: a perp whose last close was 'funding turned positive' now re-arms as soon as live funding is back at ENTRY (2%/d to the long); borrow is still checked in `try_open`. Closes on 'borrow exceeds funding' / 'funding cooled' keep the cooldown (the 12-03 MEME churn). Answer to Jerome: with live rates the book opens as soon as the live rate qualifies, not just before settlement. 11 tests pass.
+
 ### 2026-12-04 ~11:15 UTC: clock trigger live (measure); graduated-pool flows fetcher
 
 Jerome patched prev2 and restarted the dip measure run with `--clock` (`clock_restart.py`: pid 475828, cwd /root/ls/prev2, log dip-measure.log, argv `run_localshred.py --gate gate_single_sdd.json --arm --dip --out ls-fires-dip.jsonl` + `--clock`; no --fire). He settled on 1% of pool in the 4%+ band as the target to measure (most SOL per trade: mean x size 0.016% of pool SOL at 0.5%, 0.021% at 1%, 0.002% at 2%).

@@ -20,7 +20,9 @@ Single file, stdlib only, so it runs on shortbook-paper beside the shortbook wit
 Env (all optional): CARRY_DB=/data/carry/paper.db CARRY_CAPITAL=100000 CARRY_MAX_USD=20000 CARRY_TURN_FRAC=0.02
 CARRY_OI_FRAC=0.05 CARRY_CAP_MULT=2 CARRY_ENTRY=2 CARRY_EXIT_FRAC=0.5 CARRY_FEE=-1 (tier fees) CARRY_CAP_DAYS=30
 CARRY_POLL_S=60 CARRY_BORROW_FALLBACK=0.44 (%/day) CARRY_VIP=auto CARRY_MIN_USD=500 CARRY_COOLDOWN_H=6
-After any close the perp is blocked until its live rate has cooled under the exit level AND COOLDOWN_H has passed."""
+After any close the perp is blocked until its live rate has cooled under the exit level AND COOLDOWN_H has passed,
+except a close on 'funding turned positive': that perp re-arms as soon as live funding is back at ENTRY (borrow is
+still checked at entry). The cooldown stays for 'borrow exceeds funding' closes (the 12-03 MEME churn)."""
 from __future__ import annotations
 import json, os, sqlite3, sys, time, urllib.request
 from urllib.parse import urlencode
@@ -200,7 +202,12 @@ class Book:
         exit_lvl = self.c["ENTRY"] * self.c["EXIT_FRAC"]
         for s, since in blocked.items():          # re-arm once the live rate has cooled and the cooldown passed
             ld = live_day(lin.get(s) or {})
-            if s not in held and (ld is None or ld < exit_lvl) and now - since >= self.c["COOLDOWN_H"] * 3600:
+            last = self.db.execute("SELECT reason FROM positions WHERE perp=? AND status='closed' ORDER BY closed DESC "
+                                   "LIMIT 1", (s,)).fetchone()
+            flipped_back = (last is not None and last[0] == "funding turned positive" and ld is not None
+                            and ld >= self.c["ENTRY"])    # 12-04 Jerome: no cooldown after a positive-funding close
+            if s not in held and (flipped_back or ((ld is None or ld < exit_lvl)
+                                                   and now - since >= self.c["COOLDOWN_H"] * 3600)):
                 self.db.execute("DELETE FROM blocked WHERE perp=?", (s,))
         blocked = {r[0] for r in self.db.execute("SELECT perp FROM blocked")}
         for s, p in held.items():
