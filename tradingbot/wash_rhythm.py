@@ -45,6 +45,7 @@ import bisect
 import math
 import random
 import statistics
+import time
 from collections import defaultdict
 
 from . import absmove_lead as al
@@ -628,16 +629,32 @@ def _seed_half(pool, seed):
     return hashlib.md5(f"{seed}:{pool}".encode()).digest()[0] & 1
 
 
+SEG_GAP_S = 2 * 3600
+
+
+def capture_segments(ts_list, gap=SEG_GAP_S):
+    """Split pool first-sight times into capture segments at gaps > `gap`: [(start, end, n pools)]. The capture
+    time is the sum of segment lengths, not the file's first-to-last span (captures A/B/C sit days apart)."""
+    ts = sorted(t for t in ts_list if t)
+    segs = []
+    for t in ts:
+        if segs and t - segs[-1][1] <= gap:
+            segs[-1][1] = t
+            segs[-1][2] += 1
+        else:
+            segs.append([t, t, 1])
+    return [tuple(x) for x in segs]
+
+
 def drill(comb, rule, lo, hi, holds, cost, files):
     rows = defaultdict(list)                              # h -> [dict]
-    span = {}                                             # file -> (min create_ts, max create_ts)
+    span = defaultdict(list)                              # file -> every pool's first-sight time
     meta_ts = {m["pool"]: m.get("create_ts") or 0.0 for m in comb.metas}
     for m in comb.metas:
         f = comb.file_of.get(m["pool"])
         ts = m.get("create_ts") or 0.0
         if ts:
-            a, b = span.get(f, (ts, ts))
-            span[f] = (min(a, ts), max(b, ts))
+            span[f].append(ts)
         rec = comb.get(m["pool"])
         flow = fl.slot_flow(rec) if rec else None
         if not flow:
@@ -690,16 +707,26 @@ def drill(comb, rule, lo, hi, holds, cost, files):
             gf = [x for x in g if x["file"] == f]
             if not gf:
                 continue
-            a, b = span.get(f, (0, 0))
-            days = max((b - a) / 86400.0, 1e-9)
+            segs = capture_segments(span.get(f, []))
+            hours = sum(max(b - a, 360.0) for a, b, _ in segs) / 3600.0
             ts = sorted(x["ts"] for x in gf)
             t1, t2 = ts[len(ts) // 3], ts[2 * len(ts) // 3]
             thirds = [[x["ret"] for x in gf if x["ts"] < t1], [x["ret"] for x in gf if t1 <= x["ts"] < t2],
                       [x["ret"] for x in gf if x["ts"] >= t2]]
+            npool = len(span.get(f, []))
             parts.append(f"  {f.rsplit('/', 1)[-1]}: n {len(gf)} pools {len({x['pool'] for x in gf})} median "
-                         f"{med([x['ret'] for x in gf]):+.1f}; file spans {days:.1f} d of pool first-sight -> "
-                         f"{len(gf) / days:.1f} fires/day, {len({x['pool'] for x in gf}) / days:.1f} pools/day; "
-                         f"time thirds {' / '.join(f'{med(t):+.1f} (n{len(t)})' for t in thirds)}")
+                         f"{med([x['ret'] for x in gf]):+.1f}; time thirds "
+                         f"{' / '.join(f'{med(t):+.1f} (n{len(t)})' for t in thirds)}")
+            parts.append(f"    capture time {hours:.1f} h in {len(segs)} segment(s) (pool first-sights split at gaps "
+                         f"> {SEG_GAP_S / 3600:g} h) -> {len(gf) / max(hours, 1e-9) * 24:.1f} fires/day on the "
+                         f"{npool} merged pools ({npool / max(hours, 1e-9):.1f} merged pools/h; "
+                         f"{1000 * len(gf) / max(npool, 1):.1f} fires per 1000 merged pools)")
+            for a, b, k in segs:
+                fs = [x for x in gf if a <= x["ts"] <= b]
+                parts.append(f"    {time.strftime('%m-%d %H:%M', time.gmtime(a))} -> "
+                             f"{time.strftime('%m-%d %H:%M', time.gmtime(b))} UTC  {(b - a) / 3600:5.1f} h  pools {k:5d}"
+                             f"  fires {len(fs):4d} in {len({x['pool'] for x in fs})} pools  median "
+                             f"{med([x['ret'] for x in fs]):+.1f}")
         out += parts
         out.append("  by predicted gap: " + "  ".join(
             f"{lab} n{len(v)} {med(v):+.1f}" for lab in [b[2] for b in GAP_BUCKETS] + ["?"]

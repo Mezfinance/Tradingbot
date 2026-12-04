@@ -144,5 +144,5 @@ def test_drill_reports_concentration_seeds_and_rate(tmp_path):
                                      "rec": pump(i)}) + "\n" for i in range(4)))
     text = wr.main(["--flows", str(p), "--drill", "clock buys", "--drill-band", "0.05,inf"])
     assert "DRILL  rule 'clock buys', predicted leg 5-inf%" in text and "== hold 3: n" in text
-    assert "ex-top3" in text and "seed halves" in text and "fires/day" in text and "by predicted gap: g2-3" in text
+    assert "ex-top3" in text and "seed halves" in text and "fires/day on the" in text and "segment(s)" in text and "by predicted gap: g2-3" in text
     assert "top pools by summed return" in text
