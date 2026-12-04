@@ -4,6 +4,8 @@ Full dated status history of this repo, moved verbatim out of CLAUDE.md on 2026-
 
 ## Status / history
 
+- **2026-12-04 00:10 UTC (carry paper: fix confirmed, book reset):** log shows the fixed code running (MEME passes every poll on 'borrow >= latest funding'); 11 more MEME churn trades had landed before the old loop was stopped. VANA reopened 3 h after an old-code close (the block table only covers new-code closes; valid by the rules). Jerome chose a reset: stop, `mv /data/carry/paper.db /data/carry/paper-bug-1203.db` (kept), restart -> fresh $100k book from 12-04 ~00:10 UTC.
+
 - **2026-12-03 21:00 UTC (carry paper: churn bug):** report after 7 h: 36 closed, all losers, -$1,406 (-0.85% each = fees + both spreads). MEME reopened every 5-min poll because the entry test used the trailing 24 h sum (-15%/d) while the new exit used the latest settlement per day (small) vs borrow 4.6%/d, so it closed at once each time. Fix: entry uses the same latest-settlement-vs-borrow test, and a closed perp is blocked until trailing cools above -ENTRY x EXIT_FRAC and 6 h pass (the backtest's re-arm rule). 3 new tests (10). File md5 b62905cb. The -$1.4k is the bug's cost, not the strategy's; VANA (the one normal trade) is about flat.
 
 ### 2026-12-03 ~21:30 UTC: dip filters for the live dip-buy rule (`absmove_lead --dip-filters`)
