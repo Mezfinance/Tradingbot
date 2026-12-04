@@ -4,6 +4,11 @@ Full dated status history of this repo, moved verbatim out of CLAUDE.md on 2026-
 
 ## Status / history
 
+### 2026-12-04 ~07:45 UTC: dip study split by pool size
+- Jerome: we haven't segmented moves by pool size. Added `absmove_lead --dip-pool-size` (`dip_pool_size`; the size-row printer is now shared as `_size_rows`; dip events carry `sol` = the pool's SOL reserve at N). Buckets 20-50 / 50-100 / 100-200 / 200-500 / 500+ SOL, all dips and busy pools (>= 6 active slots in the 10 before N), holds 2 and 3 (his max), rows mid-to-mid / 0.5% / 1% of pool SOL with halves and per file. Command (Mac): `nohup python -u -m tradingbot.absmove_lead --flows ./ourflows-ABC-cov.jsonl ./ourflows-lut.jsonl ./ourflows.jsonl ./ourflows-full.jsonl ./flows-cache.jsonl --min-sol-res 20 --dip-pool-size --dip-holds 2,3 > dippool.out 2>&1 &`. With 78 dips in total, expect 5-25 per bucket. Result pending.
+- Jerome added: does 20-30% pay in small pools and 10-20% in large ones? `--dip-bands 0.1,0.2,0.3,inf` crosses move bands with the pool-size buckets (events collected from the lowest edge; `prev_dip_gap` then counts 10%+ moves). Command: `nohup python -u -m tradingbot.absmove_lead --flows ./ourflows-ABC-cov.jsonl ./ourflows-lut.jsonl ./ourflows.jsonl ./ourflows-full.jsonl ./flows-cache.jsonl --min-sol-res 20 --dip-pool-size --dip-bands 0.1,0.2,0.3,inf --dip-holds 2,3 > dippool.out 2>&1 &`.
+- Live measure after the 12-04 ~00:30 UTC restart: 3 fires in ~7 h (before: 23 in ~9 h, 11:35-20:39 UTC). Log healthy (pushes rising, reconnects 2, ~150 pools/h queued, live 2-11 = normal for a 240 s TTL). Replayed 400k random pushes through the old (155bb58) and new trigger: identical fires and skip counts, so the logging patch does not change firing. Likely the quieter 00-07 UTC hours; `deploy/box-patches/diprate.py` (fires per UTC hour from slots, public getSlot, no key) checks it.
+
 ### 2026-12-04 — carry paper book switched to live funding and borrow rates
 
 Jerome saw STABLE on Bybit with borrow at 283.55%/yr (0.78%/d; the 3.35% on that screen is USDT's rate) and funding far more negative, and the book had not opened it. The old entry needed the trailing 24 h funding sum <= -2%/d and the latest settled rate to beat borrow, so it waited one or more settlements before acting. Jerome: pounce as soon as the opportunity exists. `carrybook/carry_paper.py` now:

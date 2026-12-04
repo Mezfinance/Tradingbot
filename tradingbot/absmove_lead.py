@@ -361,7 +361,7 @@ def collect_dips(have, metas, lo, hi, holds, cost, ks=ACT_KS):
                 continue
             act = {k: sum(1 for x in traded if n - k <= x < n) for k in ks}
             out.append({"pool": m["pool"], "mint": m.get("token_mint"), "mv": mv, "res": res, "act": act,
-                        "gap": gap, "flat": flat})
+                        "gap": gap, "flat": flat, "sol": fl._sol_at(slots, n)})
     return out
 
 
@@ -453,24 +453,63 @@ def dip_size_sweep(events, holds, cost, fracs=POOL_FRACS, file_of=None, files=()
             out.append(f"-- {lab}: n {len(rows)}, pools {len({r[0] for r in rows})} --")
             if not rows:
                 continue
-            out.append("size      n   mean  median  win%   half A med  B med   per file (n mean/med)")
-            for fr in (0.0,) + tuple(fracs):
-                rets = [r for _, _, r, _ in rows] if fr == 0.0 else sized_frac(rows, cost, fr)
-                pools = [p for p, _, r, leg in rows if r <= -0.999 or leg is not None] if fr else [p for p, *_ in rows]
-                if not rets:
-                    continue
-                ha = [x for p, x in zip(pools, rets) if _half(p) == 0]
-                hb = [x for p, x in zip(pools, rets) if _half(p) == 1]
-                ma = statistics.median(ha) * 100 if ha else float("nan")
-                mb = statistics.median(hb) * 100 if hb else float("nan")
-                parts = []
-                for f in files if file_of else ():
-                    g = [x for p, x in zip(pools, rets) if file_of.get(p) == f]
-                    if g:
-                        parts.append(f"{f.rsplit('/', 1)[-1].replace('.jsonl', '')} {len(g)} {_mm(g).strip()}")
-                out.append(f"{fr*100:4.1f}% {len(rets):5d} {statistics.fmean(rets)*100:+6.1f}  "
-                           f"{statistics.median(rets)*100:+6.1f} {100*sum(x > 0 for x in rets)/len(rets):5.0f}"
-                           f"   {ma:+6.1f}   {mb:+6.1f}   " + " | ".join(parts))
+            out += _size_rows(rows, cost, fracs, file_of, files)
+    return out
+
+
+def _size_rows(rows, cost, fracs, file_of=None, files=()):
+    """One line per size (0 = mid-to-mid): n, mean, median, win, split-half medians, per file."""
+    out = ["size      n   mean  median  win%   half A med  B med   per file (n mean/med)"]
+    for fr in (0.0,) + tuple(fracs):
+        rets = [r for _, _, r, _ in rows] if fr == 0.0 else sized_frac(rows, cost, fr)
+        pools = [p for p, _, r, leg in rows if r <= -0.999 or leg is not None] if fr else [p for p, *_ in rows]
+        if not rets:
+            continue
+        ha = [x for p, x in zip(pools, rets) if _half(p) == 0]
+        hb = [x for p, x in zip(pools, rets) if _half(p) == 1]
+        ma = statistics.median(ha) * 100 if ha else float("nan")
+        mb = statistics.median(hb) * 100 if hb else float("nan")
+        parts = []
+        for f in files if file_of else ():
+            g = [x for p, x in zip(pools, rets) if file_of.get(p) == f]
+            if g:
+                parts.append(f"{f.rsplit('/', 1)[-1].replace('.jsonl', '')} {len(g)} {_mm(g).strip()}")
+        out.append(f"{fr*100:4.1f}% {len(rets):5d} {statistics.fmean(rets)*100:+6.1f}  "
+                   f"{statistics.median(rets)*100:+6.1f} {100*sum(x > 0 for x in rets)/len(rets):5.0f}"
+                   f"   {ma:+6.1f}   {mb:+6.1f}   " + " | ".join(parts))
+    return out
+
+
+SOL_BUCKETS = ((20, 50), (50, 100), (100, 200), (200, 500), (500, float("inf")))
+
+
+def dip_pool_size(events, holds, cost, fracs=(0.005, 0.01), file_of=None, files=(), busy_k=10, busy_min=6,
+                  bands=None):
+    """(12-04, Jerome: segment by pool size) dips bucketed by move band x the pool's SOL reserve at N, for all dips
+    and busy pools, with the size rows (mid-to-mid, then each fraction of pool SOL). `bands` = [(lo, hi)] on the
+    down move (default: one band holding every event). Jerome's hypothesis: 20-30% pays in small pools, 10-20% in
+    large ones."""
+    bands = bands or [(0.0, float("inf"))]
+    out = ["DIP BY POOL SIZE x MOVE BAND (pool SOL reserve at N; entry N+1; size rows = % of pool SOL at entry, "
+           f"constant-product impact on both legs plus the {cost*100:g}% cost; mean/median %)",
+           "Each band x size cell is a small sample: trust one only if both halves A/B and the files agree."]
+    sets = [("all dips", events),
+            (f"busy pools (>= {busy_min} active slots in the {busy_k} before N)",
+             [e for e in events if e["act"].get(busy_k, 0) >= busy_min])]
+    for h in holds:
+        for blo, bhi in bands:
+            out.append("")
+            out.append(f"== hold {h}  DOWN {_band_label(blo, bhi)} ==")
+            for lab, evs in sets:
+                out.append(f"#### {lab}")
+                for lo, hi in SOL_BUCKETS:
+                    rows = [(e["pool"], e["mint"], e["res"][h][0], e["res"][h][1]) for e in evs
+                            if h in e["res"] and e.get("sol") is not None and lo <= e["sol"] < hi
+                            and blo <= e["mv"] < bhi]
+                    name = f"{lo:g}-{'inf' if hi == float('inf') else f'{hi:g}'} SOL"
+                    out.append(f"-- {name}: n {len(rows)}, pools {len({r[0] for r in rows})} --")
+                    if rows:
+                        out += _size_rows(rows, cost, fracs, file_of, files)
     return out
 
 
@@ -541,6 +580,9 @@ def main(argv=None):
                     help="recent-activity and repeat-dip filters on the down band --dip-band (entry N+1)")
     ap.add_argument("--dip-band", default="0.2,0.3", help="lo,hi of the down move for --dip-filters")
     ap.add_argument("--dip-holds", default="2,3")
+    ap.add_argument("--dip-pool-size", action="store_true",
+                    help="dips bucketed by pool SOL at N (20-50/50-100/100-200/200-500/500+), 0.5%% and 1%% size rows")
+    ap.add_argument("--dip-bands", help="band edges for --dip-pool-size, e.g. 0.1,0.2,0.3,inf (overrides --dip-band)")
     ap.add_argument("--dip-size-sweep", action="store_true",
                     help="size as %% of pool SOL (0.2-3%%) for all dips and busy pools, holds --dip-holds")
     a = ap.parse_args(argv)
@@ -566,6 +608,23 @@ def main(argv=None):
                   f"(min SOL {fl.MIN_SOL_RES:g})  |  mid-to-mid, untouched pools: hypothesis only\n" \
                 + "\n".join(band_sweep(ev, hs, a.cost_pct / 100.0, a.min_n, a.min_pools, 5, comb.file_of,
                                        [p for p, _, _ in comb.per_file]))
+            print(text, flush=True)
+            return text
+        if a.dip_pool_size:
+            lo, hi = (float(x) for x in a.dip_band.split(","))
+            bands = None
+            if a.dip_bands:
+                ed = [float(x) for x in a.dip_bands.split(",")]
+                bands = list(zip(ed, ed[1:]))
+                lo, hi = ed[0], ed[-1]
+            hs = _holds(a.dip_holds)
+            ev = collect_dips(comb, comb.metas, lo, hi, hs, a.cost_pct / 100.0)
+            text = "\n".join(f"flows {p}: {n} pools, {k} new" for p, n, k in comb.per_file) + "\n" \
+                + f"DOWN {_band_label(lo, hi)}  pools {len(comb.metas)}  dips {len(ev)}  guard " \
+                  f"{'ON' if fl.PULL_GUARD else 'OFF'} (min SOL {fl.MIN_SOL_RES:g})  |  untouched pools: " \
+                  f"hypothesis only\n" \
+                + "\n".join(dip_pool_size(ev, hs, a.cost_pct / 100.0, (0.005, 0.01), comb.file_of,
+                                          [p for p, _, _ in comb.per_file], bands=bands))
             print(text, flush=True)
             return text
         if a.dip_size_sweep:
