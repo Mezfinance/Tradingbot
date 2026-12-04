@@ -99,3 +99,15 @@ def test_dip_filters_features_and_render(tmp_path):
     lines = al.dip_filters(ev, (3,), 0.01, file_of={"P": "f"}, files=("f",))
     text = "\n".join(lines)
     assert "(a) traded slots in the 10 slots before N" in text and "first dip" in text and "flat hold" in text
+
+
+def test_sized_frac_and_dip_size_sweep():
+    rows = [("A", "a", 0.09, (1.10, 50.0, 50.0)), ("B", "b", -1.0, None)]
+    r = al.sized_frac(rows, 0.01, 0.02)
+    assert r[1] == -1.0 and abs(r[0] - (1.10 / (1.02 * (1 + 0.02 * 1.10)) - 1.01)) < 1e-12
+    ev = [{"pool": "P%d" % i, "mint": "M", "mv": 0.25, "res": {2: (0.05, (1.06, 40.0, 41.0))},
+           "act": {10: 7 if i % 2 else 2}, "gap": None, "flat": {2: False}} for i in range(6)]
+    text = "\n".join(al.dip_size_sweep(ev, (2,), 0.01, file_of={"P%d" % i: "f.jsonl" for i in range(6)},
+                                       files=("f.jsonl",)))
+    assert "busy pools (>= 6 active slots in the 10 before N): n 3" in text
+    assert " 2.0%" in text and " 0.0%" in text and "f 6" in text

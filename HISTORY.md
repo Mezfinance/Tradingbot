@@ -4,6 +4,9 @@ Full dated status history of this repo, moved verbatim out of CLAUDE.md on 2026-
 
 ## Status / history
 
+### 2026-12-04 ~05:30 UTC: dip size sweep as % of pool
+- Jerome: size the dip buy as a % of the pool, ideally up to ~2%. Added `absmove_lead --dip-size-sweep` (`dip_size_sweep`, `sized_frac`): all 20-30% down dips (entry N+1) and the busy bucket (>= 6 active slots in the 10 before N), holds from `--dip-holds` (run with 2-6), sizes 0 / 0.2 / 0.5 / 1 / 1.5 / 2 / 3% of the pool's SOL at entry. Constant-product impact on both legs (buy at mid x (1+f), the sell of f x S_entry x gross against S_exit) on top of the flat 1% cost, so 2% of pool costs about 4% round trip before the cost. Columns n, mean, median, win, split halves, per file. Command (Mac): `nohup python -u -m tradingbot.absmove_lead --flows ./ourflows-ABC-cov.jsonl ./ourflows-lut.jsonl ./ourflows.jsonl ./ourflows-full.jsonl ./flows-cache.jsonl --min-sol-res 20 --dip-size-sweep --dip-holds 2-6 > dipsize.out 2>&1 &`. Result pending.
+
 - **2026-12-04 00:10 UTC (carry paper: fix confirmed, book reset):** log shows the fixed code running (MEME passes every poll on 'borrow >= latest funding'); 11 more MEME churn trades had landed before the old loop was stopped. VANA reopened 3 h after an old-code close (the block table only covers new-code closes; valid by the rules). Jerome chose a reset: stop, `mv /data/carry/paper.db /data/carry/paper-bug-1203.db` (kept), restart -> fresh $100k book from 12-04 ~00:10 UTC.
 
 ### 2026-12-04 ~00:15 UTC: dip filters result; live trigger logs pre-N activity
