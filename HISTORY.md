@@ -4,6 +4,15 @@ Full dated status history of this repo, moved verbatim out of CLAUDE.md on 2026-
 
 ## Status / history
 
+### 2026-12-04 ~10:25 UTC: clock buys on graduated pumpswap pools (no)
+
+`research/gradflows/fetch_grad.py` fetched 300 graduated pumpswap pools (mint ends 'pump', watch.db, 14 d, first 180 s, main key, ~21,240 credits) -> `/data/gradflows/flows-grad.jsonl`. `wash_rhythm --drill 'clock buys'` (guard on, min SOL 20) on the Mac:
+- 2-3%: n 45 / 25 pools, hold 3 median -0.8, 1% of pool -2.8.
+- 4%+: n 24 / 7 pools, hold 2 +1.8, hold 3 +4.2 median, +2.1 at 1% of pool, but ex-top3 -6.7, pool-weighted -3.3, 3/7 pools positive, 2 traps, seed halves s2 B -53.4 and s4 A -100.
+- 5%+: n 17 in only 3 pools.
+- Frequency per 1,000 pools matches hand-made (4%+ 80 vs 86), so wash bots on a clock exist in graduations too, but the gain sits in 1-2 pools and rugs appear where hand-made 4%+ had none.
+Decision proposed: leave graduations out of the live trigger (needs a change to `handmade_only` / `--arm` shared with the dip run). Matching hand-made n (88 pools) would need ~3.8k grad pools, ~250k credits.
+
 ### 2026-12-04 ~10:20 UTC — carry paper book: no cooldown after a positive-funding close
 
 STABLE closed at 08:00 UTC on 'funding turned positive', then went back to about -0.5% per 4 h (~-3%/d) with the next settlement ~12:00 UTC, but the 6 h cooldown blocked it until 14:00. Jerome approved: a perp whose last close was 'funding turned positive' now re-arms as soon as live funding is back at ENTRY (2%/d to the long); borrow is still checked in `try_open`. Closes on 'borrow exceeds funding' / 'funding cooled' keep the cooldown (the 12-03 MEME churn). Answer to Jerome: with live rates the book opens as soon as the live rate qualifies, not just before settlement. 11 tests pass.
