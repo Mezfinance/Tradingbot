@@ -102,3 +102,35 @@ def test_longwatch_patch_on_dip_clock_runner(tmp_path):
                         timeout=30)
     assert ok.returncode == 0, ok.stderr
     assert "[dip] watch: ttl 7200s idle 600s max_live 400, trade only age <= 240s" in ok.stdout
+
+
+def test_mom_patch_on_longwatch_runner(tmp_path):
+    """12-05 mom_patch.sh: needs dip + longwatch, applies after clock, skips on rerun, starts the mom trigger."""
+    probe, runner = tmp_path / "probe.py", tmp_path / "run_localshred.py"
+    probe.write_text(FAKE_PROBE)
+    runner.write_text(FAKE_RUNNER)
+    env = dict(os.environ, PY=sys.executable)
+    mp = str(ROOT / "deploy/box-patches/mom_patch.sh")
+    assert _sh(str(ROOT / "deploy/box-patches/dip_patch.sh"), str(probe), str(runner), env=env).returncode == 0
+    r = _sh(mp, str(runner), env=env)
+    assert r.returncode != 0 and "longwatch_patch.sh are not applied" in r.stderr + r.stdout
+    assert _sh(str(ROOT / "deploy/box-patches/clock_patch.sh"), str(runner), env=env).returncode == 0
+    assert _sh(str(ROOT / "deploy/box-patches/longwatch_patch.sh"), str(runner), env=env).returncode == 0
+    r = _sh(mp, str(runner), env=env)
+    assert r.returncode != 0 and "missing beside the runner" in r.stderr + r.stdout
+    for f in ("dip_trigger.py", "dip_feed.py", "reserve_ws.py", "reserve_tracker.py", "clock_trigger.py",
+              "mom_trigger.py"):
+        shutil.copy(ROOT / "tradingbot" / f, tmp_path / f)
+    shutil.copy(ROOT / "tradingbot" / "data" / "pumpswap.py", tmp_path / "pumpswap.py")
+    r = _sh(mp, str(runner), env=env)
+    assert r.returncode == 0 and "patched (backup" in r.stdout, r.stderr + r.stdout
+    assert "already patched" in _sh(mp, str(runner), env=env).stdout
+    run_env = dict(os.environ, HELIUS_API_KEY="test", WS_ENDPOINT="ws://127.0.0.1:9", PYTHONPATH="")
+    ok = subprocess.run([sys.executable, str(runner), "--dip", "--clock", "--dip-ttl", "7200", "--mom", "1"],
+                        capture_output=True, text=True, cwd=tmp_path, env=run_env, timeout=30)
+    assert ok.returncode == 0, ok.stderr
+    assert "[mom] ON (measure only, never trades): age <= 30s, move10 +5..+20%, holds 20,30,40" in ok.stdout
+    assert "[dip] ON" in ok.stdout and "[clock] ON" in ok.stdout
+    plain = subprocess.run([sys.executable, str(runner), "--dip"], capture_output=True, text=True, cwd=tmp_path,
+                           env=run_env, timeout=30)
+    assert plain.returncode == 0 and "[mom]" not in plain.stdout

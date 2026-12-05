@@ -77,6 +77,7 @@ def main():
     ap.add_argument("--fast-hold", type=int, default=3)
     ap.add_argument("--fee-pct", type=float, default=0.1, help="extra fee per side leaving the vault, %%")
     ap.add_argument("--top", type=int, default=10)
+    ap.add_argument("--pulled", help="json {pool: pulled_ts or 0} for every scored pool (step 19a): bags in pulled pools are valued at 0")
     a = ap.parse_args()
     fee = a.fee_pct / 100
     pools = load(a.flows)
@@ -90,6 +91,9 @@ def main():
     timing = defaultdict(Counter)          # offset label -> class -> sell SOL
     w_real, w_mark, w_vol = Counter(), Counter(), Counter()
     w_holds, w_pools = defaultdict(list), defaultdict(set)
+    pulled = json.load(open(a.pulled)) if a.pulled else None
+    bag = Counter()                        # (status) -> [cost basis, marked value] of unsold inventory at window end
+    bag_cost = Counter()
     trips = []                             # (wallet, ret, hold, size_frac, entry_move, retail_at_entry, retail_at_exit)
 
     for pool, txs in pools.items():
@@ -180,9 +184,13 @@ def main():
                     tok -= take
                     if lot[0] <= 1e-9:
                         lots[p].popleft()
+        status = ("no scorer record" if pulled is None or pool not in pulled else
+                  "pulled (scorer)" if pulled[pool] else "not pulled (scorer)")
         for p, dq in lots.items():
             for tok, cost, _ in dq:
                 w_mark[p] += tok * last_p * (1 - fee) - cost
+                bag[status] += tok * last_p * (1 - fee)
+                bag_cost[status] += cost
 
     print(f"pools {len(pools)}; in-slot order chains on reserves in {100*chain_ok/max(chain_n,1):.0f}% of "
           f"{chain_n} multi-tx slots (below ~90%: treat 'same slot before/after' as unreliable)")
@@ -194,6 +202,23 @@ def main():
         print(f"  {lab:18} {100*v/max(allv,1):5.1f}%   " +
               ", ".join(f"{k} {100*x/max(v,1):.0f}%" for k, x in c.most_common()))
 
+    real_all = sum(w_real.values())
+    print("\nunsold bot inventory at the end of the captured window (~180 s), marked at the last swap price."
+          "\nAn LP withdrawal takes SOL and tokens out in proportion, so the price does NOT drop on a pull: a mark"
+          "\nat the last price counts a rugged bag at full value although nothing is left to sell into.")
+    for st in sorted(bag_cost):
+        print("  %-22s cost %9.1f SOL  marked %9.1f SOL  -> marked P&L %+9.1f, at zero %+9.1f" % (
+            st, bag_cost[st], bag[st], bag[st] - bag_cost[st], -bag_cost[st]))
+    if pulled is not None:
+        np_ = bag["not pulled (scorer)"] - bag_cost["not pulled (scorer)"]
+        print("  class total: realised %+.1f SOL; + not-pulled bags marked %+.1f; pulled bags at zero %+.1f; "
+              "no-record bags at zero %+.1f / marked %+.1f" % (
+                  real_all, np_, -bag_cost["pulled (scorer)"], -bag_cost["no scorer record"],
+                  bag["no scorer record"] - bag_cost["no scorer record"]))
+        print("  -> bots' P&L with every pulled bag at 0: %+.1f SOL (no-record bags marked) / %+.1f SOL "
+              "(no-record bags at 0, the floor)" % (
+                  real_all + np_ - bag_cost["pulled (scorer)"] + bag["no scorer record"] - bag_cost["no scorer record"],
+                  real_all + np_ - bag_cost["pulled (scorer)"] - bag_cost["no scorer record"]))
     wallets = list(w_holds)
     fast = [p for p in wallets if med(w_holds[p]) <= a.fast_hold]
     slow = [p for p in wallets if p not in set(fast)]
