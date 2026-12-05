@@ -2,6 +2,10 @@
 
 Full dated status history of this repo, moved verbatim out of CLAUDE.md on 2026-11-28 to keep CLAUDE.md small. Newest entries first. Add detailed entries here; keep only a short summary in CLAUDE.md "Current state".
 
+## 2026-12-06 00:15 UTC: announcement study step 2 built (prices.py)
+
+`research/annrun/prices.py`: per (venue, market, sym) earliest notice -> listing time from the announcing market's first candle (1 h then 1 m; `pre_listed` flag when the market already traded in the 3 days before, e.g. margin/earn adds or relaunches; notices after the listing dropped), reference = the deepest pre-existing USD CEX market (Binance spot/perp, Bybit spot/linear, OKX spot/swap, Coinbase, KuCoin, MEXC, Gate hourly) or a DexScreener pair priced on GeckoTerminal minute candles, with a 3x price check against the new market's first print to drop same-ticker tokens. Stores ref 1 m candles around both moments, 1 h path, Binance 1 s where available. No exchange is reachable from the sandbox, so every fetcher is unverified until the probe in `/mnt/project-files/annrun/step2_prices.txt` runs; known limits: no historical order books (impact will come from minute volume), Gate has no 1 m history, CEX-only coins on venues outside the list (Bitget, HTX, ...) fall to DEX or no_ref.
+
 ## 2026-12-06 00:00 UTC: announcement study probe: all six sources answer from syd
 
 Jerome's probe on `annrun` (2874271be05078): Binance cms ok (50/page, bodies carry `(UTC)` trading-start times), Bybit ok (1,863 new_crypto notices; perp notices are often published AFTER trading opened, e.g. FETUSDT publishTime 6.5 min after dateTimestamp, so lead <= 0 events drop out in step 2), OKX ok (23 pages, pTime + businessPTime), Upbit api-manager ok from syd (first_listed_at = original publish, listed_at = last edit; new listings titled '신규 거래지원 안내', now classed krw), Bithumb `api.bithumb.com/v1/notices` ok (published_at, read as KST, to verify against first candles; parser added), Coinbase via the @CoinbaseAssets X timeline ok. md5 d6c7a4ff.
