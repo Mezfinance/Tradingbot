@@ -2,6 +2,11 @@
 
 Full dated status history of this repo, moved verbatim out of CLAUDE.md on 2026-11-28 to keep CLAUDE.md small. Newest entries first. Add detailed entries here; keep only a short summary in CLAUDE.md "Current state".
 
+
+## 2026-12-05 counterparty map read + fleet/exit check
+
+counterparty.out (flows-cache, first ~179 s per pool): operator 2.2% tx / 11.1% vol / +5.2 SOL net per pool; cross-pool bot 67.2 / 75.1 / +17.1; other 16.6 / 11.0 / +1.6; one-off retail 14.0 / 2.8 / +1.69 (x 958 pools/day = ~1,620 SOL/day, ~$89k). Every class is a net buyer in the window, so the SOL leaves later, to whoever exits (operator via LP pull or sells). Capturing it inside a 3-slot hold means selling into retail buys (front-running, closed) or LP (closed). `research/tenx/counterparty.py` extended: `sell_to_retail` (class share of SOL sold within +-2 slots of a one-off buy) and a cross-pool bot fleet section (pools per bot, distinct operators, fleet share = bots sharing pools with <= 2 operators, top 5). Mac step `/mnt/project-files/tenx/step10_counterparty2.txt`.
+
 ## Status / history
 
 ### 2026-12-05 (later): 30%+ dumps; live measure widened to 20-50%

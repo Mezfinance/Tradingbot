@@ -52,6 +52,9 @@ def main():
                 pools_of[t[2]].add(pool)
     cls_tx, cls_vol, cls_net = Counter(), Counter(), Counter()
     span = []
+    sell_to_retail = Counter()        # class -> SOL sold within +-2 slots of a one-off buy (SOL-weighted share)
+    bot_ops = defaultdict(set)        # cross-pool bot -> operators (pool top payers) it shared a pool with
+    bot_vol = Counter()
     for pool, txs in pools.items():
         vol, ntx = Counter(), Counter()
         for t in txs:
@@ -65,6 +68,8 @@ def main():
             continue
         top = vol.most_common(1)[0][0]
         span.append(max(t[0] for t in txs) - min(t[0] for t in txs))
+        cls_of = {}
+        by_slot = defaultdict(list)
         for t in txs:
             p = t[2]
             if p not in vol:
@@ -82,12 +87,38 @@ def main():
             cls_tx[c] += 1
             cls_vol[c] += abs(t[4])
             cls_net[c] += t[4]
+            cls_of[p] = c
+            by_slot[t[1]].append((c, t[4]))
+            if c == "cross-pool bot":
+                bot_ops[p].add(top)
+                bot_vol[p] += abs(t[4])
+        for slot, legs in by_slot.items():
+            if not any(c == "one-off" and d > 0 for c, d in legs):
+                continue
+            for ds in (-2, -1, 0, 1, 2):
+                for c, d in by_slot.get(slot + ds, []):
+                    if d < 0 and c != "one-off":
+                        sell_to_retail[c] += -d
     n = len(span)
     print(f"pools with per-tx payers: {n}; median window {sorted(span)[n//2] if n else 0:.0f} s")
     T, V = sum(cls_tx.values()), sum(cls_vol.values())
     print("class            tx%    SOL vol%   net SOL into pools per pool (+ = left behind)")
     for c in ("operator", "cross-pool bot", "other", "one-off"):
         print(f"{c:15} {100*cls_tx[c]/max(T,1):5.1f}   {100*cls_vol[c]/max(V,1):7.1f}   {cls_net[c]/max(n,1):+9.3f}")
+    st = sum(sell_to_retail.values())
+    if st:
+        print("\nwho sells within 2 slots of a one-off buy (share of that sell SOL): " +
+              ", ".join(f"{c} {100*v/st:.0f}%" for c, v in sell_to_retail.most_common()))
+    if bot_ops:
+        bv = sum(bot_vol.values())
+        fleet = sum(v for b, v in bot_vol.items() if len(bot_ops[b]) <= 2)
+        nb = sorted(len(pools_of[b]) for b in bot_ops)
+        print(f"cross-pool bots: {len(bot_ops)} wallets, median pools each {nb[len(nb)//2]}, max {nb[-1]}; "
+              f"volume share of bots that only ever share pools with <= 2 operators (likely one operator's fleet): "
+              f"{100*fleet/max(bv,1):.0f}%")
+        top_bots = bot_vol.most_common(5)
+        for b, v in top_bots:
+            print(f"  {b[:8]}  {v:,.0f} SOL vol, {len(pools_of[b])} pools, {len(bot_ops[b])} distinct operators")
     pie = cls_net["one-off"] / max(n, 1)
     print(f"\none-off (retail-like) net SOL per pool in the window: {pie:+.3f} SOL; x {a.pools_per_day:g} pools/day = "
           f"{pie*a.pools_per_day:+,.0f} SOL/day (${pie*a.pools_per_day*a.sol_usd:+,.0f}/day) across ALL takers, "
