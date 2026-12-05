@@ -8,7 +8,7 @@ Jerome asked for a pass that finds and sizes atomic arbitrage on Solana and repo
 
 Desk baseline: Helius MEV report (Jan 2025, Jito detection, 2024): 90,445,905 successful arbs, $142.8M profit, mean $1.58 per arb, 88.7% of profit in SOL, largest single arb $3.7M; reverted share of non-vote txs peaked at 75.7% in Apr 2024. Sandwich side (Solanafloor, Mar 2025): one bot (E6Y...) took 42% of sandwich volume. No public 2026 arb figures found.
 
-Sandbox egress blocks Helius, public RPC, Jito and Dune, so the measurement is a script Jerome runs on the Mac: `research/solarb/scan_blocks.py` (details in LAYOUT). Command: `read -s HELIUS_API_KEY && export HELIUS_API_KEY; python3 research/solarb/scan_blocks.py --blocks 400 --hours 24 --out solarb.jsonl > solarb.log 2>&1 &` (~400 credits), then `cat solarb.log` (report at the end; `--summarize solarb.jsonl` re-prints). Results pending.
+Sandbox egress blocks Helius, public RPC, Jito and Dune, so the measurement is a script Jerome runs on the Mac: `research/solarb/scan_blocks.py` (details in LAYOUT). Command: `read -s HELIUS_API_KEY && export HELIUS_API_KEY; python3 research/solarb/scan_blocks.py --blocks 400 --hours 24 --out solarb.jsonl > solarb.log 2>&1 &` (~400 credits), then `cat solarb.log` (report at the end; `--summarize solarb.jsonl` re-prints). 21:16 Jerome: run it on Fly (key is in the supermeme env). supermeme is shelved, so the run uses a throwaway helper machine in the supermeme app (`fly machine run <image> infinity --entrypoint sleep --restart no`, no volume), sftp the script to /tmp, backgrounded exec, then destroy; steps `/mnt/project-files/solarb/step1_scan_fly.txt`. Results pending.
 
 ## 2026-12-05 10:30 UTC: all memecoin work shelved (supermeme Fly app + Hetzner box)
 
