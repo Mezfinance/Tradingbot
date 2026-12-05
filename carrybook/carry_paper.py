@@ -23,9 +23,12 @@ Single file, stdlib only, so it runs on shortbook-paper beside the shortbook wit
 Env (all optional): CARRY_DB=/data/carry/paper.db CARRY_CAPITAL=100000 CARRY_MAX_USD=20000 CARRY_TURN_FRAC=0.02
 CARRY_OI_FRAC=0.05 CARRY_CAP_MULT=2 CARRY_ENTRY=2 CARRY_EXIT_FRAC=0.5 CARRY_FEE=-1 (tier fees) CARRY_SLIP_MAX=0.5 CARRY_CAP_DAYS=30
 CARRY_POLL_S=60 CARRY_BORROW_FALLBACK=0.44 (%/day) CARRY_VIP=auto CARRY_MIN_USD=500 CARRY_COOLDOWN_H=6
-After any close the perp is blocked until its live rate has cooled under the exit level AND COOLDOWN_H has passed,
-except a close on 'funding turned positive': that perp re-arms as soon as live funding is back at ENTRY (borrow is
-still checked at entry). The cooldown stays for 'borrow exceeds funding' closes (the 12-03 MEME churn)."""
+After any close the perp is blocked until its live rate has cooled under the exit level AND COOLDOWN_H has passed.
+12-05 (Jerome, after the book churned on live flips): exits use SETTLED funding only, as in the backtest: the mean of
+the last 24 h of settlements (since entry while younger than 24 h), per day; exit when it is under ENTRY x EXIT_FRAC
+or borrow %/day is at or above it, never before the first settlement after entry; no exit on a live-rate flip or one
+positive print. Entry also needs the next COST_SETTLES expected settlements at the live rate to pay COST_MULT x the
+round trip (fees + touch spreads + order-book walk). CARRY_COST_SETTLES=2 CARRY_COST_MULT=2."""
 from __future__ import annotations
 import json, os, sqlite3, sys, time, urllib.request
 from urllib.parse import urlencode
@@ -36,7 +39,8 @@ CFG = dict(DB=_e("DB", "/data/carry/paper.db"), CAPITAL=_e("CAPITAL", 100000.0),
            TURN_FRAC=_e("TURN_FRAC", 0.02), OI_FRAC=_e("OI_FRAC", 0.05), CAP_MULT=_e("CAP_MULT", 2.0),
            ENTRY=_e("ENTRY", 2.0), EXIT_FRAC=_e("EXIT_FRAC", 0.5), FEE=_e("FEE", -1.0), CAP_DAYS=_e("CAP_DAYS", 30.0),
            POLL_S=_e("POLL_S", 60.0), BORROW_FALLBACK=_e("BORROW_FALLBACK", 0.44), VIP=_e("VIP", "auto"),
-           MIN_USD=_e("MIN_USD", 500.0), COOLDOWN_H=_e("COOLDOWN_H", 6.0), SLIP_MAX=_e("SLIP_MAX", 0.5))
+           MIN_USD=_e("MIN_USD", 500.0), COOLDOWN_H=_e("COOLDOWN_H", 6.0), SLIP_MAX=_e("SLIP_MAX", 0.5),
+           COST_SETTLES=_e("COST_SETTLES", 2.0), COST_MULT=_e("COST_MULT", 2.0))
 API = "https://api.bybit.com"
 ASSET_TIERS = [100e3, 250e3, 500e3, 1e6, 2e6]          # USD balance for VIP 1..5 (Bybit VIP page, 2026-10)
 SPOT_TIERS = [1e6, 5e6, 10e6, 25e6, 50e6]              # 30-day spot volume for VIP 1..5
@@ -251,12 +255,7 @@ class Book:
         exit_lvl = self.c["ENTRY"] * self.c["EXIT_FRAC"]
         for s, since in blocked.items():          # re-arm once the live rate has cooled and the cooldown passed
             ld = live_day(lin.get(s) or {})
-            last = self.db.execute("SELECT reason FROM positions WHERE perp=? AND status='closed' ORDER BY closed DESC "
-                                   "LIMIT 1", (s,)).fetchone()
-            flipped_back = (last is not None and last[0] == "funding turned positive" and ld is not None
-                            and ld >= self.c["ENTRY"])    # 12-04 Jerome: no cooldown after a positive-funding close
-            if s not in held and (flipped_back or ((ld is None or ld < exit_lvl)
-                                                   and now - since >= self.c["COOLDOWN_H"] * 3600)):
+            if s not in held and (ld is None or ld < exit_lvl) and now - since >= self.c["COOLDOWN_H"] * 3600:
                 self.db.execute("DELETE FROM blocked WHERE perp=?", (s,))
         blocked = {r[0] for r in self.db.execute("SELECT perp FROM blocked")}
         for s, p in held.items():
@@ -294,6 +293,15 @@ class Book:
             if cap < size: size, why = cap, "depth"
         if size < self.c["MIN_USD"]:
             self.ev("pass", perp=s, live=round(ld, 3), why=f"size ${size:,.0f} limited by {why}", tier=self.tier); return
+        # 12-05 Jerome: the next COST_SETTLES expected settlements must pay COST_MULT x the full round trip
+        ih = f(pt.get("fundingIntervalHour"), 8.0) or 8.0
+        pbid, sask = f(pt.get("bid1Price")) or ask, f(st.get("ask1Price")) or sbid
+        cost = (2 * self.fee_side(size) / size * 100 + (ask / pbid - 1) * 100 + (sask / sbid - 1) * 100
+                + ((round_trip_slip(books, size) or 0.0) if books else 0.0))
+        exp = ld * ih * self.c["COST_SETTLES"] / 24
+        if exp < self.c["COST_MULT"] * cost:
+            self.ev("pass", perp=s, live=round(ld, 3), why=f"expected {exp:.2f}% < {self.c['COST_MULT']:g} x cost {cost:.2f}%",
+                    size=round(size)); return
         if books:
             ask = walk_usd(books[0][0], size)[1]
             sbid = walk_usd(books[1][1], size)[1]
@@ -328,9 +336,15 @@ class Book:
         self.db.execute("""UPDATE positions SET funding_usd=funding_usd+?, borrow_usd=borrow_usd+?, last_fund_ts=?,
             last_borrow_ts=?, last_perp=?, last_spot=? WHERE id=?""", (fund, borrow, last_t, now, last_perp, last_spot, p["id"]))
         ld = live_day(pt)
-        reason = ("funding turned positive" if pos_settle or (ld is not None and ld < 0) else
-                  "borrow exceeds funding" if ld is not None and rate_h * 2400 >= ld else
-                  "funding cooled" if ld is not None and ld < self.c["ENTRY"] * self.c["EXIT_FRAC"] else
+        # 12-05 Jerome: backtest exits on SETTLED funding only. sd = %/day the long earned over the last 24 h of
+        # settlements (only those since entry while the position is younger than 24 h); nothing exits on funding or
+        # borrow before the first settlement after entry.
+        ih = f(pt.get("fundingIntervalHour"), 8.0) or 8.0
+        since = max(p["opened"], now - 86400)
+        win = [r for t, r in rows if since < t <= now]
+        sd = -sum(win) / len(win) * 100 * 24 / ih if win else None
+        reason = ("borrow exceeds funding" if sd is not None and rate_h * 2400 >= sd else
+                  "funding cooled" if sd is not None and sd < self.c["ENTRY"] * self.c["EXIT_FRAC"] else
                   "hold cap" if (now - p["opened"]) / 86400 >= self.c["CAP_DAYS"] else None)
         if reason:
             perp_x, spot_x = f(pt.get("bid1Price")) or last_perp, f(st.get("ask1Price")) or last_spot

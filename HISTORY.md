@@ -110,6 +110,10 @@ counterparty.out (flows-cache, first ~179 s per pool): operator 2.2% tx / 11.1% 
 
 ## Status / history
 
+### 2026-12-05 ~10:45 UTC — carry paper book: backtest exits + entry cost test
+
+Jerome's report after 24 closes: +$610, mean -0.47%, win 46%; $563 from one MMT touch-fill trade; newer depth-capped trades ($500-1,300) lost 0.3-8% after holds of hours; VANA opened 5x and MEME 4x in a day. Diagnosis: exits fired on a live-rate flip or a single positive print, usually after 0-1 settlements (one 4 h print at -2%/d = 0.33%), against a round trip of 0.24% fees + touch spreads + up to 0.5% walk; the 12-04 instant re-arm made it repeat. The backtest that earned +6.6% mean exited on trailing settled 24 h funding under 1%/d (median hold 1.7 d). Jerome chose: exits on settled funding only (mean of the last 24 h of settlements, since entry while younger, per day; exit under 1%/d or when borrow beats it; never before the first settlement after entry), entry cost test (next 2 expected settlements at the live rate >= 2x round trip incl. spreads and walk), instant re-arm removed. 15 tests pass. Read-only diagnostic `/mnt/project-files/carry/step17_diag.txt`. Commands step 18.
+
 ### 2026-12-05 (later): 30%+ dumps; live measure widened to 20-50%
 
 absmove_lead --dip-size-sweep --dip-holds 2-3 on the five files: DOWN 30-50% 50 dips; busy (act10 >= 6) n 28 at hold 3: mid +2.3, 0.2% +1.9, 0.5% +1.3 (halves +1.9/+1.2; ABC-cov n 15 -0.2, flows-cache n 11 +1.9); all 30-50% hold 3 0.5% -1.5. DOWN 50-99% 26 dips: busy n 22 hold 3 0.5% -0.6 (half B -1.9), fails. Jerome chose to widen the live measure trigger to 20-50% (measure only). longwatch_restart.py gained `--set=FLAG=VALUE` (replace or append one flag in the running argv); dipsum.py adds fire-band rows (20-30 / 30-50 / 50+) and busy x band rows, and the in-band row now reads 'inside the trigger band'. Steps /mnt/project-files/tenx/step9_widen.txt.

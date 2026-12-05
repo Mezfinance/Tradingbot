@@ -42,7 +42,7 @@ def test_opens_at_once_on_the_live_rate_without_any_settlement_history(tmp_path)
     assert len(p) == 1 and p[0]["size_usd"] == 20000
 
 
-def test_books_funding_and_borrow_then_closes_when_live_rate_cools(tmp_path):
+def test_books_funding_and_borrow_then_closes_when_borrow_beats_settled_funding(tmp_path):
     b, api = make(tmp_path)
     b.cycle()
     api.t += 4 * 3600; api.rates["XUSDT"].append((api.t - 1, -0.01))
@@ -50,7 +50,8 @@ def test_books_funding_and_borrow_then_closes_when_live_rate_cools(tmp_path):
     p = b.open_pos()[0]
     assert abs(p["funding_usd"] - 200) < 1e-6
     assert abs(p["borrow_usd"] - 20000 * 0.0001 * 4) < 1e-6
-    api.pred = -0.0001                           # live 0.06%/d: below borrow -> exit
+    api.brate = 0.003; b.borrow_map["X"] = (0.003, 1e9)   # borrow 7.2%/d > settled 6%/d -> exit
+    b.levels = {}
     api.t += 300; b.cycle()
     assert not b.open_pos()
     c = b.db.execute("SELECT * FROM positions").fetchone()
@@ -58,12 +59,30 @@ def test_books_funding_and_borrow_then_closes_when_live_rate_cools(tmp_path):
     assert abs(c["pnl_usd"] - (200 - c["borrow_usd"] - 20000 * cp.TIER_FEES[1] / 100 * 2)) < 1e-6   # $100k NAV = VIP 1 fees
 
 
-def test_closes_at_once_on_a_positive_settlement(tmp_path):
+def test_positive_settlement_exits(tmp_path):
     b, api = make(tmp_path)
     b.cycle()
     api.t += 4 * 3600; api.rates["XUSDT"].append((api.t - 1, 0.0001))
     b.cycle()
-    assert b.db.execute("SELECT reason FROM positions").fetchone()[0] == "funding turned positive"
+    assert b.db.execute("SELECT reason FROM positions").fetchone()[0] in ("borrow exceeds funding", "funding cooled")
+
+
+def test_live_flip_alone_does_not_exit(tmp_path):
+    b, api = make(tmp_path)
+    b.cycle()
+    api.pred = 0.002; api.t += 60; b.cycle()       # live rate turns positive, nothing settled yet: hold
+    assert len(b.open_pos()) == 1
+    api.t += 4 * 3600; api.rates["XUSDT"].append((api.t - 1, -0.01)); b.cycle()
+    assert len(b.open_pos()) == 1                 # the settlement paid 6%/d: still held
+
+
+def test_entry_skipped_when_two_settlements_cannot_pay_twice_the_cost(tmp_path):
+    b, api = make(tmp_path, COST_MULT=5.0)
+    api.pred = -0.004                            # 2.4%/d on 4 h: 2 settlements = 0.8% < 5 x 0.24% fees
+    b.cycle()
+    assert not b.open_pos()
+    ev = [r[0] for r in b.db.execute("SELECT data FROM events WHERE kind='pass'")]
+    assert any("x cost" in e for e in ev)
 
 
 def test_no_entry_when_borrow_beats_live_funding_or_not_borrowable(tmp_path):
@@ -80,7 +99,9 @@ def test_no_entry_when_borrow_beats_live_funding_or_not_borrowable(tmp_path):
 def test_no_churn_after_exit_and_rearm_after_cooling(tmp_path):
     b, api = make(tmp_path)
     b.cycle()
-    api.brate = 0.003; b.borrow_map["X"] = (0.003, 1e9)   # borrow jumps above funding -> exit
+    api.t += 4 * 3600; api.rates["XUSDT"].append((api.t - 1, -0.01))
+    api.brate = 0.003; b.borrow_map["X"] = (0.003, 1e9)   # borrow jumps above settled funding -> exit
+    b.levels = {}
     api.t += 300; b.cycle()
     assert not b.open_pos()
     api.brate = 0.0001; b.borrow_map["X"] = (0.0001, 1e9)  # attractive again, but blocked (rate still hot)
@@ -141,21 +162,6 @@ def test_pinned_vip_and_flat_fee_still_work(tmp_path):
     assert b.level_name == "No VIP" and abs(p["size_usd"] - 1000) < 1e-6 and abs(p["fee_usd"] - 1.25) < 1e-9
 
 
-def test_positive_funding_close_rearms_without_cooldown_when_funding_flips_back(tmp_path):
-    b, api = make(tmp_path)
-    b.cycle()
-    assert b.open_pos()
-    api.pred = 0.0001; api.t += 60; b.cycle()             # live rate turns positive -> close
-    c = b.db.execute("SELECT reason FROM positions").fetchone()
-    assert c[0] == "funding turned positive" and not b.open_pos()
-    api.pred = -0.005; api.t += 600; b.cycle()            # back to -3%/d ten minutes later: reopen at once
-    assert len(b.open_pos()) == 1
-    api.pred = -0.0001; api.t += 60; b.cycle()            # cools -> closed, blocked with the cooldown
-    assert not b.open_pos()
-    api.pred = -0.005; api.t += 600; b.cycle()            # 'funding cooled' close keeps the 6 h cooldown
-    assert not b.open_pos()
-
-
 def test_walk_and_round_trip_slip():
     asks = [(1.0, 1000), (1.1, 1000)]
     assert cp.walk_usd(asks, 500) == (500, 1.0)
@@ -195,7 +201,7 @@ def test_close_fills_at_the_book_vwap_for_the_held_quantities(tmp_path):
     b = cp.Book(cfg, api, now=lambda: api.t, log=lambda *a: None)
     b.cycle()
     p = b.open_pos()[0]
-    api.pred = 0.0001; api.t += 60; b.cycle()        # positive live rate -> close
+    api.t += 4 * 3600; api.rates["XUSDT"].append((api.t - 1, 0.0001)); b.cycle()   # positive settlement -> close
     c = b.db.execute("SELECT * FROM positions").fetchone()
     assert c["status"] == "closed" and c["exit_perp_px"] == 1.0 and c["exit_spot_px"] == 1.0
     assert abs(c["spot_qty"] - p["spot_qty"]) < 1e-9
