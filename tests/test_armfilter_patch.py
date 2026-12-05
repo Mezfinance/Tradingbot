@@ -90,3 +90,31 @@ def test_armfilter_refuses_without_longwatch(tmp_path):
     (tmp_path / "run_localshred.py").write_text(RUNNER)
     r = _sh("armfilter_patch.sh", "run_localshred.py", cwd=tmp_path)
     assert r.returncode != 0 and "longwatch_patch.sh is not applied" in r.stderr
+
+
+CAP_PROBE = '''import os
+class P:
+    usd = 2.0
+    def size(self, _sol_res):
+        _su, _liq_usd = 57.0, 1e6
+        lam = int(min(self.usd, 0.02 * _liq_usd) / _su * 1e9)  # MAX_TRADE_USD (FRONT_USD) capped at 2% of liq
+        return lam
+    def rec(self, buy_pos=0, block_txs=0, proc_ms=0, lam=0, true_net=0, _sol_res=0):
+        return {"a": 1,
+                "buy_pos": buy_pos, "block_txs": block_txs, "proc_ms": proc_ms}
+'''
+
+
+def test_dipcap_caps_the_pool_fraction_buy(tmp_path):
+    (tmp_path / "probe.py").write_text(CAP_PROBE)
+    (tmp_path / "run_localshred.py").write_text(RUNNER)
+    assert _sh("dip_patch.sh", "probe.py", "run_localshred.py", cwd=tmp_path).returncode == 0
+    assert "patched" in _sh("dipcap_patch.sh", "probe.py", cwd=tmp_path).stdout
+    assert "already patched" in _sh("dipcap_patch.sh", "probe.py", cwd=tmp_path).stdout
+    code = ("import os, probe; p = probe.P();"
+            "os.environ['SIZE_POOL_FRAC']='0.005'; print(p.size(400e9));"
+            "os.environ['DIP_MAX_SOL']='1.5'; print(p.size(400e9)); print(p.size(100e9))")
+    out = subprocess.run([sys.executable, "-c", code], cwd=tmp_path, capture_output=True, text=True)
+    assert out.returncode == 0, out.stderr
+    lines = [l for l in out.stdout.split() if l.isdigit()]
+    assert lines == [str(int(2e9)), str(int(1.5e9)), str(int(0.5e9))]
