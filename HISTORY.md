@@ -4,6 +4,10 @@ Full dated status history of this repo, moved verbatim out of CLAUDE.md on 2026-
 
 ## Status / history
 
+### 2026-12-05 (later): arb dead in hand-made pools
+
+second_pool2.out: 63,202 snapshot pairs within 300 s, only 24 with both pools >= $2k, in 11 mints over 30 d (0.04% of hand-made mints, 0.4/day); second pools meteora 16 / DAMM v2 5 / pump-fun 3; shallower side median $3k. The 6k+ DAMM v2 second pools are empty auto-created pools. Arb closed. Remaining idea: 30%+ one-slot dumps at hold 3 (absmove_lead --dip-band 0.3,0.5 / 0.5,0.99, step 3 of /mnt/project-files/tenx/step6_arb.txt).
+
 ### 2026-12-05 (later): arb first read, rerun with a liquidity floor
 
 second_pool.out (30 d): 28,653 hand-made pumpswap mints, 7,801 (27%) with a second pool (6,294 + DAMM v2, 1,383 + DAMM v2 + DBC); 63,293 snapshot pairs within 300 s but gap median 132% and shallower-side liquidity median $0: the second pools are mostly empty. `second_pool.py` now takes `--min-liq` (default $2k on both pools at the snapshot), reports mints/day with two live pools, the second pool's dex, gaps (>1%, >3%) and the shallower side's liquidity. Steps /mnt/project-files/tenx/step7_arb2.txt.
