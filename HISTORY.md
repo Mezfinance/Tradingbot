@@ -8,6 +8,11 @@ Full dated status history of this repo, moved verbatim out of CLAUDE.md on 2026-
 
 
 
+
+## 2026-12-05 opprofit.py (operator profit per day)
+
+Jerome: "how much money does the average operator make per day by operating pools and pulling liquidity when retail buys come in". `research/tenx/opprofit.py` (watch.db, free). Accounting: pool SOL at a pull = seed + buys - sells, so operator gain = SOL pulled - seed - operator's own net buys = net SOL all other wallets left (+ LP fees); with wash wallets unlinked, pulled - seed is an upper bound. Data: watch_launch_live (creator, create_ts, sol_at_decide as seed, peak_sol, pulled_ts) over the last 30 d; watch_pulls exact LP withdrawals (sol_out, puller; enricher's repeat-creator checks, so a serial-operator sample); watch_wallets funders to merge creators into clusters; watch_market SOL price. Prints pools/creator/day, cluster pools/day, top-10 creators (pools, pull share), scorer-seen pull share (floor), peak - seed on pulled pools, exact pull out/seed/gain, per-operator SOL/day (pools/day x pull share x own mean gain if >= 3 exact pulls else overall mean), top-10 share of gain, market SOL/day. Tested on a synthetic db. Fly step `/mnt/project-files/tenx/step15_opprofit.txt`.
+
 ## 2026-12-05 retail_preview result: $25 retail thesis fails
 
 retail_preview.out: 1,709 flurry pools, 1,468 with scorer pull times, 211 with launch_path points; SOL/USD median 85. HEADLINE (LP pulled within 6 min of entry at 180 s): all 12.3% (n 1,174); >= 1/3/5 retail $25+ buys 12.8/15.1/14.6% vs 11.3/11.9/12.1% without; $25+ every 30 s for 60/90 s 10.9% (n 55/46), 120 s 7.1% (n 28, too few); retail net >= $25..$500 12.6-12.9% vs 11.4-11.8%. Every trigger FAIL: retail presence does not predict safety. RETURNS block: 94-100% of trades hit the 50% SOL guard while real pulls are ~12%, so it is a data artefact (likely watch_launch_path rows at 180 s and 360/600 s written by different studies in different SOL units; 240->600 rows look sane); returns not usable. Recommended closing the idea and skipping the step-14 funder trace (15k credits) since retail doesn't predict pulls; diagnostic query for the units given to Jerome.
