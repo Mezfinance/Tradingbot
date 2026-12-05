@@ -4,6 +4,10 @@ Full dated status history of this repo, moved verbatim out of CLAUDE.md on 2026-
 
 ## Status / history
 
+### 2026-12-05 (later): capacity read; arb + 30%+ dump checks
+
+capacity.out (30 d watch.db): hand-made pumpswap 958 pools/day (821 under $10k liquidity at 60 min), vol24 $436M/day (<10k $182M, 10-50k $28M, 50-200k $207M over 52 pools/day, mean $4M median $485k per pool, >=200k $16M); 20-30% 5-min candles 34/day (30%+ 144/day); every 20-30% candle traded at 0.5% of pool SOL = ~$950/day notional -> $7-30/day. Graduations 319 pools/day, $31M/day. Only volume-scaling lever is the LP fee (closed; Jerome declined a free fee-vs-pull check). Next: `research/tenx/second_pool.py` (arb feasibility: share of hand-made mints with a second pool, dex pairs, GT snapshot price gaps) and 30%+ dumps at hold 3 via `absmove_lead --dip-band 0.3,0.5` / `0.5,0.99`. Steps /mnt/project-files/tenx/step6_arb.txt.
+
 ### 2026-12-05 (later): curves closed; $6k/day capacity check
 
 Curve fetch: 14 written / 286 skipped, 25.6k credits; fees buy 1.93% sell 1.66% (~3.6% round trip); dip study on the 14 real-basis curves: n 3 dips in 2 curves, hold 3 median -3.3% after the 3.59% cost (~+0.3% gross). Jerome: hand-made pumpswap only, curves dropped (skip not diagnosed). New goal: a hand-made pumpswap strategy that scales to $6k/day. Back-of-envelope from the live dip book: ~60-130 fires/day x ~0.25-0.5 SOL (0.5% of a 50-100 SOL pool) x ~0.7% net = roughly $10-30/day, ~200-500x short. `research/tenx/capacity.py` (free, watch.db) measures the ceiling: hand-made pumpswap pools/day, 24 h volume by liquidity band, dip candles/day, $/day at 0.5% of pool SOL. Steps /mnt/project-files/tenx/step5_capacity.txt.
