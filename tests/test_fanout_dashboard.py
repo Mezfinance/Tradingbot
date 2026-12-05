@@ -135,3 +135,18 @@ def test_non_canary_error_still_stops_boot(monkeypatch):
     monkeypatch.delenv("TB_LIVE_CONFIRM", raising=False)
     with pytest.raises(ValueError):
         Config.from_env()
+
+
+def test_panel_pnl_is_proceeds_minus_cost(tmp_path, monkeypatch):
+    """positions.realized_usd holds sale proceeds; the panel must show proceeds - cost (12-05 bug: showed proceeds)."""
+    monkeypatch.setattr(rotating, "ACTIVE_FRESH", None)
+    cfg = _cfg(tmp_path)
+    j = Journal(cfg.db_path)
+    now = time.time()
+    for cost, proceeds in ((10.04, 10.17), (25.04, -0.04)):
+        j.execute("INSERT INTO positions (token, symbol, entry_price, qty, initial_qty, cost_usd, opened_at, closed_at, "
+                  "realized_usd, exit_reason, strategy) VALUES ('M','M',1,0,1,?,?,?,?,'pool_age_exit',?)",
+                  (cost, now, now, proceeds, mb.CANARY4))
+    out = dash.fanout_status(cfg, j, rpc=lambda m, p: {"value": []})
+    assert sorted(t["pnl_usd"] for t in out["trades"]) == [-25.08, 0.13]
+    assert abs(out["run"]["pnl"] - (-24.95)) < 1e-6

@@ -553,7 +553,8 @@ def fanout_status(cfg, journal, rpc=None) -> dict:
     running = ex is not None
     trades = journal.query("SELECT id, token, symbol, cost_usd, realized_usd, opened_at, closed_at, exit_reason "
                            "FROM positions WHERE strategy=? ORDER BY id DESC LIMIT 15", (mb.CANARY4,))
-    done = journal.query("SELECT COUNT(*) n, COALESCE(SUM(realized_usd),0) pnl, COALESCE(SUM(cost_usd),0) cost "
+    # positions.realized_usd = SALE PROCEEDS (engine adds each sell fill's usd), so P&L = proceeds - cost
+    done = journal.query("SELECT COUNT(*) n, COALESCE(SUM(realized_usd - cost_usd),0) pnl, COALESCE(SUM(cost_usd),0) cost "
                          "FROM positions WHERE strategy=? AND closed_at IS NOT NULL", (mb.CANARY4,))[0]
     total = journal.query("SELECT COUNT(*) n FROM positions WHERE strategy=?", (mb.CANARY4,))[0]["n"]
     checks = [
@@ -579,7 +580,8 @@ def fanout_status(cfg, journal, rpc=None) -> dict:
             "ready": all(c["ok"] for c in checks), "checks": checks,
             "run": {"trades": total, "max_trades": cur.get("launch_canary_max_trades"), "closed": done["n"],
                     "pnl": round(done["pnl"], 4), "cost": round(done["cost"], 4)},
-            "trades": [dict(r) for r in trades],
+            "trades": [{**dict(r), "pnl_usd": (round((r["realized_usd"] or 0) - (r["cost_usd"] or 0), 4)
+                                                if r["closed_at"] else None)} for r in trades],
             "recover": {"running": rec_running, "result": rec["result"], "started": rec["started"]}}
 
 
@@ -2344,7 +2346,7 @@ tiles("fo-tiles",[["Canary",state,d.armed?"buying every sz pick":"no new buys",d
 $("fo-checks").innerHTML=(d.checks||[]).map(k=>`<div style="padding:3px 0"><b class="${k.ok?"pos":"neg"}">${k.ok?"✓":"✗"}</b> ${esc(k.label)}${k.detail?` <span class="sub">(${esc(k.detail)})</span>`:""}</div>`).join("");
 const sol=d.sol||{},rows=[];if(d.reserve)rows.push(["Canary wallet (funder)",d.reserve]);if(b.treasury)rows.push(["Treasury (this batch)",b.treasury]);(b.wallets||[]).forEach((w,i)=>rows.push(["Wallet "+(i+1),w]));
 $("fo-wallets").innerHTML=rows.length?'<tr><th class="l">Role</th><th class="l">Address</th><th>SOL</th></tr>'+rows.map(([r,a])=>`<tr><td class="l">${esc(r)}</td><td class="l mono"><a class="lk" href="https://solscan.io/account/${esc(a)}" target="_blank" rel="noopener" title="${esc(a)}">${esc(foShort(a))}</a></td><td class="num">${foSol(sol[a])}</td></tr>`).join(""):'<tr><td class="sub">No batch yet: it is created on the first start of the fan-out engine.</td></tr>';
-const tr=d.trades||[];$("fo-trades").innerHTML=tr.length?'<tr><th class="l">Token</th><th class="l">Opened</th><th>Cost</th><th>P&amp;L</th><th class="l">Exit</th></tr>'+tr.map(t=>{const pnl=t.closed_at?t.realized_usd:null;return`<tr><td class="l">${esc(t.symbol||foShort(t.token))}</td><td class="l">${new Date(t.opened_at*1000).toLocaleString([],{hour12:false})}</td><td class="num">$${(t.cost_usd||0).toFixed(2)}</td><td class="num ${pnl==null?"muted":pnl>=0?"pos":"neg"}">${pnl==null?"open":foUsd(pnl)}</td><td class="l">${esc((t.exit_reason||"").replace(/_/g," "))}</td></tr>`}).join(""):'<tr><td class="sub">No canary trades yet.</td></tr>';
+const tr=d.trades||[];$("fo-trades").innerHTML=tr.length?'<tr><th class="l">Token</th><th class="l">Opened</th><th>Cost</th><th title="sale proceeds minus cost">P&amp;L</th><th>Return</th><th class="l">Exit</th></tr>'+tr.map(t=>{const pnl=t.closed_at?t.pnl_usd:null;return`<tr><td class="l">${esc(t.symbol||foShort(t.token))}</td><td class="l">${new Date(t.opened_at*1000).toLocaleString([],{hour12:false})}</td><td class="num">$${(t.cost_usd||0).toFixed(2)}</td><td class="num ${pnl==null?"muted":pnl>=0?"pos":"neg"}">${pnl==null?"open":foUsd(pnl)}</td><td class="num ${pnl==null?"muted":pnl>=0?"pos":"neg"}">${pnl==null||!t.cost_usd?"":(pnl>=0?"+":"")+(pnl/t.cost_usd*100).toFixed(0)+"%"}</td><td class="l">${esc((t.exit_reason||"").replace(/_/g," "))}</td></tr>`}).join(""):'<tr><td class="sub">No canary trades yet.</td></tr>';
 $("fo-events").textContent=(b.events||[]).slice().reverse().map(e=>new Date(e.ts*1000).toLocaleTimeString([],{hour12:false})+"  "+e.kind.padEnd(8)+" "+e.msg).join("\n")||(b.saved_only?"Engine not running the fan-out; showing the saved batch.":"");
 const rc=d.recover||{};if(rc.running)$("fo-note").textContent="Recovering…";else if(rc.result&&!$("fo-note").dataset.hold)$("fo-note").textContent=rc.result.msg||"";
 $("fo-start").disabled=!!d.armed;$("fo-stop").disabled=!c.enabled||!!c.halted;$("fo-recover").disabled=!c.halted||!!rc.running||!b.wallets;
