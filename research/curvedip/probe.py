@@ -64,7 +64,7 @@ def main():
     ap.add_argument("--db", default="/data/watch.db")
     ap.add_argument("--outdir", default="/data/curvedip")
     ap.add_argument("--n", type=int, default=2)
-    ap.add_argument("--days", type=float, default=14)
+    ap.add_argument("--days", type=float, default=30)
     a = ap.parse_args()
     key = os.environ.get("HELIUS_API_KEY")
     if not key:
@@ -72,16 +72,22 @@ def main():
     url = RPC + key
     os.makedirs(a.outdir, exist_ok=True)
     db = sqlite3.connect("file:%s?mode=ro" % a.db, uri=True, timeout=60)
+    for lab, sql in (("pump-fun pools", "SELECT COUNT(*), MIN(created_ts), MAX(created_ts) FROM watch_pools WHERE dex='pump-fun'"),
+                     ("  with candles", "SELECT COUNT(*), MIN(created_ts), MAX(created_ts) FROM watch_pools WHERE dex='pump-fun' "
+                                        "AND ohlcv IS NOT NULL AND ohlcv != '[]'")):
+        n, lo, hi = db.execute(sql).fetchone()
+        fmt = lambda t: time.strftime("%Y-%m-%d %H:%M", time.gmtime(t)) if t else "-"
+        print("%s in watch.db: %d, created %s .. %s UTC" % (lab, n, fmt(lo), fmt(hi)))
     rows = db.execute("SELECT pool, mint, created_ts, ohlcv FROM watch_pools WHERE dex='pump-fun' AND created_ts >= ? "
                       "AND ohlcv IS NOT NULL AND ohlcv != '[]' ORDER BY created_ts DESC",
                       (time.time() - a.days * 86400,)).fetchall()
     picked = []
     for pool, mint, cts, ohlcv in rows:
+        if len(picked) >= a.n:
+            break
         w = first_dip_window(json.loads(ohlcv))
         if w:
             picked.append((pool, mint, cts, w))
-        if len(picked) >= a.n:
-            break
     print("pump-fun pools with candles in %g d: %d; probing %d" % (a.days, len(rows), len(picked)))
     for pool, mint, cts, (t0, t1) in picked:
         print("\n=== pool %s  mint %s  created %s  window %s..%s UTC" % (
