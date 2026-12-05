@@ -14,6 +14,16 @@ Full dated status history of this repo, moved verbatim out of CLAUDE.md on 2026-
 
 
 
+## 2026-12-05 — sz rule as a real-money canary in 5 x $1 clips (built, not armed)
+
+Jerome: go back to launchrw50_sz ("sz book for rvw") with the launch canary, "exactly that rule, no jito, no shreds, no probe, just 5 $1 swaps"; he had skipped it assuming per-transaction costs were high. Background given first: sz's paper result already counts rugs (scorer -100% on a pull); live lost because our real buys trigger reactive pulls (canary-slots), and live sizes of $1-25 were pulled too (every ~$25 commit, the $5 canary lost 81%, the 11-11 5 x $1 clip run 7/10 rugged in thin pools).
+
+11-11 clip run mechanics (answered to Jerome): five separate transactions from the one rotation wallet assigned to the pool, each sent after the previous confirmed (no deliberate spacing, ~1-3 s apart, so different slots); one sell at pool minute 6. Its fee drag (~5% of $5) came mostly from the 0.0005 SOL/tx priority cap. Exact clip slots: `/mnt/project-files/canary/clipslots.py` (Fly journal fills + Helius getTransaction, main key from env), command `/mnt/project-files/canary/step1_clipslots.txt`. One tx carrying all five swaps would look like one $5 buy (8/10 rugged on 11-10/11); same-slot separate txs need a Jito bundle (excluded).
+
+Built: dashboard preset `sz_clips` ("sz rule, 5 x $1 clips (no probe)", `canary_settings.PRESETS`): direct route, every sz pick at any liquidity, $5 flat split into 5 clips, no feint / probe / two-stage / LP / safe-zone / gates / trailing stop, exit pool minute 6, one open position, 30-trade cap, $50 daily loss stop, priority cap 0.00005 SOL/tx (route and priority need a restart). fly.toml env matches (route direct, max liq 0, flat 5, clips 5, priority 0.00005, daily loss 50, max trades 30, max open 1) and `TB_RESET_BOOKS_ID=2026-12-05-sz-clips` starts the canary book clean. Test `test_sz_clips_preset_is_plain_sz_rule_in_five_clips`. Only Jerome arms it (`canary-start`).
+
+Costs per trade at SOL ~$57: network ~$0.02 for 6 txs (base 5,000 lamports + priority <= 0.00005 SOL each), pool fees ~0.25-0.3% per side (confirm on the first fills), token-account rent ~$0.12 paid on the first clip and refunded when the sale empties the account (stuck on a rug whose tokens can't be sold). Expected $ per $5 trade with survivors at the 11-11 +7.5%: rug rate 70% about -$3.50, 30% about -$1.30, 12% (untouched-pool 6-min pull rate) about -$0.30; breakeven near 6%.
+
 ## 2026-12-05 — joint logit gate results: FAIL at hold 3 and hold 30 (closed)
 
 Jerome ran `research/tenx/joint_gate.py` on the five flows files (ourflows-full added 0 slots: all its pools were already in the other files) with `--pulled pulled_all.json` (11,748 pulled pools).

@@ -222,6 +222,28 @@ PRESETS["multi_hold"] = {
     "values": {**PRESETS["safe_zone"]["values"], "launch_canary_hold_schedule": "6:4,6:4,6",
                "launch_canary_hold_for_s": 0.0}}
 
+# sz's own rule with the buy split into 5 x $1 direct swaps (Jerome, 12-05): every sz pick in every band, no feint, no
+# probe, no two-stage entry, no Jito (plain sendTransaction), held to pool minute 6 like sz. Each clip is its own
+# transaction (one tx carrying all five would show the operator a single $5 buy, the size that rugged 8/10 on 11-11).
+# The 11-11 clip run (thin pools only, priority cap 0.0005 SOL/tx) rugged 7/10 and fees ate ~5% of each $5; here the
+# priority cap is 0.00005 SOL/tx (~$0.003), so a 6-tx round trip pays ~$0.02 in network fees. Capped at 30 trades and
+# one open position (11-11: simultaneous buys seemed to alert operators). Route and priority need a restart.
+PRESETS["sz_clips"] = {
+    "label": "sz rule, 5 × $1 clips (no probe)",
+    "about": "Every launchrw50_sz pick, any liquidity, bought as five back-to-back $1 direct swaps (separate "
+             "transactions, minimal priority fee, no Jito), sold in one swap at pool minute 6. No feint, probe, gates, "
+             "trailing stop or hold-probe. 30-trade test cap, one position at a time, $50 daily loss stop.",
+    "values": {"launch_canary_route": "direct", "launch_canary_feint": False, "launch_canary_feint_only": False,
+               "launch_canary_feint_all": False, "launch_canary_probe": False, "launch_canary_enter": False,
+               "launch_canary_lp_entry": False, "launch_canary_safe_zone": False, "launch_canary_reentry": False,
+               "launch_canary_hold_for_s": 0.0, "launch_canary_hold_schedule": "", "launch_canary_vol_gate": False,
+               "launch_canary_wallet_gate": False, "launch_canary_climb_check_s": 0.0, "launch_canary_trail_pct": 0.0,
+               "launch_canary_stall_window_s": 0.0, "launch_canary_exit_min": 6.0,
+               "launch_canary_clips": 5, "launch_canary_flat_usd": 5.0, "launch_canary_band_scale": 0.0,
+               "launch_canary_max_liq_usd": 0.0, "launch_canary_every_n": 1, "launch_canary_max_open": 1,
+               "launch_canary_max_trades": 30, "launch_canary_daily_loss_usd": 50.0, "launch_canary_follow_dd": False,
+               "launch_canary_priority_fee_sol": 0.00005}}
+
 
 def settings_path(cfg) -> str:
     return os.path.join(os.path.dirname(os.path.abspath(cfg.db_path)), "canary_settings.json")

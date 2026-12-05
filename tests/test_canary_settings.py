@@ -243,3 +243,17 @@ def test_menu_has_fields_groups_current_and_presets(tmp_path):
     assert set(m) == {"fields", "groups", "current", "presets"}
     assert all(f["key"] in m["current"] for f in m["fields"])
     assert "clips" in m["presets"] and set(m["presets"]["clips"]) == {"label", "about"}
+
+
+def test_sz_clips_preset_is_plain_sz_rule_in_five_clips(tmp_path):
+    cfg = _cfg(tmp_path)
+    res = cs.apply(cfg, None, cs.PRESETS["sz_clips"]["values"])
+    assert cfg.launch_canary_clips == 5 and cfg.launch_canary_flat_usd == 5.0 and cfg.launch_canary_route == "direct"
+    assert not (cfg.launch_canary_probe or cfg.launch_canary_feint or cfg.launch_canary_enter
+                or cfg.launch_canary_safe_zone or cfg.launch_canary_lp_entry)
+    assert cfg.launch_canary_max_liq_usd == 0.0 and cfg.launch_canary_exit_min == 6.0
+    assert cfg.launch_canary_trail_pct == 0.0 and cfg.launch_canary_max_trades == 30
+    assert "launch_canary_priority_fee_sol" in res["restart_needed"]
+    journey = cs.trade_journey(cs.current(cfg))
+    text = " ".join(st["title"] + " " + st["detail"] for st in journey["steps"])
+    assert "5 back-to-back swaps" in text

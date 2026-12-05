@@ -29,17 +29,19 @@ primary_region = "iad"
   TB_LAUNCH_M5_BOOK = "1"  # launch4_2m5: launch4_2's picks sold at pool minute 5 (11-04)
   # REAL MONEY canary of launchrw50_sz: canary-stop to halt, canary-start to clear the kill switch (DEPLOY.md).
   TB_LAUNCH_CANARY = "1"  # ON (user, 11-10: $5 run to test the $2.50 result). "1" = REAL MONEY: canary_rw50_sz
-  TB_LAUNCH_CANARY_ROUTE = "lp"  # enter the pool as a liquidity provider: buy half + deposit, withdraw+sell at minute 6 (user, 11-10). "direct"/"jupiter" = buy routes
+  TB_LAUNCH_CANARY_ROUTE = "direct"  # direct swaps on the pumpswap pool (12-05 sz clip run; 11-10 "lp" = buy half + deposit)
   TB_LAUNCH_CANARY_USD = "5"  # fallback size when a signal has no liquidity
-  TB_LAUNCH_CANARY_MAX_LIQ_USD = "15000"  # thin pools only, liquidity under $15k at second 4 (user, 11-10, direct $5 run); "0" = every pool
-  TB_LAUNCH_CANARY_FLAT_USD = "25"  # $25 on every pick (user, 11-10: direct route at the size that was pulled within 5 s on 10 of 17 Jupiter trades). Earlier: $5 (2026-11-10-canary-5usd*), $2.50 (2026-11-10-canary-2p50)
+  TB_LAUNCH_CANARY_MAX_LIQ_USD = "0"  # every sz pick, any liquidity (12-05; 11-11 clip run was thin only, 15000)
+  TB_LAUNCH_CANARY_FLAT_USD = "5"  # $5 per pick, split into 5 x $1 by CLIPS (12-05); flat > 0 overrides BAND_SCALE
   TB_LAUNCH_CANARY_BAND_SCALE = "0.1"  # exact replica of launchrw50_sz at 1/10 of its sizes: $25 below $15k / $2.50 at $15-25k / $10 above (user, 11-10)
   TB_LAUNCH_CANARY_BUDGET_USD = "600"  # the USDC in the canary wallet (11-07; was 45)
-  TB_LAUNCH_CANARY_DAILY_LOSS_USD = "0"  # 0 = no daily stop: an exact replica of sz, which has none (user, 11-10; was $300)
+  TB_LAUNCH_CANARY_DAILY_LOSS_USD = "50"  # no new buys once today's realized loss hits $50 (12-05 clip run)
   TB_LAUNCH_CANARY_EVERY_N = "1"  # every pick (11-07; 2 = every other, which gives canary-rug-check a skipped control)
   TB_LAUNCH_CANARY_FOLLOW_DD = "0"  # off: sz has no drawdown pause, so neither does its replica (user, 11-10; "1" = pause with launchrw50_sz_dd24)
-  TB_LAUNCH_CANARY_MAX_TRADES = "4"  # test run: no new buys after 4 trades in this book (user, 11-10: if most pull within 5 s, the direct route doesn't help); "0" = no cap
+  TB_LAUNCH_CANARY_MAX_TRADES = "30"  # 12-05 test run: 30 trades, then no new buys ("0" = no cap)
   TB_LAUNCH_CANARY_MAX_OPEN = "1"  # one open position at a time (user, 11-11: simultaneous deposits seem to alert operators -> instant rugs); next buy waits for the current to exit (~6 min); was 20
+  TB_LAUNCH_CANARY_CLIPS = "5"  # 12-05 (Jerome): sz rule, every pick, each buy = 5 x $1 separate direct swaps, sold at pool minute 6; no feint/probe/Jito (dashboard preset "sz rule, 5 x $1 clips")
+  TB_LAUNCH_CANARY_PRIORITY_FEE_SOL = "0.00005"  # 12-05: ~$0.003 per tx (was the 0.0005 default: ~5% of a $5 clip buy on 11-11)
   TB_LAUNCH_RW_BOOK = "1"  # launchrw50 / launchd12rw50: skip the riskiest half by rug-vs-win odds (11-04)
   TB_LAUNCH_SIZED_BOOK = "1"  # launchrw50_sz: launchrw50's signals sized by liquidity band ($250 < $15k, $25 at $15-25k, $100 above), from size-study (11-06)
   TB_LAUNCH_SIZED_DD_BOOK = "1"  # launchrw50_sz_dd24: sz with no new buys while down $1,000+ over the past 24 h (dd-limits; $500 until 11-10)
@@ -56,7 +58,7 @@ primary_region = "iad"
   TB_DISABLED_BOOKS = "launchd12_s10,launchd12_s20,launchd12_s30,launchd12_s50,early7,early7r,launchd12,launchd12rw50,launchd12rw50_24h,early5,early6,early5r,early6r,early6t,launch4_2,launch4_5,launch4_2m5,launch4_5m5"  # 11-05: skip books + minute-7 exits; 11-08: the d12 family (launchd12 -83%, d12rw50 -33/-29%), every early book (-5..-16%, worse than their backtests) and the launch4 books (-9..-13%): all lose to the market at sz's sizes in most 6 h blocks (block-compare)
   TB_MODEL_BOOK_DAILY_LOSS_PCT = "0"  # 11-05: no daily loss limit on the paper books (launch4_5 skipped 68 signals on it): every signal is traded and measured
   TB_RESET_BOOKS = "canary_rw50_sz"  # canary starts clean at $600 for the live run (11-10, second id so it runs once more); once per id; earlier: 2026-11-11-canary-1open canary, 2026-11-10-canary-sell-excess canary, 2026-11-10-canary-lp-sweep canary, 2026-11-10-canary-lp canary, 2026-11-10-canary-25usd-direct-thin canary, 2026-11-10-canary-5usd-direct-thin canary, 2026-11-10-canary-5usd-direct canary, 2026-11-10-canary-5usd canary, 2026-11-10-canary-2p50 canary, 2026-11-10-canary-live-2 canary, 2026-11-10-canary-live canary, 2026-11-07-canary-600 canary, 2026-11-06-canary-20 + 2026-11-06-canary-45 canary, 2026-11-02-drift launch4_2/5, 2026-11-04-impact-probe launchd12 books, 2026-11-05-dashboard-lag + 2026-11-05-study-rule launchrw50/launchd12rw50
-  TB_RESET_BOOKS_ID = "2026-11-11-canary-1open-2"  # batch 2 at one-at-a-time (batch 1: 2 flat survivors -1.3/-2.1%, 2 rugs -54%; rug at +45s, LP recovered the SOL side ~46%)
+  TB_RESET_BOOKS_ID = "2026-12-05-sz-clips"  # 12-05 sz 5 x $1 run; before: batch 2 at one-at-a-time (batch 1: 2 flat survivors -1.3/-2.1%, 2 rugs -54%; rug at +45s, LP recovered the SOL side ~46%)
   TB_HELIUS_DAILY_CREDITS = "0"  # early-buyer lookups off: their credits go to the launch scorer
   TB_OPERATOR_DAILY_CREDITS = "0"  # rug-catcher operator lookups off (ops books are off)
 

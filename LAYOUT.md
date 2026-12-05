@@ -111,3 +111,5 @@ Full per-module reference (constants, defaults, CLI flags, design notes), moved 
 | `tradingbot/frontrun_fill.py` | Realistic NET of live front-run fires (`front-fires.jsonl`) settled on Helius true reserves (see docstring): buy FRONT_USD at the entry slot, sell at the exit slot, own constant-product impact both legs + pumpswap fee + fixed priority cost; landing slot (N+1/N+2/N+3) swept, read the pessimistic one |
 | `tests/` | Offline pytest suite with fake DexScreener, RugCheck and Anthropic clients |
 
+
+| `tradingbot/canary_settings.py` (12-05 addendum) | Preset `sz_clips`: sz rule, $5 as 5 x $1 separate direct swaps, no feint/probe/gates/trail, minute-6 exit, max open 1, 30-trade cap, $50 daily stop, priority cap 0.00005 SOL (restart-bound). Test in `tests/test_canary_settings.py` |
