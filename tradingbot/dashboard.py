@@ -621,7 +621,7 @@ def fanout_recover(cfg, journal) -> dict:
 def bot_restart(journal, confirm: str | None, exit_fn=None, delay: float = 1.5) -> dict:
     """Restart the bot process from the dashboard so restart-bound canary settings (route, fan-out, fresh wallets,
     priority) take effect without a deploy: the process exits and Fly's restart policy ("always", the same path the
-    watchdog uses) brings it back with the saved overlay applied. Halts the canary first (press Start again after),
+    watchdog uses, exit code 1) brings it back with the saved overlay applied. Halts the canary first (press Start again after),
     refused while a canary position is open, and needs confirm == "RESTART"."""
     from tradingbot import model_book as mb
     from tradingbot.engine import CANARY_HALT
@@ -633,7 +633,7 @@ def bot_restart(journal, confirm: str | None, exit_fn=None, delay: float = 1.5) 
     journal.set_state(CANARY_HALT, repr(time.time()))
     fn = exit_fn or os._exit
     log.warning("dashboard: restart requested; exiting in %.1fs for Fly to restart the machine", delay)
-    threading.Timer(delay, fn, args=(0,)).start()
+    threading.Timer(delay, fn, args=(1,)).start()  # non-zero: an on-failure restart policy restarts it too (exit 0 stays stopped)
     return {"started": True, "msg": "Restarting: the canary is halted and the bot comes back in about a minute with "
                                     "the saved settings. Reload this page, check the panel, then press Start."}
 

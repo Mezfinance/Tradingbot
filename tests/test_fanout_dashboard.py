@@ -105,7 +105,7 @@ def test_restart_needs_confirm_halts_and_exits(tmp_path):
         if codes:
             break
         time.sleep(0.01)
-    assert codes == [0]
+    assert codes == [1]
 
 
 def test_restart_refused_with_open_canary_position(tmp_path):
