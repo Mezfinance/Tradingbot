@@ -7,6 +7,8 @@ Waits 25 s between stop and relaunch (box rule: the LocalShred proxy needs time 
     ~/sv/bin/python /root/ls/prev2/longwatch_restart.py --go      # stop it and relaunch
     ~/sv/bin/python /root/ls/prev2/longwatch_restart.py --same --go   # relaunch with the SAME argv (e.g. after
                                                                       # copying a fixed dip_feed.py)
+    ~/sv/bin/python /root/ls/prev2/longwatch_restart.py --same --set=--dip-hi=0.5 --go
+                                       # same argv with one flag set or replaced (12-05: widen to 20-50% dumps)
 
 Refuses when the runner has --fire (stop that one yourself between trades and pass --force), when no or several
 `run_localshred.py ... --dip` processes run, or when --dip-ttl is already on.
@@ -33,6 +35,25 @@ def find():
     return out
 
 
+def apply_sets(argv, args):
+    """argv with every --set=FLAG=VALUE applied: FLAG's value replaced if present, else FLAG VALUE appended."""
+    out = list(argv)
+    for a in args:
+        if not a.startswith("--set="):
+            continue
+        flag, _, val = a[len("--set="):].partition("=")
+        if not flag.startswith("--") or not val:
+            sys.exit("bad %s: use --set=--flag=value" % a)
+        if flag in out:
+            i = out.index(flag)
+            if i + 1 >= len(out) or out[i + 1].startswith("--"):
+                sys.exit("%s in the running argv has no value" % flag)
+            out[i + 1] = val
+        else:
+            out += [flag, val]
+    return out
+
+
 def main(args):
     procs = find()
     if len(procs) != 1:
@@ -56,6 +77,7 @@ def main(args):
     if "--fire" in argv and "--force" not in args:
         sys.exit("this runner has --fire (live): stop it yourself between trades, or rerun with --go --force")
     new = list(argv) if same else argv + ["--dip-ttl", "7200", "--dip-idle", "600", "--dip-max-live", "400"]
+    new = apply_sets(new, args)
     print("new:  %s" % " ".join(new))
     if "--go" not in args:
         print("dry run: add --go to restart")

@@ -4,6 +4,10 @@ Full dated status history of this repo, moved verbatim out of CLAUDE.md on 2026-
 
 ## Status / history
 
+### 2026-12-05 (later): 30%+ dumps; live measure widened to 20-50%
+
+absmove_lead --dip-size-sweep --dip-holds 2-3 on the five files: DOWN 30-50% 50 dips; busy (act10 >= 6) n 28 at hold 3: mid +2.3, 0.2% +1.9, 0.5% +1.3 (halves +1.9/+1.2; ABC-cov n 15 -0.2, flows-cache n 11 +1.9); all 30-50% hold 3 0.5% -1.5. DOWN 50-99% 26 dips: busy n 22 hold 3 0.5% -0.6 (half B -1.9), fails. Jerome chose to widen the live measure trigger to 20-50% (measure only). longwatch_restart.py gained `--set=FLAG=VALUE` (replace or append one flag in the running argv); dipsum.py adds fire-band rows (20-30 / 30-50 / 50+) and busy x band rows, and the in-band row now reads 'inside the trigger band'. Steps /mnt/project-files/tenx/step9_widen.txt.
+
 ### 2026-12-05 (later): counterparty map for the $6k/day question
 
 `research/tenx/counterparty.py` (stdlib, Mac, per-tx flows such as flows-cache.jsonl): per pool, payers classed operator / cross-pool bot / one-off (retail-like) / other; tx and SOL-volume share and net SOL into pools per class. The one-off class's net SOL per pool x 958 pools/day is the outside money every taker competes for, the hard ceiling for any hold <= 3 strategy (first minutes only, so a lower bound). Steps /mnt/project-files/tenx/step8_counterparty.txt.

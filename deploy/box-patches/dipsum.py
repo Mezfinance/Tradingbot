@@ -37,6 +37,11 @@ for i, f in enumerate(fires, 1):
                    "age 30-120 min" if age <= 7200 else "age > 2 h")
             groups.setdefault(lab, []).append(net)
             groups.setdefault("traded (age <= trade cap)" if f.get("trade_ok", True) else "measure only (older)", []).append(net)
+        mf = -f["move_fire"]                                   # 12-05: trigger widened to 20-50%
+        groups.setdefault("fire 20-30% down" if mf < 0.3 else "fire 30-50% down" if mf < 0.5 else "fire 50%+ down",
+                          []).append(net)
+        if act is not None and act >= 6:
+            groups.setdefault("busy (act10 >= 6) & fire %s" % ("20-30%" if mf < 0.3 else "30-50%+"), []).append(net)
         nets.append(net)
         if inb:
             nets_in.append(net)
@@ -50,7 +55,7 @@ def agg(xs, lab):
     if xs:
         print("%s: n %d  mean %+.2f%%  median %+.2f%%  win %.0f%%  traps %d" % (lab, len(xs), 100 * statistics.fmean(xs), 100 * statistics.median(xs), 100 * sum(x > 0 for x in xs) / len(xs), sum(x <= -0.999 for x in xs)))
 agg(nets, "all fires (mid-to-mid, after 1% cost)")
-agg(nets_in, "still 20-30% down at the close of N (the study's own trades)")
+agg(nets_in, "still inside the trigger band at the close of N (the study's own trades)")
 for k in sorted(groups):
     agg(groups[k], "  " + k)
 tp_rows = [m for m in mids.values() if "net_h1" in m]             # 12-05: early take-profit, mid-to-mid
