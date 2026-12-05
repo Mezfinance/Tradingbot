@@ -115,3 +115,23 @@ def test_restart_refused_with_open_canary_position(tmp_path):
               "VALUES ('M','M',1,1,1,10,?,?)", (time.time(), mb.CANARY4))
     codes = []
     assert not dash.bot_restart(j, "RESTART", exit_fn=codes.append, delay=0.0)["started"] and codes == []
+
+
+def test_bad_canary_env_boots_with_canary_off(monkeypatch):
+    """12-05: a stale TB_LAUNCH_CANARY_CLIPS secret beside fan-out crash-looped the machine. Boot fails closed now."""
+    for k, v in {"TB_LAUNCH_CANARY": "1", "TB_LIVE_CONFIRM": "I_ACCEPT_TOTAL_LOSS_RISK",
+                 "TB_LAUNCH_CANARY_ROUTE": "direct", "TB_LAUNCH_CANARY_ROTATE": "1", "TB_LAUNCH_CANARY_FANOUT": "10",
+                 "TB_LAUNCH_CANARY_CLIPS": "5", "TB_WATCH_POLL_S": "77"}.items():
+        monkeypatch.setenv(k, v)
+    cfg = Config.from_env()
+    assert "clips" in cfg.canary_config_error
+    assert not cfg.launch_canary and cfg.launch_canary_fanout == 1 and cfg.launch_canary_clips == 1
+    assert not cfg.launch_canary_rotate and cfg.watch_poll_s == 77  # other settings still applied
+
+
+def test_non_canary_error_still_stops_boot(monkeypatch):
+    import pytest
+    monkeypatch.setenv("TB_MODE", "live")
+    monkeypatch.delenv("TB_LIVE_CONFIRM", raising=False)
+    with pytest.raises(ValueError):
+        Config.from_env()

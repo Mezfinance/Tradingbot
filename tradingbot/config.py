@@ -8,6 +8,16 @@ from dataclasses import dataclass, field, fields
 LIVE_CONFIRM_PHRASE = "I_ACCEPT_TOTAL_LOSS_RISK"
 
 
+
+# Real-money canary features forced OFF when the env holds an invalid canary combo (see Config.from_env).
+CANARY_SAFE = {
+    "canary_every_n": 0, "launch_canary": False, "launch_fast_canary": False, "launch_canary_rotate": False,
+    "launch_canary_fresh": False, "launch_canary_fanout": 1, "launch_canary_clips": 1, "launch_canary_feint": False,
+    "launch_canary_feint_all": False, "launch_canary_probe": False, "launch_canary_enter": False,
+    "launch_canary_lp_entry": False, "launch_canary_safe_zone": False, "launch_canary_reentry": False,
+    "launch_canary_hold_for_s": 0.0, "launch_canary_hold_schedule": "",
+}
+
 @dataclass
 class Config:
     # --- mode -----------------------------------------------------------
@@ -400,6 +410,7 @@ class Config:
     solana_rpc_url: str = "https://api.mainnet-beta.solana.com"
     keypair_path: str = "./keypair.json"
     live_confirm: str = ""
+    canary_config_error: str = ""  # set by from_env when a bad canary combo forced the safe boot (canary OFF)
 
     @classmethod
     def from_env(cls) -> "Config":
@@ -408,7 +419,39 @@ class Config:
             raw = os.environ.get(f"TB_{f.name.upper()}")
             if raw is not None and raw != "":
                 overrides[f.name] = raw
-        return cls().with_overrides(overrides)
+        try:
+            return cls().with_overrides(overrides)
+        except ValueError as exc:
+            # 12-05: a bad real-money canary combo (e.g. a stale TB_LAUNCH_CANARY_CLIPS secret beside fan-out) crash-
+            # looped the whole machine, dashboard included. Boot instead with every real-money canary feature OFF
+            # (fail closed) and the reason kept in `canary_config_error`; anything else still raises.
+            cfg = cls()
+            for name, text in overrides.items():
+                if name not in CANARY_SAFE:
+                    cfg.with_overrides_raw(name, text)
+            for name, value in CANARY_SAFE.items():
+                setattr(cfg, name, value)
+            cfg.validate()  # a non-canary problem (mode, live confirm for live mode, ...) still stops the boot
+            cfg.canary_config_error = str(exc)
+            import logging
+            logging.getLogger(__name__).critical("canary settings invalid (%s): every real-money canary feature is "
+                                                 "OFF for this run; fix the env/secret and restart", exc)
+            return cfg
+
+    def with_overrides_raw(self, name: str, text: str) -> None:
+        """Set one string override coerced to the field's type, without validating (used by the safe boot)."""
+        current = getattr(self, name)
+        if isinstance(current, bool):
+            value = text.lower() in ("1", "true", "yes")
+        elif isinstance(current, int):
+            value = int(text)
+        elif isinstance(current, float):
+            value = float(text)
+        elif isinstance(current, list):
+            value = [float(x) for x in text.split(",")]
+        else:
+            value = text
+        setattr(self, name, value)
 
     def with_overrides(self, raw: dict[str, str]) -> "Config":
         """Apply string overrides (from env vars or --set key=value), coerced to each field's type."""

@@ -557,6 +557,9 @@ def fanout_status(cfg, journal, rpc=None) -> dict:
                          "FROM positions WHERE strategy=? AND closed_at IS NOT NULL", (mb.CANARY4,))[0]
     total = journal.query("SELECT COUNT(*) n FROM positions WHERE strategy=?", (mb.CANARY4,))[0]["n"]
     checks = [
+        {"label": "Canary settings valid at boot", "ok": not getattr(cfg, "canary_config_error", ""),
+         "detail": getattr(cfg, "canary_config_error", "") and
+         f"{cfg.canary_config_error}: canary forced OFF; fix the env/secret and restart"},
         {"label": "Live trading allowed on this machine (TB_LIVE_CONFIRM)", "ok": cfg.live_confirm == LIVE_CONFIRM_PHRASE},
         {"label": "Launch canary book on (TB_LAUNCH_CANARY)", "ok": bool(cfg.launch_canary)},
         {"label": "Settings match the sz fan-out preset", "ok": not diffs,
