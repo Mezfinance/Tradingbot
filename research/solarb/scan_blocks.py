@@ -103,13 +103,18 @@ class Rpc:
         raise RuntimeError("%s failed after %d tries" % (method, tries))
 
 
+SKIP_CODES = {-32007, -32009, -32004}  # slot skipped / missing in long-term storage / block not available
+
+
 def fetch_block(rpc, slot):
-    out = rpc.call("getBlock", [slot, {"encoding": "json", "maxSupportedTransactionVersion": 0,
+    """(block, None) on success, (None, error dict) on an RPC error. maxSupportedTransactionVersion must be
+    >= 1: with 0 every block holding a v1 tx comes back as an error (same rule as the repo's other Helius calls)."""
+    out = rpc.call("getBlock", [slot, {"encoding": "json", "maxSupportedTransactionVersion": 1,
                                        "transactionDetails": "full", "rewards": False,
                                        "commitment": "finalized"}])
     if "error" in out:
-        return None  # skipped slot / not available
-    return out.get("result")
+        return None, out["error"]
+    return out.get("result"), None
 
 
 # ---------------------------------------------------------------- classification
@@ -213,7 +218,14 @@ def scan_block(block, slot):
     fail_by_prog, fail_payers = Counter(), Counter()
     arbs = []
     for tx in block.get("transactions", []):
-        kind, info = classify(tx)
+        try:
+            kind, info = classify(tx)
+        except (KeyError, IndexError, TypeError, ValueError) as e:
+            kind, info = "parse_err", {}
+            if counts["parse_err"] == 0:
+                print("parse error %r on tx version %s; message keys %s" % (
+                    e, tx.get("version"), sorted((tx.get("transaction") or {}).get("message", {}).keys())),
+                    file=sys.stderr, flush=True)
         counts[kind] += 1
         if kind == "fail":
             fail_by_prog[info["prog"]] += 1
@@ -379,6 +391,7 @@ def main(argv=None):
     ap.add_argument("--sol-usd", type=float, default=0, help="SOL price (default: CoinGecko now)")
     ap.add_argument("--summarize", metavar="JSONL", help="only print the report for an existing file")
     ap.add_argument("--seed", type=int, default=1)
+    ap.add_argument("--max-errors", type=int, default=5, help="stop after this many non-skip RPC errors in a row")
     a = ap.parse_args(argv)
     sol_usd = a.sol_usd or sol_price()
     if a.summarize:
@@ -401,20 +414,30 @@ def main(argv=None):
                 r = json.loads(line)
                 if r.get("type") == "block":
                     done.add(r.get("target", r["slot"]))
-    narb = 0
+    narb, errs_in_row = 0, 0
     t0 = time.time()
     with open(a.out, "a") as f:
         for i, target in enumerate(targets):
             if target in done:
                 continue
-            block, slot = None, target
+            block, slot, err = None, target, None
             for off in range(4):  # skipped slots: try the next few
-                block = fetch_block(rpc, target + off)
+                block, err = fetch_block(rpc, target + off)
                 if block:
                     slot = target + off
                     break
+                if err and err.get("code") not in SKIP_CODES:
+                    break  # a real error: don't burn credits on the next slots
             if not block:
+                if err and err.get("code") not in SKIP_CODES:
+                    errs_in_row += 1
+                    print("getBlock %d error: %s" % (target, json.dumps(err)[:300]), flush=True)
+                    if errs_in_row >= a.max_errors:
+                        print("stopping: %d RPC errors in a row (credits used %d)" % (errs_in_row, rpc.credits),
+                              flush=True)
+                        return 1
                 continue
+            errs_in_row = 0
             rec, arbs = scan_block(block, slot)
             rec["target"] = target
             for x in arbs:

@@ -56,3 +56,33 @@ def test_failed_and_summary(tmp_path):
     sb.summarize(str(p), 200.0, out=buf)
     out = buf.getvalue()
     assert "successful arbs 1" in out and "fail/success 1.0" in out
+
+
+class FakeRpc:
+    def __init__(self, replies):
+        self.replies, self.calls, self.credits = list(replies), [], 0
+
+    def call(self, method, params, tries=6):
+        self.calls.append((method, params))
+        self.credits += 1
+        return self.replies.pop(0)
+
+
+def test_fetch_block_uses_v1_and_returns_error():
+    rpc = FakeRpc([{"error": {"code": -32015, "message": "Transaction version (1) is not supported"}}])
+    block, err = sb.fetch_block(rpc, 10)
+    assert block is None and err["code"] == -32015
+    assert rpc.calls[0][1][1]["maxSupportedTransactionVersion"] == 1
+
+
+def test_main_stops_on_repeated_errors(tmp_path, monkeypatch):
+    monkeypatch.setenv("HELIUS_API_KEY", "x")
+    fake = FakeRpc([{"result": 1_000_000}] + [{"error": {"code": -32600, "message": "bad"}}] * 50)
+    monkeypatch.setattr(sb, "Rpc", lambda url, cap: fake)
+    rc = sb.main(["--blocks", "20", "--out", str(tmp_path / "o.jsonl"), "--sol-usd", "100", "--max-errors", "3"])
+    assert rc == 1 and fake.credits == 1 + 3  # one getBlock per failing target, no slot-offset retries
+
+
+def test_parse_error_is_counted_not_fatal():
+    rec, arbs = sb.scan_block({"blockTime": 1, "transactions": [{"meta": {"err": None}, "transaction": {"message": {}}}]}, 1)
+    assert rec["n"] == {"parse_err": 1} and arbs == []
