@@ -4,6 +4,11 @@ Full dated status history of this repo, moved verbatim out of CLAUDE.md on 2026-
 
 
 
+
+## 2026-12-05 botpnl read, retail-inflow idea, szcheck.py
+
+botpnl.out (1,709 pools): in-slot order chains on reserves in 100% of 101k multi-tx slots; non-retail sells around a one-off buy: S-2 18%, S-1 20%, same slot before 8.7%, same slot after 20%, S+1 16%, S+2 16%, so mostly after the buy. 5,161 bots with closed trips: 13 fast (+0.1 SOL), 5,148 slow (+1,231 SOL realised, +1,696 marked); top bots median hold 18-42 slots, ~0.3% of pool SOL; trips <= 3 slots: hold 1 -0.69%, 2 -0.48%, 3 -0.38% median. Means blown by dust lots. Jerome: copy what the bots do with a signal and no own-money wash: watch retail money come in, if no rug within a period, enter and hold ~6 min (exception to the 3-slot rule for this idea). Then he paused and asked whether sz has 6 minutes of trade data. Code check: sz (`launchrw50_sz`) paths in watch.db `watch_trade_path` are per-tx reserves [blockTime, SOL, tokens] from 5 s before our buy to 10 s after our minute-6 sale, no payers, only for pools sz bought (sz_stops.py fetch, 15k credits default); `watch_launch_path` has reserves at fixed seconds for scored pools. `research/tenx/szcheck.py` prints coverage and overlap with watch_flurry; Fly step `/mnt/project-files/tenx/step12_szcheck.txt`.
+
 ## 2026-12-05 counterparty2 read + botpnl.py
 
 counterparty2.out: sells within +-2 slots of a one-off buy: cross-pool bot 65%, other 28%, operator 8%. 17,968 cross-pool bot wallets (median 7 pools, max 1,545); only 1% of bot volume is in wallets that share pools with <= 2 operators, top bots span 6-38 operators, so the bots are independent traders (the >= 5 pools class also holds active terminal retail). The +-2 window mixed sells before and after the retail buy. New `research/tenx/botpnl.py`: checks in-slot file order by reserve chaining, splits non-retail sells around each retail buy (S-2, S-1, same slot before, same slot after, S+1, S+2), FIFO round-trip P&L per bot wallet (pool-side SOL, minus --fee-pct 0.1 per side, no tips; inventory marked at last price separately), fast (median hold <= 3) vs slow wallets, top 10, and all bot round trips held <= 3 slots by hold, entry move bucket, retail buy at entry, retail buy at exit. Mac step `/mnt/project-files/tenx/step11_botpnl.txt`.
