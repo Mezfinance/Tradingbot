@@ -469,6 +469,56 @@ class RotatingExecutor:
 
 
 FRESH_KEYS_FILE = "canary_fresh_batch.json"  # next to the journal (0600): the current batch's keys, for a restart
+ACTIVE_FRESH = None  # the running engine's FreshFanoutExecutor (one per process), read by the dashboard panel
+
+
+def _load_batch_file(path: str):
+    """(treasury, [wallet keypairs], funded) from a batch file, or (None, [], False)."""
+    if not path or not os.path.exists(path):
+        return None, [], False
+    with open(path) as fh:
+        d = json.load(fh)
+    from solders.keypair import Keypair
+    t = Keypair.from_bytes(bytes(d["treasury"])) if d.get("treasury") else None
+    return t, [Keypair.from_bytes(bytes(k)) for k in d.get("keys", [])], bool(d.get("funded"))
+
+
+def sweep_batch(prov, treasury, keys: list, dest) -> int:
+    """Sweep every wallet of a batch and then its treasury to `dest` (the canary wallet). Returns lamports sent."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    def one(k):
+        try:
+            return int(prov.sweep(k, dest, "fresh wallet -> canary wallet") or 0)
+        except Exception:  # noqa: BLE001
+            log.warning("recover sweep failed", exc_info=True)
+            return 0
+    total = 0
+    if keys:
+        with ThreadPoolExecutor(max_workers=len(keys)) as pool:
+            total += sum(pool.map(one, keys))
+    if treasury is not None:
+        total += one(treasury)
+    return total
+
+
+def recover_batch_file(path: str, prov, reserve) -> dict:
+    """Sweep a saved batch (wallets + treasury) back to the canary wallet when no engine executor is running (the
+    canary was switched to another mode and restarted). Marks the batch unfunded so a later run re-funds it."""
+    t, keys, _ = _load_batch_file(path)
+    if t is None and not keys:
+        return {"ok": False, "msg": "No fresh-wallet batch on this machine."}
+    sent = sweep_batch(prov, t, keys, reserve.pubkey())
+    with open(path) as fh:
+        d = json.load(fh)
+    d["funded"] = False
+    tmp = path + ".tmp"
+    with open(tmp, "w") as fh:
+        json.dump(d, fh)
+    os.chmod(tmp, 0o600)
+    os.replace(tmp, path)
+    return {"ok": True, "sol": round(sent / 1e9, 6),
+            "msg": f"Swept {sent / 1e9:.4f} SOL from {len(keys)} wallets + treasury back to the canary wallet."}
 
 
 class FreshFanoutExecutor(RotatingExecutor):
@@ -494,6 +544,10 @@ class FreshFanoutExecutor(RotatingExecutor):
         self.treasury = None
         self.keys: list = []
         self._funded = False
+        self.batches = 0  # batches rolled over since start
+        self.recovering = False
+        from collections import deque
+        self.events: deque = deque(maxlen=40)  # (ts, kind, msg) for the dashboard panel; addresses + amounts only
         self._load_batch()
         if self.treasury is None:
             self.treasury = self._gen()
@@ -503,6 +557,10 @@ class FreshFanoutExecutor(RotatingExecutor):
         super().__init__([make_sub(k) for k in self.keys], state_path=state_path, clock=clock, fanout=self.n)
         for s in self.subs:
             s._pool_file = None
+        self._ev("start", f"batch of {len(self.keys)} wallets loaded ({'funded' if self._funded else 'not funded'})")
+
+    def _ev(self, kind: str, msg: str) -> None:
+        self.events.append({"ts": time.time(), "kind": kind, "msg": msg})
 
     # ---- keys ----
     def _gen(self):
@@ -576,6 +634,7 @@ class FreshFanoutExecutor(RotatingExecutor):
             ok = sum(1 for r in pool.map(one, self.keys) if r)
         self._funded = ok > 0
         self._save_batch()
+        self._ev("fund", f"funded {ok}/{len(self.keys)} wallets from the treasury")
         return ok
 
     def _next_batch(self) -> None:
@@ -598,6 +657,8 @@ class FreshFanoutExecutor(RotatingExecutor):
             with self._lock:
                 self.subs = subs
                 self._used = {}
+            self.batches += 1
+            self._ev("rollover", f"new treasury {str(dest)[:6]}: swept {len(old_keys)} used wallets + old treasury in")
             self._fund()
 
     # ---- executor surface ----
@@ -606,12 +667,48 @@ class FreshFanoutExecutor(RotatingExecutor):
             if not self._funded:
                 if self._fund() == 0:
                     self.last_note = "fresh batch: funding failed"
+                    self._ev("error", "funding failed: no buy")
                     return None
-        return self._buy_fanout(token, usd, ref_price)
+        fill = self._buy_fanout(token, usd, ref_price)
+        self._ev("buy", f"{token[:6]} ${usd:.2f}: {self.last_note or ('ok' if fill and fill.ok else 'failed')}")
+        return fill
 
     def sell(self, token: str, qty: float, ref_price: float) -> Fill | None:
         if token not in self._multi:
             return super().sell(token, qty, ref_price)
         fill = self._sell_fanout(token, qty)
+        self._ev("sell", f"{token[:6]} ${fill.usd:.2f} back: {self.last_note}")
         threading.Thread(target=self._safe, args=(self._next_batch,), daemon=True, name="fresh-batch").start()
         return fill
+
+    # ---- dashboard surface ----
+    def status(self) -> dict:
+        """Addresses and state only (never keys)."""
+        with self._lock:
+            open_ = list(self._multi)
+        return {"n": self.n, "fund_sol": self.fund_lamports / 1e9, "need_sol": round(self._need() / 1e9, 4),
+                "treasury": str(self.treasury.pubkey()), "wallets": [str(k.pubkey()) for k in self.keys],
+                "reserve": str(self.reserve.pubkey()), "funded": self._funded,
+                "preparing": self._prep_lock.locked() and not self.recovering, "recovering": self.recovering,
+                "open": open_, "batches": self.batches, "last_note": self.last_note, "events": list(self.events)}
+
+    def recover(self) -> dict:
+        """Sweep the current batch (wallets + treasury) back to the canary wallet, e.g. at the end of a run. Refused
+        while a fan-out position is open; waits for a batch prep to finish. The batch stays (unfunded): the next buy
+        re-funds it from the canary wallet."""
+        with self._lock:
+            if self._multi:
+                return {"ok": False, "msg": f"{len(self._multi)} position(s) still open; recover after they sell."}
+        if not self._prep_lock.acquire(timeout=120):
+            return {"ok": False, "msg": "A batch is being prepared; try again in a minute."}
+        self.recovering = True
+        try:
+            sent = sweep_batch(self.prov, self.treasury, list(self.keys), self.reserve.pubkey())
+            self._funded = False
+            self._save_batch()
+            self._ev("recover", f"swept {sent / 1e9:.4f} SOL back to the canary wallet")
+            return {"ok": True, "sol": round(sent / 1e9, 6),
+                    "msg": f"Swept {sent / 1e9:.4f} SOL from {len(self.keys)} wallets + treasury to the canary wallet."}
+        finally:
+            self.recovering = False
+            self._prep_lock.release()

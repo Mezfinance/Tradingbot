@@ -181,7 +181,7 @@ def start_health_server(journal: Journal, cfg: Config, dashboard=None) -> Thread
                             "Set-Cookie": self._cookie(dashpasskey.CHAL_COOKIE, chal, dashpasskey.CHALLENGE_MAX_AGE_S)})
                 return
             if path not in ("/", "/api/stream", "/api/summary", "/api/canary/rotate/log", "/api/canary/topup/log",
-                            "/api/canary/sweep/log",
+                            "/api/canary/sweep/log", "/api/canary/fanout",
                             "/api/canary/settings", "/api/canary/probes", "/api/deploy/log", "/api/auth/passkeys",
                             "/api/auth/register/options"):
                 self.send_error(404)
@@ -218,6 +218,9 @@ def start_health_server(journal: Journal, cfg: Config, dashboard=None) -> Thread
                 return
             if path == "/api/canary/sweep/log":  # progress of a running dust sweep (addresses + amounts only)
                 self._send(200, json.dumps(dash.sweep_log(cfg)).encode(), "application/json")
+                return
+            if path == "/api/canary/fanout":  # sz fan-out panel: readiness, batch addresses + SOL, trades (no keys)
+                self._send(200, json.dumps(dash.fanout_status(cfg, journal), default=str).encode(), "application/json")
                 return
             if path == "/api/canary/settings":  # current canary settings + presets for the menu
                 self._send(200, json.dumps(dash.canary_settings_menu(cfg)).encode(), "application/json")
@@ -281,11 +284,11 @@ def start_health_server(journal: Journal, cfg: Config, dashboard=None) -> Thread
                                            self._cookie(dash.COOKIE, "", 0)]})
                 return
             if path not in ("/api/canary/stop", "/api/canary/start", "/api/canary/rotate", "/api/canary/topup",
-                            "/api/canary/sweep",
+                            "/api/canary/sweep", "/api/canary/fanout/recover",
                             "/api/canary/settings", "/api/canary/journey", "/api/canary/probe-smoke",
                             "/api/canary/probe-one",
                             "/api/canary/probe-all", "/api/canary/abort", "/api/canary/abort-all",
-                            "/api/canary/enter", "/api/deploy",
+                            "/api/canary/enter", "/api/deploy", "/api/restart",
                             "/api/auth/register/verify", "/api/auth/passkeys/remove"):
                 self.send_error(404)
                 return
@@ -310,6 +313,8 @@ def start_health_server(journal: Journal, cfg: Config, dashboard=None) -> Thread
                     res = {"ok": ok, "passkeys": dashpasskey.list_passkeys(cfg)}
                 elif path == "/api/deploy":
                     res = dash.fly_deploy(cfg)
+                elif path == "/api/restart":  # exit for Fly to restart (restart-bound canary settings apply)
+                    res = dash.bot_restart(journal, json.loads(body or b"{}").get("confirm"))
                 elif path == "/api/canary/settings":
                     res = dash.canary_settings_update(cfg, journal, json.loads(body or b"{}"))
                     log.info("dashboard canary settings: %s", {k: v["to"] for k, v in res.get("changed", {}).items()})
@@ -323,6 +328,9 @@ def start_health_server(journal: Journal, cfg: Config, dashboard=None) -> Thread
                     data = json.loads(body or b"{}")
                     res = dash.canary_topup(cfg, data.get("level"), data.get("wallets"))
                     log.info("dashboard wallet top-up: %s", res.get("msg"))
+                elif path == "/api/canary/fanout/recover":  # sweep the fresh batch back to the canary wallet (halted only)
+                    res = dash.fanout_recover(cfg, journal)
+                    log.info("dashboard fan-out recover: %s", res.get("msg"))
                 elif path == "/api/canary/sweep":  # sweep dust + rent from every trading wallet now (on demand)
                     res = dash.canary_sweep(cfg)
                     log.info("dashboard dust sweep: %s", res.get("msg"))

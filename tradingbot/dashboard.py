@@ -482,6 +482,162 @@ def canary_rotate(journal, cfg, wallets, sol) -> dict:
                     "(fly deploy) to trade the new set, then press Start. Watch the log below.")}
 
 
+_FANOUT_BAL = {"ts": 0.0, "key": None, "sol": {}}
+FANOUT_BAL_S = 15  # balance reads for the fan-out panel are cached this long (one getMultipleAccounts per read)
+_FANOUT_RECOVER = {"thread": None, "result": None, "started": 0.0}
+
+
+def _fresh_keys_path(cfg) -> str:
+    from tradingbot.execution.rotating import FRESH_KEYS_FILE
+    return os.path.join(os.path.dirname(os.path.abspath(cfg.db_path)), FRESH_KEYS_FILE)
+
+
+def _fanout_balances(addrs: list[str], rpc=None) -> dict:
+    key = tuple(addrs)
+    if _FANOUT_BAL["key"] == key and time.time() - _FANOUT_BAL["ts"] < FANOUT_BAL_S:
+        return _FANOUT_BAL["sol"]
+    rpc = rpc or _dash_rpc
+    sol = {}
+    try:
+        for i in range(0, len(addrs), 100):
+            chunk = addrs[i:i + 100]
+            res = rpc("getMultipleAccounts", [chunk, {"encoding": "base64"}]) or {}
+            for a, v in zip(chunk, res.get("value", []) or []):
+                sol[a] = round((v["lamports"] / 1e9) if v else 0.0, 6)
+    except Exception as exc:  # noqa: BLE001 (show the panel without balances)
+        log.warning("dashboard: fan-out balances failed: %s", exc)
+        return _FANOUT_BAL["sol"] if _FANOUT_BAL["key"] == key else {}
+    _FANOUT_BAL.update(ts=time.time(), key=key, sol=sol)
+    return sol
+
+
+def fanout_status(cfg, journal, rpc=None) -> dict:
+    """The sz fan-out panel (Canary settings tab): saved settings vs the sz_fanout preset, whether the running engine
+    actually trades the fresh-wallet fan-out (restart needed if not), a readiness checklist, the kill switch, the
+    current batch (canary wallet, treasury, 10 wallets: addresses + SOL, never keys), recent canary trades and the
+    executor's own event log. Read only."""
+    from tradingbot import canary_settings, launch_canary
+    from tradingbot import model_book as mb
+    from tradingbot.config import LIVE_CONFIRM_PHRASE
+    from tradingbot.execution import rotating
+    cur = canary_settings.current(cfg)
+    want = canary_settings.PRESETS["sz_fanout"]["values"]
+    labels = {f["key"]: f["label"] for f in canary_settings.FIELDS}
+    diffs = [{"key": k, "label": labels.get(k, k), "now": cur.get(k), "preset": v}
+             for k, v in want.items() if k in cur and cur.get(k) != v]
+    ex = rotating.ACTIVE_FRESH
+    st = ex.status() if ex is not None else None
+    if st is None:  # not running here: show the saved batch's addresses so leftover SOL is visible
+        try:
+            t, keys, funded = rotating._load_batch_file(_fresh_keys_path(cfg))
+        except Exception:  # noqa: BLE001
+            t, keys, funded = None, [], False
+        if t is not None or keys:
+            st = {"n": len(keys), "treasury": str(t.pubkey()) if t else None, "wallets": [str(k.pubkey()) for k in keys],
+                  "funded": funded, "open": [], "events": [], "saved_only": True}
+    reserve = None
+    try:
+        from tradingbot.provision import Provisioner
+        kp = Provisioner()._read_reserve()
+        reserve = str(kp.pubkey()) if kp else None
+    except Exception:  # noqa: BLE001
+        pass
+    addrs = [a for a in [reserve] + ([st.get("treasury")] + st.get("wallets", []) if st else []) if a]
+    sol = _fanout_balances(addrs, rpc) if addrs else {}
+    canary = launch_canary.status(journal, cfg)
+    n = int(cur.get("launch_canary_fanout") or 1)
+    fund = float(getattr(cfg, "launch_canary_fresh_fund_sol", 0.04))
+    need = n * fund * 1.2 + 0.002
+    reserve_sol = sol.get(reserve)
+    batch_sol = sum(sol.get(a, 0.0) for a in ([st.get("treasury")] + st.get("wallets", []) if st else []) if a)
+    running = ex is not None
+    trades = journal.query("SELECT id, token, symbol, cost_usd, realized_usd, opened_at, closed_at, exit_reason "
+                           "FROM positions WHERE strategy=? ORDER BY id DESC LIMIT 15", (mb.CANARY4,))
+    done = journal.query("SELECT COUNT(*) n, COALESCE(SUM(realized_usd),0) pnl, COALESCE(SUM(cost_usd),0) cost "
+                         "FROM positions WHERE strategy=? AND closed_at IS NOT NULL", (mb.CANARY4,))[0]
+    total = journal.query("SELECT COUNT(*) n FROM positions WHERE strategy=?", (mb.CANARY4,))[0]["n"]
+    checks = [
+        {"label": "Live trading allowed on this machine (TB_LIVE_CONFIRM)", "ok": cfg.live_confirm == LIVE_CONFIRM_PHRASE},
+        {"label": "Launch canary book on (TB_LAUNCH_CANARY)", "ok": bool(cfg.launch_canary)},
+        {"label": "Settings match the sz fan-out preset", "ok": not diffs,
+         "detail": ", ".join(d["label"] for d in diffs[:6]) if diffs else ""},
+        {"label": "Running engine trades the fresh-wallet fan-out", "ok": running and (st or {}).get("n") == n,
+         "detail": "" if running else "restart (deploy) after applying the preset"},
+        {"label": f"Canary wallet holds enough to fund a batch (~{need:.2f} SOL)",
+         "ok": reserve_sol is not None and (reserve_sol + batch_sol) >= need,
+         "detail": "" if reserve_sol is not None else "balance not read"},
+        {"label": "No fan-out position open", "ok": not (st or {}).get("open")},
+    ]
+    rec = _FANOUT_RECOVER
+    rec_running = rec["thread"] is not None and rec["thread"].is_alive()
+    return {"settings": {k: cur.get(k) for k in want}, "preset_diffs": diffs, "running": running,
+            "batch": st, "reserve": reserve, "sol": sol, "reserve_sol": reserve_sol, "batch_sol": round(batch_sol, 6),
+            "need_sol": round(need, 4), "canary": canary, "armed": bool(cfg.launch_canary) and not canary["halted"],
+            "ready": all(c["ok"] for c in checks), "checks": checks,
+            "run": {"trades": total, "max_trades": cur.get("launch_canary_max_trades"), "closed": done["n"],
+                    "pnl": round(done["pnl"], 4), "cost": round(done["cost"], 4)},
+            "trades": [dict(r) for r in trades],
+            "recover": {"running": rec_running, "result": rec["result"], "started": rec["started"]}}
+
+
+def fanout_recover(cfg, journal) -> dict:
+    """Sweep the fresh-wallet batch (10 wallets + treasury) back to the canary wallet, in the background. Only while
+    the canary is halted and no fan-out position is open, so it never races a trade. Uses the running executor when
+    there is one (it holds the batch lock), else the saved batch file."""
+    from tradingbot import model_book as mb
+    from tradingbot.engine import CANARY_HALT
+    from tradingbot.execution import rotating
+    if not journal.get_state(CANARY_HALT):
+        return {"started": False, "msg": "Stop the canary first (kill switch), then recover."}
+    if journal.open_positions(mb.CANARY4):
+        return {"started": False, "msg": "A canary position is still open; recover after it sells."}
+    rec = _FANOUT_RECOVER
+    if rec["thread"] is not None and rec["thread"].is_alive():
+        return {"started": False, "msg": "A recovery is already running."}
+    ex = rotating.ACTIVE_FRESH
+
+    def run():
+        try:
+            if ex is not None:
+                rec["result"] = ex.recover()
+            else:
+                from tradingbot.provision import Provisioner
+                prov = Provisioner(apply=True)
+                reserve = prov._read_reserve()
+                if reserve is None:
+                    rec["result"] = {"ok": False, "msg": "No canary wallet key on this machine."}
+                    return
+                rec["result"] = rotating.recover_batch_file(_fresh_keys_path(cfg), prov, reserve)
+        except Exception as exc:  # noqa: BLE001
+            log.exception("fan-out recover failed")
+            rec["result"] = {"ok": False, "msg": f"recover failed: {exc}"}
+        _FANOUT_BAL["ts"] = 0.0  # re-read balances on the next poll
+    rec.update(result=None, started=time.time(), thread=threading.Thread(target=run, daemon=True, name="fanout-recover"))
+    rec["thread"].start()
+    log.info("dashboard: fan-out recover started")
+    return {"started": True, "msg": "Sweeping the 10 wallets and the treasury back to the canary wallet."}
+
+
+def bot_restart(journal, confirm: str | None, exit_fn=None, delay: float = 1.5) -> dict:
+    """Restart the bot process from the dashboard so restart-bound canary settings (route, fan-out, fresh wallets,
+    priority) take effect without a deploy: the process exits and Fly's restart policy ("always", the same path the
+    watchdog uses) brings it back with the saved overlay applied. Halts the canary first (press Start again after),
+    refused while a canary position is open, and needs confirm == "RESTART"."""
+    from tradingbot import model_book as mb
+    from tradingbot.engine import CANARY_HALT
+    if confirm != "RESTART":
+        raise ValueError("type RESTART to confirm")
+    open_ = [p for b in mb.CANARY_BOOKS for p in journal.open_positions(b)]
+    if open_:
+        return {"started": False, "msg": f"{len(open_)} canary position(s) open; restart after they sell."}
+    journal.set_state(CANARY_HALT, repr(time.time()))
+    fn = exit_fn or os._exit
+    log.warning("dashboard: restart requested; exiting in %.1fs for Fly to restart the machine", delay)
+    threading.Timer(delay, fn, args=(0,)).start()
+    return {"started": True, "msg": "Restarting: the canary is halted and the bot comes back in about a minute with "
+                                    "the saved settings. Reload this page, check the panel, then press Start."}
+
+
 def canary_settings_menu(cfg) -> dict:
     from tradingbot import canary_settings
     cmd = _deploy_command()
@@ -1538,6 +1694,21 @@ th.l,td.l{text-align:left}.stat .v.nm{font-size:26px;letter-spacing:-.02em}.tag.
 <div><p class="label eyebrow"><a class="lk" href="#/supermeme">Supermeme</a> · launch canary · real money</p><h1>Canary settings</h1>
 <p class="lead">Preset modes set every setting at once; edit any field below. <b>Probe, sizing and limit</b> changes take effect immediately (the engine shares this config). <b>Route, budget and fees</b> apply after a restart (fly deploy). Every change is confirmed and saved so it survives a redeploy.</p></div>
 <div id="cs-note"></div>
+<section class="card" id="fo-card"><p class="label eyebrow">sz fan-out · real money</p><h2>sz rule, $1 from 10 fresh wallets</h2>
+<p class="sub">Run the 10-wallet canary from here. Steps: <b>1</b> apply the preset, <b>2</b> restart so the engine picks up the fresh-wallet fan-out, <b>3</b> check every line below is green, <b>4</b> Start. Each trade gets a brand-new treasury and 10 brand-new wallets funded from the canary wallet; after the minute-6 sell the used wallets and old treasury are swept into the next new treasury. <b>Stop</b> halts new buys (an open trade still sells at minute 6). <b>Recover</b> (only while stopped, nothing open) sweeps the batch back to the canary wallet. Addresses and balances only; keys never reach this page.</p>
+<div class="stats" id="fo-tiles"></div>
+<div id="fo-checks" style="margin:8px 0"></div>
+<div style="display:flex;gap:10px;flex-wrap:wrap;align-items:center;margin:8px 0">
+<button id="fo-preset" onclick="foPreset()" style="padding:8px 16px;border:2px solid var(--rule);background:var(--surface);color:var(--ink);cursor:pointer;font:inherit;font-weight:700">1 · Apply preset</button>
+<button id="fo-restart" onclick="foRestart()" style="padding:8px 16px;border:2px solid var(--rule);background:var(--surface);color:var(--ink);cursor:pointer;font:inherit;font-weight:700">2 · Restart bot</button>
+<button id="fo-start" onclick="foStart()" style="padding:8px 18px;border:2px solid #000;background:#c9f24d;color:#000;cursor:pointer;font:inherit;font-weight:800">4 · Start (arm)</button>
+<button id="fo-stop" onclick="foStop()" style="padding:8px 18px;border:2px solid var(--neg);background:var(--surface);color:var(--neg);cursor:pointer;font:inherit;font-weight:800">Stop</button>
+<button id="fo-recover" onclick="foRecover()" style="padding:8px 16px;border:2px solid var(--rule);background:var(--surface);color:var(--ink);cursor:pointer;font:inherit;font-weight:700">Recover SOL to canary wallet</button>
+<span class="sub" id="fo-note"></span></div>
+<div class="scroll"><table id="fo-wallets"></table></div>
+<p class="label eyebrow" style="margin-top:12px">Canary trades (newest first)</p><div class="scroll"><table id="fo-trades"></table></div>
+<p class="label eyebrow" style="margin-top:12px">Wallet activity</p><pre id="fo-events" class="mono" style="max-height:220px;overflow:auto;white-space:pre-wrap;font-size:12px;margin:0"></pre>
+</section>
 <section class="card"><p class="label eyebrow">Trade journey</p><h2 id="cs-journey-mode">What each canary trade will do</h2><p class="sub">The exact steps a trade takes with your current settings (including unsaved edits). Check it reads the way you want before you save.</p><div id="cs-journey"></div></section>
 <section class="card"><p class="label eyebrow">Presets</p><h2>Modes</h2><p class="sub">Each applies a coherent set of settings. You are asked to confirm before anything changes.</p><div id="cs-presets" class="stats"></div></section>
 <div id="cs-groups"></div>
@@ -2060,6 +2231,7 @@ return`<div style="display:flex;gap:12px;align-items:center;padding:8px 0;border
 let csBuilt=false;
 function renderSettings(){const note=$("cs-note");
 if(!window._pbStarted){window._pbStarted=true;probePoll()}
+if(!window._foStarted){window._foStarted=true;foPoll()}
 if(!S.cset){if(!S.csetLoading){S.csetLoading=true;fetch("api/canary/settings").then(r=>r.json()).then(d=>{S.cset=d;S.csetLoading=false;csBuilt=false;render()}).catch(e=>{S.csetLoading=false;note.innerHTML='<p class="note neg">Could not load settings: '+esc(""+e)+'</p>'})}
 if(!note.innerHTML)note.innerHTML='<p class="note">Loading settings…</p>';$("cs-presets").innerHTML="";$("cs-groups").innerHTML="";return}
 if(csBuilt){csDirty();return}  // don't rebuild inputs under the user (background re-renders would wipe edits)
@@ -2153,6 +2325,39 @@ if(hk.length){$("p-hold-card").style.display="";$("p-hold").innerHTML='<tr><th c
 const f=($("p-filter")||{}).value||"all";$("p-filter").onchange=render;
 const show=rows.filter(r=>f==="entered"?!!r.real:f==="survivor"?r.watch_verdict==="survivor":f==="rugger"?r.watch_verdict==="rugger":f==="alive"?r.verdict==="alive":f==="pulled"?r.pulled:f==="live"?(r.pool_age_s!=null&&r.pool_age_s<1500&&!r.pulled):f==="win"?(r.real&&r.real.ret!=null&&r.real.ret>0):true);
 $("p-tbl").innerHTML=`<tr><th class="l">Pool</th><th>Wallet</th><th class="l">Status</th><th class="l">Journey</th><th>Age</th><th>Probe@</th><th>Liq@4s</th><th>Live</th><th>Peak</th><th>Pulled@</th><th>Entry@</th><th title="entry P&L: realised once exited, else the live unrealized move while holding (~)">Entry P&L</th><th title="did the pool rug after our safe-zone exit?">After</th><th title="fees + dust spent probing this pool">Cost</th><th title="running result: probe fees + entry P&L">Running</th></tr>`+(show.length?show.map(poolRow).join(""):`<tr><td class="muted">No feinted pools in the window yet.</td></tr>`)}
+function foPoll(){if(R.v!=="settings"){window._foStarted=false;return}renderFanout();clearTimeout(window._foT);window._foT=setTimeout(foPoll,10000)}
+function foShort(a){return a?a.slice(0,4)+"…"+a.slice(-4):"–"}
+function foSol(v){return v==null?"–":v.toFixed(4)}
+function foUsd(v){v=v||0;return (v<0?"-":"+")+"$"+Math.abs(v).toFixed(2)}
+function renderFanout(){if(!$("fo-tiles"))return;fetch("api/canary/fanout").then(r=>r.json()).then(d=>{S.fo=d;
+const b=d.batch||{},c=d.canary||{},run=d.run||{};
+const state=!c.enabled?"Book off":c.halted?"Stopped":"ARMED";
+tiles("fo-tiles",[["Canary",state,d.armed?"buying every sz pick":"no new buys",d.armed],
+["Engine",d.running?"Fan-out live":"Not running",d.running?(b.funded?"batch funded":"batch not funded")+(b.preparing?" · preparing next batch":"")+(b.recovering?" · recovering":""):"restart after the preset"],
+["Canary wallet",foSol(d.reserve_sol)+" SOL","needs ~"+(d.need_sol||0).toFixed(2)+" SOL per batch"],
+["Batch",foSol(d.batch_sol)+" SOL",(b.wallets||[]).length+" wallets + treasury"+(b.batches?" · "+b.batches+" rollovers":"")],
+["Run",(run.trades||0)+" / "+(run.max_trades||"∞"),(run.closed||0)+" closed · "+foUsd(run.pnl)],
+["Today",foUsd(c.realized_today),"daily stop $"+((c.limits||{}).daily_loss||0)+" · "+(c.open_positions||0)+" open"]]);
+$("fo-checks").innerHTML=(d.checks||[]).map(k=>`<div style="padding:3px 0"><b class="${k.ok?"pos":"neg"}">${k.ok?"✓":"✗"}</b> ${esc(k.label)}${k.detail?` <span class="sub">(${esc(k.detail)})</span>`:""}</div>`).join("");
+const sol=d.sol||{},rows=[];if(d.reserve)rows.push(["Canary wallet (funder)",d.reserve]);if(b.treasury)rows.push(["Treasury (this batch)",b.treasury]);(b.wallets||[]).forEach((w,i)=>rows.push(["Wallet "+(i+1),w]));
+$("fo-wallets").innerHTML=rows.length?'<tr><th class="l">Role</th><th class="l">Address</th><th>SOL</th></tr>'+rows.map(([r,a])=>`<tr><td class="l">${esc(r)}</td><td class="l mono"><a class="lk" href="https://solscan.io/account/${esc(a)}" target="_blank" rel="noopener" title="${esc(a)}">${esc(foShort(a))}</a></td><td class="num">${foSol(sol[a])}</td></tr>`).join(""):'<tr><td class="sub">No batch yet: it is created on the first start of the fan-out engine.</td></tr>';
+const tr=d.trades||[];$("fo-trades").innerHTML=tr.length?'<tr><th class="l">Token</th><th class="l">Opened</th><th>Cost</th><th>P&amp;L</th><th class="l">Exit</th></tr>'+tr.map(t=>{const pnl=t.closed_at?t.realized_usd:null;return`<tr><td class="l">${esc(t.symbol||foShort(t.token))}</td><td class="l">${new Date(t.opened_at*1000).toLocaleString([],{hour12:false})}</td><td class="num">$${(t.cost_usd||0).toFixed(2)}</td><td class="num ${pnl==null?"muted":pnl>=0?"pos":"neg"}">${pnl==null?"open":foUsd(pnl)}</td><td class="l">${esc((t.exit_reason||"").replace(/_/g," "))}</td></tr>`}).join(""):'<tr><td class="sub">No canary trades yet.</td></tr>';
+$("fo-events").textContent=(b.events||[]).slice().reverse().map(e=>new Date(e.ts*1000).toLocaleTimeString([],{hour12:false})+"  "+e.kind.padEnd(8)+" "+e.msg).join("\n")||(b.saved_only?"Engine not running the fan-out; showing the saved batch.":"");
+const rc=d.recover||{};if(rc.running)$("fo-note").textContent="Recovering…";else if(rc.result&&!$("fo-note").dataset.hold)$("fo-note").textContent=rc.result.msg||"";
+$("fo-start").disabled=!!d.armed;$("fo-stop").disabled=!c.enabled||!!c.halted;$("fo-recover").disabled=!c.halted||!!rc.running||!b.wallets;
+}).catch(e=>{$("fo-note").textContent="Could not load the fan-out panel: "+e})}
+function foMsg(t){const n=$("fo-note");n.dataset.hold=1;n.textContent=t;setTimeout(()=>{delete n.dataset.hold},15000)}
+function foPreset(){if(!S.cset){foMsg("Settings still loading, try again in a second.");return}csPreset("sz_fanout")}
+function foRestart(){const t=prompt("Restart the bot so the fan-out settings take effect?\n\nThe canary is halted first and the bot is back in about a minute (all books and the scorer restart too). Refused while a canary trade is open.\n\nType RESTART to confirm.");if(t!=="RESTART")return;
+fetch("api/restart",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({confirm:t})}).then(r=>r.json()).then(d=>foMsg(d.msg||d.error||"")).catch(e=>foMsg("Could not reach the restart endpoint: "+e))}
+function foStart(){const d=S.fo||{},bad=(d.checks||[]).filter(k=>!k.ok);
+let q="START the real-money sz fan-out canary?\n\nEvery sz pick will buy $1 from each of 10 fresh wallets and sell at pool minute 6.\nCap "+((d.run||{}).max_trades||"∞")+" trades, daily stop $"+(((d.canary||{}).limits||{}).daily_loss||0)+".";
+if(bad.length)q+="\n\nNOT READY:\n"+bad.map(k=>"✗ "+k.label).join("\n")+"\n\nArm anyway?";
+q+="\n\nType ARM to confirm.";if(prompt(q)!=="ARM")return;
+fetch("api/canary/start",{method:"POST"}).then(r=>r.json()).then(x=>{foMsg(x.msg||"");renderFanout()}).catch(e=>foMsg("Could not reach the canary switch: "+e))}
+function foStop(){fetch("api/canary/stop",{method:"POST"}).then(r=>r.json()).then(x=>{foMsg(x.msg||"");renderFanout()}).catch(e=>foMsg("Could not reach the canary switch: "+e))}
+function foRecover(){if(!confirm("Sweep the 10 wallets and the treasury back to the canary wallet?\n\nOnly runs while the canary is stopped and nothing is open. The next Start re-funds a batch from the canary wallet."))return;
+fetch("api/canary/fanout/recover",{method:"POST"}).then(r=>r.json()).then(x=>{foMsg(x.msg||x.error||"");setTimeout(renderFanout,3000)}).catch(e=>foMsg("Could not reach the recover endpoint: "+e))}
 function render(){renderHealth();renderFeints();
 // The pool tracker / wallets / market / shorts / canary settings views do NOT depend on the books list, so they
 // must render even before (or without) books -- gating them on S.books left the Pools tab blank when books were

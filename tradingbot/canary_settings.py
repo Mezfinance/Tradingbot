@@ -258,7 +258,7 @@ PRESETS["sz_clips"] = {
 PRESETS["sz_fanout"] = {
     "label": "sz rule, $1 from 10 fresh wallets (no probe)",
     "about": "Every launchrw50_sz pick, any liquidity, bought as $1 from each of 10 brand-new wallets (a new batch "
-             "every trade, funded from the canary wallet and swept back after the sell) at the same "
+             "every trade, funded from the canary wallet; used wallets and the old treasury are swept into the next new treasury after the sell) at the same "
              "time (direct swaps, minimal priority fee, no Jito), every wallet sold at pool minute 6, token accounts "
              "closed for the rent. No feint, probe, gates or trailing stop. 30-trade cap, one pool at a time, $50 "
              "daily loss stop. Route, rotation, fan-out and priority take effect after a restart.",
