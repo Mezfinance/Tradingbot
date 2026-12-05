@@ -12,7 +12,8 @@ Sources (each fails soft; a failed source prints FAILED and the rest still run):
   bybit    /v5/announcements/index type=new_crypto (publishTime, dateTimestamp, startDateTimestamp).
   okx      /api/v5/support/announcements annType=announcements-new-listings (pTime).
   upbit    api-manager notices category=trade (listed_at / first_listed_at). Cloudflare may block it.
-  bithumb  probe only: candidate notice endpoints, status printed (no parser until one answers).
+  bithumb  api.bithumb.com/v1/notices (published_at, read as KST = UTC+9; step 2 checks it against the
+           first KRW candle), paged with page/count until no new ids.
   coinbase X API v2 timeline of @CoinbaseAssets (needs X_BEARER_TOKEN in env, read access = Basic tier or
            pay-per-use; the timeline endpoint only reaches the account's latest 3,200 posts). Every post is
            kept with its created_at; kind 'roadmap' (added to the roadmap / will add support) or 'live'
@@ -72,7 +73,9 @@ def kind_of(venue, title):
             return "live"
         return "other"
     if venue in ("upbit", "bithumb"):
-        return "krw" if ("원화" in title or "krw" in t) else ("spot" if "마켓" in title or "market" in t else "other")
+        if "원화" in title or "krw" in t or "신규 거래지원" in title or "마켓 추가" in title:
+            return "krw"   # Upbit/Bithumb new-listing notices; the market list is in the body, step 2 checks KRW
+        return "spot" if ("마켓" in title or "market" in t) else "other"
     if any(w in t for w in ("perpetual", "futures will launch", "pre-market", "premarket", " perp")):
         return "perp"
     if venue == "binance" and ("will list" in t or "will add" in t and "spot" in t):
@@ -251,6 +254,31 @@ def coinbase_x(since, probe, max_posts):
     return out
 
 
+def bithumb(since, probe):
+    U = "https://api.bithumb.com/v1/notices"
+    out, seen = [], set()
+    kst = dt.timezone(dt.timedelta(hours=9))
+    for p in range(1, 1000):
+        lst = get(U, {"page": p, "count": 20})
+        if isinstance(lst, dict):
+            lst = lst.get("data") or []
+        if probe:
+            print("  page", p, "items", len(lst), "first raw item:", json.dumps(lst[0], ensure_ascii=False)[:400] if lst else None)
+        new = [a for a in lst if a.get("pc_url") not in seen]
+        if not new:
+            break
+        for a in new:
+            seen.add(a.get("pc_url"))
+            ts = dt.datetime.strptime(a["published_at"], "%Y-%m-%d %H:%M:%S").replace(tzinfo=kst).timestamp()
+            out.append({"venue": "bithumb", "id": a.get("pc_url"), "title": a["title"], "ts": ts,
+                        "cats": a.get("categories"), "published_at": a.get("published_at")})
+        print(f"  bithumb page {p}: {len(out)} rows, oldest {iso(min(r['ts'] for r in out))}", flush=True)
+        if (probe and p >= 2) or min(r["ts"] for r in out[-len(new):]) < since:
+            break
+        time.sleep(0.4)
+    return [r for r in out if r["ts"] >= since or probe]
+
+
 def bithumb_probe():
     for u in ("https://api.bithumb.com/v1/notices", "https://feed.bithumb.com/notice?category=9",
               "https://api.bithumb.com/public/notice"):
@@ -274,7 +302,7 @@ def main(argv=None):
     since = dt.datetime.strptime(a.since, "%Y-%m-%d").replace(tzinfo=dt.timezone.utc).timestamp()
     os.makedirs(a.out, exist_ok=True)
     srcs = {"binance": lambda: binance(since, a.probe, not a.no_bodies), "bybit": lambda: bybit(since, a.probe),
-            "okx": lambda: okx(since, a.probe), "upbit": lambda: upbit(since, a.probe), "bithumb": bithumb_probe,
+            "okx": lambda: okx(since, a.probe), "upbit": lambda: upbit(since, a.probe), "bithumb": lambda: bithumb(since, a.probe),
             "coinbase": lambda: coinbase_x(since, a.probe, a.x_max_posts)}
     for name in a.only.split(","):
         print(f"== {name}", flush=True)
