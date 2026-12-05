@@ -451,6 +451,88 @@ def multi_dips(events, spans, holds, cost, file_of=None, files=(), busy_k=10, bu
     return out
 
 
+def _sized_one(r, leg, cost, frac):
+    """One trade's return at `frac` of pool SOL (sized_frac for a single row); None if no leg to price it."""
+    if r <= -0.999:
+        return -1.0
+    if not frac:
+        return r
+    if leg is None:
+        return None
+    g, se, sx = leg
+    return max(-1.0, min(g / ((1 + frac) * (1 + frac * se * g / sx)) - 1.0 - cost, fl.RET_CAP))
+
+
+def tp_exit(res, cost, frac, tp, checks=(1, 2), last=3):
+    """(12-05, Jerome: early take-profit) exit at the end of the first slot N+h, h in `checks`, whose return at this
+    size (after the cost and our own impact on both legs) is >= tp; else at the end of N+`last`. A trap inside an
+    earlier exit's window can't hit it (we are out). Returns (ret, exit_h) or (None, None)."""
+    for h in checks:
+        if h in res:
+            x = _sized_one(res[h][0], res[h][1], cost, frac)
+            if x is not None and x > -0.999 and x >= tp:
+                return x, h
+    if last not in res:
+        return None, None
+    x = _sized_one(res[last][0], res[last][1], cost, frac)
+    return (x, last) if x is not None else (None, None)
+
+
+TP_TARGETS = (0.01, 0.02, 0.03)
+
+
+def dip_tp(events, cost, tps=TP_TARGETS, fracs=(0.0, 0.002, 0.005), file_of=None, files=(), busy_k=10,
+           busy_min=6):
+    """Early take-profit vs fixed holds, all dips and busy pools, per size. Rules: fixed hold 2, fixed hold 3, and
+    'TP x' = sell at the end of N+1 or N+2 once the trade is up x net at that size, else at the end of N+3."""
+    out = ["DIP EARLY TAKE-PROFIT (entry N+1; returns after the "
+           f"{cost*100:g}% round-trip cost and, at 0.2% / 0.5%, constant-product impact on both legs)",
+           "TP x = sell at the end of N+1 or N+2 when the trade is up >= x at that size (checked on the same "
+           "size), else at the end of N+3 (never later). exit h1/h2/h3 = share of trades closed at each slot. "
+           "Trust a row only if halves A/B and the files agree."]
+    rules = [("hold 2", None, 2), ("hold 3", None, 3)] + [(f"TP +{t*100:g}%", t, None) for t in tps]
+    groups = [("all dips", events),
+              (f"busy (>= {busy_min} active of the {busy_k} slots before N)",
+               [e for e in events if e["act"].get(busy_k, 0) >= busy_min])]
+    for lab, evs in groups:
+        for fr in fracs:
+            out.append("")
+            out.append(f"-- {lab}, size {'mid-to-mid' if not fr else f'{fr*100:g}% of pool SOL'} --")
+            out.append("rule         n   mean  median  win% traps  exit h1/h2/h3   half A med  B med   per file")
+            for name, tp, fixed in rules:
+                got = []
+                for e in evs:
+                    if fixed:
+                        if fixed not in e["res"]:
+                            continue
+                        x = _sized_one(e["res"][fixed][0], e["res"][fixed][1], cost, fr)
+                        h = fixed
+                    else:
+                        x, h = tp_exit(e["res"], cost, fr, tp)
+                    if x is not None:
+                        got.append((e["pool"], x, h))
+                if not got:
+                    out.append(f"{name:10} {0:4d}")
+                    continue
+                rets = [x for _, x, _ in got]
+                hs = [h for _, _, h in got]
+                ha = [x for p, x, _ in got if _half(p) == 0]
+                hb = [x for p, x, _ in got if _half(p) == 1]
+                ma = statistics.median(ha) * 100 if ha else float("nan")
+                mb = statistics.median(hb) * 100 if hb else float("nan")
+                split = "/".join(f"{100.0 * hs.count(k) / len(hs):3.0f}" for k in (1, 2, 3))
+                parts = []
+                for f in files or ():
+                    g = [x for p, x, _ in got if (file_of or {}).get(p) == f]
+                    if g:
+                        parts.append(f"{f.rsplit('/', 1)[-1]} n{len(g)} {_mm(g).strip()}")
+                out.append(f"{name:10} {len(rets):4d} {statistics.fmean(rets)*100:+6.2f} "
+                           f"{statistics.median(rets)*100:+6.2f} {100.0*sum(x > 0 for x in rets)/len(rets):5.0f} "
+                           f"{sum(x <= -0.999 for x in rets):5d}  {split:13}   {ma:+6.2f}  {mb:+6.2f}   "
+                           + " | ".join(parts))
+    return out
+
+
 def _filter_rows(title, groups, h, cost, file_of, files):
     """groups: [(label, [event])] -> table lines for hold h."""
     out = [f"-- {title} --",
@@ -793,6 +875,9 @@ def main(argv=None):
     ap.add_argument("--dip-pool-size", action="store_true",
                     help="dips bucketed by pool SOL at N (20-50/50-100/100-200/200-500/500+), 0.5%% and 1%% size rows")
     ap.add_argument("--dip-bands", help="band edges for --dip-pool-size, e.g. 0.1,0.2,0.3,inf (overrides --dip-band)")
+    ap.add_argument("--dip-tp", action="store_true",
+                    help="early take-profit at the end of N+1/N+2 (targets --tp-targets) vs fixed hold 2/3")
+    ap.add_argument("--tp-targets", default="0.01,0.02,0.03", help="net take-profit targets for --dip-tp")
     ap.add_argument("--multi-dips", action="store_true",
                     help="drops of --dip-band spread over 2-3 active slots (--dip-spans) ending at N, entry N+1")
     ap.add_argument("--dip-spans", default="2,3", help="active-slot spans for --multi-dips")
@@ -850,6 +935,18 @@ def main(argv=None):
                   f"hypothesis only\n" \
                 + "\n".join(dip_pool_size(ev, hs, a.cost_pct / 100.0, (0.005, 0.01), comb.file_of,
                                           [p for p, _, _ in comb.per_file], bands=bands))
+            print(text, flush=True)
+            return text
+        if a.dip_tp:
+            lo, hi = (float(x) for x in a.dip_band.split(","))
+            ev = collect_dips(comb, comb.metas, lo, hi, (1, 2, 3), a.cost_pct / 100.0)
+            tps = tuple(float(x) for x in a.tp_targets.split(","))
+            text = "\n".join(f"flows {p}: {n} pools, {k} new" for p, n, k in comb.per_file) + "\n" \
+                + f"DOWN {_band_label(lo, hi)}  pools {len(comb.metas)}  dips {len(ev)}  guard " \
+                  f"{'ON' if fl.PULL_GUARD else 'OFF'} (min SOL {fl.MIN_SOL_RES:g})  |  untouched pools: " \
+                  f"hypothesis only\n" \
+                + "\n".join(dip_tp(ev, a.cost_pct / 100.0, tps, (0.0, 0.002, 0.005), comb.file_of,
+                                   [p for p, _, _ in comb.per_file]))
             print(text, flush=True)
             return text
         if a.multi_dips:

@@ -131,7 +131,7 @@ class DipTrigger:
         fire.update(self.activity(pool, slot))
         fire["prev_dip_gap"] = self._gap.get(pool)
         self._open.setdefault(pool, []).append(dict(fire, move_close=None, sol_n=sol, p_n=sol / tok,
-                                                    min_sol=None, p_exit=None))
+                                                    min_sol=None, p_exit=None, path={}))
         self.on_fire(dict(fire))
         return fire
 
@@ -147,6 +147,8 @@ class DipTrigger:
             if n < slot <= end:
                 f["min_sol"] = sol if f["min_sol"] is None else min(f["min_sol"], sol)
                 f["p_exit"] = sol / tok
+                ms = f["path"].get(slot, (None, sol))[1]
+                f["path"][slot] = (sol / tok, min(ms, sol))     # end-of-slot price, min SOL inside the slot
                 keep.append(f)
             elif slot > end:
                 if f["p_exit"] is None:
@@ -166,6 +168,16 @@ class DipTrigger:
                "size_lamports": f["size_lamports"], "prev_dip_gap": f.get("prev_dip_gap"),
                "watched_slots": f.get("watched_slots")}
         res.update({"act%d" % k: f.get("act%d" % k) for k in ACT_KS})
+        # 12-05 early take-profit (measure only): mid-to-mid net if sold at the end of N+h, h < hold, price carried
+        # forward, -1 if SOL fell to <= pull_frac x end-of-N inside (N, N+h]
+        path, p, low = f.get("path") or {}, f["p_n"], None
+        for h in range(1, self.hold):
+            sl = f["slot"] + h
+            if sl in path:
+                p = path[sl][0]
+                low = path[sl][1] if low is None else min(low, path[sl][1])
+            tr = low is not None and low <= self.pull_frac * f["sol_n"]
+            res["net_h%d" % h] = -1.0 if tr else p / f["p_n"] - 1.0 - self.cost
         self.stats["results"] += 1
         if self.on_result:
             self.on_result(res)

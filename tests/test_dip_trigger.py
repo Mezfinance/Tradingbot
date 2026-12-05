@@ -109,3 +109,25 @@ def test_fire_logs_pre_n_activity_and_repeat_dip_gap():
     t.flush(200)
     assert {r["slot"]: r["act10"] for r in res} == {100: 6, 104: g["act10"]}
     assert all("prev_dip_gap" in r and "watched_slots" in r for r in res)
+
+
+def test_result_logs_early_exit_nets_for_take_profit():
+    """12-05: results carry net_h1 / net_h2 (sell at the end of N+1 / N+2), carried forward, trap-aware."""
+    t, fires, res = _mk()
+    t.on_reserve("P", 50 * SOL, 10**12, 100)
+    s, k = _sell(50 * SOL, 10**12, 0.25)
+    t.on_reserve("P", s, k, 101)                                     # fire, N = 101
+    kk = s * k
+    s2 = int(s * 1.05 ** 0.5)                                        # +5% price at N+1
+    t.on_reserve("P", s2, kk // s2, 102)
+    t.on_reserve("P", s, k, 104)                                     # back to the N price at N+3
+    t.on_reserve("P", s, k, 110)                                     # closes the hold
+    r = res[0]
+    assert abs(r["net_h1"] - 0.04) < 1e-3 and abs(r["net_h2"] - 0.04) < 1e-3   # N+2 carries N+1's price
+    assert abs(r["mid_net"] + 0.01) < 1e-3
+    t, fires, res = _mk()
+    t.on_reserve("P", 50 * SOL, 10**12, 100)
+    t.on_reserve("P", s, k, 101)
+    t.on_reserve("P", s // 3, k * 3, 103)                             # pull at N+2
+    t.on_reserve("P", s // 3, k * 3, 110)
+    assert res[0]["net_h1"] == -0.01 and res[0]["net_h2"] == -1.0 and res[0]["trap"]

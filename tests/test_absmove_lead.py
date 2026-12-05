@@ -202,3 +202,20 @@ def test_multi_dips_two_slot_slide_fires_once_and_one_slot_dip_is_tagged_single(
     assert len(single) == 1 and abs(single[0]["mv"] - 0.25) < 0.001
     text = "\n".join(al.multi_dips(ev, (2,), (2, 3), 0.01, file_of={"P": "f"}, files=("f",)))
     assert "span 2 active slots: new 1 events in 1 pools, single 1" in text and "new, sized" in text
+
+
+def test_tp_exit_takes_profit_early_and_dodges_a_later_trap():
+    """12-05: TP sells at the first of N+1/N+2 up >= target at that size, else holds to N+3."""
+    leg = lambda g: (g, 100.0, 100.0)
+    up_then_rug = {1: (0.04, leg(1.05)), 2: (0.0, leg(1.01)), 3: (-1.0, None)}
+    assert al.tp_exit(up_then_rug, 0.01, 0.0, 0.02) == (0.04, 1)
+    x, h = al.tp_exit(up_then_rug, 0.01, 0.005, 0.02)                 # at 0.5% of pool the impact still leaves > 2%
+    assert h == 1 and 0.02 < x < 0.04
+    assert al.tp_exit(up_then_rug, 0.01, 0.0, 0.05) == (-1.0, 3)       # target never hit -> held into the trap
+    flat = {1: (-0.01, leg(1.0)), 2: (-0.01, leg(1.0)), 3: (0.015, leg(1.025))}
+    assert al.tp_exit(flat, 0.01, 0.0, 0.01) == (0.015, 3)
+    ev = [{"pool": "P%d" % i, "mint": "M", "res": up_then_rug, "act": {10: 7}} for i in range(4)]
+    text = "\n".join(al.dip_tp(ev, 0.01, (0.02,), (0.0, 0.002)))
+    assert "TP +2%" in text and "hold 3" in text and "busy" in text
+    line = [l for l in text.splitlines() if l.startswith("TP +2%")][0]
+    assert "100/  0/  0" in line and "+4.00" in line

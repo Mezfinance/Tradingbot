@@ -53,6 +53,18 @@ agg(nets, "all fires (mid-to-mid, after 1% cost)")
 agg(nets_in, "still 20-30% down at the close of N (the study's own trades)")
 for k in sorted(groups):
     agg(groups[k], "  " + k)
+tp_rows = [m for m in mids.values() if "net_h1" in m]             # 12-05: early take-profit, mid-to-mid
+if tp_rows:
+    print("early take-profit (mid-to-mid, fires logged with net_h1/net_h2 only): sell at the end of N+1/N+2 once "
+          "up >= x, else at N+3")
+    agg([m["net_h2"] for m in tp_rows], "  fixed hold 2")
+    agg([m["mid_net"] for m in tp_rows], "  fixed hold 3")
+    for x in (0.01, 0.02, 0.03):
+        out = []
+        for m in tp_rows:
+            v = next((m[k] for k in ("net_h1", "net_h2") if m[k] > -0.999 and m[k] >= x), m["mid_net"])
+            out.append(v)
+        agg(out, "  TP +%g%%" % (100 * x))
 aged = [f for f in fires if f.get("age_s") is not None]
 if aged:
     hrs = (max(f["slot"] for f in aged) - min(f["slot"] for f in aged)) * 0.4 / 3600   # ~0.4 s per slot
