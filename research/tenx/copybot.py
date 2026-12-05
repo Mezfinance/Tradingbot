@@ -80,6 +80,8 @@ class Pool:
         # every successful row (swaps AND liquidity adds / withdrawals): an LP pull is not a swap but its
         # sol_after shows the drop, so the trap scan reads these
         self.rows = sorted((r[1], r[6]) for r in rows)
+        self.pull_rel = None          # seconds after creation of the scorer's LP pull (watch_launch_live.pulled_ts)
+        self.trap_kind = Counter()
         self.by = defaultdict(list)
         for t in sw:
             self.by[t[1]].append(t)
@@ -116,11 +118,18 @@ class Pool:
         if a is None or a[1] < min_sol:
             return None
         floor = 0.5 * a[1]
+        if self.pull_rel is not None:
+            last = self.slots[self._le(n)]
+            t_n = self.t_of[last]
+            if t_n < self.pull_rel <= t_n + 0.4 * (exit_slot - last) + 1.0:
+                self.trap_kind["pulled_ts"] += 1
+                return "trap"
         j = bisect.bisect_right(self.rows, (n, float("inf")))
         for s, sol in self.rows[j:]:
             if s > exit_slot:
                 break
             if sol <= floor:
+                self.trap_kind["sol<=50%"] += 1
                 return "trap"
         if exit_slot > self.slots[-1]:
             # no swap after the last captured one: if the record covers the whole window and the exit time is still
@@ -245,6 +254,7 @@ def main():
     ap.add_argument("--min-trips", type=int, default=5)
     ap.add_argument("--min-n", type=int, default=30)
     ap.add_argument("--sol-usd", type=float, default=57.0)
+    ap.add_argument("--pulled", help="json {pool: pulled_ts} from watch.db (step 17b): scorer LP pulls count as -100%%")
     ap.add_argument("--pools-day", type=float, default=958.0, help="hand-made pumpswap pools/day (capacity.out)")
     a = ap.parse_args()
     holds = [int(x) for x in a.holds.split(",")]
@@ -252,6 +262,16 @@ def main():
     cost = a.cost_pct / 100
     raw = load(a.flows)
     pools = sorted((Pool(k, v) for k, v in raw.items()), key=lambda P: P.ct)
+    if a.pulled:
+        pulled = json.load(open(a.pulled))
+        npl = 0
+        for P in pools:
+            ts_ = pulled.get(P.pid)
+            if ts_ and P.ct:
+                P.pull_rel = float(ts_) - P.ct
+                npl += 1
+        print(f"pulled_ts loaded: {len(pulled)} pools in file, {npl} match this flows file "
+              f"({sum(1 for P in pools if P.pull_rel is not None and P.pull_rel <= P.window)} pulled inside the window)")
     if not any(P.ct for P in pools):
         print("WARNING: no create_ts in the file, so the early/late split is file order, not time, and fires/day "
               "can't be computed")
@@ -388,6 +408,8 @@ def main():
              ("control: age<=30s, any move", lambda age, mv: age <= 30))
     early_ids = {P.pid for P in halves["early"]}
     for name, rule in rules:
+        for P in pools:
+            P.trap_kind.clear()
         print(f"\n  {name}")
         for h in holds:
             res, cens, n_entry_sol = [], 0, []
@@ -404,7 +426,11 @@ def main():
                 cens += c[str(h)]
                 for leg, pid, n in r[str(h)]:
                     res.append((leg, pid, P.at(n)[1]))
-            print(f"    hold {h:2d}: cens {cens}")
+            tk = Counter()
+            for P in pools:
+                tk.update(P.trap_kind)
+                P.trap_kind.clear()
+            print(f"    hold {h:2d}: cens {cens}  trap source (all trades tried): {dict(tk)}")
             for f in fracs:
                 rets = [sized(l, f, cost) for l, _, _ in res]
                 if not rets:
@@ -415,7 +441,9 @@ def main():
                 ha = [sized(l, f, cost) for l, p, _ in res if half_of(p) == "A"]
                 hb = [sized(l, f, cost) for l, p, _ in res if half_of(p) == "B"]
                 traps = sum(l == "trap" for l, _, _ in res)
-                line = f"      {f*100:.1f}%: {stat(rets)}  traps {traps}  cens as -100%: mean {100*worst:+.2f}%"
+                ex = [sized(l, f, cost) for l, _, _ in res if l != "trap"]
+                line = (f"      {f*100:.1f}%: {stat(rets)}  traps {traps} ({100*traps/len(res):.1f}%), mean ex-traps "
+                        f"{100*sum(ex)/max(len(ex),1):+.2f}%  cens as -100%: mean {100*worst:+.2f}%")
                 if f:
                     sol_trade = sum(f * se for _, _, se in res) / len(res)
                     pnl = sum(r_ * f * se for r_, (_, _, se) in zip(rets, res))
