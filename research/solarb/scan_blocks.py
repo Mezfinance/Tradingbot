@@ -258,7 +258,13 @@ def usd(a, sol_usd):
     return None  # other asset: no price here
 
 
-def summarize(path, sol_usd, out=sys.stdout):
+def is_strict(a):
+    """A closed cycle that starts and ends in SOL/USDC/USDT through >= 2 pool legs: the cycle asset's own pool
+    vaults must have moved too. Drops game / token-2022 / keeper txs that only pass the loose rule."""
+    return a["asset"] in ("SOL", "USDC", "USDT") and a["asset"] in a["mints"] and a["legs"] >= 2
+
+
+def summarize(path, sol_usd, out=sys.stdout, strict=True):
     blocks, arbs = [], []
     with open(path) as f:
         for line in f:
@@ -284,6 +290,19 @@ def summarize(path, sol_usd, out=sys.stdout):
     p("non-vote txs %d (%.0f/block): successful arbs %d (%.2f%%), failed txs %d (%.1f%% of non-vote)" % (
         nonvote, nonvote / nb, tot["arb"], 100 * tot["arb"] / max(1, nonvote), tot["fail"],
         100 * tot["fail"] / max(1, nonvote)))
+    fail_all = Counter()
+    for b in blocks:
+        fail_all.update(b.get("fail_prog", {}))
+    p("top programs by FAILED txs (spam / lost races), share of all failed:")
+    for k, v in fail_all.most_common(10):
+        p("  %-44s %7d  %5.1f%%  %s" % (k, v, 100 * v / max(1, tot["fail"]), DEX.get(k, "")))
+    if strict and arbs:
+        kept = [a for a in arbs if is_strict(a)]
+        dropped = Counter(a["prog"] for a in arbs if not is_strict(a))
+        p("STRICT filter (cycle starts+ends in SOL/USDC/USDT, that asset's pools moved, >= 2 legs): kept %d of %d "
+          "loose matches; top dropped first-programs: %s" % (
+              len(kept), len(arbs), ", ".join("%s..%s %d" % (k[:4], k[-3:], v) for k, v in dropped.most_common(6))))
+        arbs = kept
     if not arbs:
         return
     for a in arbs:
@@ -390,12 +409,13 @@ def main(argv=None):
     ap.add_argument("--max-credits", type=int, default=3000)
     ap.add_argument("--sol-usd", type=float, default=0, help="SOL price (default: CoinGecko now)")
     ap.add_argument("--summarize", metavar="JSONL", help="only print the report for an existing file")
+    ap.add_argument("--loose", action="store_true", help="report every loose match (no strict cycle filter)")
     ap.add_argument("--seed", type=int, default=1)
     ap.add_argument("--max-errors", type=int, default=5, help="stop after this many non-skip RPC errors in a row")
     a = ap.parse_args(argv)
     sol_usd = a.sol_usd or sol_price()
     if a.summarize:
-        summarize(a.summarize, sol_usd)
+        summarize(a.summarize, sol_usd, strict=not a.loose)
         return 0
     key = os.environ.get("HELIUS_API_KEY")
     if not key:

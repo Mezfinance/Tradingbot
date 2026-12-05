@@ -86,3 +86,11 @@ def test_main_stops_on_repeated_errors(tmp_path, monkeypatch):
 def test_parse_error_is_counted_not_fatal():
     rec, arbs = sb.scan_block({"blockTime": 1, "transactions": [{"meta": {"err": None}, "transaction": {"message": {}}}]}, 1)
     assert rec["n"] == {"parse_err": 1} and arbs == []
+
+
+def test_strict_filter_keeps_only_closed_stable_or_sol_cycles():
+    good = {"asset": "SOL", "mints": ["SOL", "USDC"], "legs": 2}
+    assert sb.is_strict(good)
+    assert not sb.is_strict({"asset": "SOL", "mints": ["abc", "def"], "legs": 4})   # SOL pools never moved
+    assert not sb.is_strict({"asset": "XYZ", "mints": ["XYZ", "SOL"], "legs": 2})   # unpriced asset
+    assert not sb.is_strict({"asset": "USDC", "mints": ["USDC", "SOL"], "legs": 1})
