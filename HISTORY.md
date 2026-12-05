@@ -110,6 +110,10 @@ counterparty.out (flows-cache, first ~179 s per pool): operator 2.2% tx / 11.1% 
 
 ## Status / history
 
+### 2026-12-05 12:12 UTC — carry paper book killed
+
+Jerome: "I'm going to kill the carry book idea, it's not working. The focus will be on shortbook." Final book (from his 10:27 report): 24 closed, +$610, mean -0.47%, win 46%, $563 of it one touch-fill MMT trade; depth-capped trades mostly lost. Stop: `fly machine exec 2867654bd97568 -a shortbook-paper "python /data/carry/stop_carry.py"` (expects `still running: 0`); the shortbook process is not matched. The step 18 upgrade (backtest exits + cost test, commit 2174333) stays in the repo but was never deployed. `/data/carry/` (paper.db, carry.db, basis files) left in place.
+
 ### 2026-12-05 ~10:45 UTC — carry paper book: backtest exits + entry cost test
 
 Jerome's report after 24 closes: +$610, mean -0.47%, win 46%; $563 from one MMT touch-fill trade; newer depth-capped trades ($500-1,300) lost 0.3-8% after holds of hours; VANA opened 5x and MEME 4x in a day. Diagnosis: exits fired on a live-rate flip or a single positive print, usually after 0-1 settlements (one 4 h print at -2%/d = 0.33%), against a round trip of 0.24% fees + touch spreads + up to 0.5% walk; the 12-04 instant re-arm made it repeat. The backtest that earned +6.6% mean exited on trailing settled 24 h funding under 1%/d (median hold 1.7 d). Jerome chose: exits on settled funding only (mean of the last 24 h of settlements, since entry while younger, per day; exit under 1%/d or when borrow beats it; never before the first settlement after entry), entry cost test (next 2 expected settlements at the live rate >= 2x round trip incl. spreads and walk), instant re-arm removed. 15 tests pass. Read-only diagnostic `/mnt/project-files/carry/step17_diag.txt`. Commands step 18.
