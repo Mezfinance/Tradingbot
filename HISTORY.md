@@ -4,6 +4,10 @@ Full dated status history of this repo, moved verbatim out of CLAUDE.md on 2026-
 
 ## Status / history
 
+### 2026-12-05 (later): curves closed; $6k/day capacity check
+
+Curve fetch: 14 written / 286 skipped, 25.6k credits; fees buy 1.93% sell 1.66% (~3.6% round trip); dip study on the 14 real-basis curves: n 3 dips in 2 curves, hold 3 median -3.3% after the 3.59% cost (~+0.3% gross). Jerome: hand-made pumpswap only, curves dropped (skip not diagnosed). New goal: a hand-made pumpswap strategy that scales to $6k/day. Back-of-envelope from the live dip book: ~60-130 fires/day x ~0.25-0.5 SOL (0.5% of a 50-100 SOL pool) x ~0.7% net = roughly $10-30/day, ~200-500x short. `research/tenx/capacity.py` (free, watch.db) measures the ceiling: hand-made pumpswap pools/day, 24 h volume by liquidity band, dip candles/day, $/day at 0.5% of pool SOL. Steps /mnt/project-files/tenx/step5_capacity.txt.
+
 ### 2026-12-05 (curves, later): fetch_curve skips curves as 'fewer than 3 trades before completion'
 
 Jerome saw the first fetch_curve run skip curves with that reason. Cause unknown from here (the completion test is ATA <= 206.9M ui on the first rows). Added `research/curvedip/curvecheck.py` (~11 credits/curve: curve account now, first page of the first dip window with every token account of the mint per tx and the tx_raw read) and steps `/mnt/project-files/curvedip/step2c_check.txt` (stop fetch, run check, read).
