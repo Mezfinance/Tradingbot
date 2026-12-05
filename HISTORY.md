@@ -12,6 +12,10 @@ Full dated status history of this repo, moved verbatim out of CLAUDE.md on 2026-
 
 Jerome asked for max capacity when each short is spread across venues (single venue ~ $10M). Capacity curve from `data/s1_trades.json.gz` (245 core trades over 2.07 years; OI = Binance USD-M median OI in the first 48 h, 59 trades estimated at the group's 25th percentile; size = min(10% NAV, 2% of OI x m), impact 2 x 0.1 x sqrt(size / (24h vol x m)); simple non-compounded sum, so read it relatively). Single venue (m=1): $1M 163%/yr, $3M 134%, $10M 58%, $20M 31%, $30M 20%, $50M 13%, $100M 6.4%; the dollar P&L saturates at ~$6.4M/yr because almost every trade hits the 2%-of-OI cap. Since both OI and volume scale by m, capacity scales linearly with m: m=2 gives $100M at 13%/yr (~$13M/yr ceiling), m=3 gives $100M at 18% (~$19M/yr). So $100M at ~20%+/yr needs about 3x Binance's OI. `research/listings/oi_spread.py` (read only, run on shortbook-paper) measures m now: OI per token on Binance, Bybit, OKX, Bitget, Gate, MEXC, Hyperliquid for ~80 mid-size perps, aggregate and median ratios to Binance, with and without Binance. Results pending.
 
+### 2026-12-05 ~02:10 UTC — curve probe rerun
+
+First probe run: `pump-fun pools with candles in 14 d: 0` (scout saw 1,218 over 30 d with the same query), so candle pools are all older than 14 d. probe.py now defaults to 30 d and first prints the count and created-date range of pump-fun pools and of those with candles; step file rewritten.
+
 ### 2026-12-05 ~02:00 UTC — take-profit closed; pump.fun curve scout read; curve probe
 
 - diptp.out (78 study dips): every TP target at every size lowers the mean, median unchanged (all 0.2%: hold 3 +1.33/+0.37 vs TP +0.83..+1.04 mean; busy 0.2%: +2.19/+1.33 vs +1.18..+1.45); hold 2 below hold 3 everywhere. Closed; fixed hold 3 stays.
