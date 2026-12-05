@@ -306,6 +306,8 @@ class RotatingExecutor:
             idx = self._assign.get(token, 0)
             self._apply_pool(idx, token)
         sub = self.subs[idx]
+        if self.fanout > 1:  # each wallet only ever buys its part, so simulate the part (the full size can exceed one
+            usd = usd / self.fanout  # wallet's SOL, which the sim reports as unreadable and the gate skips the pick)
         return sub.round_trip(token, usd) if hasattr(sub, "round_trip") else None
 
     def pool_sol(self, token: str) -> float | None:
@@ -662,6 +664,23 @@ class FreshFanoutExecutor(RotatingExecutor):
             self._fund()
 
     # ---- executor surface ----
+    def _ensure_funded(self) -> bool:
+        with self._prep_lock:  # wait for a background batch prep to finish
+            if not self._funded:
+                if self._fund() == 0:
+                    self.last_note = "fresh batch: funding failed"
+                    self._ev("error", "funding failed: no buy")
+                    return False
+        return True
+
+    def round_trip(self, token: str, usd: float):
+        """The engine's direct-route gate simulates a buy on a batch wallet BEFORE buy() runs, and a brand-new batch
+        holds 0 SOL, so the sim always failed and every pick was skipped as 'no direct route (pool unreadable)'
+        (12-05 05:32, DykQTWGw). Fund the batch first; a batch whose pick the gate rejects stays funded and is reused."""
+        if not self._ensure_funded():
+            return None
+        return super().round_trip(token, usd)
+
     def buy(self, token: str, usd: float, ref_price: float) -> Fill | None:
         with self._prep_lock:  # wait for a background batch prep to finish
             if not self._funded:

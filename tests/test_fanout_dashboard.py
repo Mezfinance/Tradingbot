@@ -150,3 +150,22 @@ def test_panel_pnl_is_proceeds_minus_cost(tmp_path, monkeypatch):
     out = dash.fanout_status(cfg, j, rpc=lambda m, p: {"value": []})
     assert sorted(t["pnl_usd"] for t in out["trades"]) == [-25.08, 0.13]
     assert abs(out["run"]["pnl"] - (-24.95)) < 1e-6
+
+
+def test_round_trip_gate_funds_the_batch_and_simulates_one_part():
+    """12-05 05:32: the engine's direct-route gate ran on an unfunded fresh batch (0 SOL) -> sim failed -> every pick
+    skipped as 'no direct route (pool unreadable)'. The gate now funds the batch first and simulates usd/n."""
+    seen = []
+
+    class RtSub(Sub):
+        def round_trip(self, token, usd):
+            seen.append((ex._funded, usd))
+            return (1.0, "ok")
+
+    prov, reserve = FakeProv(), FakeKp()
+    ex = FreshFanoutExecutor(lambda k: RtSub(), reserve, prov, n=10, new_keypair=FakeKp, vault=lambda k: None)
+    assert not ex._funded
+    assert ex.round_trip("M", 10.0) == (1.0, "ok")
+    assert seen == [(True, 1.0)]
+    assert ex.buy("M", 10.0, 0.01).ok  # funded batch reused, no second funding
+    assert sum(1 for e in ex.events if e["kind"] == "fund") == 1

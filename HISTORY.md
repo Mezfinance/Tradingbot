@@ -2,6 +2,10 @@
 
 Full dated status history of this repo, moved verbatim out of CLAUDE.md on 2026-11-28 to keep CLAUDE.md small. Newest entries first. Add detailed entries here; keep only a short summary in CLAUDE.md "Current state".
 
+## 2026-12-05 05:45 UTC: fan-out canary skipped every pick ("no direct route (pool unreadable)")
+
+Jerome armed the sz fan-out canary; the next launchrw50_sz pick (DykQTWGw, 05:32:12) was skipped with `no direct route (pool unreadable)`. Cause: `Engine` runs the direct-route honeypot gate (`executor.round_trip(mint, usd)`) BEFORE `buy()`. `FreshFanoutExecutor` only funded its batch inside `buy()`, so the gate simulated on a fresh wallet holding 0 SOL; `DirectPumpswapExecutor.round_trip` returns None when the wallet can't fund the sim (dry wallet guard), which the engine reports as "pool unreadable". The gate also simulated the full $10 on one wallet (each wallet only buys $1). Every pick would have been skipped and the batch never funded. Fix: `FreshFanoutExecutor.round_trip` funds the batch first (`_ensure_funded`, same lock as buy; a batch whose pick the gate rejects stays funded and is reused) and `RotatingExecutor.round_trip` simulates `usd / fanout` when fanning out. Test `test_round_trip_gate_funds_the_batch_and_simulates_one_part`. Needs a deploy, then Start again (deploy halts the canary); the reset id is unchanged so no second book reset.
+
 
 
 
