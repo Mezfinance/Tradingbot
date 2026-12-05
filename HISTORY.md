@@ -14,6 +14,18 @@ Full dated status history of this repo, moved verbatim out of CLAUDE.md on 2026-
 
 
 
+## 2026-12-05 — joint logit gate results: FAIL at hold 3 and hold 30 (closed)
+
+Jerome ran `research/tenx/joint_gate.py` on the five flows files (ourflows-full added 0 slots: all its pools were already in the other files) with `--pulled pulled_all.json` (11,748 pulled pools).
+
+Hold 3 (joint3.out): 1,179,738 candidate slots, mid -1.07% mean / -1.00% median, win 13%. Most 3-slot holds don't move, so they pay the 1% cost. The score raises the win rate (top decile 32-44%) but never the mean. Top-decile mean at 0.3% of pool SOL, out of sample: flows-cache -1.36%, ABC-cov -1.74%, lut -1.51%, ourflows -1.46%, time split -1.75%. Only the flows-cache top 1% was positive (n 80, +1.09% / +0.23%), not repeated anywhere: noise.
+
+Hold 30 (joint30.out): 1,116,045 slots, mid -1.06% / -0.77%, win 35%, traps 1.0%. Top-decile mean at 0.3%: lut +0.03%, ourflows +0.19% (medians +0.6 / +2.9, top 1-5% up to +0.76% mean), but flows-cache -1.86%, ABC-cov -1.28% and the time split -1.20%. The edge exists only in the two oldest captures and fades in newer data, the same pattern as the clock-buys lead (strength in the 11-30 capture). Top deciles carry 2-5% traps.
+
+Coefficients (both holds): the strongest weight is small pools (log_sol, z -122 / -143), then 10-slot uptrend with a 1-slot pullback, recent selling, new buyers, young pools, and against clock legs. That is small, volatile early-momentum pools, the area copybot2 already failed in once pulls count.
+
+Verdict: joint gate closed at hold 3 and hold 30; don't re-propose. Nothing new built. The dip book (20-50% down, busy pools, hold 3, live measure) remains the only surviving hand-made pumpswap lead, with a ceiling of about $10-30/day at 0.5% of pool SOL.
+
 ## 2026-12-05 — joint logit gate over every capture
 
 Jerome: "put all of our captures together ... fit a joint logit gate, how would that look?". `research/tenx/joint_gate.py` (read only, numpy): candidates = every active slot of every pool in the five flows files (`absmove_lead.Combined`, trimmed capture merges, first file wins), entry at the front of N+1 (= price at the end of N, the dip studies' convention), exit after `--hold` (3 by default; 30 for the 20-40 side row), 1% round trip, rugs -100% (flow pull slot, SOL <= 50% of N anywhere in the hold, scorer pulled_ts mapped to a slot as create_ts + 0.4 s/slot with 3 slots of slack), min 20 SOL at N, exits past the data dropped unless trapped. Label = net > 0. 22 causal features (see the module docstring); retail / bot buyer counts use wallet history from pools created earlier only. IRLS ridge logit (`flurry_study._logit_fit`, ridge 1) on standardised features. Validation: leave-one-capture-out (fit on the other files, deciles of the held-out file by training-score cuts) and a 60/40 time split by create_ts; per decile mid and 0.3%-sized n/mean/median/win/trap%; top 10/5/2/1% with one position per pool, per pool and x958/day; coefficients with z on the full fit; verdict PASS only if every held-out top-decile mean is positive. Local helpers replace `fl._price_at/_sol_at/_scalp` with bisect versions (output identical on a synthetic 400-pool, 3-file set; 7 s -> 2.7 s). Step `/mnt/project-files/tenx/step20_jointgate.txt`. Caveat: pulled_ts only covers scorer pools, so capture-only pools rely on pull rows and the SOL guard.
