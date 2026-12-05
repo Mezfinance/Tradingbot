@@ -29,6 +29,7 @@ log = logging.getLogger(__name__)
 
 MAX_WALLETS = 10
 RECLAIM_S = 1200.0  # free a wallet whose trade has been open this long (a stuck/rugged position, written off at $0)
+DRAINED_SOL = 1.0  # a fan-out leg that can't sell is burned+closed (rent back) only when the pool holds less SOL
 STATE_FILE = "canary_rotation.json"  # next to the journal: mint -> wallet, so a restart sells from the right wallet
 
 
@@ -86,7 +87,8 @@ def _insufficient(note: str) -> bool:
 class RotatingExecutor:
     """Routes canary trades across sub-executors (one per wallet), one open trade per wallet."""
 
-    def __init__(self, subs: list, state_path: str | None = None, reclaim_s: float = RECLAIM_S, clock=time.time):
+    def __init__(self, subs: list, state_path: str | None = None, reclaim_s: float = RECLAIM_S, clock=time.time,
+                 fanout: int = 1):
         if not subs:
             raise ValueError("RotatingExecutor needs at least one wallet")
         self.subs = subs
@@ -99,10 +101,15 @@ class RotatingExecutor:
         self._opened: dict[str, float] = {}  # mint -> when the trade was assigned
         self._used: dict[int, float] = {}    # sub index -> last time it opened a trade (missing = never used, freshest)
         self._pools: dict[str, str] = {}
+        self.fanout = max(1, int(fanout or 1))  # > 1: each buy is split across this many wallets at once (12-05)
+        self._multi: dict[str, list[int]] = {}  # mint -> every wallet holding part of a fan-out position
         self._state_path = state_path
         self._load()
         for mint, idx in self._assign.items():  # a reloaded trade must have its pool ready on its wallet to sell
             self._apply_pool(idx, mint)
+        for mint, idxs in self._multi.items():
+            for idx in idxs:
+                self._apply_pool(idx, mint)
 
     # ---- persistence ----
     def _load(self) -> None:
@@ -116,6 +123,7 @@ class RotatingExecutor:
             self._opened = {m: float(t) for m, t in d.get("opened", {}).items() if m in self._assign}
             self._used = {int(i): float(t) for i, t in d.get("used", {}).items() if 0 <= int(i) < n}
             self._pools = dict(d.get("pools", {}))
+            self._multi = {m: [int(i) for i in v if 0 <= int(i) < n] for m, v in d.get("multi", {}).items()}
         except (OSError, ValueError):
             log.warning("could not read %s", self._state_path, exc_info=True)
 
@@ -126,24 +134,28 @@ class RotatingExecutor:
             tmp = self._state_path + ".tmp"
             with open(tmp, "w") as fh:
                 json.dump({"assign": self._assign, "opened": self._opened,
-                           "used": {str(i): t for i, t in self._used.items()},
+                           "used": {str(i): t for i, t in self._used.items()}, "multi": self._multi,
                            "pools": dict(list(self._pools.items())[-500:])}, fh)
             os.replace(tmp, self._state_path)
         except OSError:
             log.warning("could not save %s", self._state_path, exc_info=True)
 
     # ---- wallet selection ----
-    def _free_indices(self) -> list[int]:
+    def _busy(self) -> set[int]:
+        return set(self._assign.values()) | {i for v in self._multi.values() for i in v}
+
+    def _free_indices(self, need: int = 1) -> list[int]:
         n = len(self.subs)
-        free = [i for i in range(n) if i not in set(self._assign.values())]
-        if free:
+        free = [i for i in range(n) if i not in self._busy()]
+        if len(free) >= need:
             return free
-        now = self.clock()  # none free: reclaim wallets whose trade stuck past reclaim_s (a rug that never sold)
+        now = self.clock()  # too few free: reclaim wallets whose trade stuck past reclaim_s (a rug that never sold)
         for m, t in list(self._opened.items()):
             if now - t >= self.reclaim_s:
                 self._assign.pop(m, None)
+                self._multi.pop(m, None)
                 self._opened.pop(m, None)
-        return [i for i in range(n) if i not in set(self._assign.values())]
+        return [i for i in range(n) if i not in self._busy()]
 
     def _candidates(self, token: str) -> tuple[int | None, list[int]]:
         """Wallets to try for a fresh action on `token`, freshest (lowest `_used`) first. A mint that already holds a
@@ -185,6 +197,8 @@ class RotatingExecutor:
             self._apply_pool(idx, token)
 
     def buy(self, token: str, usd: float, ref_price: float) -> Fill | None:
+        if self.fanout > 1:
+            return self._buy_fanout(token, usd, ref_price)
         with self._lock:
             pre, order = self._candidates(token)
             if not order:
@@ -310,7 +324,109 @@ class RotatingExecutor:
         sub = self.subs[idx]
         return sub.pool_price(token) if hasattr(sub, "pool_price") else None
 
+    # ---- fan-out (12-05): one position held across several wallets ----
+    def _buy_fanout(self, token: str, usd: float, ref_price: float) -> Fill | None:
+        """Split the buy into `fanout` equal buys, one per wallet, sent at the same time (freshest free wallets first).
+        Needs that many free wallets, else the trade is skipped. The landed parts make one position."""
+        from concurrent.futures import ThreadPoolExecutor
+
+        with self._lock:
+            if token in self._multi or token in self._assign:
+                self.last_note = "already holding this token"
+                return None
+            free = sorted(self._free_indices(self.fanout), key=lambda i: self._used.get(i, 0.0))
+            if len(free) < self.fanout:
+                self.last_note = f"fan-out needs {self.fanout} free wallets, {len(free)} free"
+                return None
+            idxs = free[:self.fanout]
+            self._multi[token] = list(idxs)
+            self._assign[token] = idxs[0]  # pool reads go through the first wallet
+            self._opened[token] = self.clock()
+            self._save()
+        for idx in idxs:
+            self._apply_pool(idx, token)
+        part = usd / self.fanout
+        with ThreadPoolExecutor(max_workers=len(idxs)) as pool:
+            fills = list(pool.map(lambda i: (i, self._safe(self.subs[i].buy, token, part, ref_price)), idxs))
+        ok = [(i, f) for i, f in fills if f is not None and getattr(f, "ok", False)]
+        with self._lock:
+            now = self.clock()
+            for i, _ in fills:
+                self._used[i] = now
+            if not ok:
+                self._multi.pop(token, None)
+                self._assign.pop(token, None)
+                self._opened.pop(token, None)
+                self._save()
+                bad = [f for _, f in fills if f is not None]
+                self.last_note = f"0/{len(idxs)} wallets bought" + (f" ({bad[0].note})" if bad else "")
+                return bad[0] if bad else None
+            self._multi[token] = [i for i, _ in ok]
+            self._assign[token] = ok[0][0]
+            self._save()
+        qty = sum(f.qty for _, f in ok)
+        fee = sum(f.fee_usd for _, f in fills if f is not None)  # failed parts still cost their network fee
+        spent = sum(f.usd for _, f in ok) + sum(f.usd for _, f in fills if f is not None and not f.ok)
+        self.last_note = f"{len(ok)}/{len(idxs)} wallets"
+        return Fill(qty=qty, price=(spent - fee) / qty if qty else 0.0, usd=spent, fee_usd=fee,
+                    tx=",".join(f.tx for _, f in ok if f.tx), note=self.last_note)
+
+    @staticmethod
+    def _safe(fn, *args):
+        try:
+            return fn(*args)
+        except Exception:  # noqa: BLE001 (one wallet's failure must not lose the others' fills)
+            log.warning("fan-out leg failed", exc_info=True)
+            return None
+
+    def _sell_one(self, idx: int, token: str) -> tuple[Fill | None, float, bool]:
+        """Sell this wallet's whole balance (a full sale closes the token account: rent back), with one retry. If it
+        still can't sell and the pool is drained (SOL reserve under DRAINED_SOL: a pull), burn the leftover and close
+        the account so the rent comes back. A live pool's unsold balance is left for the sweep, never burned."""
+        from tradingbot.execution.pumpswap_direct import SWEEP_QTY
+
+        sub = self.subs[idx]
+        self._apply_pool(idx, token)
+        fill = self._safe(sub.sell, token, SWEEP_QTY, 0.0)
+        back = 0.0
+        if fill is None or not getattr(fill, "ok", False):
+            if fill is not None:
+                back -= fill.fee_usd  # the first, failed try still paid its network fee
+            fill = self._safe(sub.sell, token, SWEEP_QTY, 0.0) or fill
+        burned = False
+        if (fill is None or not getattr(fill, "ok", False)) and hasattr(sub, "burn_close"):
+            sol = self._safe(sub.pool_sol, token) if hasattr(sub, "pool_sol") else None
+            if sol is not None and sol < DRAINED_SOL:
+                back += self._safe(sub.burn_close, token) or 0.0
+                burned = True
+        return fill, back, burned
+
+    def _sell_fanout(self, token: str, qty: float) -> Fill:
+        """Sell every wallet of a fan-out position at once. The position always closes: proceeds of the legs that
+        sold plus rent back from burned accounts; legs that could not sell count as zero."""
+        from concurrent.futures import ThreadPoolExecutor
+
+        idxs = list(self._multi.get(token) or [])
+        with ThreadPoolExecutor(max_workers=max(1, len(idxs))) as pool:
+            res = list(pool.map(lambda i: self._sell_one(i, token), idxs))
+        ok = [f for f, _, _ in res if f is not None and getattr(f, "ok", False)]
+        rent_back = sum(b for _, b, _ in res)  # USD of rent back from burned-and-closed accounts (net of their fee)
+        with self._lock:  # every wallet is done with this token: free them all
+            self._multi.pop(token, None)
+            self._assign.pop(token, None)
+            self._opened.pop(token, None)
+            self._save()
+        fee = sum(f.fee_usd for f, _, _ in res if f is not None) - rent_back
+        usd = sum(f.usd for f in ok) - sum(f.usd for f, _, _ in res if f is not None and not f.ok) + rent_back
+        burned = sum(1 for _, _, bu in res if bu)
+        self.last_note = f"{len(ok)}/{len(idxs)} wallets sold" + (f", {burned} burned+closed" if burned else "")
+        q = qty if qty and qty < 1e17 else sum(f.qty for f in ok)
+        return Fill(qty=q, price=usd / q if q else 0.0, usd=usd, fee_usd=fee,
+                    tx=",".join(f.tx for f in ok if f.tx), note=self.last_note)
+
     def sell(self, token: str, qty: float, ref_price: float) -> Fill | None:
+        if token in self._multi:
+            return self._sell_fanout(token, qty)
         idx = self._holder(token)
         self._apply_pool(idx, token)
         fill = self.subs[idx].sell(token, qty, ref_price)
@@ -347,4 +463,6 @@ class RotatingExecutor:
         return merged
 
     def token_balance(self, mint: str) -> int:
+        if mint in self._multi:
+            return sum(self.subs[i].token_balance(mint) for i in self._multi[mint])
         return self.subs[self._holder(mint)].token_balance(mint)

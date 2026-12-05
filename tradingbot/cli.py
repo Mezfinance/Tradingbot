@@ -46,7 +46,7 @@ def canary_executor(cfg: Config, jupiter):
                 s._pool_file = None
             db = getattr(cfg, "db_path", ":memory:")
             state = None if db == ":memory:" else os.path.join(os.path.dirname(db) or ".", "canary_rotation.json")
-            return RotatingExecutor(subs, state_path=state)
+            return RotatingExecutor(subs, state_path=state, fanout=max(1, int(cfg.launch_canary_fanout or 1)))
     return make()
 
 

@@ -109,6 +109,9 @@ class Config:
     launch_canary_sell_slippage_bps: int = 1000  # sells must go through on a fast pool
     launch_canary_clips: int = 1  # REAL MONEY: split each canary buy into this many equal back-to-back direct swaps into
     # the same pool (5 x $1 vs 1 x $5): does the running total of our capital trigger the pull, or is each small buy judged on its own?
+    launch_canary_fanout: int = 1  # REAL MONEY (12-05, Jerome): > 1 splits each canary buy across this many rotation
+    # wallets at once (10 = $1 from each of 10 wallets), all sold at the exit; each wallet's full sale closes its token
+    # account (rent back) and an unsellable rugged balance is burned and closed. Needs rotation + the direct route.
     launch_canary_route: str = "jupiter"  # 'direct' = swap on the pumpswap pool; 'lp' = enter as a liquidity provider (11-10); both trade SOL
     # Feint probe (11-12): before committing, poke the pool with a $launch_canary_feint_usd buy and sell it straight
     # back, then re-read the pool and commit only if its liquidity wasn't pulled in reaction. $25 is big enough to
@@ -458,6 +461,14 @@ class Config:
                 raise ValueError("The fresh-wallet chain is built for the direct route; set TB_LAUNCH_CANARY_ROUTE=direct")
             if self.launch_canary_fresh_slots < 1:
                 raise ValueError("launch_canary_fresh_slots must be at least 1")
+        if self.launch_canary_fanout > 1:
+            if self.live_confirm != LIVE_CONFIRM_PHRASE:
+                raise ValueError(f"Fan-out buys spend real money; set TB_LIVE_CONFIRM={LIVE_CONFIRM_PHRASE}")
+            if self.launch_canary_route != "direct" or not self.launch_canary_rotate:
+                raise ValueError("Fan-out buys need wallet rotation on the direct route (TB_LAUNCH_CANARY_ROTATE=1, "
+                                 "TB_LAUNCH_CANARY_ROUTE=direct)")
+            if self.launch_canary_clips > 1:
+                raise ValueError("Use fan-out or clips, not both")
         if self.launch_canary_clips > 1:
             if self.live_confirm != LIVE_CONFIRM_PHRASE:
                 raise ValueError(f"Clip buys spend real money; set TB_LIVE_CONFIRM={LIVE_CONFIRM_PHRASE}")

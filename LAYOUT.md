@@ -113,3 +113,4 @@ Full per-module reference (constants, defaults, CLI flags, design notes), moved 
 
 
 | `tradingbot/canary_settings.py` (12-05 addendum) | Preset `sz_clips`: sz rule, $5 as 5 x $1 separate direct swaps, no feint/probe/gates/trail, minute-6 exit, max open 1, 30-trade cap, $50 daily stop, priority cap 0.00005 SOL (restart-bound). Test in `tests/test_canary_settings.py` |
+| `tradingbot/execution/rotating.py` (12-05 addendum) | `RotatingExecutor(fanout=N)`: buy = N parallel $usd/N direct swaps from the N freshest free wallets (skip if fewer free), one position (`_multi` persisted); sell = every wallet sells all (one retry), unsellable legs burned+closed via `burn_close` only when pool SOL < `DRAINED_SOL` (1), position always closes. Config `launch_canary_fanout` (needs rotate + direct, not with clips). Preset `sz_fanout`. Tests `tests/test_rotating_fanout.py` |

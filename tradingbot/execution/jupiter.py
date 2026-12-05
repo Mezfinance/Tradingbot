@@ -43,6 +43,7 @@ TX_FETCH_TRIES = 8  # getTransaction can lag the status by a moment
 TX_FETCH_WAIT_S = 0.5
 TX_VERSION = 1
 MIN_SOL = 0.01  # keep this much SOL for fees and token-account rent, or refuse to buy
+BURN = bytes([8])  # SPL Token / Token-2022 Burn instruction (followed by the u64 amount)
 CLOSE_ACCOUNT = bytes([9])  # SPL Token / Token-2022 CloseAccount instruction
 TOKEN_PROGRAMS = ("TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA", "TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb")
 CLOSE_TRIES = 3  # a close whose transaction was dropped is built again with a fresh blockhash
@@ -239,6 +240,48 @@ class JupiterExecutor:
             return self._close(accounts)[1] if accounts else 0.0
         except Exception:  # noqa: BLE001 (closing an account must never break a sale)
             log.warning("closing the empty %s account failed", mint, exc_info=True)
+            return 0.0
+
+    def burn_close(self, mint: str) -> float:
+        """Burn this wallet's whole balance of `mint` and close the account in one transaction, to get the rent back
+        from a token that can no longer be sold (a pulled pool). Returns the USD of SOL back net of the fee, 0 if
+        nothing was done. Only for worthless leftovers: the tokens are destroyed. Best effort, never raises."""
+        try:
+            from solders.hash import Hash
+            from solders.instruction import AccountMeta, Instruction
+            from solders.message import MessageV0
+            from solders.pubkey import Pubkey
+            from solders.transaction import VersionedTransaction
+
+            me = self.keypair.pubkey()
+            ixs = []
+            for a in self.token_accounts(mint):
+                amt, program = _amount(a), Pubkey.from_string(a["account"]["owner"])
+                acct = Pubkey.from_string(a["pubkey"])
+                if amt > 0:
+                    ixs.append(Instruction(program, BURN + int(amt).to_bytes(8, "little"),
+                                           [AccountMeta(acct, False, True),
+                                            AccountMeta(Pubkey.from_string(mint), False, True),
+                                            AccountMeta(me, True, False)]))
+                ixs.append(Instruction(program, CLOSE_ACCOUNT, [AccountMeta(acct, False, True),
+                                                                AccountMeta(me, False, True),
+                                                                AccountMeta(me, True, False)]))
+            if not ixs:
+                return 0.0
+            latest = (self._rpc("getLatestBlockhash", [{"commitment": "confirmed"}]) or {}).get("value") or {}
+            if not latest.get("blockhash"):
+                return 0.0
+            tx = VersionedTransaction(MessageV0.try_compile(me, ixs, [], Hash.from_string(latest["blockhash"])),
+                                      [self.keypair])
+            raw = base64.b64encode(bytes(tx)).decode()
+            sig = self._rpc("sendTransaction", [raw, {"encoding": "base64", "skipPreflight": False, "maxRetries": 0}])
+            if not sig:
+                return 0.0
+            self._pending[sig] = (raw, latest.get("lastValidBlockHeight"))
+            res = self._settle(sig, None)
+            return -res["fee_usd"] if res["ok"] else 0.0
+        except Exception:  # noqa: BLE001 (a leftover burn must never break trading)
+            log.warning("burn+close of %s failed", mint, exc_info=True)
             return 0.0
 
     def all_token_accounts(self) -> list[dict]:

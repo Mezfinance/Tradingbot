@@ -113,6 +113,10 @@ FIELDS: list[dict] = [
      "lo": 0, "hi": 1, "help": "> 0: the twin's band size x this (0.04 = 1/25). Ignored when flat size > 0."},
     {"key": "launch_canary_clips", "label": "Clips per buy", "type": "int", "group": "Sizing", "live": True,
      "lo": 1, "hi": 20, "help": "Split each buy into N equal back-to-back direct swaps (direct route)."},
+    {"key": "launch_canary_fanout", "label": "Wallets per buy (fan-out)", "type": "int", "group": "Sizing",
+     "live": False, "lo": 1, "hi": 10, "help": "> 1: split each buy across this many rotation wallets at once (one "
+     "swap each), sell them all at the exit, close each token account (burn a rugged leftover first). Needs wallet "
+     "rotation on the direct route; takes effect after a restart."},
     # --- limits ---
     {"key": "launch_canary_max_open", "label": "Max open trades", "type": "int", "group": "Limits", "live": True,
      "lo": 1, "hi": 50, "help": "Most positions open at once."},
@@ -244,6 +248,18 @@ PRESETS["sz_clips"] = {
                "launch_canary_max_trades": 30, "launch_canary_daily_loss_usd": 50.0, "launch_canary_follow_dd": False,
                "launch_canary_priority_fee_sol": 0.00005}}
 
+# Jerome's change the same day: each sz buy is $1 from each of 10 rotation wallets at once (not 5 clips from one).
+# Each wallet sells its whole balance at pool minute 6 (a full sale closes the token account: rent back); a leg that
+# can't sell in a drained pool is burned and closed so the rent still comes back. Wallets are funded once with
+# `provision` (from the canary wallet), not per trade.
+PRESETS["sz_fanout"] = {
+    "label": "sz rule, $1 from 10 wallets (no probe)",
+    "about": "Every launchrw50_sz pick, any liquidity, bought as $1 from each of 10 rotation wallets at the same "
+             "time (direct swaps, minimal priority fee, no Jito), every wallet sold at pool minute 6, token accounts "
+             "closed for the rent. No feint, probe, gates or trailing stop. 30-trade cap, one pool at a time, $50 "
+             "daily loss stop. Route, rotation, fan-out and priority take effect after a restart.",
+    "values": {**PRESETS["sz_clips"]["values"], "launch_canary_clips": 1, "launch_canary_fanout": 10,
+               "launch_canary_rotate": True, "launch_canary_flat_usd": 10.0}}
 
 def settings_path(cfg) -> str:
     return os.path.join(os.path.dirname(os.path.abspath(cfg.db_path)), "canary_settings.json")
@@ -288,6 +304,12 @@ def validate(changes: dict) -> dict:
 # point, since enabling one prerequisite (e.g. the safe-zone hold-probe) can activate another rule (it needs Enter,
 # which needs the probe, which needs the direct route).
 _DEPS: list = [
+    (lambda s: int(s.get("launch_canary_fanout", 1) or 1) > 1, "launch_canary_route", "direct",
+     "Fan-out needs the direct route.", "Route = direct"),
+    (lambda s: int(s.get("launch_canary_fanout", 1) or 1) > 1, "launch_canary_rotate", True,
+     "Fan-out needs wallet rotation.", "Wallet rotation on"),
+    (lambda s: int(s.get("launch_canary_fanout", 1) or 1) > 1, "launch_canary_clips", 1,
+     "Fan-out and clips don't mix: clips back to 1.", "Clips = 1"),
     (lambda s: s.get("launch_canary_feint"), "launch_canary_route", "direct",
      "Feint needs the direct route — set Route to direct first (takes effect after restart).", "Route = direct"),
     (lambda s: s.get("launch_canary_feint_all"), "launch_canary_feint", True,
@@ -465,6 +487,9 @@ def _commit_size(s: dict) -> str:
     else:
         base = "the book's default band size"
     clips = int(s.get("launch_canary_clips", 1) or 1)
+    fan = int(s.get("launch_canary_fanout", 1) or 1)
+    if fan > 1:
+        return base + f", split across {fan} wallets at once (one swap each), all sold at the exit"
     return base + (f", split into {clips} back-to-back swaps" if clips > 1 else "")
 
 
