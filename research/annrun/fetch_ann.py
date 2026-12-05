@@ -13,9 +13,12 @@ Sources (each fails soft; a failed source prints FAILED and the rest still run):
   okx      /api/v5/support/announcements annType=announcements-new-listings (pTime).
   upbit    api-manager notices category=trade (listed_at / first_listed_at). Cloudflare may block it.
   bithumb  probe only: candidate notice endpoints, status printed (no parser until one answers).
+  coinbase X API v2 timeline of @CoinbaseAssets (needs X_BEARER_TOKEN in env, read access = Basic tier or
+           pay-per-use; the timeline endpoint only reaches the account's latest 3,200 posts). Every post is
+           kept with its created_at; kind 'roadmap' (added to the roadmap / will add support) or 'live'
+           (trading is live / now available) or 'other'. --x-max-posts caps the reads (default 3200).
 Each row: {venue, id, title, ts (publish, s), syms [from '(SYM)' or a SYMUSDT pair], kind, raw_times, ...}.
 kind: spot | perp | krw (Upbit/Bithumb KRW market) | other (Earn/margin/convert adds, delistings, etc).
-Coinbase is not here: it has no notice API (listings are posted on X), so it needs a different source.
 """
 import argparse, json, os, re, sys, time, urllib.request, urllib.parse, datetime as dt
 
@@ -48,8 +51,11 @@ SYM_PAIR = re.compile(r"\b(?:1000|1M|10000)?([A-Z0-9]{2,15})/?(?:USDT|USDC)\b")
 UTC_TIME = re.compile(r"(20\d\d-\d\d-\d\d \d\d:\d\d)(?::\d\d)?\s*\(UTC\)")
 
 
+CASHTAG = re.compile(r"\$([A-Za-z][A-Za-z0-9]{1,14})\b")
+
+
 def syms_of(title):
-    s = SYM_PAREN.findall(title)
+    s = SYM_PAREN.findall(title) or [m.upper() for m in CASHTAG.findall(title)]
     if not s:
         s = [m for m in SYM_PAIR.findall(title) if m not in ("USD", "USDT", "USDC")]
     return sorted(set(s))
@@ -58,6 +64,12 @@ def syms_of(title):
 def kind_of(venue, title):
     t = title.lower()
     if any(w in t for w in ("delist", "removal", "will remove", "cease", "suspend", "상장폐지", "유의")):
+        return "other"
+    if venue == "coinbase":
+        if any(w in t for w in ("roadmap", "will add support", "will be adding", "plans to add")):
+            return "roadmap"
+        if any(w in t for w in ("is now live", "are now live", "now available", "trading is live", "has launched")):
+            return "live"
         return "other"
     if venue in ("upbit", "bithumb"):
         return "krw" if ("원화" in title or "krw" in t) else ("spot" if "마켓" in title or "market" in t else "other")
@@ -185,6 +197,60 @@ def upbit(since, probe):
     return [r for r in out if r["ts"] >= since or probe]
 
 
+def coinbase_x(since, probe, max_posts):
+    tok = os.environ.get("X_BEARER_TOKEN", "")
+    if not tok:
+        raise RuntimeError("X_BEARER_TOKEN not set")
+    H = dict(UA, Authorization=f"Bearer {tok}")
+    B = "https://api.x.com/2"
+
+    def xget(path, params):
+        url = B + path + "?" + urllib.parse.urlencode(params)
+        for a in range(4):
+            try:
+                with urllib.request.urlopen(urllib.request.Request(url, headers=H), timeout=25) as r:
+                    return json.loads(r.read())
+            except urllib.error.HTTPError as e:
+                body = e.read().decode("utf-8", "replace")[:300]
+                if e.code == 429:
+                    reset = int(e.headers.get("x-rate-limit-reset") or 0)
+                    wait = max(15, min(900, reset - time.time() + 2)) if reset else 60
+                    print(f"  x 429, waiting {wait:.0f}s", flush=True)
+                    time.sleep(wait)
+                    continue
+                raise RuntimeError(f"X HTTP {e.code}: {body}")
+        raise RuntimeError("X: too many retries")
+
+    u = xget("/users/by/username/CoinbaseAssets", {})
+    uid = (u.get("data") or {}).get("id")
+    if probe:
+        print("  user:", json.dumps(u)[:300])
+    if not uid:
+        raise RuntimeError(f"no user id: {u}")
+    out, token, got = [], None, 0
+    start = dt.datetime.fromtimestamp(since, dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    while got < max_posts:
+        p = {"max_results": 5 if probe else 100, "tweet.fields": "created_at", "exclude": "retweets,replies",
+             "start_time": start}
+        if token:
+            p["pagination_token"] = token
+        d = xget(f"/users/{uid}/tweets", p)
+        lst = d.get("data") or []
+        got += len(lst)
+        if probe:
+            print("  first raw item:", json.dumps(lst[0])[:400] if lst else json.dumps(d)[:400])
+        for a in lst:
+            ts = dt.datetime.fromisoformat(a["created_at"].replace("Z", "+00:00")).timestamp()
+            out.append({"venue": "coinbase", "id": a["id"], "title": a["text"].replace("\n", " ")[:400], "ts": ts})
+        if out:
+            print(f"  coinbase(X) {len(out)} posts, oldest {iso(out[-1]['ts'])}", flush=True)
+        token = (d.get("meta") or {}).get("next_token")
+        if probe or not token or not lst:
+            break
+        time.sleep(1.1)
+    return out
+
+
 def bithumb_probe():
     for u in ("https://api.bithumb.com/v1/notices", "https://feed.bithumb.com/notice?category=9",
               "https://api.bithumb.com/public/notice"):
@@ -201,13 +267,15 @@ def main(argv=None):
     ap.add_argument("--probe", action="store_true")
     ap.add_argument("--since", default="2024-10-01")
     ap.add_argument("--out", default="/tmp/ann")
-    ap.add_argument("--only", default="binance,bybit,okx,upbit,bithumb")
+    ap.add_argument("--only", default="binance,bybit,okx,upbit,bithumb,coinbase")
+    ap.add_argument("--x-max-posts", type=int, default=3200)
     ap.add_argument("--no-bodies", action="store_true")
     a = ap.parse_args(argv)
     since = dt.datetime.strptime(a.since, "%Y-%m-%d").replace(tzinfo=dt.timezone.utc).timestamp()
     os.makedirs(a.out, exist_ok=True)
     srcs = {"binance": lambda: binance(since, a.probe, not a.no_bodies), "bybit": lambda: bybit(since, a.probe),
-            "okx": lambda: okx(since, a.probe), "upbit": lambda: upbit(since, a.probe), "bithumb": bithumb_probe}
+            "okx": lambda: okx(since, a.probe), "upbit": lambda: upbit(since, a.probe), "bithumb": bithumb_probe,
+            "coinbase": lambda: coinbase_x(since, a.probe, a.x_max_posts)}
     for name in a.only.split(","):
         print(f"== {name}", flush=True)
         try:
