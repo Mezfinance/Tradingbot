@@ -46,7 +46,10 @@ def load(paths):
                 if pool and txs and pool not in out and not str(r.get("token_mint") or "").endswith("pump"):
                     sw = [t for t in txs if is_swap(t)]
                     if sw:
-                        out[pool] = sw
+                        ct = float(rec.get("create_ts") or r.get("create_ts") or 0)
+                        ok = [t for t in txs if len(t) > 6 and t[1] is not None and t[6] is not None
+                              and not (len(t) > 8 and t[8] is True) and not (t[5] == 0 and t[6] == 0)]
+                        out[pool] = (sw, ok, ct, bool(rec.get("complete")), float(rec.get("window_s") or 180))
     return out
 
 
@@ -70,14 +73,19 @@ def half_of(pool):
 
 
 class Pool:
-    def __init__(self, pid, sw):
+    def __init__(self, pid, data):
+        sw, rows, ct, complete, window = data
         self.pid = pid
+        self.ct, self.complete, self.window = ct, complete, window
+        # every successful row (swaps AND liquidity adds / withdrawals): an LP pull is not a swap but its
+        # sol_after shows the drop, so the trap scan reads these
+        self.rows = sorted((r[1], r[6]) for r in rows)
         self.by = defaultdict(list)
         for t in sw:
             self.by[t[1]].append(t)
         self.slots = sorted(self.by)
-        self.t0 = min(ts(t[0]) for t in sw)
-        self.t_of = {s: ts(self.by[s][-1][0]) for s in self.slots}
+        self.t0 = 0.0
+        self.t_of = {s: float(self.by[s][-1][0] or 0) for s in self.slots}      # seconds after pool creation
         self.sol = {s: self.by[s][-1][6] for s in self.slots}
         self.px = {s: self.by[s][-1][6] / self.by[s][-1][5] for s in self.slots}
         self.idx = {s: i for i, s in enumerate(self.slots)}
@@ -107,16 +115,21 @@ class Pool:
         a = self.at(n)
         if a is None or a[1] < min_sol:
             return None
-        if exit_slot > self.slots[-1]:
-            return "cens"
-        e, x = self.at(n + 1), self.at(exit_slot)
         floor = 0.5 * a[1]
-        i = self.idx.get(n, self._le(n))
-        for s in self.slots[i + 1:]:
+        j = bisect.bisect_right(self.rows, (n, float("inf")))
+        for s, sol in self.rows[j:]:
             if s > exit_slot:
                 break
-            if self.sol[s] <= floor:
+            if sol <= floor:
                 return "trap"
+        if exit_slot > self.slots[-1]:
+            # no swap after the last captured one: if the record covers the whole window and the exit time is still
+            # inside it, nothing traded (price flat at the last swap); otherwise we can't see the exit
+            last = self.slots[self._le(n)]
+            t_exit = self.t_of[last] + 0.4 * (exit_slot - last)
+            if not (self.complete and t_exit <= self.window - 2):
+                return "cens"
+        e, x = self.at(n + 1), self.at(exit_slot)
         return (x[0] / e[0], e[1], x[1])
 
 
@@ -231,19 +244,24 @@ def main():
     ap.add_argument("--top-bots", type=int, default=50)
     ap.add_argument("--min-trips", type=int, default=5)
     ap.add_argument("--min-n", type=int, default=30)
+    ap.add_argument("--sol-usd", type=float, default=57.0)
+    ap.add_argument("--pools-day", type=float, default=958.0, help="hand-made pumpswap pools/day (capacity.out)")
     a = ap.parse_args()
     holds = [int(x) for x in a.holds.split(",")]
     fracs = [float(x) for x in a.fracs.split(",")]
     cost = a.cost_pct / 100
     raw = load(a.flows)
-    pools = sorted((Pool(k, v) for k, v in raw.items()), key=lambda P: P.t0)
+    pools = sorted((Pool(k, v) for k, v in raw.items()), key=lambda P: P.ct)
+    if not any(P.ct for P in pools):
+        print("WARNING: no create_ts in the file, so the early/late split is file order, not time, and fires/day "
+              "can't be computed")
     mid = len(pools) // 2
     halves = {"early": pools[:mid], "late": pools[mid:]}
 
     def span_days(ps):
         if not ps:
             return 0
-        return max(1 / 24, (max(P.t_of[P.slots[-1]] for P in ps) - min(P.t0 for P in ps)) / 86400)
+        return max(1 / 24, (max(P.ct for P in ps) - min(P.ct for P in ps)) / 86400)
 
     print(f"pools {len(pools)}: early {mid} ({span_days(halves['early']):.1f} d), late {len(pools)-mid} "
           f"({span_days(halves['late']):.1f} d); holds {holds}, sizes {fracs} of pool SOL, cost {a.cost_pct}% "
@@ -357,6 +375,59 @@ def main():
             print(f"    {' / '.join(bk):34} early {stat(d['early'])}  |  late {stat(d['late'])}  {'OK' if ok else ''}")
         allr = [x for d in rows.values() for x in d["early"] + d["late"]]
         print(f"    every slot, any bucket: {stat(allr)}")
+
+    # ---------- C. the reserves-only rule (what a live trigger on the vault feed can see) ----------
+    days_all = span_days(pools)
+    print(f"\n=== C. reserves-only rules (no wallets): sample {len(pools)} pools over {days_all:.1f} d of create_ts; "
+          f"market scale = fires per pool x {a.pools_day:g} pools/day; SOL ${a.sol_usd:g} ===")
+    print("  cens = exit after the captured data (dropped); 'cens as -100%' = mean if every dropped trade were a total loss")
+    rules = (("age<=30s, move10 +5..+20%", lambda age, mv: age <= 30 and mv is not None and 0.05 < mv <= 0.2),
+             ("age<=60s, move10 +5..+20%", lambda age, mv: age <= 60 and mv is not None and 0.05 < mv <= 0.2),
+             ("age<=30s, move10 +5..+10%", lambda age, mv: age <= 30 and mv is not None and 0.05 < mv <= 0.1),
+             ("age<=30s, move10 +10..+20%", lambda age, mv: age <= 30 and mv is not None and 0.1 < mv <= 0.2),
+             ("control: age<=30s, any move", lambda age, mv: age <= 30))
+    early_ids = {P.pid for P in halves["early"]}
+    for name, rule in rules:
+        print(f"\n  {name}")
+        for h in holds:
+            res, cens, n_entry_sol = [], 0, []
+            for P in pools:
+                sigs = []
+                for s in P.slots:
+                    ref = P.at(s - 10)
+                    mv = P.px[s] / ref[0] - 1 if ref else None
+                    if rule(P.t_of[s], mv):
+                        sigs.append(s)
+                if not sigs:
+                    continue
+                r, c = run_signals(P, sigs, [h], None, a.min_sol)
+                cens += c[str(h)]
+                for leg, pid, n in r[str(h)]:
+                    res.append((leg, pid, P.at(n)[1]))
+            print(f"    hold {h:2d}: cens {cens}")
+            for f in fracs:
+                rets = [sized(l, f, cost) for l, _, _ in res]
+                if not rets:
+                    continue
+                worst = (sum(rets) - cens) / (len(rets) + cens)
+                te = [sized(l, f, cost) for l, p, _ in res if p in early_ids]
+                tl = [sized(l, f, cost) for l, p, _ in res if p not in early_ids]
+                ha = [sized(l, f, cost) for l, p, _ in res if half_of(p) == "A"]
+                hb = [sized(l, f, cost) for l, p, _ in res if half_of(p) == "B"]
+                traps = sum(l == "trap" for l, _, _ in res)
+                line = f"      {f*100:.1f}%: {stat(rets)}  traps {traps}  cens as -100%: mean {100*worst:+.2f}%"
+                if f:
+                    sol_trade = sum(f * se for _, _, se in res) / len(res)
+                    pnl = sum(r_ * f * se for r_, (_, _, se) in zip(rets, res))
+                    per_pool = len(res) / len(pools)
+                    mkt = per_pool * a.pools_day * pnl / len(res)
+                    line += (f"\n             size {sol_trade:.3f} SOL/trade, P&L {pnl:+.2f} SOL in sample "
+                             f"({pnl/max(days_all,1e-9):+.2f}/day); market ~{per_pool*a.pools_day:.0f} fires/day "
+                             f"-> {mkt:+.2f} SOL/day = ${mkt*a.sol_usd:+,.0f}/day")
+                print(line)
+                if f == fracs[1 if len(fracs) > 1 else 0]:
+                    print(f"             time halves: early {stat(te)} | late {stat(tl)}\n"
+                          f"             hash halves: A {stat(ha)} | B {stat(hb)}")
 
 
 if __name__ == "__main__":
