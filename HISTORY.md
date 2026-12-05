@@ -2,6 +2,10 @@
 
 Full dated status history of this repo, moved verbatim out of CLAUDE.md on 2026-11-28 to keep CLAUDE.md small. Newest entries first. Add detailed entries here; keep only a short summary in CLAUDE.md "Current state".
 
+## 2026-12-05 23:55 UTC: other discovery events (Jupiter, DexScreener, trending lists)
+
+Jerome: "what are the other metrics? When does Jupiter get a price for the pools?" Jupiter docs (market listing): new markets on supported DEXes incl. Pump.fun AMM (= PumpSwap) get instant routing from token creation, liquidity checks only after a grace period (then every 30 min: $500 round trip < 30% or $1k vs $500 impact < 20%), so Jupiter prices a hand-made pool from its first block; there is no later Jupiter event to front-run. The repo only asks Jupiter at 15-120 min (enricher `jupiter` token info, `jupquote` routable/impact), so no first-price time is logged. Timestamped attention lists already in watch.db `watch_lists`: DexScreener lists (`dex:*`, paid boosts/profiles, every ~120 s), GeckoTerminal trending 5m/1h (~600 s), Jupiter trending 1h. Built `research/cglisting/list_events.py` (read-only on the bot machine): per list, pools that ever appear, age at first appearance, how many inside the 180 s flows window, pull share vs scored base, plus jupquote routable count. Steps `/mnt/project-files/cglisting/step3_list_events.txt`.
+
 ## 2026-12-05 23:40 UTC: GeckoTerminal appearance result: no spike, every trade loses on mean
 
 Jerome ran export_seen.py directly on the (still running) bot machine 863746ae7e73e8 with `--db /data/watch.db` (the shelve stop was never done) and gt_event.py on the Mac. 44,733 hand-made pumpswap pools in watch_pools: appearance age (seen - created) p10 50 / p25 75 / med 109 / p75 151 / p90 199 s. Of 1,703 flows-cache pools only 713 ever appeared on GeckoTerminal (most of the rest died first: GT appearance is mostly a survival filter); 566 had the appearance inside the 180 s window; 169 of 604 scored were pulled.
