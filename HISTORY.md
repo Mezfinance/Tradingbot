@@ -2,6 +2,11 @@
 
 Full dated status history of this repo, moved verbatim out of CLAUDE.md on 2026-11-28 to keep CLAUDE.md small. Newest entries first. Add detailed entries here; keep only a short summary in CLAUDE.md "Current state".
 
+## 2026-12-05 22:20 UTC: mission widened to $6k/day on Solana; CEX-DEX gap logger built
+
+Jerome 21:48: "don't limit us to arbitrage opportunities. The mission is to find $6000 a day profit on Solana." Memecoin routes stay closed. Desk evidence: Kamino liquidators earned ~$3.85M all-time over ~3.2 years (~$3.3k/day; 180 liquidators; top 3 = 31%; crash days $65-305k; insolvent.so), so liquidations can't make $6k/day on average. Jito TOV (MEV tips) $9.9M in Q2 2026, down ~50% QoQ; protocol revenue down five quarters running. Prop AMMs (HumidiFi ~65% of SOL-USDC, 0.4-1.6 bps effective spread per Chorus One, Dec 2025) now price the majors. Passive yield (JLP, lending loops) needs ~$7-20M for $6k/day.
+Built `research/cexdex/gaplog.py` (see LAYOUT): Bybit spot books vs Jupiter quotes at $1k/$5k both ways, persisting-episode $/day. Not run yet; Jupiter tokens/v2/search response shape unverified (the log prints it). Steps `/mnt/project-files/solarb/step2_cexdex_fly.txt` (new `cexdex` helper machine in syd, smoke test first).
+
 ## 2026-12-05 21:30 UTC: Solana atomic arbitrage research started (research/solarb)
 
 Jerome asked for a pass that finds and sizes atomic arbitrage on Solana and reports where it is, how often, profit after fees/tips and who captures it. Scope: the broad market (majors, stables, LSTs, mid-caps across Raydium, Orca, Meteora, Phoenix, prop AMMs), not memecoin pools (the pumpswap two-pool arb was already dead, 12-05). Research only, no bot.
