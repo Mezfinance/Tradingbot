@@ -7,6 +7,11 @@ Full dated status history of this repo, moved verbatim out of CLAUDE.md on 2026-
 
 
 
+
+## 2026-12-05 retail_preview result: $25 retail thesis fails
+
+retail_preview.out: 1,709 flurry pools, 1,468 with scorer pull times, 211 with launch_path points; SOL/USD median 85. HEADLINE (LP pulled within 6 min of entry at 180 s): all 12.3% (n 1,174); >= 1/3/5 retail $25+ buys 12.8/15.1/14.6% vs 11.3/11.9/12.1% without; $25+ every 30 s for 60/90 s 10.9% (n 55/46), 120 s 7.1% (n 28, too few); retail net >= $25..$500 12.6-12.9% vs 11.4-11.8%. Every trigger FAIL: retail presence does not predict safety. RETURNS block: 94-100% of trades hit the 50% SOL guard while real pulls are ~12%, so it is a data artefact (likely watch_launch_path rows at 180 s and 360/600 s written by different studies in different SOL units; 240->600 rows look sane); returns not usable. Recommended closing the idea and skipping the step-14 funder trace (15k credits) since retail doesn't predict pulls; diagnostic query for the units given to Jerome.
+
 ## 2026-12-05 retail_origin.py (is retail the operator?)
 
 Jerome: "is it possible that what we think of as retail is really just the operators running retail wallets". `research/tenx/retail_origin.py` (stdlib, Fly, main key from HELIUS_API_KEY, credit cap): sample = flurry pools with a one-off buy >= $25 by 180 s (hash order), up to 6 such buyers per pool; per buyer getTransactionsForAddress asc limit 1 (birth time + funder via the SOL-drop rule of helius.funder_of), signatures before pool creation (up to 100), getTokenAccountsByOwner (non-zero accounts now). Operator = top SOL payer in the cache, creator from watch_creators; their funders from watch_wallets or 10 credits each. Flags: link_operator (funder = operator/creator, or = their funder unless that funder is a hub), link_pool_payer (funder traded in the pool), cluster (two retail buyers in a pool share a non-hub funder), farm (non-hub funder in 3-9 sampled pools), hub (>= --hub-pools 10, exchange hot wallet or big farm), fresh (born < 1 h before the buy, < 5 prior txs, <= 1 token account); looks_real = none of link/payer/cluster/farm/fresh. Prints shares, wallet age and prior-activity buckets, pulled vs not, top funders. Tested on a mocked RPC only. Fly step `/mnt/project-files/tenx/step14_origin.txt` (15k credits, ~100 pools).
