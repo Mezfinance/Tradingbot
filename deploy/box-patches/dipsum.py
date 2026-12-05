@@ -36,7 +36,7 @@ for i, f in enumerate(fires, 1):
             lab = ("age <= 4 min" if age <= 240 else "age 4-30 min" if age <= 1800 else
                    "age 30-120 min" if age <= 7200 else "age > 2 h")
             groups.setdefault(lab, []).append(net)
-            groups.setdefault("traded (age <= trade cap)" if f.get("trade_ok", True) else "measure only (older)", []).append(net)
+            groups.setdefault("passes trade filter" if f.get("trade_ok", True) else "not traded (%s)" % (f.get("skip_why") or "age"), []).append(net)
         mf = -f["move_fire"]                                   # 12-05: trigger widened to 20-50%
         groups.setdefault("fire 20-30% down" if mf < 0.3 else "fire 30-50% down" if mf < 0.5 else "fire 50%+ down",
                           []).append(net)
