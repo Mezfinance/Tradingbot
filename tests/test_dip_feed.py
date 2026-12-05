@@ -91,3 +91,22 @@ def test_feed_long_watch_idle_drop_and_cap():
     feed.expire()
     assert "P" not in feed.vaults and feed.stats["idle"] == 1 and feed.stats["expired"] == 0
     assert feed.age_s("P") is None and "peak=1" in feed.summary()
+
+
+def test_run_keeps_admitting_and_summarising_on_a_socket_that_never_goes_quiet():
+    """12-05: a push stream with no 5 ms gap used to trap run() in its drain loop (no admit, expire or summary)."""
+    now = [0.0]
+
+    class Busy(FakeWS):
+        def recv(self, timeout):
+            now[0] += 0.01                                  # a message every 10 ms of fake time, forever
+            return json.dumps({"jsonrpc": "2.0", "method": "noop"})
+
+    ws, logs, admits = Busy(), [], []
+    trig = DipTrigger(lambda f: None)
+    feed = dfm.DipFeed("wss://x", lambda pool: _pool_account(), trig, connect=lambda url: ws,
+                       clock=lambda: now[0], log=logs.append, summary_s=1.0)
+    real_admit = feed.admit
+    feed.admit = lambda: (admits.append(now[0]), real_admit())
+    feed.run(stop=lambda: now[0] > 5.0)
+    assert len(admits) >= 10 and sum("pools queued" in x for x in logs) >= 3

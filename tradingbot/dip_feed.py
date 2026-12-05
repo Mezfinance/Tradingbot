@@ -18,6 +18,9 @@ Long watch (12-04, "10x" thread): the 240 s TTL meant the live book only ever sa
 longer `ttl_s` a pool is also dropped once it has had no vault push for `idle_s` (dead or abandoned pools stop
 costing subscriptions), and `max_live` (0 = no cap) refuses new pools while that many are watched (stat `full`).
 `age_s(pool)` = seconds since the pool was first watched, stamped on fires by the runner.
+12-05 fix: `run` used to drain the socket until a 5 ms gap with no message; with tens of pools watched the pushes
+never left a 5 ms gap, so admit (new pools), expire and the summary line stopped after the first minute while the
+already-watched pools kept firing. The drain now yields every `drain_s` (0.25 s).
 
 `connect(url)` returns an object with send(text) and recv(timeout) -> text | None; `ws_connect` adapts either
 websocket-client or the `websockets` sync client, whichever the box has. The WS URL comes from the box env
@@ -99,6 +102,7 @@ class DipFeed:
         self.url, self.fetch, self.trig, self.is_armed = ws_url, fetch_account, trig, is_armed
         self.connect, self.ttl, self.log, self.clock, self.summary_s = connect, ttl_s, log, clock, summary_s
         self.idle_s, self.max_live = idle_s, max_live
+        self.drain_s = 0.25
         self.last_push: dict[str, float] = {}
         self.peak_live = 0
         self.tracker = ReserveTracker()
@@ -234,8 +238,11 @@ class DipFeed:
                     self._open()
                 self.admit()
                 text = self.ws.recv(0.05)
-                while text is not None:
+                t_end = self.clock() + self.drain_s           # bounded drain: a busy socket (many pools watched)
+                while text is not None:                       # must not starve admit / expire / summary
                     self.handle(text)
+                    if self.clock() >= t_end:
+                        break
                     text = self.ws.recv(0.005)
                 self.expire()
             except Exception as e:                            # drop + reconnect, keep the watched pools

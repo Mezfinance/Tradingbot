@@ -4,6 +4,10 @@ Full dated status history of this repo, moved verbatim out of CLAUDE.md on 2026-
 
 ## Status / history
 
+### 2026-12-05 ~00:30 UTC — long-watch feed loop starved; fixed
+
+Jerome's first read after the long-watch restart (dipsum, 4.5 h): 30 fires with `age_s`, 25 at age <= 4 min (+1.32% mean / +1.23% median, 68% win), 5 at 4-30 min (+0.27 / -0.51), none older than 30 min. But `grep 'pools queued'` showed only one new-format summary line (pushes 3,749, live 46, peak 46, expired 0). Cause in code: `DipFeed.run` drained `ws.recv(0.005)` until a 5 ms gap with no message, so once enough pools are watched the drain never ends and `admit` (new pools), `expire` and the summary stop; already-subscribed pools keep pushing and firing. With the old 240 s TTL only ~5 pools were live, so gaps came often. Fix: the drain yields after `drain_s` (0.25 s); new test drives `run` on a socket that never goes quiet (old code hangs in it). `longwatch_restart.py --same` relaunches with the same argv. Steps `/mnt/project-files/tenx/step3_feedfix.txt` (step A checks uptime and summary-line count first). The first long-watch read does not count as a test of older pools.
+
 ### 2026-12-04 ~21:10 UTC — 10x dip strategy: long watch (live, measure only) + multi-slot dips (study)
 
 Jerome: the dip book (76 live fires in ~1.5 d, +0.93% median / +1.12% mean at 0.2% of pool SOL, 0 rugs, ~0.2 SOL total) needs a strategy in the same pools that fires 10x as often, takes 10x the size, or makes 10x the mean.

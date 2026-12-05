@@ -5,6 +5,8 @@ Waits 25 s between stop and relaunch (box rule: the LocalShred proxy needs time 
 
     ~/sv/bin/python /root/ls/prev2/longwatch_restart.py           # show what it would do
     ~/sv/bin/python /root/ls/prev2/longwatch_restart.py --go      # stop it and relaunch
+    ~/sv/bin/python /root/ls/prev2/longwatch_restart.py --same --go   # relaunch with the SAME argv (e.g. after
+                                                                      # copying a fixed dip_feed.py)
 
 Refuses when the runner has --fire (stop that one yourself between trades and pass --force), when no or several
 `run_localshred.py ... --dip` processes run, or when --dip-ttl is already on.
@@ -41,8 +43,9 @@ def main(args):
     env = dict(e.split("=", 1) for e in open("/proc/%d/environ" % pid, "rb").read().decode().split("\0") if "=" in e)
     print("pid %d  cwd %s  log %s" % (pid, cwd, log))
     print("argv: %s" % " ".join(argv))
-    if "--dip-ttl" in argv:
-        sys.exit("--dip-ttl is already on, nothing to do")
+    same = "--same" in args
+    if "--dip-ttl" in argv and not same:
+        sys.exit("--dip-ttl is already on, nothing to do (use --same to relaunch as is)")
     runner = next(a for a in argv if a.endswith("run_localshred.py"))
     rpath = runner if runner.startswith("/") else os.path.join(cwd, runner)
     if "--dip-trade-age" not in open(rpath).read():
@@ -52,7 +55,7 @@ def main(args):
         sys.exit("%s is the old copy (no max_live): copy the 12-04 dip_feed.py beside the runner first" % feedpy)
     if "--fire" in argv and "--force" not in args:
         sys.exit("this runner has --fire (live): stop it yourself between trades, or rerun with --go --force")
-    new = argv + ["--dip-ttl", "7200", "--dip-idle", "600", "--dip-max-live", "400"]
+    new = list(argv) if same else argv + ["--dip-ttl", "7200", "--dip-idle", "600", "--dip-max-live", "400"]
     print("new:  %s" % " ".join(new))
     if "--go" not in args:
         print("dry run: add --go to restart")
