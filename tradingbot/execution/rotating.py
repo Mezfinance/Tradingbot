@@ -466,3 +466,152 @@ class RotatingExecutor:
         if mint in self._multi:
             return sum(self.subs[i].token_balance(mint) for i in self._multi[mint])
         return self.subs[self._holder(mint)].token_balance(mint)
+
+
+FRESH_KEYS_FILE = "canary_fresh_batch.json"  # next to the journal (0600): the current batch's keys, for a restart
+
+
+class FreshFanoutExecutor(RotatingExecutor):
+    """A brand-new batch of wallets for every trade (12-05, Jerome), on the `provision` flow: every trade gets a
+    brand-new treasury and `n` brand-new wallets; the treasury funds the wallets, the trade fans out across them
+    ($usd/n each, all sold together at the exit), then the used wallets AND the old treasury are swept into the next
+    brand-new treasury, which funds the next batch. The reserve (the canary wallet) only tops a treasury up when it
+    is short. Keys go to `keyvault` before any SOL moves. Transfers reuse `provision.Provisioner`. The next batch is
+    prepared in the background after each sell. A batch whose buy never landed stays funded and is reused."""
+
+    def __init__(self, make_sub, reserve, prov, n: int = 10, fund_lamports: int = 40_000_000, jitter: float = 0.2,
+                 keys_path: str | None = None, state_path: str | None = None, clock=time.time, rng=None,
+                 new_keypair=None, vault=None):
+        import random
+
+        self.make_sub, self.reserve, self.prov = make_sub, reserve, prov
+        self.n, self.fund_lamports, self.jitter = max(1, int(n)), int(fund_lamports), jitter
+        self.keys_path = keys_path
+        self.rng = rng or random.Random()
+        self._new_keypair = new_keypair
+        self._vault_fn = vault
+        self._prep_lock = threading.Lock()
+        self.treasury = None
+        self.keys: list = []
+        self._funded = False
+        self._load_batch()
+        if self.treasury is None:
+            self.treasury = self._gen()
+            self._record(self.treasury, "canary fresh treasury")
+        if not self.keys:
+            self._make_batch()
+        super().__init__([make_sub(k) for k in self.keys], state_path=state_path, clock=clock, fanout=self.n)
+        for s in self.subs:
+            s._pool_file = None
+
+    # ---- keys ----
+    def _gen(self):
+        if self._new_keypair:
+            return self._new_keypair()
+        from solders.keypair import Keypair
+        return Keypair()
+
+    def _record(self, kp, label: str = "canary fresh wallet") -> None:
+        try:
+            if self._vault_fn:
+                self._vault_fn(kp)
+            else:
+                from tradingbot import keyvault
+                keyvault.record(label, kp, "per-trade fan-out (12-05)")
+        except Exception:  # noqa: BLE001
+            log.warning("keyvault record failed", exc_info=True)
+
+    def _save_batch(self) -> None:
+        if not self.keys_path:
+            return
+        tmp = self.keys_path + ".tmp"
+        with open(tmp, "w") as fh:
+            json.dump({"treasury": list(bytes(self.treasury)), "keys": [list(bytes(k)) for k in self.keys],
+                       "funded": self._funded}, fh)
+        os.chmod(tmp, 0o600)
+        os.replace(tmp, self.keys_path)
+
+    def _load_batch(self) -> None:
+        if not self.keys_path or not os.path.exists(self.keys_path):
+            return
+        try:
+            with open(self.keys_path) as fh:
+                d = json.load(fh)
+            from solders.keypair import Keypair
+            if d.get("treasury"):
+                self.treasury = Keypair.from_bytes(bytes(d["treasury"]))
+            self.keys = [Keypair.from_bytes(bytes(k)) for k in d.get("keys", [])]
+            self._funded = bool(d.get("funded"))
+        except Exception:  # noqa: BLE001
+            log.warning("could not read %s", self.keys_path, exc_info=True)
+
+    def _make_batch(self) -> None:
+        self.keys = [self._gen() for _ in range(self.n)]
+        for k in self.keys:  # keys are safe in the vault before a lamport moves
+            self._record(k)
+        self._funded = False
+        self._save_batch()
+
+    # ---- money movement ----
+    def _need(self) -> int:
+        return int(self.n * self.fund_lamports * (1 + self.jitter)) + 2 * self.n * 5_000 + 1_000_000
+
+    def _top_up(self) -> None:
+        """Top the treasury up from the reserve (canary wallet) when it can't fund a whole batch."""
+        bal = self.prov.balance(self.treasury.pubkey())
+        if bal < self._need():
+            self.prov.send(self.reserve, self.treasury.pubkey(), self._need() - bal, "top up fresh treasury")
+
+    def _fund(self) -> int:
+        """Fund every wallet of the batch from the treasury at once (jittered so balances aren't uniform)."""
+        from concurrent.futures import ThreadPoolExecutor
+
+        self._top_up()
+
+        def one(k):
+            amt = int(self.fund_lamports * (1 + self.rng.uniform(-self.jitter, self.jitter)))
+            return self.prov.send(self.treasury, k.pubkey(), amt, "fund fresh wallet")
+
+        with ThreadPoolExecutor(max_workers=len(self.keys)) as pool:
+            ok = sum(1 for r in pool.map(one, self.keys) if r)
+        self._funded = ok > 0
+        self._save_batch()
+        return ok
+
+    def _next_batch(self) -> None:
+        """New treasury + new wallets; sweep the used wallets and the old treasury into the new treasury; fund."""
+        from concurrent.futures import ThreadPoolExecutor
+
+        with self._prep_lock:
+            old_keys, old_t = list(self.keys), self.treasury
+            new_t = self._gen()
+            self._record(new_t, "canary fresh treasury")
+            self.treasury = new_t
+            self._make_batch()  # persists the new treasury + keys before anything moves
+            dest = new_t.pubkey()
+            with ThreadPoolExecutor(max_workers=max(1, len(old_keys))) as pool:
+                list(pool.map(lambda k: self._safe(self.prov.sweep, k, dest, "fresh wallet"), old_keys))
+            self._safe(self.prov.sweep, old_t, dest, "old treasury")
+            subs = [self.make_sub(k) for k in self.keys]
+            for s in subs:
+                s._pool_file = None
+            with self._lock:
+                self.subs = subs
+                self._used = {}
+            self._fund()
+
+    # ---- executor surface ----
+    def buy(self, token: str, usd: float, ref_price: float) -> Fill | None:
+        with self._prep_lock:  # wait for a background batch prep to finish
+            if not self._funded:
+                if self._fund() == 0:
+                    self.last_note = "fresh batch: funding failed"
+                    return None
+        return self._buy_fanout(token, usd, ref_price)
+
+    def sell(self, token: str, qty: float, ref_price: float) -> Fill | None:
+        if token not in self._multi:
+            return super().sell(token, qty, ref_price)
+        fill = self._sell_fanout(token, qty)
+        threading.Thread(target=self._safe, args=(self._next_batch,), daemon=True, name="fresh-batch").start()
+        return fill

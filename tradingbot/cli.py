@@ -36,6 +36,21 @@ def canary_executor(cfg: Config, jupiter):
         return cls(cfg, jupiter, keypair=keypair, priority_fee_sol=cfg.launch_canary_priority_fee_sol,
                    sell_slippage_bps=cfg.launch_canary_sell_slippage_bps)
 
+    if cfg.launch_canary_fresh and cfg.launch_canary_route == "direct" and int(cfg.launch_canary_fanout or 1) > 1:
+        # 12-05: a brand-new treasury + batch of wallets per trade (provision flow); the canary wallet only tops up
+        from tradingbot.execution.rotating import FRESH_KEYS_FILE, STATE_FILE, FreshFanoutExecutor
+        from tradingbot.provision import Provisioner
+
+        prov = Provisioner(apply=True)
+        reserve = prov._read_reserve()
+        if reserve is not None:
+            db = getattr(cfg, "db_path", ":memory:")
+            d = None if db == ":memory:" else (os.path.dirname(db) or ".")
+            return FreshFanoutExecutor(make, reserve, prov, n=int(cfg.launch_canary_fanout),
+                                       fund_lamports=int(cfg.launch_canary_fresh_fund_sol * 1e9),
+                                       keys_path=d and os.path.join(d, FRESH_KEYS_FILE),
+                                       state_path=d and os.path.join(d, STATE_FILE))
+        logging.getLogger(__name__).error("fresh fan-out: no funder key (canary wallet) found; falling back to rotation")
     if cfg.launch_canary_rotate and cfg.launch_canary_route == "direct":
         from tradingbot.execution.rotating import RotatingExecutor, read_canary_wallets
 

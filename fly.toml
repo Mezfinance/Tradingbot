@@ -42,7 +42,9 @@ primary_region = "iad"
   TB_LAUNCH_CANARY_MAX_OPEN = "1"  # one open position at a time (user, 11-11: simultaneous deposits seem to alert operators -> instant rugs); next buy waits for the current to exit (~6 min); was 20
   TB_LAUNCH_CANARY_CLIPS = "1"  # 12-05: fan-out replaces clips (one $1 swap per wallet)
   TB_LAUNCH_CANARY_FANOUT = "10"  # 12-05 (Jerome): every sz pick = $1 from each of 10 rotation wallets at once, all sold at pool minute 6, token accounts closed (rugged leftovers burned) for the rent (dashboard preset "sz rule, $1 from 10 wallets")
-  TB_LAUNCH_CANARY_ROTATE = "1"  # fan-out needs rotation: 10 wallets from `provision` (/data/canary_wallets_new.json)
+  TB_LAUNCH_CANARY_ROTATE = "1"  # fan-out needs rotation on (the fresh batch replaces the rotation wallets)
+  TB_LAUNCH_CANARY_FRESH = "1"  # 12-05 (Jerome): a brand-new batch of 10 wallets every trade, funded from the canary wallet, swept back after the sell
+  TB_LAUNCH_CANARY_FRESH_FUND_SOL = "0.04"  # SOL per fresh wallet per trade (+-20% jitter): $1 buy + 2 account rents + fees + float
   TB_LAUNCH_CANARY_PRIORITY_FEE_SOL = "0.00005"  # 12-05: ~$0.003 per tx (was the 0.0005 default: ~5% of a $5 clip buy on 11-11)
   TB_LAUNCH_RW_BOOK = "1"  # launchrw50 / launchd12rw50: skip the riskiest half by rug-vs-win odds (11-04)
   TB_LAUNCH_SIZED_BOOK = "1"  # launchrw50_sz: launchrw50's signals sized by liquidity band ($250 < $15k, $25 at $15-25k, $100 above), from size-study (11-06)
