@@ -4,6 +4,10 @@ Full dated status history of this repo, moved verbatim out of CLAUDE.md on 2026-
 
 ## Status / history
 
+### 2026-12-05 (later): arb first read, rerun with a liquidity floor
+
+second_pool.out (30 d): 28,653 hand-made pumpswap mints, 7,801 (27%) with a second pool (6,294 + DAMM v2, 1,383 + DAMM v2 + DBC); 63,293 snapshot pairs within 300 s but gap median 132% and shallower-side liquidity median $0: the second pools are mostly empty. `second_pool.py` now takes `--min-liq` (default $2k on both pools at the snapshot), reports mints/day with two live pools, the second pool's dex, gaps (>1%, >3%) and the shallower side's liquidity. Steps /mnt/project-files/tenx/step7_arb2.txt.
+
 ### 2026-12-05 (later): capacity read; arb + 30%+ dump checks
 
 capacity.out (30 d watch.db): hand-made pumpswap 958 pools/day (821 under $10k liquidity at 60 min), vol24 $436M/day (<10k $182M, 10-50k $28M, 50-200k $207M over 52 pools/day, mean $4M median $485k per pool, >=200k $16M); 20-30% 5-min candles 34/day (30%+ 144/day); every 20-30% candle traded at 0.5% of pool SOL = ~$950/day notional -> $7-30/day. Graduations 319 pools/day, $31M/day. Only volume-scaling lever is the LP fee (closed; Jerome declined a free fee-vs-pull check). Next: `research/tenx/second_pool.py` (arb feasibility: share of hand-made mints with a second pool, dex pairs, GT snapshot price gaps) and 30%+ dumps at hold 3 via `absmove_lead --dip-band 0.3,0.5` / `0.5,0.99`. Steps /mnt/project-files/tenx/step6_arb.txt.
