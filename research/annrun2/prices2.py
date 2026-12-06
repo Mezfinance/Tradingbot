@@ -14,7 +14,8 @@ public Trades API (exact to the second; Kraken's OHLC endpoint only keeps the la
 pre_listed = the market already traded in the 3 days before the notice. stated_ts = the earliest trading-start
 time written in the notice (KuCoin 'Trading: 09:00 on December 3, 2026 (UTC)').
 Reference = the deepest USD CEX market among prices.USD_REFS other than the announcing venue (24 h quote volume
-before the notice), else the DexScreener/GeckoTerminal pair; refs > 3x off the new market's first price skipped.
+before the notice) whose price at the listing moment is within prices.RATIO_BAND of the new market's (same-moment
+check, as in prices.py), else the DexScreener/GeckoTerminal pair. pre_listed events are kept without prices.
 Events where the notice comes at or after the listing are kept with status notice_after_listing (dropped later).
 """
 import argparse, json, os, sys, time, datetime as dt
@@ -54,8 +55,9 @@ def kraken_first_trade(sym, ann, max_lead_d):
     rows = [r for r in rows or [] if r[0] <= ann + max_lead_d * DAY]
     if not rows:
         return None
-    return {"list_ts": rows[0][0], "list_open": rows[0][1], "pre_listed": bool(pre), "list_res": "trade",
-            "list_market": f"kraken:{pair}"}
+    first5 = sorted(r[1] for r in rows if r[0] <= rows[0][0] + 5 * M)
+    return {"list_ts": rows[0][0], "list_open": rows[0][1], "list_px": first5[len(first5) // 2],
+            "pre_listed": bool(pre), "list_res": "trade", "list_market": f"kraken:{pair}"}
 
 
 # ---------------------------------------------------------------- events
@@ -89,7 +91,9 @@ def events_from2(ann_dir):
 
 
 def pick_ref2(e, lst):
-    ann, seen = e["ann_ts"], []
+    """prices.pick_ref with the announcing venue skipped: deepest 24 h USD market whose price at the listing
+    moment matches the new market within prices.RATIO_BAND (same-moment check, robust to wild opening prints)."""
+    ann, out, seen = e["ann_ts"], None, []
     skip = VENUE_REF.get(e["venue"])
     for name, f in P.USD_REFS.items():
         if name == skip:
@@ -97,11 +101,12 @@ def pick_ref2(e, lst):
         h = f(e["sym"], ann - DAY, ann - 1, "1h")
         if not h or h[-1][0] < ann - 3 * H:
             continue
-        px = h[-1][4]
-        ratio = (lst["list_open_usd"] / px) if lst.get("list_open_usd") and px else None
-        seen.append({"name": name, "vol24_usd": round(sum(r[5] for r in h)), "px": px, "ratio": ratio})
-    ok = [s for s in seen if s["ratio"] is None or 1 / 3 <= s["ratio"] <= 3]
-    out = dict(max(ok, key=lambda s: s["vol24_usd"]), kind="cex") if ok else None
+        seen.append({"name": name, "vol24_usd": round(sum(r[5] for r in h)), "px_ann": h[-1][4]})
+    for s in sorted(seen, key=lambda s: -s["vol24_usd"]):
+        s["ratio"] = P.same_moment_ratio(P.USD_REFS[s["name"]], e["sym"], lst)
+        if s["ratio"] is not None and 1 / P.RATIO_BAND <= s["ratio"] <= P.RATIO_BAND:
+            out = dict(s, kind="cex")
+            break
     return out, seen
 
 
@@ -112,10 +117,12 @@ def build2(e, max_lead_d):
         lst = P.first_trade(VENUE_REF[e["venue"]], e["sym"], e["ann_ts"], max_lead_d)
     if not lst:
         return dict(e, status="no_listing_found")
-    lst["list_open_usd"] = lst["list_open"]
+    lst["list_open_usd"], lst["list_px_usd"] = lst["list_open"], lst.get("list_px", lst["list_open"])
     e = dict(e, **lst)
     if e["list_ts"] <= e["ann_ts"]:
         return dict(e, status="notice_after_listing")
+    if e["pre_listed"]:
+        return dict(e, status="pre_listed")
     ref, seen = pick_ref2(e, lst)
     e["refs_seen"] = seen
     a0, l0 = e["ann_ts"], e["list_ts"]
@@ -131,9 +138,9 @@ def build2(e, max_lead_d):
     else:
         meta, rows = P.dex_ref(e["sym"], a0 - DAY, l0 + 60 * M)
         if meta and rows:
-            px = [r for r in rows if r[0] < a0]
-            ratio = (lst["list_open_usd"] / px[-1][4]) if px and lst.get("list_open_usd") else None
-            if ratio is None or 1 / 3 <= ratio <= 3:
+            at = sorted(r[4] for r in rows if l0 - M <= r[0] <= l0 + 5 * M)
+            ratio = (lst["list_px_usd"] / at[len(at) // 2]) if at and lst.get("list_px_usd") else None
+            if ratio is not None and 1 / P.RATIO_BAND <= ratio <= P.RATIO_BAND:
                 e["ref"] = dict(meta, kind="dex", ratio=ratio)
                 e["m1_ann"] = [r for r in rows if a0 - 30 * M <= r[0] <= min(l0, a0 + 2 * H) + 5 * M]
                 e["m1_list"] = [r for r in rows if max(a0, l0 - 60 * M) <= r[0] <= l0 + 60 * M]

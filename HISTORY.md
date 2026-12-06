@@ -2,11 +2,19 @@
 
 Full dated status history of this repo, moved verbatim out of CLAUDE.md on 2026-11-28 to keep CLAUDE.md small. Newest entries first. Add detailed entries here; keep only a short summary in CLAUDE.md "Current state".
 
+## 2026-12-06 01:45 UTC: annrun2 step 3 analyse2.py
+
+Built `research/annrun2/analyse2.py` (stdlib, reads events.jsonl from prices2.py or prices.py). Entry = open of the first reference 1-minute candle at or after the notice minute + lag (1, 2, 5, 15 min); exit = open at the listing + 0/1/5/15/60 min; 0.3% round trip; events where the listing comes before the entry are skipped. Tables: by lag; venue x ref kind (cex/dex); venue x lead bucket; exit offset; halves by notice time; best/worst 5 and without the best 3; 'listing>=pre' = share of trades where the listing-open price is at or above the last close before the notice (tests Jerome's 'never below' claim). Peak only covers the stored candle windows (notice..+2 h, listing-60..+60 min). Offline test added (10 annrun2 tests pass). Waiting on Jerome's full prices2 run on machine annrun2 (8edde1a760d758); steps `/mnt/project-files/annrun2/step3_analyse.txt`.
+
 ## 2026-12-06 01:30 UTC: announcement study step 3 (analyse.py) and fixed price run
 
 First full prices.py run (1,509 events: Binance perp 366 / spot 52, Bybit perp 513 / spot 150, Upbit KRW 215 + spot 5, OKX spot 24 / perp 1, Coinbase 183) was started on the OLD script; Jerome stopped it, deleted events.jsonl, re-copied prices.py (md5 ddbbcbf6) and re-probed: Upbit KRW-BTC 1 m 180 rows, same-moment ratio Bybit perp FET vs Binance spot 1.0025, DEX 'FET' (0.25 vs 0.119) ratio 0.47 = rejected, Binance 1 s history to 2025-01 works. Bithumb candles return 0 rows (not used: Bithumb dropped in step 1, KRW is never a USD ref). Full run restarted on the fixed script.
 
 `research/annrun/analyse.py` (step 3) written and tested offline on synthetic events (40 ok + pre_listed/no_ref rows): never-below check, share of the move by lag, returns by lag (with a 1 s-only like-for-like table, since the all-events table mixes 1 s events below 60 s with 1 m events from 60 s), exit choice, sizes with square-root impact on 5-minute ref volume, splits. Steps `/mnt/project-files/annrun/step3_analyse.txt`. Early full-run tail (21 of 1,509): ok 4, notice_after_listing 12, no_ref 5; `evmix.py` added to break that down by venue (expected cause: Bybit posts perp notices after trading opens).
+
+## 2026-12-06 01:30 UTC: annrun2 notices fetched; prices2 probe ok
+
+Fetch (annrun2): KuCoin 641 rows (563 spot, 7 perp, 71 other) 2024-10-01..2026-12-03; Kraken 505 rows (240 spot) 2026-02-05..2026-12-03 (RSS + @krakenlistings). Gate via X @Gate: 746 posts back to 2026-07-26 (18 spot, 92 perp); MEXC via X @MEXC: 817 posts back to 2026-09-28 (17 spot, 63 perp); the X timelines ended well short of the 3,200 cap. Price probe: KuCoin PWT first 1 m candle 1796288400 = 09:00 UTC as stated in the notice (open 0.29 vs first-5-min median 0.59, so the opening print is unreliable); Kraken Trades API works (XTEN); KuCoin/MEXC FET 1 m full, Gate 1 m none (hourly only). prices2.py now mirrors prices.py's same-moment ref check (prices.RATIO_BAND), list_px (Kraken: median trade price over the first 5 min) and the pre_listed drop.
 
 ## 2026-12-06 01:20 UTC: annrun2 probe 2; prices2.py
 

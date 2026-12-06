@@ -132,11 +132,34 @@ def test_prices2_events_and_kraken(monkeypatch, tmp_path):
 
 def test_prices2_ref_skips_announcing_venue(monkeypatch):
     m = load_prices2()
-    ann = 1796266620
-    rows = lambda vol: [[ann - 3600 * k, 1, 1, 1, 1.0, vol] for k in range(5, 0, -1)]
+    ann, l0 = 1796266620, 1796288400
+    def rows(vol):
+        return lambda s, a, b, iv: [[t, 1, 1, 1, 1.0, vol] for t in range(int(a) // 60 * 60, int(b), 3600 if iv == "1h" else 60)][-5:]
     fakes = {n: (lambda s, a, b, iv: []) for n in m.P.USD_REFS}
-    fakes["kucoin"] = lambda s, a, b, iv: rows(9e9)
-    fakes["gate"] = lambda s, a, b, iv: rows(100)
+    fakes["kucoin"], fakes["mexc"] = rows(9e9), rows(100)
     monkeypatch.setattr(m.P, "USD_REFS", fakes)
-    ref, seen = m.pick_ref2({"venue": "kucoin", "sym": "PWT", "ann_ts": ann}, {"list_open_usd": 1.1})
-    assert ref["name"] == "gate" and [s["name"] for s in seen] == ["gate"]
+    ref, seen = m.pick_ref2({"venue": "kucoin", "sym": "PWT", "ann_ts": ann},
+                            {"list_ts": l0, "list_px_usd": 1.1})
+    assert ref["name"] == "mexc" and [s["name"] for s in seen] == ["mexc"]
+
+
+def test_analyse2_trade_maths(capsys):
+    import importlib
+    A = importlib.import_module("research.annrun2.analyse2")
+    a0 = 1_700_000_000 // 60 * 60 + 20          # notice 20 s into a minute
+    l0 = a0 - 20 + 3 * 3600                      # listing 3 h later, on a minute
+    am = a0 - 20
+    m1_ann = [[am - 60, 1.0, 1.0, 1.0, 1.0, 1], [am, 1.0, 1.0, 1.0, 1.0, 1],
+              [am + 60, 1.1, 1.3, 1.1, 1.2, 1], [am + 120, 1.2, 1.2, 1.2, 1.2, 1]]
+    m1_list = [[l0 - 60, 1.15, 1.2, 1.1, 1.2, 1], [l0, 1.21, 1.25, 1.2, 1.2, 1], [l0 + 60, 1.0, 1, 1, 1, 1]]
+    ev = {"status": "ok", "venue": "kucoin", "sym": "ABC", "ann_ts": a0, "list_ts": l0,
+          "ref": {"kind": "cex", "name": "bybit"}, "m1_ann": m1_ann, "m1_list": m1_list}
+    ts, sk = A.trades([ev, {"status": "pre_listed"}], [1], [0, 1], 0.3)
+    assert sk == {"pre_listed": 1}
+    t0 = next(t for t in ts if t["exit"] == 0)
+    assert abs(t0["gross"] - 10.0) < 1e-9 and abs(t0["ret"] - 9.7) < 1e-9   # 1.1 -> 1.21
+    assert t0["list_ge_pre"] is True and t0["lead_b"] == "1-6h" and abs(t0["peak"] - (1.3 / 1.1 - 1) * 100) < 1e-9
+    t1 = next(t for t in ts if t["exit"] == 1)
+    assert abs(t1["gross"] - (1.0 / 1.1 - 1) * 100) < 1e-9 and t1["list_ge_pre"] is None
+    A.report(ts, [1], [0, 1])
+    assert "kucoin cex" in capsys.readouterr().out
