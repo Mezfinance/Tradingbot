@@ -2,6 +2,10 @@
 
 Full dated status history of this repo, moved verbatim out of CLAUDE.md on 2026-11-28 to keep CLAUDE.md small. Newest entries first. Add detailed entries here; keep only a short summary in CLAUDE.md "Current state".
 
+## 2026-12-06 19:30 UTC: s1x data wiped, subset rerun for the overlap check
+
+Jerome re-ran the step-2 copy block (it starts with `rm -rf /tmp/s1x`), so the full run's cex data and trades on s1x were deleted before `s1_compare.py` ran. `results_1206.txt` only holds aggregates, not per-trade rows, so the overlap can't come from it. `s1env.py` gained `S1_ONLY=K:ex,...`: expansion mode (ALL) but `wanted()` keeps only the listed groups, so `core_only.py` and every later step handle ~1,100 events instead of 12,303 while the catalogue still covers every venue. Rerun = live four + A/B Bithumb, B Bitstamp, A OKX perp, B Kraken, B WhiteBIT, A Binance (steps file step 11; step 2 must never be rerun).
+
 ## 2026-12-06 19:00 UTC: shortbook expansion overlap + drift check
 
 Jerome approved the overlap check. `research/listings/s1_compare.py` (read-only, runs on s1x, old core trades embedded): part 1 compares the old core backtest (`data/s1_trades.json.gz`, +14.4% on 239 Bybit/Gate trades) with this run's core trades (same span and after it, per group, matched by key or coin within 2 d, short-leg vs funding share of the change, old-only / new-only trades, biggest moves); part 2 counts for each non-core group how many Bybit/Gate trades duplicate a live trade (same coin within +-7 d) and gives new-only stats, half-years and core + candidate combos (deduped). Tested on a synthetic file. Steps file step 10.
