@@ -3,12 +3,17 @@ Core groups: B Upbit, B Coinbase, B Binance, A Upbit. A trade = short at the lis
 at that hour, cover 7 days later (spot path, 0.2% round trip). Funding: the event's own 7-day Binance funding when
 known, else the group median. Capacity: the event's Binance open interest (median of first 48 h) when known, else
 the group's 25th percentile (conservative). Writes cex/s1_trades.json."""
-import json, collections, time, numpy as np
+import json, collections, os, time, numpy as np
+from s1env import ALL
 exec(open("scripts/cex_analyse.py").read().split("HOR = ")[0])
 pv = {k: v for k, v in json.load(open("cex/perp_venues.json")).items() if not k.startswith("_")}
 fd = json.load(open("cex/venue_funding.json")); cap = json.load(open("cex/capacity.json"))
 GROUPS = [("B", "upbit"), ("B", "coinbase"), ("B", "binance"), ("A", "upbit")]
+CORE_NAMES = {f"{a} {b}" for a, b in GROUPS}
+if ALL:  # expansion run: every group present in the events, core first
+    GROUPS += sorted({(e["kind"], e["exchange"]) for e in ev.values()} - set(GROUPS))
 SETS = {"binance+bybit": {"binance", "bybit"}, "binance+bybit+gate": {"binance", "bybit", "gate"}}
+if ALL: SETS = {"bybit+gate (live venues)": {"bybit", "gate"}, **SETS}
 def norm(b):
     for p in ("1000000", "100000", "10000", "1000", "1M"):
         if b.startswith(p) and len(b) > len(p) + 1: return b[len(p):]
@@ -44,21 +49,40 @@ for g in {t["group"] for t in trades}:
         t["oi_est"] = not t["oi"]; t["oi"] = o25 if not t["oi"] else t["oi"]
         t["vol24"] = t["vol24"] or v25
         t["net"] = t["short"] + t["funding"]
-json.dump(sorted(trades, key=lambda t: t["ts"]), open("cex/s1_trades.json", "w"))
+json.dump(sorted(trades, key=lambda t: t["ts"]), open("cex/s1_trades_all.json" if ALL else "cex/s1_trades.json", "w"))
 halves = sorted({t["half"] for t in trades})
 for sname, vs in SETS.items():
     print(f"\n=== shortable on {sname} at the listing hour: 7-day short net of funding, mean % (n) per half-year ===")
     print(f"{'group':12}" + "".join(f"{h:>14}" for h in halves) + f"{'all':>22}")
     for g in [f"{a} {b}" for a, b in GROUPS] + ["core"]:
         row = f"{g:12}"
-        sub = [t for t in trades if (g == "core" or t["group"] == g) and set(t["venues"]) & vs]
+        sub = [t for t in trades if ((g == "core" and t["group"] in CORE_NAMES) or t["group"] == g) and set(t["venues"]) & vs]
         for h in halves:
             x = [t["net"] for t in sub if t["half"] == h]
             row += f"{(f'{np.mean(x)*100:+.1f} ({len(x)})' if x else '-'):>14}"
         x = [t["net"] for t in sub]
         row += f"   {np.mean(x)*100:+.1f} ({len(x)}) {ci(x)}"
         print(row)
-    sub = [t for t in trades if set(t["venues"]) & vs]
+    sub = [t for t in trades if t["group"] in CORE_NAMES and set(t["venues"]) & vs]
     print(f"core: win {np.mean([t['net']>0 for t in sub])*100:.0f}%, median {np.median([t['net'] for t in sub])*100:+.1f}%, "
           f"worst trade {min(t['net'] for t in sub)*100:+.0f}%, worst intra-hold move against {min(t['worst'] for t in sub)*100:+.0f}%, "
           f"funding estimated for {sum(t['funding_est'] for t in sub)}, OI estimated for {sum(t['oi_est'] for t in sub)}")
+
+if ALL:
+    # one line per group and venue set: trades a year, mean / median net of funding, win, 90% CI, worst, half-years
+    # positive, and how many of the group's priced events could be shorted at all on that set
+    yrs = (max(t["ts"] for t in trades) - min(t["ts"] for t in trades)) / (365 * 86400)
+    print(f"\n=== GROUP SUMMARY (7-day short from the listing hour, net of 0.2% + funding; {yrs:.2f} years of events) ===")
+    for sname, vs in SETS.items():
+        print(f"\n-- shortable on {sname} --")
+        print(f"{'group':14}{'priced':>7}{'short':>7}{'/yr':>6}{'mean':>8}{'median':>8}{'win':>6}{'90% CI':>16}{'worst':>8}  halves+")
+        for g in [f"{a} {b}" for a, b in GROUPS]:
+            allg = [t for t in trades if t["group"] == g]
+            sub = [t for t in allg if set(t["venues"]) & vs]
+            if not sub:
+                print(f"{g:14}{len(allg):>7}{0:>7}"); continue
+            x = [t["net"] for t in sub]
+            hv = [np.mean([t["net"] for t in sub if t["half"] == h]) for h in halves if any(t["half"] == h for t in sub)]
+            print(f"{g:14}{len(allg):>7}{len(sub):>7}{len(sub)/yrs:>6.0f}{np.mean(x)*100:>+7.1f}%{np.median(x)*100:>+7.1f}%"
+                  f"{np.mean([a > 0 for a in x])*100:>5.0f}%{str(ci(x)):>16}{min(x)*100:>+7.0f}%  {sum(h > 0 for h in hv)}/{len(hv)}")
+    print("\nPASS bar for adding a group: CI low > 0, every half-year positive, shortable on bybit+gate.")

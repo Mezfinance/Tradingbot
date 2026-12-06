@@ -1,8 +1,9 @@
 """Rebuild liquid/binance_listings.json ([symbol, first-trade ts, source]) for every Binance spot USDT symbol ever
 listed (delisted ones included): symbols from the data.binance.vision S3 listing, first day = earliest 1h daily file,
 refined to the first 1-minute candle via data-api when the symbol still trades. Also liquid/btc_1h.npy."""
+from s1env import CA, ALL, EXTRA, wanted
 import httpx, json, re, time, numpy as np, os
-c = httpx.Client(timeout=30, verify="/root/.ccr/ca-bundle.crt")
+c = httpx.Client(timeout=30, verify=CA)
 S3 = "https://s3-ap-northeast-1.amazonaws.com/data.binance.vision"
 syms, marker = [], None
 while True:

@@ -1,8 +1,9 @@
 """Perp listing time per venue and base token: Gate/MEXC/KuCoin futures and Aster publish it; Bybit = first daily
 trade file in public.bybit.com/trading/<SYMBOL>/; Binance (data.binance.vision), OKX and Hyperliquid come from
 earlier files. Output cex/perp_venues.json {venue: {base: ts}} (checkpointed)."""
+from s1env import CA, ALL, EXTRA, wanted
 import httpx, json, re, time, datetime as dt
-c = httpx.Client(timeout=30, verify="/root/.ccr/ca-bundle.crt", follow_redirects=True)
+c = httpx.Client(timeout=30, verify=CA, follow_redirects=True)
 try: out = json.load(open("cex/perp_venues.json"))
 except Exception: out = {}
 def norm(base):
@@ -30,7 +31,7 @@ for r in json.load(open("cex/catalog_all.json")):
 json.dump(out, open("cex/perp_venues.json", "w"))
 print({k: len(v) for k, v in out.items()}, flush=True)
 # Bybit: directory listing of linear perps, then the first file of each symbol we care about
-need = {e["base"] for e in json.load(open("cex/events.json")) if e["exchange"] in ("upbit", "binance", "coinbase", "okx", "gate")}
+need = {e["base"] for e in json.load(open("cex/events.json")) if ALL or e["exchange"] in ("upbit", "binance", "coinbase", "okx", "gate")}
 idx = c.get("https://public.bybit.com/trading/").text
 syms = sorted(set(re.findall(r'href="([A-Z0-9]+USDT)/"', idx)))
 done = set(out.get("_bybit_checked", []))

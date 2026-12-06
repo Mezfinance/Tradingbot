@@ -1,8 +1,9 @@
 """Market size around each core event on Binance USD-M (data.binance.vision daily archives): open interest (USD,
 5-min metrics) and perp quote volume (1h klines) over the first 48 h from the listing hour. Output
 cex/capacity.json {event_key: {"oi_usd_median", "oi_usd_min", "vol_usd_24h", "vol_usd_min_hour"}}."""
+from s1env import CA, ALL, EXTRA, wanted
 import httpx, json, io, zipfile, csv, time, datetime as dt
-c = httpx.Client(timeout=40, verify="/root/.ccr/ca-bundle.crt", follow_redirects=True)
+c = httpx.Client(timeout=40, verify=CA, follow_redirects=True)
 ev = json.load(open("cex/events.json")); fd = json.load(open("cex/venue_funding.json"))
 try: out = json.load(open("cex/capacity.json"))
 except Exception: out = {}

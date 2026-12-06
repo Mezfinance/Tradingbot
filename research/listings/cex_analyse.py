@@ -1,12 +1,13 @@
 """Part 4: listing returns per exchange and kind, raw and net of BTC over the same window.
 A: entry at the first hourly close after listing; B: entry at the reference venue's close at the listing hour,
 plus the run-up into it. Short P&L = -(return) - 0.2% round trip (funding ignored)."""
+from s1env import CA, ALL, EXTRA, wanted
 import json, sys, collections, time, numpy as np, httpx
 rng = np.random.default_rng(0)
 ev = {f"{e['kind']}:{e['exchange']}:{e['base']}:{int(e['ts'])}": e for e in json.load(open("cex/events.json"))}
 px = json.load(open("cex/prices.json"))
 btc = np.load("liquid/btc_1h.npy")
-c = httpx.Client(timeout=30, verify="/root/.ccr/ca-bundle.crt")
+c = httpx.Client(timeout=30, verify=CA)
 t, extra = btc[-1, 0] + 3600, []
 while t < time.time():
     d = c.get("https://data-api.binance.vision/api/v3/klines", params={"symbol": "BTCUSDT", "interval": "1h", "startTime": int(t * 1000), "limit": 1000}).json()

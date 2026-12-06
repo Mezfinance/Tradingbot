@@ -2,8 +2,9 @@
 listed by then, first funding entry = listing), how long until it could; was there a Binance USD-M perp (first
 daily 1h-kline file on data.binance.vision) or an OKX swap; and Hyperliquid funding a short received (+) or paid
 (-) over the 7 days from the listing hour. Saved to cex/short_venues.json (checkpointed)."""
+from s1env import CA, ALL, EXTRA, wanted
 import httpx, json, re, time
-c = httpx.Client(timeout=30, verify="/root/.ccr/ca-bundle.crt")
+c = httpx.Client(timeout=30, verify=CA)
 U = "https://api.hyperliquid.xyz/info"
 def hl(body):
     for a in range(6):
@@ -44,7 +45,7 @@ for r in json.load(open("cex/catalog_all.json")):
     if r["exchange"] == "okx" and r["market"] == "perp":
         okx_swap[r["base"]] = min(okx_swap.get(r["base"], 9e12), r["listed_ts"])
 ev = json.load(open("cex/events.json"))
-want = [e for e in ev if e["exchange"] in ("upbit", "binance", "coinbase", "okx", "gate")]
+want = [e for e in ev if ALL or e["exchange"] in ("upbit", "binance", "coinbase", "okx", "gate")]
 for i, e in enumerate(want):
     key = f"{e['kind']}:{e['exchange']}:{e['base']}:{int(e['ts'])}"
     if key in out["events"]: continue

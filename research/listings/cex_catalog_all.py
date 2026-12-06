@@ -1,7 +1,8 @@
 """Part 2a: listing catalogue from exchanges that publish a listing time (OKX spot+swap, Gate, Bitget) plus the
 Binance spot list built earlier (first 1-minute candle). Since 2024-10-01, USDT/USDC/USD quotes."""
+from s1env import CA, ALL, EXTRA, wanted
 import httpx, json, time, re
-c = httpx.Client(timeout=60, verify="/root/.ccr/ca-bundle.crt", follow_redirects=True)
+c = httpx.Client(timeout=60, verify=CA, follow_redirects=True)
 SINCE = 1
 rows = []
 skip = re.compile(r"(\d+[LS]$|UP$|DOWN$|BULL$|BEAR$)")

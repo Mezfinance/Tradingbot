@@ -1,8 +1,9 @@
 """7-day funding a short received (+) or paid (-) from the listing hour, on Gate (history API) and Binance
 (monthly fundingRate archives on data.binance.vision), for the core events (B Upbit/Coinbase/Binance, A Upbit).
 Output cex/venue_funding.json {event_key: {"gate": x, "binance": y}}."""
+from s1env import CA, ALL, EXTRA, wanted
 import httpx, json, io, zipfile, csv, time, datetime as dt
-c = httpx.Client(timeout=40, verify="/root/.ccr/ca-bundle.crt", follow_redirects=True)
+c = httpx.Client(timeout=40, verify=CA, follow_redirects=True)
 ev = json.load(open("cex/events.json"))
 pv = json.load(open("cex/perp_venues.json"))
 try: out = json.load(open("cex/venue_funding.json"))
@@ -23,7 +24,7 @@ def bn_month(sym, ym):
     bn_cache[(sym, ym)] = rows
     return rows
 for i, e in enumerate(ev):
-    if (e["kind"], e["exchange"]) not in CORE: continue
+    if not wanted(e["kind"], e["exchange"]): continue
     key = f"{e['kind']}:{e['exchange']}:{e['base']}:{int(e['ts'])}"
     if key in out: continue
     t0, t1, rec = e["ts"], e["ts"] + 7 * 86400, {}

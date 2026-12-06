@@ -1,8 +1,9 @@
 """Part 3b: hourly closes around each event. A: the listing venue's own candles, t0 .. t0+7d.
 B: a venue where the token already traded (binance > okx > gate > coinbase > bitget > upbit), t0-7d .. t0+7d.
 Saved as {event_id: {"venue", "series": [[hours from t0, close], ...]}} in cex/prices.json (checkpointed)."""
+from s1env import CA, ALL, EXTRA, wanted
 import httpx, json, time, random, datetime as dt
-c = httpx.Client(timeout=30, verify="/root/.ccr/ca-bundle.crt", follow_redirects=True)
+c = httpx.Client(timeout=30, verify=CA, follow_redirects=True)
 H = 3600
 def get(url, params=None):
     for a in range(5):
@@ -57,10 +58,39 @@ def upbit(sym, a, b):
         if to <= a or len(d) < 200: break
         time.sleep(0.12)
     return [x for x in out if a <= x[0] <= b]
+def bithumb(sym, a, b):  # Upbit-compatible v1 API, KRW
+    out, to = [], b
+    for _ in range(3):
+        d = get("https://api.bithumb.com/v1/candles/minutes/60", {"market": sym, "count": 200, "to": iso(to).replace("T", " ").replace("Z", "")})
+        if not d or not isinstance(d, list): break
+        out += [(dt.datetime.strptime(x["candle_date_time_utc"], "%Y-%m-%dT%H:%M:%S").replace(tzinfo=dt.timezone.utc).timestamp(), float(x["trade_price"])) for x in d]
+        to = min(x[0] for x in out)
+        if to <= a or len(d) < 200: break
+        time.sleep(0.12)
+    return [x for x in out if a <= x[0] <= b]
+def bybit(sym, a, b):  # spot 1h, newest first, <= 1000 rows per call
+    out = []
+    for s in range(int(a), int(b), 900 * H):
+        d = get("https://api.bybit.com/v5/market/kline", {"category": "spot", "symbol": sym, "interval": "60",
+                                                           "start": s * 1000, "end": min(int(b), s + 899 * H) * 1000, "limit": 1000})
+        out += [(int(r[0]) / 1000, float(r[4])) for r in ((d or {}).get("result") or {}).get("list") or []]; time.sleep(0.1)
+    return out
+def kucoin(sym, a, b):  # spot 1h, rows [time s, open, close, ...], <= 1500 per call
+    out = []
+    for s in range(int(a), int(b), 1400 * H):
+        d = get("https://api.kucoin.com/api/v1/market/candles", {"symbol": sym, "type": "1hour", "startAt": s, "endAt": min(int(b), s + 1399 * H)})
+        out += [(int(r[0]), float(r[2])) for r in (d or {}).get("data") or []]; time.sleep(0.12)
+    return out
 FETCH = {"binance": lambda e, a, b: binance(e["base"], a, b), "okx": lambda e, a, b: okx(e["base"], a, b),
          "gate": lambda e, a, b: gate(e["base"], a, b), "coinbase": lambda e, a, b: coinbase(e["symbol"], a, b),
-         "bitget": lambda e, a, b: bitget(e["base"], a, b), "upbit": lambda e, a, b: upbit(e["symbol"], a, b)}
+         "bitget": lambda e, a, b: bitget(e["base"], a, b), "upbit": lambda e, a, b: upbit(e["symbol"], a, b),
+         "bithumb": lambda e, a, b: bithumb(e["symbol"], a, b), "bybit": lambda e, a, b: bybit(e["symbol"], a, b),
+         "kucoin": lambda e, a, b: kucoin(e["symbol"], a, b)}
 REF = ["binance", "okx", "gate", "bitget"]  # reference venues fetched by base ticker
+if ALL:  # expansion run: B events whose only prior venues are KuCoin / Bybit spot can still be priced
+    FETCH["kucoin_ref"] = lambda e, a, b: kucoin(e["base"] + "-USDT", a, b)
+    FETCH["bybit_ref"] = lambda e, a, b: bybit(e["base"] + "USDT", a, b)
+    REF = REF + ["kucoin_ref", "bybit_ref"]
 events = json.load(open("cex/events.json"))
 rng = random.Random(1)
 bitget_a = [e for e in events if e["kind"] == "A" and e["exchange"] == "bitget"]
@@ -68,6 +98,8 @@ keep_bitget = {id(e) for e in rng.sample(bitget_a, min(400, len(bitget_a)))}
 try: out = json.load(open("cex/prices.json"))
 except Exception: out = {}
 todo = [e for e in events if not (e["kind"] == "A" and e["exchange"] == "bitget")]  # bitget A sample already fetched
+if ALL:  # fresh expansion run: price the 400-event Bitget A sample too
+    todo += [e for e in events if id(e) in keep_bitget]
 for i, e in enumerate(todo):
     key = f"{e['kind']}:{e['exchange']}:{e['base']}:{int(e['ts'])}"
     if key in out: continue
@@ -77,7 +109,7 @@ for i, e in enumerate(todo):
         rows = FETCH[venue](e, a, b)
     else:
         rows, venue = [], None
-        for v in [v for v in REF if v in e["prior_venues"]]:
+        for v in [v for v in REF if v.replace("_ref", "") in e["prior_venues"]]:
             rows = FETCH[v](e, t0 - 7 * 86400 - H, t0 + 7 * 86400 + H)
             if len(rows) > 50: venue = v; break
     rows = sorted(set(rows))
