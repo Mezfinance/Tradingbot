@@ -86,7 +86,8 @@ class Venue:
         t = START
         span = int(self.span_d["1d"] * D)
         while t < time.time():
-            rows = [r for r in (self._candles(sym, "1d", t, t + span) or []) if t - 2 * D <= r[0] <= t + span + 2 * D]
+            e = int(min(t + span, time.time()))   # never ask for a window ending in the future
+            rows = [r for r in (self._candles(sym, "1d", t, e) or []) if t - 2 * D <= r[0] <= e + 2 * D]
             time.sleep(0.08)
             if rows:
                 return min(r[0] for r in rows)
@@ -121,9 +122,8 @@ class Bithumb(Venue):  # Upbit-compatible v1 API (KRW)
 
     def _page(self, sym, iv, to, n=200):
         path = "candles/days" if iv == "1d" else "candles/minutes/60"
-        d = get(f"{self.host}/v1/{path}", {"market": sym, "count": n, "to": _iso(to).replace("T", " ").replace("Z", "")}, tag=self.name)
-        if iv == "1h" and not (isinstance(d, list) and d):
-            d = get(f"{self.host}/v1/{path}", {"market": sym, "count": n, "to": _iso(to).replace("Z", "")}, tag=self.name)
+        # 'to' is read as Korea time (UTC+9): probe 3 asked to=06:00 and got candles up to 20:00 UTC the day before
+        d = get(f"{self.host}/v1/{path}", {"market": sym, "count": n, "to": _iso(to + 9 * H).replace("T", " ").replace("Z", "")}, tag=self.name)
         return [(_utc(x["candle_date_time_utc"]), _f(x.get("trade_price"))) for x in (d if isinstance(d, list) else [])]
 
     def candles(self, sym, iv, a, b):
@@ -409,7 +409,7 @@ class Poloniex(Venue):
 
 class BingX(Venue):
     name, test_symbol = "bingx", "BTC-USDT"
-    span_d = {"1d": 990, "1h": 990 / 24}
+    span_d = {"1d": 450, "1h": 450 / 24}   # returns the latest `limit` (500) bars before endTime, so windows stay under 500 bars
 
     def markets(self):
         d = get("https://open-api.bingx.com/openApi/spot/v1/common/symbols", tag=self.name) or {}

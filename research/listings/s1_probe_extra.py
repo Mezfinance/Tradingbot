@@ -67,9 +67,13 @@ for v in [v for v in X.ALL_VENUES if not ONLY or v.name in ONLY]:
         if not mk: why.append("no market list")
         if v.kind == "spot" and not nq: why.append("no USD/USDT/KRW/EUR/... pairs")
         if v.kind == "perp" and not nl: why.append("no launch times")
-        if len(h) < 2: why.append(f"hourly candles {len(h)}")
+        recent_only = len(h) < 2 and (hrecent or 0) >= 2   # like HTX: only recent listings get an hour (older -> day_only, skipped)
+        if len(h) < 2 and not recent_only: why.append(f"hourly candles {len(h)}")
+        if v.kind == "spot" and not v.precise and v.name != "htx" and (not fd or fd > X.START + 3 * 86400):
+            why.append("first day " + (dt.datetime.fromtimestamp(fd, dt.timezone.utc).strftime("%Y-%m-%d") if fd else "missing")
+                       + " for a pair trading before 2024 (history or paging wrong: would invent new listings)")
         if v.kind == "spot" and not v.precise and v.name != "htx" and len(d) < 5: why.append(f"daily candles {len(d)}")
-        verdict = "USABLE" if not why else "NO (" + "; ".join(why) + ")"
+        verdict = ("USABLE (hourly only recent)" if recent_only else "USABLE") if not why else "NO (" + "; ".join(why) + ")"
         if not why: ok.append(v.name)
         fds = dt.datetime.fromtimestamp(fd, dt.timezone.utc).strftime("%Y-%m-%d") if fd else "-"
         print(f"{verdict:8} {v.name:17} {v.kind:4} markets {len(mk):>5} quote-ok {nq:>5} launch-times {nl:>5} | {v.test_symbol}: "
