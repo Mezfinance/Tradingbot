@@ -81,16 +81,23 @@ def kucoin(sym, a, b):  # spot 1h, rows [time s, open, close, ...], <= 1500 per 
         d = get("https://api.kucoin.com/api/v1/market/candles", {"symbol": sym, "type": "1hour", "startAt": s, "endAt": min(int(b), s + 1399 * H)})
         out += [(int(r[0]), float(r[2])) for r in (d or {}).get("data") or []]; time.sleep(0.12)
     return out
+def mexc(sym, a, b):  # spot 60m, rows [open ms, o, h, l, c, ...], <= 1000 per call
+    out = []
+    for s in range(int(a), int(b), 900 * H):
+        d = get("https://api.mexc.com/api/v3/klines", {"symbol": sym, "interval": "60m", "startTime": s * 1000, "endTime": min(int(b), s + 899 * H) * 1000, "limit": 1000})
+        out += [(int(r[0]) / 1000, float(r[4])) for r in (d if isinstance(d, list) else [])]; time.sleep(0.1)
+    return out
 FETCH = {"binance": lambda e, a, b: binance(e["base"], a, b), "okx": lambda e, a, b: okx(e["base"], a, b),
          "gate": lambda e, a, b: gate(e["base"], a, b), "coinbase": lambda e, a, b: coinbase(e["symbol"], a, b),
          "bitget": lambda e, a, b: bitget(e["base"], a, b), "upbit": lambda e, a, b: upbit(e["symbol"], a, b),
          "bithumb": lambda e, a, b: bithumb(e["symbol"], a, b), "bybit": lambda e, a, b: bybit(e["symbol"], a, b),
-         "kucoin": lambda e, a, b: kucoin(e["symbol"], a, b)}
+         "kucoin": lambda e, a, b: kucoin(e["symbol"], a, b), "mexc": lambda e, a, b: mexc(e["symbol"], a, b)}
 REF = ["binance", "okx", "gate", "bitget"]  # reference venues fetched by base ticker
 if ALL:  # expansion run: B events whose only prior venues are KuCoin / Bybit spot can still be priced
     FETCH["kucoin_ref"] = lambda e, a, b: kucoin(e["base"] + "-USDT", a, b)
     FETCH["bybit_ref"] = lambda e, a, b: bybit(e["base"] + "USDT", a, b)
-    REF = REF + ["kucoin_ref", "bybit_ref"]
+    FETCH["mexc_ref"] = lambda e, a, b: mexc(e["base"] + "USDT", a, b)
+    REF = REF + ["kucoin_ref", "bybit_ref", "mexc_ref"]
 events = json.load(open("cex/events.json"))
 rng = random.Random(1)
 bitget_a = [e for e in events if e["kind"] == "A" and e["exchange"] == "bitget"]

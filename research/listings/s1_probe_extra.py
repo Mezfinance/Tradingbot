@@ -57,4 +57,10 @@ def kucoin():
     k = j("https://api.kucoin.com/api/v1/market/candles", {"symbol": "BTC-USDT", "type": "1hour", "startAt": DAY0, "endAt": DAY0 + 3 * 3600})["data"]
     return f"{len(usdt)} USDT pairs; 1h 2025-06-01 00-03 UTC: {[dt.datetime.fromtimestamp(int(r[0]), dt.timezone.utc).strftime('%H:%M') for r in k]} close {k[0][2]}"
 probe("kucoin spot (new)", kucoin)
+def mexc():
+    s = j("https://api.mexc.com/api/v3/exchangeInfo")["symbols"]
+    usdt = [x for x in s if x.get("quoteAsset") == "USDT"]
+    k = j("https://api.mexc.com/api/v3/klines", {"symbol": "BTCUSDT", "interval": "60m", "startTime": DAY0 * 1000, "endTime": (DAY0 + 3 * 3600) * 1000, "limit": 1000})
+    return f"{len(usdt)} USDT pairs; 1h 2025-06-01 00-03 UTC: {[dt.datetime.fromtimestamp(int(r[0]) / 1000, dt.timezone.utc).strftime('%H:%M') for r in k]} close {k[0][4]}"
+probe("mexc spot (new)", mexc)
 print("done", flush=True)

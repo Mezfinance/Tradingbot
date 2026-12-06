@@ -2,6 +2,10 @@
 
 Full dated status history of this repo, moved verbatim out of CLAUDE.md on 2026-11-28 to keep CLAUDE.md small. Newest entries first. Add detailed entries here; keep only a short summary in CLAUDE.md "Current state".
 
+## 2026-12-06 03:55 UTC: shortbook expansion adds MEXC spot (Jerome)
+
+Jerome asked whether Gate and MEXC listings are in. Gate spot was already in the catalogue (`cex_catalog_all.py`, Gate `buy_start`; A/B Gate groups are scored in the all run, but Gate publishes buy_start only for pairs listed since ~Sep 2025, so Gate has ~1 year of events). MEXC spot added as a fourth extra source (`S1_EXTRA_VENUES=...,mexc`): current USDT pairs from `api/v3/exchangeInfo`, first daily candle by forward windows, 60m candles for the listing hour and the A price path, and `mexc_ref` as a last-resort B reference venue. Probe gains a MEXC line (18 OK lines). The 403s seen in annrun2 were MEXC/Gate announcement web pages, not these market APIs.
+
 ## 2026-12-06 03:45 UTC: shortbook universe expansion, step 1 built (Jerome)
 
 Jerome: the shortbook is the only edge; expand its universe (more listings to short) and he'll add money. Today it trades 4 groups from 3 sources (SB_GROUPS `B:upbit,B:binance,B:coinbase,A:upbit`): backtest file `data/s1_trades.json.gz`, shortable on Binance/Bybit/Gate, 239 trades over 2.07 years (~115/yr), +14.4% net: B Upbit 49/yr +13.5% (median +16.1, win 83%), B Binance 20/yr +16.9%, B Coinbase 30/yr +5.9%, A Upbit 16/yr +29.5%. Groups measured on 11-02 (spot only, no funding/perp check) and left out: A Coinbase n 99 +10.4% mean / +19.2% median with squeezes to -242%, A Binance 176 +8.6% fading, A OKX 201 +6.0%, A Gate 303 +5.3%, A Bitget ~+1%, B OKX 210 +2.9%, B Bitget 47 +2.9%, B Gate 27 -21.8%; lead: A Binance / A OKX with a perp already at listing +19% / +16% vs +2-3% without. Never tested as sources: Bithumb, Bybit spot, KuCoin.

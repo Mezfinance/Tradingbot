@@ -95,4 +95,16 @@ if "kucoin" in EXTRA:  # KuCoin spot USDT pairs; candles newest first, rows [tim
                                          "first_day": first_by_windows(fk), "status": it.get("enableTrading")}
         if len(out) % 50 == 0: json.dump(out, open("cex/catalog_b.json", "w")); print("kucoin", len(out), flush=True)
     json.dump(out, open("cex/catalog_b.json", "w"))
+if "mexc" in EXTRA:  # MEXC spot USDT pairs (current list only); exchangeInfo has no listing time
+    d = get("https://api.mexc.com/api/v3/exchangeInfo") or {}
+    for it in d.get("symbols") or []:
+        if it.get("quoteAsset") != "USDT" or f"mexc:{it['symbol']}" in out: continue
+        def fm(a, b, sym=it["symbol"]):
+            k = get("https://api.mexc.com/api/v3/klines", {"symbol": sym, "interval": "1d", "startTime": int(a * 1000), "endTime": int(b * 1000), "limit": 1000})
+            time.sleep(0.1)
+            return [int(r[0]) / 1000 for r in (k if isinstance(k, list) else [])]
+        out[f"mexc:{it['symbol']}"] = {"exchange": "mexc", "base": it["baseAsset"], "quote": "USDT", "symbol": it["symbol"],
+                                      "first_day": first_by_windows(fm), "status": it.get("status")}
+        if len(out) % 50 == 0: json.dump(out, open("cex/catalog_b.json", "w")); print("mexc", len(out), flush=True)
+    json.dump(out, open("cex/catalog_b.json", "w"))
 print("done", len(out), flush=True)
