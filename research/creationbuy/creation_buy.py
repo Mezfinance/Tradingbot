@@ -195,6 +195,9 @@ def pool_result(rec, create_ts=None, pulled_ts=None):
     p_seed, p_endC = _price(rows[ci]), end_price(rows, C)
     b["move_C"] = (p_endC / p_seed - 1.0) if p_seed and p_endC else None
     b["seed_sol"] = rows[ci][_SOLA]
+    b["seed_tok"] = rows[ci][_TOKA]
+    b["creator"] = creator
+    b["creator_txs_C"] = sum(1 for r in rows[ci + 1:] if r[_SLOT] == C and not _failed(r) and r[_PAYER] == creator)
     out = {}
     out["N best"] = trade(rows, ci, C + HOLD - 1, pull_est)
     out["N bundle"] = trade(rows, last_creator_C, C + HOLD - 1, pull_est)

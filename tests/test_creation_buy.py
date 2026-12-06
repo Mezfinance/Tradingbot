@@ -44,3 +44,22 @@ def test_no_creation_and_main(tmp_path, capsys):
     assert cb.main(["--flows", str(f)]) == 0
     out = capsys.readouterr().out
     assert "entry N best" in out and "sniper buys" in out
+
+
+def test_filter_runs(tmp_path, capsys):
+    sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "research", "creationbuy"))
+    import creation_filter as cf
+    import random
+    rnd = random.Random(1)
+    f = tmp_path / "f.jsonl"
+    with open(f, "w") as fh:
+        for i in range(80):
+            r = [list(x) for x in _rows()]
+            k = rnd.uniform(0.9, 1.1)
+            r[3][4] *= k
+            r[3][6] = r[2][6] + r[3][4]
+            fh.write(json.dumps({"pool": f"P{i}", "token_mint": "M", "create_ts": 1000 + i,
+                                 "rec": {"txs": r}}) + "\n")
+    assert cf.main(["--flows", str(f)]) == 0
+    out = capsys.readouterr().out
+    assert "oracle" in out and "VERDICT N bundle" in out and "VERDICT N+1" in out
