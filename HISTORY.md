@@ -2,6 +2,10 @@
 
 Full dated status history of this repo, moved verbatim out of CLAUDE.md on 2026-11-28 to keep CLAUDE.md small. Newest entries first. Add detailed entries here; keep only a short summary in CLAUDE.md "Current state".
 
+## 2026-12-06 03:00 UTC: announcement -> listing study CLOSED (Jerome)
+
+Early analyse.py on the partial run (231 rows, 87 usable, all CEX refs, mostly 2024H2): 'never below' fails (ref at listing < pre-notice price 31%, new market's opening print < it 59%). Pre-notice price -> listing +7.9% median net (+32% mean, outliers incl. one +1,412%), but the move is priced within seconds: on the 10 events with Binance 1 s data, entry at +5 s -6.6% median (price at 5 s already above the listing price: share of move 186%), +15/30/60 s also negative; all events at +60 s -1.7% median (mean +12% from outliers), +300 s -1.0%; at $1k/$10k/$50k with sqrt impact -3.0/-5.9/-4.2% median. Binance perp n 55 -3.9% median; Binance spot n 6 +24% median (tiny). Exits after listing no better. Jerome: 'let's kill it. Bad idea'. Machines annrun (and annrun2 per coordinator) to be destroyed. Don't re-propose.
+
 ## 2026-12-06 01:45 UTC: annrun2 step 3 analyse2.py
 
 Built `research/annrun2/analyse2.py` (stdlib, reads events.jsonl from prices2.py or prices.py). Entry = open of the first reference 1-minute candle at or after the notice minute + lag (1, 2, 5, 15 min); exit = open at the listing + 0/1/5/15/60 min; 0.3% round trip; events where the listing comes before the entry are skipped. Tables: by lag; venue x ref kind (cex/dex); venue x lead bucket; exit offset; halves by notice time; best/worst 5 and without the best 3; 'listing>=pre' = share of trades where the listing-open price is at or above the last close before the notice (tests Jerome's 'never below' claim). Peak only covers the stored candle windows (notice..+2 h, listing-60..+60 min). Offline test added (10 annrun2 tests pass). Waiting on Jerome's full prices2 run on machine annrun2 (8edde1a760d758); steps `/mnt/project-files/annrun2/step3_analyse.txt`.
