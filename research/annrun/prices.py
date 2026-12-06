@@ -180,7 +180,7 @@ def _krw(base, sym, a, b, iv):
     unit = {"1m": 1, "1h": 60}[iv]
     out, to = [], b
     for _ in range(200):
-        d = _get(f"{base}/v1/candles/minutes/{unit}", {"market": f"KRW-{sym}", "to": isoz(to), "count": 200})
+        d = _get(f"{base}/v1/candles/minutes/{unit}", {"market": f"KRW-{sym}", "to": isoz(to) + "Z", "count": 200})
         if not isinstance(d, list) or not d:
             break
         for x in d:
@@ -244,7 +244,7 @@ def dex_ref(sym, a, b):
 # ---------------------------------------------------------------- events
 def first_trade(name, sym, ann, max_lead_d):
     f = FETCH[name]
-    before = f(sym, ann - 3 * 86400, ann - 1, "1h")
+    before = f(sym, ann - 3 * 86400, ann - 2 * H, "1h") or f(sym, ann - H, ann - 2 * M, "1m")
     hrs = f(sym, ann - H, ann + max_lead_d * 86400, "1h")
     hrs = [r for r in hrs if r[0] >= ann - H and r[5] > 0] or [r for r in hrs if r[0] >= ann - H]
     if not hrs:
@@ -252,7 +252,9 @@ def first_trade(name, sym, ann, max_lead_d):
     h0 = hrs[0][0]
     mins = [r for r in f(sym, h0, h0 + H, "1m") if r[0] >= ann - M]
     first = mins[0] if mins else hrs[0]
-    return {"list_ts": first[0], "list_open": first[1], "pre_listed": bool(before), "list_res": "1m" if mins else "1h"}
+    closes = sorted(r[4] for r in (mins[:5] or hrs[:1]))
+    return {"list_ts": first[0], "list_open": first[1], "list_px": closes[len(closes) // 2],
+            "pre_listed": bool(before), "list_res": "1m" if mins else "1h"}
 
 
 def events_from(ann_dir):
@@ -301,15 +303,26 @@ def pick_ref(e, lst):
         h = f(e["sym"], ann - 86400, ann - 1, "1h")
         if not h or h[-1][0] < ann - 3 * H:
             continue
-        vol = sum(r[5] for r in h)
-        px = h[-1][4]
-        ratio = (lst["list_open_usd"] / px) if lst.get("list_open_usd") and px else None
-        seen.append({"name": name, "vol24_usd": round(vol), "px": px, "ratio": ratio})
-    ok = [s for s in seen if s["ratio"] is None or 1 / 3 <= s["ratio"] <= 3]
-    if ok:
-        out = max(ok, key=lambda s: s["vol24_usd"])
-        out["kind"] = "cex"
+        seen.append({"name": name, "vol24_usd": round(sum(r[5] for r in h)), "px_ann": h[-1][4]})
+    for s in sorted(seen, key=lambda s: -s["vol24_usd"]):
+        s["ratio"] = same_moment_ratio(USD_REFS[s["name"]], e["sym"], lst)
+        if s["ratio"] is not None and 1 / RATIO_BAND <= s["ratio"] <= RATIO_BAND:
+            out = dict(s, kind="cex")
+            break
     return out, seen
+
+
+RATIO_BAND = 1.5
+
+
+def same_moment_ratio(f, sym, lst):
+    """New market's median first-5-minute close / the ref's median close over the same minutes (USD)."""
+    l0 = lst["list_ts"]
+    rows = f(sym, l0 - M, l0 + 5 * M, "1m") if f is not gate else f(sym, l0 - H, l0 + H, "1h")
+    if not rows or not lst.get("list_px_usd"):
+        return None
+    c = sorted(r[4] for r in rows)
+    return lst["list_px_usd"] / c[len(c) // 2]
 
 
 def build(e, max_lead_d):
@@ -317,13 +330,16 @@ def build(e, max_lead_d):
     lst = first_trade(lname, e["sym"], e["ann_ts"], max_lead_d) if lname else None
     if not lst:
         return dict(e, status="no_listing_found")
-    lst["list_open_usd"] = lst["list_open"]
+    lst["list_open_usd"], lst["list_px_usd"] = lst["list_open"], lst["list_px"]
     if e["venue"] in ("upbit", "bithumb"):
         k = usdkrw(lst["list_ts"])
         lst["list_open_usd"] = lst["list_open"] / k if k else None
+        lst["list_px_usd"] = lst["list_px"] / k if k else None
     e = dict(e, **lst)
     if e["list_ts"] <= e["ann_ts"]:
         return dict(e, status="notice_after_listing")
+    if e["pre_listed"]:
+        return dict(e, status="pre_listed")   # the market already traded: not a new listing, no prices fetched
     ref, seen = pick_ref(e, lst)
     e["refs_seen"] = seen
     a0, l0 = e["ann_ts"], e["list_ts"]
@@ -339,9 +355,9 @@ def build(e, max_lead_d):
     else:
         meta, rows = dex_ref(e["sym"], a0 - 86400, l0 + 60 * M)
         if meta and rows:
-            px = [r for r in rows if r[0] < a0]
-            ratio = (lst["list_open_usd"] / px[-1][4]) if px and lst.get("list_open_usd") else None
-            if ratio is None or 1 / 3 <= ratio <= 3:
+            at = sorted(r[4] for r in rows if l0 - M <= r[0] <= l0 + 5 * M)
+            ratio = (lst["list_px_usd"] / at[len(at) // 2]) if at and lst.get("list_px_usd") else None
+            if ratio is not None and 1 / RATIO_BAND <= ratio <= RATIO_BAND:
                 e["ref"] = dict(meta, kind="dex", ratio=ratio)
                 e["m1_ann"] = [r for r in rows if a0 - 30 * M <= r[0] <= min(l0, a0 + 2 * H) + 5 * M]
                 e["m1_list"] = [r for r in rows if max(a0, l0 - 60 * M) <= r[0] <= l0 + 60 * M]
@@ -371,6 +387,15 @@ def probe():
     meta, rows = dex_ref("FET", ts - 3 * H, ts)
     print("  dex ref FET:", meta, len(rows), rows[:1])
     print("  usdkrw:", usdkrw(ts))
+    for name in ("upbit", "bithumb"):
+        m = FETCH[name]("BTC", ts - 3 * H, ts, "1m")
+        print(f"  {name} KRW-BTC 1m last 3h: {len(m)} rows (expect ~180) first {m[:1]}")
+    lst = first_trade("bybit_perp", "FET", ts - 600, 2)
+    lst["list_px_usd"] = lst["list_px"]
+    print("  same-moment ratio bybit_perp FET vs binance_spot (expect ~1.0):", same_moment_ratio(binance_spot, "FET", lst))
+    if meta and rows:
+        at = sorted(r[4] for r in rows)
+        print("  dex FET ratio (expect outside 0.67-1.5 = rejected):", lst["list_px"] / at[len(at) // 2])
 
 
 def main(argv=None):
