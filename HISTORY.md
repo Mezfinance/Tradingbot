@@ -2,6 +2,10 @@
 
 Full dated status history of this repo, moved verbatim out of CLAUDE.md on 2026-11-28 to keep CLAUDE.md small. Newest entries first. Add detailed entries here; keep only a short summary in CLAUDE.md "Current state".
 
+## 2026-12-06 22:50 UTC: creation-slot buy test CLOSED
+
+Jerome's cfilter2 run (12-06): Part 4 (buy right behind the creator's first slot-C buy) had 0 winners, and Part 3b (creation-time features + creator history) failed one time half. Jerome closed the creation-slot strategy. creation_probe.py was never armed; the box measure run (`--creation 1`) is to be stopped with `pkill -f '[r]un_localshred.py.*--creation'`. Code stays in the repo for reference. Don't re-propose creation-slot buys.
+
 ## 2026-12-06 23:55 UTC: creation filter Part 4 (fire on the creator's first buy)
 
 Jerome: "we need to know if the creator buys, so test it on seeing the creator's first buy as well". `creation_buy.pool_result` adds the row "N creator 1st buy" (buy right behind the creator's first slot-C buy, sell 2 slots later; only pools where the creator buys in C) plus `creator_first_buy_sol` and `txs_before_creator_buy`. `creation_filter.py` Part 4 prints the unfiltered row, its oracle ceiling and a time-half filter on F_CBUY (creation-time features + creator history + first-buy SOL / seed + txs before it); `--export-model-cbuy` writes that model. Smoke-tested on a synthetic flows file. If Part 4 is the one that holds, the probe needs a fire-on-creator-buy mode (not built).
