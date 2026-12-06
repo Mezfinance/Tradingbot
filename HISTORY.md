@@ -2,6 +2,10 @@
 
 Full dated status history of this repo, moved verbatim out of CLAUDE.md on 2026-11-28 to keep CLAUDE.md small. Newest entries first. Add detailed entries here; keep only a short summary in CLAUDE.md "Current state".
 
+## 2026-12-06 19:00 UTC: shortbook expansion overlap + drift check
+
+Jerome approved the overlap check. `research/listings/s1_compare.py` (read-only, runs on s1x, old core trades embedded): part 1 compares the old core backtest (`data/s1_trades.json.gz`, +14.4% on 239 Bybit/Gate trades) with this run's core trades (same span and after it, per group, matched by key or coin within 2 d, short-leg vs funding share of the change, old-only / new-only trades, biggest moves); part 2 counts for each non-core group how many Bybit/Gate trades duplicate a live trade (same coin within +-7 d) and gives new-only stats, half-years and core + candidate combos (deduped). Tested on a synthetic file. Steps file step 10.
+
 ## 2026-12-06 18:30 UTC: shortbook expansion results (all 33 venues)
 
 s1x run finished (ALL_DONE). Raw logs 3/4/12 saved at `/mnt/project-files/shortbook-expand/results_1206.txt`. 2.16 years of events, 7-day short from the listing hour, net of 0.2% + funding, shortable on Bybit+Gate.
