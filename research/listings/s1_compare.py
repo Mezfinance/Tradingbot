@@ -138,6 +138,31 @@ for t in sorted([t for t in new if t["group"] in {"A binance", "A okx", "A bithu
 r1 = ncx + add
 pos, nh, txt = halves([(t["ts"], t["net"]) for t in r1])
 print(f"\nR1 (live four minus B coinbase + A binance/okx/bithumb/kraken, deduped): {stats([t['net'] for t in r1], yrs)}  {pos}/{nh} halves+  {txt}")
+# 12-06 23:15 (Jerome: which set to go live with): base = live four minus B coinbase, then add groups deduped, with halves.
+def build(groups, drop_cb=True):
+    b0 = [t for t in nc if not (drop_cb and t["group"] == "B coinbase")]
+    seen_ = [(base(t["key"]), t["ts"]) for t in b0]; extra = []
+    for t in sorted([t for t in new if t["group"] in groups and sh(t)], key=lambda t: t["ts"]):
+        if any(bb == base(t["key"]) and abs(ts - t["ts"]) <= WIN for bb, ts in seen_): continue
+        seen_.append((base(t["key"]), t["ts"])); extra.append(t)
+    return b0, extra
+print("\nsets for going live (base = live four minus B coinbase; adds deduped against base and each other):")
+SETS = {}
+for label, gs in (("base (live four - B coinbase)", set()), ("R2 = base + B bithumb", {"B bithumb"}),
+                  ("R3 = base + B bithumb + A tier-1", {"B bithumb", "A binance", "A okx", "A bithumb", "A kraken"}),
+                  ("R4 = R3 + B bitstamp", {"B bithumb", "A binance", "A okx", "A bithumb", "A kraken", "B bitstamp"})):
+    b0, extra = build(gs); allt = b0 + extra; SETS[label] = allt
+    p_, n_, t_ = halves([(t["ts"], t["net"]) for t in allt])
+    print(f"  {label:34} {stats([t['net'] for t in allt], yrs)}  {p_}/{n_} halves+  {t_}")
+    if extra:
+        p_, n_, t_ = halves([(t["ts"], t["net"]) for t in extra])
+        print(f"    adds only: {stats([t['net'] for t in extra], yrs)}  {p_}/{n_} halves+  {t_}")
+_, a1 = build({"A binance", "A okx", "A bithumb", "A kraken"} )
+p_, n_, t_ = halves([(t["ts"], t["net"]) for t in a1])
+print(f"  A tier-1 adds vs base alone: {stats([t['net'] for t in a1], yrs)}  {p_}/{n_} halves+  {t_}")
+cb = [t for t in nc if t["group"] == "B coinbase"]
+p_, n_, t_ = halves([(t["ts"], t["net"]) for t in cb])
+print(f"  B coinbase (dropped):        {stats([t['net'] for t in cb], yrs)}  {p_}/{n_} halves+  {t_}")
 # PART 3 (12-06 19:45, Jerome: do the losing short groups work as LONGS?). Long on the same 7-day window under the same
 # cost model: long = -(short net) - 0.4% (0.2% round trip each way of the short's cost, funding sign flips).
 # Prints median / win / tails (ex-top-3, top-3 share of P&L) and the early path (hour 1 / hour 24) to spot a stale
@@ -185,6 +210,8 @@ def hold_rows(label, trades_, side):
 print("\n=== PART 4: hold length (same entry, exit after 1h .. 7d), Bybit/Gate-listed coins ===")
 hold_rows("live four", nc, "short")
 hold_rows("R1 (no B coinbase, + tier-1 first listings, deduped)", r1, "short")
+hold_rows("R2 (base + B bithumb)", SETS["R2 = base + B bithumb"], "short")
+hold_rows("R3 (base + B bithumb + A tier-1)", SETS["R3 = base + B bithumb + A tier-1"], "short")
 for g in ["B upbit", "B binance", "B coinbase", "A upbit", "A binance", "A okx", "A bithumb", "A kraken", "B bithumb", "B bitstamp", "A okx_perp"]:
     sub = [t for t in new if t["group"] == g and sh(t)]
     if len(sub) >= 10: hold_rows(g, sub, "short")
