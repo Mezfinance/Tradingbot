@@ -1,6 +1,7 @@
 """Oracle ceiling + entry filter over the first 180 s of every hand-made pool, strict 2-slot hold (12-06, Jerome:
 "run a ceiling check throughout the 180 second life of all of handmade pools for 2 slot holds ... and then see if
-we can get a filter that picks them"). Read only, no API; runs on the Mac (numpy, the repo's study helpers).
+we can get a filter that picks them"). --hold N (12-06, default 2) reruns it at N-slot holds (Jerome asked for 3
+and 4); the 2s below then read N. Read only, no API; runs on the Mac (numpy, the repo's study helpers).
 
 One spec, no sweep:
   * candidates: every active slot N with pool age <= 180 s (0.4 s/slot from the pool's first recorded slot: the
@@ -212,7 +213,10 @@ def main(argv=None):
     ap.add_argument("--pulled", help="json {pool: pulled_ts or 0}")
     ap.add_argument("--pools-day", type=float, default=958.0)
     ap.add_argument("--sol-usd", type=float, default=57.0)
+    ap.add_argument("--hold", type=int, default=2, help="slots from buy landing to sell landing (default 2)")
     a = ap.parse_args(argv)
+    global HOLD
+    HOLD = max(1, a.hold)
     pulled = json.load(open(a.pulled)) if a.pulled else {}
     fl.PULL_GUARD, fl.DROP_ARTIFACTS, fl.MIN_SOL_RES = True, True, MIN_SOL
     max_age = int(AGE_S / SLOT_S)
@@ -265,7 +269,7 @@ def main(argv=None):
             by_file_ss[path].append(pool)
             win_ss[pool] = best_schedule(cand)
 
-    print(f"180-SECOND CEILING  hold {HOLD} slots (sell lands 2 slots after the buy)  cost {COST * 100:g}%  size "
+    print(f"180-SECOND CEILING  hold {HOLD} slots (sell lands {HOLD} slots after the buy)  cost {COST * 100:g}%  size "
           f"{FRAC * 100:g}% of pool SOL  min SOL {MIN_SOL:g}  age <= {AGE_S:g} s  rugs: pull/SOL<=50% + pulled_ts "
           f"({sum(1 for v in pulled.values() if v)} pulled pools in file)")
     for path, n_all, n_new in comb.per_file:

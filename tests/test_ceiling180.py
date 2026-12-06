@@ -39,3 +39,18 @@ def test_main_runs(tmp_path, capsys):
     out = capsys.readouterr().out
     assert "N+1 entry (live fills)" in out and "same-slot entry (best case)" in out
     assert "part 2: filter" in out and "verdict" in out
+
+
+def test_main_hold_flag(tmp_path, capsys):
+    rnd = random.Random(4)
+    f = tmp_path / "f.jsonl"
+    with open(f, "w") as fh:
+        for i in range(60):
+            fh.write(json.dumps({"pool": "P%d" % i, "token_mint": "M%d" % i, "create_ts": 1000 + i,
+                                 "rec": {"txs": _pool(rnd), "create_ts": 1000 + i}}) + "\n")
+    try:
+        c.main(["--flows", str(f), "--hold", "4"])
+        out = capsys.readouterr().out
+        assert "hold 4 slots (sell lands 4 slots after the buy)" in out and "verdict" in out
+    finally:
+        c.HOLD = 2
