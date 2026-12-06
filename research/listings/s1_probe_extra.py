@@ -59,6 +59,8 @@ for v in [v for v in X.ALL_VENUES if not ONLY or v.name in ONLY]:
             h = v.candles(v.test_symbol, "1h", D0, D0 + 2 * 3600)
         else:
             h = v.candles(v.test_symbol, "1h", D0, D0 + 6 * 3600)
+        hbody = X.LAST_BODY.get(v.name, "")
+        hrecent = len(v.candles(v.test_symbol, "1h", time.time() - 6 * 3600, time.time())) if len(h) < 2 else None
         fd = None if v.kind == "perp" or v.precise else v.first_day(v.test_symbol)
         if v.name == "kraken": fd = v.first_day(v.test_symbol)
         why = []
@@ -74,6 +76,7 @@ for v in [v for v in X.ALL_VENUES if not ONLY or v.name in ONLY]:
               f"1d {len(d):>3}  1h {len(h):>3}  first day {fds}  ({time.time() - t:.0f}s)"
               + (f"  last error: {X.LAST_ERROR[v.name]}" if why and v.name in X.LAST_ERROR else ""), flush=True)
         if why and v.name in X.LAST_BODY: print(f"         last response: {X.LAST_BODY[v.name]}", flush=True)
+        if hrecent is not None: print(f"         hourly June 2025 response: {hbody}\n         hourly candles in the last 6 h: {hrecent}", flush=True)
     except Exception as e:  # noqa: BLE001
         print(f"NO       {v.name:17} crashed: {type(e).__name__}: {str(e)[:200]}", flush=True)
 if ONLY and os.path.exists("cex/venues_ok.json"):

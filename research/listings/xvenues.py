@@ -86,7 +86,7 @@ class Venue:
         t = START
         span = int(self.span_d["1d"] * D)
         while t < time.time():
-            rows = self._candles(sym, "1d", t, t + span) or []
+            rows = [r for r in (self._candles(sym, "1d", t, t + span) or []) if t - 2 * D <= r[0] <= t + span + 2 * D]
             time.sleep(0.08)
             if rows:
                 return min(r[0] for r in rows)
@@ -213,18 +213,15 @@ class MEXC(BinanceClone):
 class Toobit(BinanceClone):
     name, test_symbol, base_url, info, klines = "toobit", "BTCUSDT", "https://api.toobit.com", "/api/v1/exchangeInfo", "/quote/v1/klines"
 
-    def _candles(self, sym, iv, a, b):
-        rows = super()._candles(sym, iv, a, b)
-        if rows or iv != "1h": return rows
-        self.ivs = {"1d": "1d", "1h": "60m"}   # some Binance clones name the hour '60m'
-        rows = super()._candles(sym, iv, a, b)
-        if not rows: self.ivs = {"1d": "1d", "1h": "1h"}
-        return rows
 
 
 class WazirX(BinanceClone):
     name, test_symbol, base_url, info, klines = "wazirx", "btcinr", "https://api.wazirx.com", "/sapi/v1/exchangeInfo", "/sapi/v1/klines"
     span_d = {"1d": 1000, "1h": 1000 / 24}
+
+    def _candles(self, sym, iv, a, b):   # times in seconds both ways
+        d = get(self.base_url + self.klines, {"symbol": sym, "interval": iv, "startTime": int(a), "endTime": int(b), "limit": 1000}, tag=self.name)
+        return [r for r in _rows(d if isinstance(d, list) else [], 0, 4) if a - 2 * H <= r[0] <= b + 2 * H]
 
 
 class Kraken(Venue):
@@ -420,11 +417,12 @@ class BingX(Venue):
                 for x in (d.get("data") or {}).get("symbols") or [] if "-" in x.get("symbol", "")]
 
     def _candles(self, sym, iv, a, b):
-        p = {"symbol": sym, "interval": iv, "startTime": a * 1000, "endTime": b * 1000, "limit": 1000, "timestamp": int(time.time() * 1000)}
-        for path in ("/openApi/spot/v2/market/kline", "/openApi/spot/v1/market/kline"):
+        p = {"symbol": sym, "interval": iv, "startTime": int(a) * 1000, "endTime": int(b) * 1000, "limit": 500, "timestamp": int(time.time() * 1000)}
+        for path in ("/openApi/spot/v2/market/kline", "/openApi/market/his/v1/kline", "/openApi/spot/v1/market/kline"):
             d = get("https://open-api.bingx.com" + path, p, tag=self.name) or {}
-            rows = d.get("data") if isinstance(d.get("data"), list) else []
-            if rows: return _rows(rows, 0, 4)
+            rows = _rows(d.get("data") if isinstance(d.get("data"), list) else [], 0, 4)
+            rows = [r for r in rows if a - 2 * H <= r[0] <= b + 2 * H]
+            if rows: return rows
         return []
 
 
@@ -513,8 +511,13 @@ class Bitkub(TVHistory):
 
     def markets(self):
         d = get("https://api.bitkub.com/api/market/symbols", tag=self.name) or get("https://api.bitkub.com/api/v3/market/symbols", tag=self.name) or {}
-        return [{"base": x["symbol"].split("_")[1], "quote": x["symbol"].split("_")[0], "symbol": x["symbol"].split("_")[1] + "_" + x["symbol"].split("_")[0]}
-                for x in d.get("result") or [] if "_" in x.get("symbol", "")]
+        out = []
+        for x in (d.get("result") if isinstance(d, dict) else None) or []:
+            p = (x.get("symbol") or "").upper().split("_")
+            if len(p) != 2: continue
+            q, b = (p[0], p[1]) if p[0] == "THB" else (p[1], p[0])
+            out.append({"base": b, "quote": q, "symbol": f"{b}_{q}"})
+        return out
 
 
 class BtcTurk(TVHistory):
@@ -709,7 +712,7 @@ class KrakenFutures(Venue):
 
 
 ALL_VENUES = [Bithumb(), BybitSpot(), KuCoin(), MEXC(), Kraken(), Korbit(), Coinone(), HTX(), CryptoCom(), Bitvavo(), Bitstamp(),
-              Bitfinex(), Poloniex(), BingX(), BitMart(), LBank(), WhiteBIT(), Phemex(), Toobit(), WazirX(), Indodax(), Bitkub(),
+              Bitfinex(), Poloniex(), BingX(), LBank(), WhiteBIT(), Phemex(), Toobit(), WazirX(), Indodax(), Bitkub(),
               BtcTurk(), CoinDCX(), XT(),
               BinancePerp(), BybitPerp(), HyperliquidPerp(), OKXPerp(), GatePerp(), MEXCPerp(), KuCoinPerp(), AsterPerp(), KrakenFutures()]
 REGISTRY = {v.name: v for v in ALL_VENUES}
@@ -719,6 +722,7 @@ NOT_TRACKABLE = {
     "coincheck": "public API has no historical candles",
     "binance_alpha": "no public historical list of Alpha tokens with times",
     "dydx": "perp markets publish no listing time; small next to the CEX perps",
+    "bitmart": "api-cloud hosts don't resolve from Fly syd (DNS), both hosts tried 12-06",
 }
 
 
