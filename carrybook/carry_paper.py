@@ -1,4 +1,5 @@
 """MZFq funding-carry PAPER book (no orders, no keys). Its own book, separate from the shortbook.
+CURRENT RULE (12-06): the backtest's settled 24 h trailing-sum entry and exit, see the last paragraph. History:
 Negative-funding carry on Bybit, on the LIVE funding rate (12-04, Jerome: pounce as soon as it exists): when a USDT
 perp's current-period funding rate (tickers `fundingRate`, normalised to %/day on that perp's own interval) pays the
 long >= ENTRY %/day, the coin is borrowable on Bybit spot margin and the live borrow %/day is below it, paper-open long
@@ -28,7 +29,14 @@ After any close the perp is blocked until its live rate has cooled under the exi
 the last 24 h of settlements (since entry while younger than 24 h), per day; exit when it is under ENTRY x EXIT_FRAC
 or borrow %/day is at or above it, never before the first settlement after entry; no exit on a live-rate flip or one
 positive print. Entry also needs the next COST_SETTLES expected settlements at the live rate to pay COST_MULT x the
-round trip (fees + touch spreads + order-book walk). CARRY_COST_SETTLES=2 CARRY_COST_MULT=2."""
+round trip (fees + touch spreads + order-book walk). CARRY_COST_SETTLES=2 CARRY_COST_MULT=2.
+12-06 (Jerome: "no need to pounce early, use the rule that worked in backtesting"): entry AND exit are now exactly
+research/carry/basis_check.py's rule, on settled funding only. trail = sum of the settled rates in the 24 h up to and
+including the latest settlement, in % (the long earns -trail). Open when the long's trail >= ENTRY (2) on a perp with
+>= 24 h of funding history that is Bybit-borrowable with a spot market; exit at a settlement after entry when the
+long's trail < ENTRY x EXIT_FRAC (1), or at CAP_DAYS. After a close the perp re-arms once its trail is back under the
+exit level. No live-rate, borrow-vs-funding, positive-print or cost-test rules (COST_MULT and COOLDOWN_H default 0 =
+off; borrow is still accrued as a cost). Depth cap + VWAP fills stay (execution realism, not a rule)."""
 from __future__ import annotations
 import json, os, sqlite3, sys, time, urllib.request
 from urllib.parse import urlencode
@@ -39,8 +47,8 @@ CFG = dict(DB=_e("DB", "/data/carry/paper.db"), CAPITAL=_e("CAPITAL", 100000.0),
            TURN_FRAC=_e("TURN_FRAC", 0.02), OI_FRAC=_e("OI_FRAC", 0.05), CAP_MULT=_e("CAP_MULT", 2.0),
            ENTRY=_e("ENTRY", 2.0), EXIT_FRAC=_e("EXIT_FRAC", 0.5), FEE=_e("FEE", -1.0), CAP_DAYS=_e("CAP_DAYS", 30.0),
            POLL_S=_e("POLL_S", 60.0), BORROW_FALLBACK=_e("BORROW_FALLBACK", 0.44), VIP=_e("VIP", "auto"),
-           MIN_USD=_e("MIN_USD", 500.0), COOLDOWN_H=_e("COOLDOWN_H", 6.0), SLIP_MAX=_e("SLIP_MAX", 0.5),
-           COST_SETTLES=_e("COST_SETTLES", 2.0), COST_MULT=_e("COST_MULT", 2.0))
+           MIN_USD=_e("MIN_USD", 500.0), COOLDOWN_H=_e("COOLDOWN_H", 0.0), SLIP_MAX=_e("SLIP_MAX", 0.5),
+           COST_SETTLES=_e("COST_SETTLES", 2.0), COST_MULT=_e("COST_MULT", 0.0), BORROW_GATE=_e("BORROW_GATE", 0))
 API = "https://api.bybit.com"
 ASSET_TIERS = [100e3, 250e3, 500e3, 1e6, 2e6]          # USD balance for VIP 1..5 (Bybit VIP page, 2026-10)
 SPOT_TIERS = [1e6, 5e6, 10e6, 25e6, 50e6]              # 30-day spot volume for VIP 1..5
@@ -186,6 +194,14 @@ def depth_cap(books, hi, slip_max):
         lo, hi = (mid, hi) if ok(mid) else (lo, mid)
     return lo
 
+def trail_at(rows, now):
+    """(T, %) for the latest settlement T <= now: what the long earned over the 24 h up to T (backtest trailing sum,
+    sign flipped). (None, None) if nothing settled."""
+    ts = [t for t, _ in rows if t <= now]
+    if not ts: return None, None
+    T = max(ts)
+    return T, -sum(r for t, r in rows if T - 86400 < t <= T) * 100
+
 def trailing(rows, now):
     """Sum of settled funding rates in the last 24 h, in % (negative = longs receive)."""
     return sum(r for t, r in rows if now - 86400 < t <= now) * 100
@@ -199,6 +215,32 @@ class Book:
         self.db.executescript(SCHEMA)
         self.perp_map, self.borrow_map, self.ref_ts = {}, {}, 0.0
         self.levels, self.tier, self.level_name = {}, None, None
+        self.fcache = {}                             # perp -> [refetch_at, rows] (settled funding, last ~30 h)
+
+    def settled(self, s, pt, now):
+        """Settled funding rows for a perp, refetched only once its next settlement has passed (cheap per poll)."""
+        c = self.fcache.get(s)
+        if c is not None and now < c[0]: return c[1]
+        rows = self.api.funding(s, now - 30 * 3600)
+        if rows is None:
+            if c is not None: c[0] = now + 120
+            return c[1] if c else None
+        nxt = (f(pt.get("nextFundingTime"), 0) or 0) / 1000
+        due = c[2] if c and len(c) > 2 else 0          # settlement we were waiting for
+        if due and (not rows or rows[-1][0] < due - 1):
+            at = now + 60                              # Bybit hasn't published it yet: retry soon
+        else:
+            at = nxt + 30 if nxt > now else now + 900
+        self.fcache[s] = [at, rows, nxt]
+        return rows
+
+    def trail_ok(self, s, pt, now):
+        """The long's backtest trailing % at the latest settlement, or None (no data / < 24 h of history)."""
+        rows = self.settled(s, pt, now)
+        if not rows: return None
+        T, tr = trail_at(rows, now)
+        if T is None or rows[0][0] > T - 86400 + 1: return None
+        return tr
 
     def ev(self, kind, **d):
         self.db.execute("INSERT INTO events VALUES (?,?,?)", (self.now(), kind, json.dumps(d)))
@@ -253,9 +295,10 @@ class Book:
         held = {p["perp"]: p for p in self.open_pos()}
         blocked = {r[0]: r[1] for r in self.db.execute("SELECT perp, since FROM blocked")}
         exit_lvl = self.c["ENTRY"] * self.c["EXIT_FRAC"]
-        for s, since in blocked.items():          # re-arm once the live rate has cooled and the cooldown passed
-            ld = live_day(lin.get(s) or {})
-            if s not in held and (ld is None or ld < exit_lvl) and now - since >= self.c["COOLDOWN_H"] * 3600:
+        for s, since in blocked.items():          # re-arm once the settled trail is back under the exit level
+            if s in held or s not in lin: continue
+            tr = self.trail_ok(s, lin[s], now)
+            if tr is not None and tr < exit_lvl and now - since >= self.c["COOLDOWN_H"] * 3600:
                 self.db.execute("DELETE FROM blocked WHERE perp=?", (s,))
         blocked = {r[0] for r in self.db.execute("SELECT perp FROM blocked")}
         for s, p in held.items():
@@ -265,22 +308,22 @@ class Book:
             self.mark(p, rows, lin.get(s) or {}, st, now)
         for s, pt in lin.items():
             if s in held or s in blocked or s not in self.perp_map: continue
-            ld = live_day(pt)
-            if ld is not None and ld >= self.c["ENTRY"]:
-                base = self.perp_map[s]
+            tr = self.trail_ok(s, pt, now)
+            if tr is not None and tr >= self.c["ENTRY"]:
+                base, ld = self.perp_map[s], tr
                 self.try_open(s, base, ld, pt, spot.get(f"{base}USDT") or {}, now)
         self.equity(lin, spot, now)
 
     def try_open(self, s, base, ld, pt, st, now):
-        """ld = the live (current-period) funding the long earns, %/day on the perp's own interval."""
+        """ld = the long's backtest trailing funding % (settled, 24 h up to the latest settlement)."""
         if base not in self.borrow_map or not st:
-            self.ev("pass", perp=s, live=round(ld, 3), why="no spot" if not st else "not borrowable"); return
+            self.ev("pass", perp=s, trail=round(ld, 3), why="no spot" if not st else "not borrowable"); return
         ask, sbid = f(pt.get("ask1Price")) or f(pt.get("lastPrice")), f(st.get("bid1Price")) or f(st.get("lastPrice"))
         if not ask or not sbid:
             return
         rate_h, max_qty = self.borrow_map[base]
-        if rate_h * 2400 >= ld:
-            self.ev("pass", perp=s, live=round(ld, 3), why=f"borrow {rate_h*2400:.2f}%/d >= live funding {ld:.2f}%/d"); return
+        if self.c.get("BORROW_GATE") and rate_h * 2400 >= ld:
+            self.ev("pass", perp=s, trail=round(ld, 3), why=f"borrow {rate_h*2400:.2f}%/d >= trail funding {ld:.2f}%"); return
         used = sum(p["size_usd"] for p in self.open_pos()) * self.c["CAP_MULT"]
         nav = self.c["CAPITAL"] + self.realized()
         lims = {"max": self.c["MAX_USD"], "turnover": self.c["TURN_FRAC"] * (f(st.get("turnover24h"), 0) or 0),
@@ -292,15 +335,15 @@ class Book:
             cap = depth_cap(books, size, self.c["SLIP_MAX"])
             if cap < size: size, why = cap, "depth"
         if size < self.c["MIN_USD"]:
-            self.ev("pass", perp=s, live=round(ld, 3), why=f"size ${size:,.0f} limited by {why}", tier=self.tier); return
+            self.ev("pass", perp=s, trail=round(ld, 3), why=f"size ${size:,.0f} limited by {why}", tier=self.tier); return
         # 12-05 Jerome: the next COST_SETTLES expected settlements must pay COST_MULT x the full round trip
         ih = f(pt.get("fundingIntervalHour"), 8.0) or 8.0
         pbid, sask = f(pt.get("bid1Price")) or ask, f(st.get("ask1Price")) or sbid
         cost = (2 * self.fee_side(size) / size * 100 + (ask / pbid - 1) * 100 + (sask / sbid - 1) * 100
                 + ((round_trip_slip(books, size) or 0.0) if books else 0.0))
         exp = ld * ih * self.c["COST_SETTLES"] / 24
-        if exp < self.c["COST_MULT"] * cost:
-            self.ev("pass", perp=s, live=round(ld, 3), why=f"expected {exp:.2f}% < {self.c['COST_MULT']:g} x cost {cost:.2f}%",
+        if self.c["COST_MULT"] > 0 and exp < self.c["COST_MULT"] * cost:
+            self.ev("pass", perp=s, trail=round(ld, 3), why=f"expected {exp:.2f}% < {self.c['COST_MULT']:g} x cost {cost:.2f}%",
                     size=round(size)); return
         if books:
             ask = walk_usd(books[0][0], size)[1]
@@ -310,7 +353,7 @@ class Book:
             entry_trailing, fee_usd, last_fund_ts, last_borrow_ts, last_perp, last_spot, status)
             VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?, 'open')""",
             (base, s, f"{base}USDT", now, size, size / ask, ask, size / sbid, sbid, -ld, fee, now, now, ask, sbid))
-        self.ev("open", perp=s, size=round(size), limit=why, tier=self.tier, live_pct_day=round(ld, 3), perp_px=ask, spot_px=sbid,
+        self.ev("open", perp=s, size=round(size), limit=why, tier=self.tier, trail_pct=round(ld, 3), perp_px=ask, spot_px=sbid,
                 borrow_pct_day=round(rate_h * 2400, 3))
 
     def books(self, perp, spot):
@@ -339,11 +382,10 @@ class Book:
         # 12-05 Jerome: backtest exits on SETTLED funding only. sd = %/day the long earned over the last 24 h of
         # settlements (only those since entry while the position is younger than 24 h); nothing exits on funding or
         # borrow before the first settlement after entry.
-        ih = f(pt.get("fundingIntervalHour"), 8.0) or 8.0
-        since = max(p["opened"], now - 86400)
-        win = [r for t, r in rows if since < t <= now]
-        sd = -sum(win) / len(win) * 100 * 24 / ih if win else None
-        reason = ("borrow exceeds funding" if sd is not None and rate_h * 2400 >= sd else
+        # 12-06 Jerome: exactly the backtest exit: at a settlement after entry, the long's 24 h trailing sum < exit.
+        T, sd = trail_at(rows, now)
+        if T is None or T <= p["opened"]: sd = None
+        reason = ("borrow exceeds funding" if self.c.get("BORROW_GATE") and sd is not None and rate_h * 2400 >= sd else
                   "funding cooled" if sd is not None and sd < self.c["ENTRY"] * self.c["EXIT_FRAC"] else
                   "hold cap" if (now - p["opened"]) / 86400 >= self.c["CAP_DAYS"] else None)
         if reason:
@@ -353,7 +395,7 @@ class Book:
                 perp_x = walk_qty(bk[0][1], p["perp_qty"]) or bk[0][1][-1][0]
                 spot_x = walk_qty(bk[1][0], p["spot_qty"]) or bk[1][0][-1][0]
             self.close(p["id"], reason, perp_x, spot_x, now,
-                       None if ld is None else -ld)
+                       None if sd is None else -sd)
 
     def close(self, pid, reason, perp_bid, spot_ask, now, tr=None):
         p = self.db.execute("SELECT * FROM positions WHERE id=?", (pid,)).fetchone()
