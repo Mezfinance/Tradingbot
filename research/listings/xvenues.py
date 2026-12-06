@@ -20,6 +20,7 @@ H, D = 3600, 86400
 QUOTES = {"USDT", "USDC", "USD", "KRW", "EUR", "TRY", "IDR", "THB", "INR", "JPY", "FDUSD"}
 _c = httpx.Client(timeout=30, verify=CA, follow_redirects=True, headers={"User-Agent": "Mozilla/5.0 (research)"})
 LAST_ERROR: dict[str, str] = {}
+LAST_BODY: dict[str, str] = {}  # tag -> status, url, first 300 chars of the last response (probe diagnostics)
 
 
 def get(url, params=None, post=None, tag="?"):
@@ -28,8 +29,9 @@ def get(url, params=None, post=None, tag="?"):
             r = _c.post(url, json=post) if post is not None else _c.get(url, params=params)
             if r.status_code == 429:
                 time.sleep(2 * (a + 1)); continue
+            LAST_BODY[tag] = f"{r.status_code} {str(r.url)[:160]} -> {r.text[:300]!r}"
             if r.status_code != 200:
-                LAST_ERROR[tag] = f"HTTP {r.status_code} {url[:80]}"
+                LAST_ERROR[tag] = f"HTTP {r.status_code} {url[:80]} {r.text[:160]!r}"
                 return None
             return r.json()
         except Exception as e:  # noqa: BLE001
@@ -100,7 +102,7 @@ def _rows(rows, ti, ci, ms=False):
     out = []
     for r in rows or []:
         try:
-            t = int(float(r[ti])); t = t // 1000 if ms or t > 10 ** 11 else t
+            t = int(float(r[ti])); t = t // 1000 if t > 10 ** 11 else t   # ms or s, whatever the venue sends
             out.append((t, _f(r[ci])))
         except Exception:  # noqa: BLE001
             pass
@@ -120,6 +122,8 @@ class Bithumb(Venue):  # Upbit-compatible v1 API (KRW)
     def _page(self, sym, iv, to, n=200):
         path = "candles/days" if iv == "1d" else "candles/minutes/60"
         d = get(f"{self.host}/v1/{path}", {"market": sym, "count": n, "to": _iso(to).replace("T", " ").replace("Z", "")}, tag=self.name)
+        if iv == "1h" and not (isinstance(d, list) and d):
+            d = get(f"{self.host}/v1/{path}", {"market": sym, "count": n, "to": _iso(to).replace("Z", "")}, tag=self.name)
         return [(_utc(x["candle_date_time_utc"]), _f(x.get("trade_price"))) for x in (d if isinstance(d, list) else [])]
 
     def candles(self, sym, iv, a, b):
@@ -208,6 +212,14 @@ class MEXC(BinanceClone):
 
 class Toobit(BinanceClone):
     name, test_symbol, base_url, info, klines = "toobit", "BTCUSDT", "https://api.toobit.com", "/api/v1/exchangeInfo", "/quote/v1/klines"
+
+    def _candles(self, sym, iv, a, b):
+        rows = super()._candles(sym, iv, a, b)
+        if rows or iv != "1h": return rows
+        self.ivs = {"1d": "1d", "1h": "60m"}   # some Binance clones name the hour '60m'
+        rows = super()._candles(sym, iv, a, b)
+        if not rows: self.ivs = {"1d": "1d", "1h": "1h"}
+        return rows
 
 
 class WazirX(BinanceClone):
@@ -408,8 +420,12 @@ class BingX(Venue):
                 for x in (d.get("data") or {}).get("symbols") or [] if "-" in x.get("symbol", "")]
 
     def _candles(self, sym, iv, a, b):
-        d = get("https://open-api.bingx.com/openApi/spot/v2/market/kline", {"symbol": sym, "interval": iv, "startTime": a * 1000, "endTime": b * 1000, "limit": 1000}, tag=self.name) or {}
-        return _rows(d.get("data") if isinstance(d.get("data"), list) else [], 0, 4, ms=True)
+        p = {"symbol": sym, "interval": iv, "startTime": a * 1000, "endTime": b * 1000, "limit": 1000, "timestamp": int(time.time() * 1000)}
+        for path in ("/openApi/spot/v2/market/kline", "/openApi/spot/v1/market/kline"):
+            d = get("https://open-api.bingx.com" + path, p, tag=self.name) or {}
+            rows = d.get("data") if isinstance(d.get("data"), list) else []
+            if rows: return _rows(rows, 0, 4)
+        return []
 
 
 class BitMart(Venue):
@@ -417,11 +433,14 @@ class BitMart(Venue):
     span_d = {"1d": 190, "1h": 190 / 24}
 
     def markets(self):
-        d = get("https://api-cloud.bitmart.com/spot/v1/symbols/details", tag=self.name) or {}
+        d = {}
+        for host in ("https://api-cloud.bitmart.com", "https://api-cloud-v2.bitmart.com"):
+            d = get(host + "/spot/v1/symbols/details", tag=self.name) or {}
+            if d: self.host = host; break
         return [{"base": x.get("base_currency"), "quote": x.get("quote_currency"), "symbol": x.get("symbol")} for x in (d.get("data") or {}).get("symbols") or []]
 
     def _candles(self, sym, iv, a, b):
-        d = get("https://api-cloud.bitmart.com/spot/quotation/v3/klines", {"symbol": sym, "step": 1440 if iv == "1d" else 60, "after": a, "before": b, "limit": 200}, tag=self.name) or {}
+        d = get(getattr(self, "host", "https://api-cloud.bitmart.com") + "/spot/quotation/v3/klines", {"symbol": sym, "step": 1440 if iv == "1d" else 60, "after": a, "before": b, "limit": 200}, tag=self.name) or {}
         return _rows(d.get("data") if isinstance(d.get("data"), list) else [], 0, 4)
 
 
@@ -493,7 +512,7 @@ class Bitkub(TVHistory):
     name, test_symbol, hist_url = "bitkub", "BTC_THB", "https://api.bitkub.com/tradingview/history"
 
     def markets(self):
-        d = get("https://api.bitkub.com/api/market/symbols", tag=self.name) or {}
+        d = get("https://api.bitkub.com/api/market/symbols", tag=self.name) or get("https://api.bitkub.com/api/v3/market/symbols", tag=self.name) or {}
         return [{"base": x["symbol"].split("_")[1], "quote": x["symbol"].split("_")[0], "symbol": x["symbol"].split("_")[1] + "_" + x["symbol"].split("_")[0]}
                 for x in d.get("result") or [] if "_" in x.get("symbol", "")]
 
@@ -535,8 +554,43 @@ class XT(Venue):
 
 # ---------------------------------------------------------------- perp-listing sources (exact launch times)
 class BinancePerp(BinanceClone):
+    """exchangeInfo onboardDate for current perps, plus every USD-M symbol ever listed from the data.binance.vision
+    S3 index (delisted included): first daily 1h-kline file = listing day, then the first 1h candle = listing hour."""
     name, kind, test_symbol, base_url, info, klines, precise = "binance_perp", "perp", "BTCUSDT", "https://fapi.binance.com", "/fapi/v1/exchangeInfo", "/fapi/v1/klines", True
     span_d = {"1d": 1400, "1h": 1400 / 24}
+    S3 = "https://s3-ap-northeast-1.amazonaws.com/data.binance.vision"
+
+    def _s3(self, params):
+        try:
+            r = _c.get(self.S3, params=params)
+            return r.text if r.status_code == 200 else ""
+        except Exception as e:  # noqa: BLE001
+            LAST_ERROR[self.name] = f"S3 {type(e).__name__}"
+            return ""
+
+    def markets(self, max_symbols=None):
+        import re
+        have = {m["symbol"]: m for m in super().markets()}
+        syms, marker = [], None
+        while True:
+            x = self._s3({"delimiter": "/", "prefix": "data/futures/um/daily/klines/", "max-keys": 1000, **({"marker": marker} if marker else {})})
+            got = re.findall(r"<Prefix>data/futures/um/daily/klines/([A-Z0-9]+)/</Prefix>", x)
+            syms += got
+            if "<IsTruncated>true" not in x or not got: break
+            marker = f"data/futures/um/daily/klines/{got[-1]}/"
+        out = list(have.values())
+        for s in [s for s in syms if s.endswith("USDT") and s not in have][:max_symbols]:
+            x = self._s3({"prefix": f"data/futures/um/daily/klines/{s}/1h/", "max-keys": 1})
+            m = re.search(r"-1h-(\d{4}-\d{2}-\d{2})\.zip", x)
+            if not m: continue
+            day = _utc(m.group(1) + "T00:00:00")
+            ts = day
+            if day >= START:   # exact hour only matters inside the study window
+                rows = self._candles(s, "1h", int(day), int(day + 2 * D))
+                ts = min((t for t, _ in rows), default=day)
+            out.append({"base": s[:-4], "quote": "USDT", "symbol": s, "listed_ts": ts, "delisted": bool(have)})
+            time.sleep(0.05)
+        return out
 
 
 class AsterPerp(BinanceClone):
@@ -564,7 +618,9 @@ class HyperliquidPerp(Venue):
         return out
 
     def _candles(self, sym, iv, a, b):
-        d = get(self.U, post={"type": "candleSnapshot", "req": {"coin": sym, "interval": iv, "startTime": a * 1000, "endTime": b * 1000}}, tag=self.name)
+        d = get(self.U, post={"type": "candleSnapshot", "req": {"coin": sym, "interval": iv, "startTime": int(a * 1000), "endTime": int(b * 1000)}}, tag=self.name)
+        if iv == "1h" and not d:  # only the latest ~5,000 candles are kept: 4h bars reach ~830 days back
+            d = get(self.U, post={"type": "candleSnapshot", "req": {"coin": sym, "interval": "4h", "startTime": int((a - 4 * H) * 1000), "endTime": int(b * 1000)}}, tag=self.name)
         return [(int(x["t"]) // 1000, _f(x.get("c"))) for x in (d if isinstance(d, list) else []) if isinstance(x, dict)]
 
 
@@ -598,7 +654,9 @@ class GatePerp(Venue):
         return [{"base": x["name"].split("_")[0], "quote": "USDT", "symbol": x["name"], "listed_ts": x.get("launch_time") or x.get("create_time")} for x in d if isinstance(x, dict)]
 
     def _candles(self, sym, iv, a, b):
-        d = get("https://api.gateio.ws/api/v4/futures/usdt/candlesticks", {"contract": sym, "interval": iv, "from": a, "to": b}, tag=self.name)
+        d = get("https://api.gateio.ws/api/v4/futures/usdt/candlesticks", {"contract": sym, "interval": iv, "from": int(a), "to": int(b)}, tag=self.name)
+        if iv == "1h" and not d:  # 1h history only reaches ~10,000 points back: use 4h bars for older windows
+            d = get("https://api.gateio.ws/api/v4/futures/usdt/candlesticks", {"contract": sym, "interval": "4h", "from": int(a) - 4 * H, "to": int(b)}, tag=self.name)
         return [(int(x["t"]), _f(x.get("c"))) for x in (d if isinstance(d, list) else []) if isinstance(x, dict)]
 
 

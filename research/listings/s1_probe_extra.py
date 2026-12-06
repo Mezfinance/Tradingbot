@@ -1,6 +1,8 @@
 """Probe for the Strategy 1 expansion run (s1_expand.sh): one call per data source the chain uses, printing OK/FAIL
 and the shape the scripts expect. Run on the Fly helper (syd) before the full run; ~1 min, public endpoints only."""
-import httpx, time, datetime as dt
+import httpx, time, sys, datetime as dt
+# --only a,b : re-probe just these xvenues names (skips the 14 original sources) and merge into cex/venues_ok.json
+ONLY = sys.argv[sys.argv.index("--only") + 1].split(",") if "--only" in sys.argv else None
 from s1env import CA
 c = httpx.Client(timeout=30, verify=CA, follow_redirects=True)
 DAY0 = int(dt.datetime(2025, 6, 1, tzinfo=dt.timezone.utc).timestamp())
@@ -20,6 +22,7 @@ def j(url, params=None):
 
 
 # --- sources the original chain already used
+if ONLY: probe = lambda name, fn: None  # noqa: E731
 probe("binance spot klines", lambda: len(j("https://data-api.binance.vision/api/v3/klines", {"symbol": "BTCUSDT", "interval": "1h", "limit": 3})))
 probe("binance S3 listing", lambda: "IsTruncated" in c.get("https://s3-ap-northeast-1.amazonaws.com/data.binance.vision", params={"delimiter": "/", "prefix": "data/spot/daily/klines/", "max-keys": 2}).text)
 probe("okx spot instruments", lambda: len(j("https://www.okx.com/api/v5/public/instruments?instType=SPOT")["data"]))
@@ -43,7 +46,7 @@ import xvenues as X
 os.makedirs("cex", exist_ok=True)
 D0, D1 = DAY0, DAY0 + 10 * 86400
 ok = []
-for v in X.ALL_VENUES:
+for v in [v for v in X.ALL_VENUES if not ONLY or v.name in ONLY]:
     t = time.time()
     try:
         mk = v.markets()
@@ -70,8 +73,12 @@ for v in X.ALL_VENUES:
         print(f"{verdict:8} {v.name:17} {v.kind:4} markets {len(mk):>5} quote-ok {nq:>5} launch-times {nl:>5} | {v.test_symbol}: "
               f"1d {len(d):>3}  1h {len(h):>3}  first day {fds}  ({time.time() - t:.0f}s)"
               + (f"  last error: {X.LAST_ERROR[v.name]}" if why and v.name in X.LAST_ERROR else ""), flush=True)
+        if why and v.name in X.LAST_BODY: print(f"         last response: {X.LAST_BODY[v.name]}", flush=True)
     except Exception as e:  # noqa: BLE001
         print(f"NO       {v.name:17} crashed: {type(e).__name__}: {str(e)[:200]}", flush=True)
+if ONLY and os.path.exists("cex/venues_ok.json"):
+    keep = [n for n in json.load(open("cex/venues_ok.json")) if n not in ONLY]
+    ok = [v.name for v in X.ALL_VENUES if v.name in set(keep) | set(ok)]
 json.dump(ok, open("cex/venues_ok.json", "w"))
 print(f"usable venues ({len(ok)}): {','.join(ok)}", flush=True)
 print("not trackable:", "; ".join(f"{k} ({v})" for k, v in X.NOT_TRACKABLE.items()), flush=True)
