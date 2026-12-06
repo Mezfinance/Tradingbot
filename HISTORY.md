@@ -2,6 +2,10 @@
 
 Full dated status history of this repo, moved verbatim out of CLAUDE.md on 2026-11-28 to keep CLAUDE.md small. Newest entries first. Add detailed entries here; keep only a short summary in CLAUDE.md "Current state".
 
+## 2026-12-06 03:05 UTC: annrun2 (smaller venues) stays open
+
+Jerome closed the main announcement study at 02:58 UTC, then said the smaller-exchange study is worth finishing. annrun2 continues: full prices2 run on machine 8edde1a760d758 (do not destroy), then `analyse2.py` (step 3). The main study's result (move priced within ~5 s, +60 s entry -1.7% median) sets the bar: annrun2 is only interesting if KuCoin/Kraken/Gate/MEXC notices leave a positive return at a 1-15 minute lag.
+
 ## 2026-12-06 03:00 UTC: announcement -> listing study CLOSED (Jerome)
 
 Early analyse.py on the partial run (231 rows, 87 usable, all CEX refs, mostly 2024H2): 'never below' fails (ref at listing < pre-notice price 31%, new market's opening print < it 59%). Pre-notice price -> listing +7.9% median net (+32% mean, outliers incl. one +1,412%), but the move is priced within seconds: on the 10 events with Binance 1 s data, entry at +5 s -6.6% median (price at 5 s already above the listing price: share of move 186%), +15/30/60 s also negative; all events at +60 s -1.7% median (mean +12% from outliers), +300 s -1.0%; at $1k/$10k/$50k with sqrt impact -3.0/-5.9/-4.2% median. Binance perp n 55 -3.9% median; Binance spot n 6 +24% median (tiny). Exits after listing no better. Jerome: 'let's kill it. Bad idea'. Machines annrun (and annrun2 per coordinator) to be destroyed. Don't re-propose.
