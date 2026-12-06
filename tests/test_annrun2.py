@@ -132,11 +132,12 @@ def test_prices2_events_and_kraken(monkeypatch, tmp_path):
 
 def test_prices2_ref_skips_announcing_venue(monkeypatch):
     m = load_prices2()
-    ann = 1796266620
-    rows = lambda vol: [[ann - 3600 * k, 1, 1, 1, 1.0, vol] for k in range(5, 0, -1)]
+    ann, l0 = 1796266620, 1796288400
+    def rows(vol):
+        return lambda s, a, b, iv: [[t, 1, 1, 1, 1.0, vol] for t in range(int(a) // 60 * 60, int(b), 3600 if iv == "1h" else 60)][-5:]
     fakes = {n: (lambda s, a, b, iv: []) for n in m.P.USD_REFS}
-    fakes["kucoin"] = lambda s, a, b, iv: rows(9e9)
-    fakes["gate"] = lambda s, a, b, iv: rows(100)
+    fakes["kucoin"], fakes["mexc"] = rows(9e9), rows(100)
     monkeypatch.setattr(m.P, "USD_REFS", fakes)
-    ref, seen = m.pick_ref2({"venue": "kucoin", "sym": "PWT", "ann_ts": ann}, {"list_open_usd": 1.1})
-    assert ref["name"] == "gate" and [s["name"] for s in seen] == ["gate"]
+    ref, seen = m.pick_ref2({"venue": "kucoin", "sym": "PWT", "ann_ts": ann},
+                            {"list_ts": l0, "list_px_usd": 1.1})
+    assert ref["name"] == "mexc" and [s["name"] for s in seen] == ["mexc"]
