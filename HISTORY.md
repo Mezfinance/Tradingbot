@@ -2,6 +2,15 @@
 
 Full dated status history of this repo, moved verbatim out of CLAUDE.md on 2026-11-28 to keep CLAUDE.md small. Newest entries first. Add detailed entries here; keep only a short summary in CLAUDE.md "Current state".
 
+## 2026-12-06 18:30 UTC: shortbook expansion results (all 33 venues)
+
+s1x run finished (ALL_DONE). Raw logs 3/4/12 saved at `/mnt/project-files/shortbook-expand/results_1206.txt`. 2.16 years of events, 7-day short from the listing hour, net of 0.2% + funding, shortable on Bybit+Gate.
+- Live four (core): +8.6% mean, 245 trades (~113/yr), CI [4.7, 12.0], win 76%. B upbit +11.2% (50/yr, 5/5) and A upbit +33.0% (9/yr, 5/5) pass the bar; B binance +9.3% CI [-4.5, 19.4] and B coinbase -2.7% (2/5) do not. Earlier figure was +14.4%; difference not yet checked.
+- Pass the bar (CI low > 0, every half positive, n >= 20): A bithumb +15.2% (22 trades, 10/yr, CI [0.1, 28.5], 4/4) and B bitstamp +2.7% (56, 26/yr, CI [0.5, 4.9], 5/5). Tiny-n passes ignored (A/B toobit, A htx, A bitfinex, A kraken_perp).
+- Near misses: B bithumb +8.4% (64/yr, CI [4.8, 11.9], only 2024H2 -1.3% n 20), A okx_perp +11.4% (24/yr, 5/5, CI low -0.4), B kraken +3.6% (67/yr, CI [0.9, 6.3], 4/5), B whitebit +4.6% (75/yr, 4/5), A binance +13.5% (13/yr, 3/4).
+- Distrust: B mexc (225 of 262 trades in 2026H1), B okx, B bitkub, B aster_perp, A gate_perp bunch in one half (likely kline history limits making old markets look new). Perp-listing groups mostly fail; A lbank -91%.
+- Overlap with the live groups (same coin, e.g. Bithumb vs Upbit listings) not measured yet; needed before adding anything. Live config unchanged.
+
 ## 2026-12-06 08:30 UTC: shortbook expansion step 8 tail split wider
 
 Step 8 reached 9,575 / 12,303 but slowed to ~20 events/min: the small venue groups had finished and the remaining long single-venue groups ran one thread each. `cex_prices.py` now splits every group over 300 events into 4 threads (it did this for Binance only). The 'binance#1..#3 finished 403' log lines are each shard's event count, not HTTP 403 errors. Swap = steps file step 9 (kill via /proc, chunked copy, md5 d0eb07e8, rerun s1_expand.sh; resumes from cex/prices.json).
