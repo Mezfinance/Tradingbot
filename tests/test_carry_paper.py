@@ -1,11 +1,12 @@
-"""Offline tests for the funding-carry paper book (fake Bybit). Entry/exit use the live (predicted) funding rate."""
+"""Offline tests for the funding-carry paper book (fake Bybit). Entry/exit use the backtest rule (12-06): 24 h trailing sum of SETTLED funding."""
 from carrybook import carry_paper as cp
 
 
 class FakeApi:
     def __init__(self):
         self.t = 1_000_000.0
-        self.rates = {"XUSDT": []}      # settled (ts, rate)
+        # settled (ts, rate): 7 prints of -1% every 4 h, the last 60 s ago -> 24 h trail pays the long 6%, 24 h history
+        self.rates = {"XUSDT": [(self.t - 60 - 4 * 3600 * k, -0.01) for k in range(6, -1, -1)]}
         self.pred = -0.01               # live rate per 4 h period = -6%/day for the short side, +6%/d to the long
         self.perp_px, self.spot_px = 1.0, 1.0
         self.borrowable = True
@@ -16,12 +17,15 @@ class FakeApi:
     def tickers(self, cat):
         if cat == "linear":
             return {"XUSDT": {"fundingRate": str(self.pred), "fundingIntervalHour": "4", "ask1Price": str(self.perp_px),
-                              "bid1Price": str(self.perp_px), "markPrice": str(self.perp_px), "openInterestValue": "1e9"},
+                              "bid1Price": str(self.perp_px), "markPrice": str(self.perp_px), "openInterestValue": "1e9",
+                              "nextFundingTime": str(int((self.t + 1) * 1000))},
                     "YUSDT": {"fundingRate": "0.0001", "fundingIntervalHour": "8"}}
         return {"XUSDT": {"bid1Price": str(self.spot_px), "ask1Price": str(self.spot_px), "lastPrice": str(self.spot_px),
                           "turnover24h": "1e9"}}
     def funding(self, sym, since):
-        return [(t, r) for t, r in self.rates.get(sym, []) if t >= since]
+        return sorted((t, r) for t, r in self.rates.get(sym, []) if t >= since)
+    def settle(self, rate, dt=4 * 3600):
+        self.t += dt; self.rates["XUSDT"].append((self.t - 1, rate))
 
 
 def make(tmp_path, **over):
@@ -35,82 +39,89 @@ def test_live_day_uses_the_perps_own_interval():
     assert abs(cp.live_day({"fundingRate": "-0.02", "fundingIntervalHour": "1"}) - 48.0) < 1e-9
 
 
-def test_opens_at_once_on_the_live_rate_without_any_settlement_history(tmp_path):
+def test_trail_at_is_the_backtest_trailing_sum():
+    rows = [(0, -0.01), (4 * 3600, -0.01), (86400, -0.02), (86400 + 60, 0.5)]
+    T, tr = cp.trail_at(rows, 86400 + 30)                   # window (T-24h, T]: the 0 print drops out
+    assert T == 86400 and abs(tr - 3.0) < 1e-9
+
+
+def test_opens_on_the_settled_trail_and_not_on_the_live_rate(tmp_path):
     b, api = make(tmp_path)
-    b.cycle()                                   # no settled rows at all: the live rate alone triggers entry
+    b.cycle()
     p = b.open_pos()
-    assert len(p) == 1 and p[0]["size_usd"] == 20000
+    assert len(p) == 1 and p[0]["size_usd"] == 20000 and abs(p[0]["entry_trailing"] + 6.0) < 1e-9
+    b2, api2 = make(tmp_path / "b")
+    api2.rates["XUSDT"] = []                                 # live rate -6%/d but nothing settled: no entry
+    b2.cycle()
+    assert not b2.open_pos()
 
 
-def test_books_funding_and_borrow_then_closes_when_borrow_beats_settled_funding(tmp_path):
+def test_needs_24h_of_funding_history(tmp_path):
+    b, api = make(tmp_path)
+    api.rates["XUSDT"] = api.rates["XUSDT"][-3:]             # 3 prints = 8 h of history, trail 3% but too young
+    b.cycle()
+    assert not b.open_pos()
+
+
+def test_books_funding_and_borrow_and_borrow_alone_does_not_exit(tmp_path):
     b, api = make(tmp_path)
     b.cycle()
-    api.t += 4 * 3600; api.rates["XUSDT"].append((api.t - 1, -0.01))
-    b.cycle()
+    api.settle(-0.01); b.cycle()
     p = b.open_pos()[0]
     assert abs(p["funding_usd"] - 200) < 1e-6
     assert abs(p["borrow_usd"] - 20000 * 0.0001 * 4) < 1e-6
-    api.brate = 0.003; b.borrow_map["X"] = (0.003, 1e9)   # borrow 7.2%/d > settled 6%/d -> exit
+    api.brate = 0.003; b.borrow_map["X"] = (0.003, 1e9)       # borrow 7.2%/d > funding: the backtest doesn't exit
     b.levels = {}
     api.t += 300; b.cycle()
-    assert not b.open_pos()
-    c = b.db.execute("SELECT * FROM positions").fetchone()
-    assert c["reason"] == "borrow exceeds funding"
-    assert abs(c["pnl_usd"] - (200 - c["borrow_usd"] - 20000 * cp.TIER_FEES[1] / 100 * 2)) < 1e-6   # $100k NAV = VIP 1 fees
+    assert len(b.open_pos()) == 1
 
 
-def test_positive_settlement_exits(tmp_path):
+def test_exits_when_the_trail_cools_under_the_exit_level(tmp_path):
     b, api = make(tmp_path)
     b.cycle()
-    api.t += 4 * 3600; api.rates["XUSDT"].append((api.t - 1, 0.0001))
-    b.cycle()
-    assert b.db.execute("SELECT reason FROM positions").fetchone()[0] in ("borrow exceeds funding", "funding cooled")
+    api.settle(0.0001); b.cycle()                            # one small positive print: trail still 5%, hold
+    assert len(b.open_pos()) == 1
+    api.settle(0.05); b.cycle()                              # trail -4% + 5% -> long earns < 1%: exit
+    c = b.db.execute("SELECT * FROM positions").fetchone()
+    assert c["status"] == "closed" and c["reason"] == "funding cooled"
 
 
 def test_live_flip_alone_does_not_exit(tmp_path):
     b, api = make(tmp_path)
     b.cycle()
-    api.pred = 0.002; api.t += 60; b.cycle()       # live rate turns positive, nothing settled yet: hold
+    api.pred = 0.002; api.t += 60; b.cycle()
     assert len(b.open_pos()) == 1
-    api.t += 4 * 3600; api.rates["XUSDT"].append((api.t - 1, -0.01)); b.cycle()
-    assert len(b.open_pos()) == 1                 # the settlement paid 6%/d: still held
 
 
-def test_entry_skipped_when_two_settlements_cannot_pay_twice_the_cost(tmp_path):
-    b, api = make(tmp_path, COST_MULT=5.0)
-    api.pred = -0.004                            # 2.4%/d on 4 h: 2 settlements = 0.8% < 5 x 0.24% fees
+def test_cost_test_off_by_default_and_optional(tmp_path):
+    b, api = make(tmp_path, COST_MULT=10.0)                  # 2 prints at 6%/d on 4 h = 2% < 10 x 0.24%
     b.cycle()
     assert not b.open_pos()
-    ev = [r[0] for r in b.db.execute("SELECT data FROM events WHERE kind='pass'")]
-    assert any("x cost" in e for e in ev)
+    assert any("x cost" in r[0] for r in b.db.execute("SELECT data FROM events WHERE kind='pass'"))
 
 
-def test_no_entry_when_borrow_beats_live_funding_or_not_borrowable(tmp_path):
+def test_borrowable_needed_but_borrow_rate_does_not_block_entry(tmp_path):
     b, api = make(tmp_path)
-    api.brate = 0.003                            # 7.2%/d > 6%/d
+    api.brate = 0.003                                        # 7.2%/d: still opens (backtest has no such gate)
     b.cycle()
-    assert not b.open_pos()
+    assert len(b.open_pos()) == 1
     b2, api2 = make(tmp_path / "b")
     api2.borrowable = False
     b2.cycle()
     assert not b2.open_pos()
 
 
-def test_no_churn_after_exit_and_rearm_after_cooling(tmp_path):
-    b, api = make(tmp_path)
+def test_blocked_after_a_hot_close_until_the_trail_cools_then_rearms(tmp_path):
+    b, api = make(tmp_path, CAP_DAYS=0.1)
     b.cycle()
-    api.t += 4 * 3600; api.rates["XUSDT"].append((api.t - 1, -0.01))
-    api.brate = 0.003; b.borrow_map["X"] = (0.003, 1e9)   # borrow jumps above settled funding -> exit
-    b.levels = {}
-    api.t += 300; b.cycle()
-    assert not b.open_pos()
-    api.brate = 0.0001; b.borrow_map["X"] = (0.0001, 1e9)  # attractive again, but blocked (rate still hot)
-    for _ in range(5):
+    api.settle(-0.01); b.cycle()                             # 4 h > 2.4 h cap: hold-cap close with trail still 6%
+    assert b.db.execute("SELECT reason FROM positions").fetchone()[0] == "hold cap"
+    for _ in range(3):
         api.t += 300; b.cycle()
-    assert b.db.execute("SELECT COUNT(*) FROM positions").fetchone()[0] == 1
-    api.pred = 0.0; api.t += 7 * 3600; b.cycle()           # cools + cooldown passed -> re-armed
-    assert b.db.execute("SELECT COUNT(*) FROM blocked").fetchone()[0] == 0
-    api.pred = -0.01; api.t += 60; b.cycle()               # new episode -> opens
+    assert b.db.execute("SELECT COUNT(*) FROM positions").fetchone()[0] == 1   # trail still hot: no re-entry
+    api.settle(0.06); b.cycle()                              # trail cools under 1%: re-armed, no entry
+    assert b.db.execute("SELECT COUNT(*) FROM blocked").fetchone()[0] == 0 and not b.open_pos()
+    api.settle(-0.05); b.cycle()                             # new episode: trail back over 2% -> opens
     assert len(b.open_pos()) == 1
 
 
@@ -201,7 +212,7 @@ def test_close_fills_at_the_book_vwap_for_the_held_quantities(tmp_path):
     b = cp.Book(cfg, api, now=lambda: api.t, log=lambda *a: None)
     b.cycle()
     p = b.open_pos()[0]
-    api.t += 4 * 3600; api.rates["XUSDT"].append((api.t - 1, 0.0001)); b.cycle()   # positive settlement -> close
+    api.settle(0.06); b.cycle()                              # trail cools -> close
     c = b.db.execute("SELECT * FROM positions").fetchone()
     assert c["status"] == "closed" and c["exit_perp_px"] == 1.0 and c["exit_spot_px"] == 1.0
     assert abs(c["spot_qty"] - p["spot_qty"]) < 1e-9
