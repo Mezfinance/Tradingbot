@@ -49,6 +49,8 @@ F_N1 = F_N + ["other_buys_C", "other_buy_rel", "sells_C", "move_C", "failed_C"]
 # what the live creation probe can compute the moment it sees the create_pool shred (12-06, train = serve):
 # seed SOL / tokens from the instruction data (tokens in UI units via the mint's decimals) and the UTC hour.
 F_CREATE = ["log_seed_sol", "log_seed_tok", "hour_sin", "hour_cos"]
+# + creator history (known at the create shred, but the box needs a creator history file to serve it)
+F_CREATE_PRIOR = F_CREATE + ["creator_prior", "creator_prior_pulled"]
 
 
 def features(results, pulled):
@@ -214,6 +216,8 @@ def main(argv=None):
     L += evaluate(results, "N+1", F_N1, a.pools_day, a.sol_usd)
     L += ["", "== Part 3: creation-time filter for the live probe (features known at the create_pool shred)"]
     L += evaluate(results, "N bundle", F_CREATE, a.pools_day, a.sol_usd, export=a.export_model)
+    L += ["", "== Part 3b: creation-time filter + creator history (prior pools, prior LP pulls)"]
+    L += evaluate(results, "N bundle", F_CREATE_PRIOR, a.pools_day, a.sol_usd)
     print("\n".join(L), flush=True)
     return 0
 
