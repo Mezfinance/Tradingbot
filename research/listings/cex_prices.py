@@ -81,11 +81,15 @@ except Exception: out = {}
 todo = [e for e in events if not (e["kind"] == "A" and e["exchange"] == "bitget")]  # bitget A sample already fetched
 if ALL:  # fresh expansion run: price the 400-event Bitget A sample too
     todo += [e for e in events if id(e) in keep_bitget]
-for i, e in enumerate(todo):
-    key = f"{e['kind']}:{e['exchange']}:{e['base']}:{int(e['ts'])}"
-    if key in out: continue
+# 12-06: one thread per venue group (A = listing venue, B = first reference venue it would try; the big Binance
+# group split into 4), same per-event logic, checkpoint to cex/prices.json every 25 events, resumes on restart.
+import threading
+from concurrent.futures import ThreadPoolExecutor
+lock = threading.Lock()
+
+
+def price(e):
     t0 = e["ts"]
-    if e.get("day_only"): continue   # no listing hour known (s1_trades skips it too)
     if e["kind"] == "A":
         venue, a, b = e["exchange"], t0 - H, t0 + 7 * 86400 + H
         rows = FETCH[venue](e, a, b) if venue in FETCH else []
@@ -95,7 +99,40 @@ for i, e in enumerate(todo):
             rows = FETCH[v](e, t0 - 7 * 86400 - H, t0 + 7 * 86400 + H)
             if len(rows) > 50: venue = v; break
     rows = sorted(set(rows))
-    out[key] = {"venue": venue, "series": [[round((t - t0) / H, 2), p] for t, p in rows]}
-    if i % 25 == 0:
-        json.dump(out, open("cex/prices.json", "w")); print(i, len(todo), flush=True)
+    return {"venue": venue, "series": [[round((t - t0) / H, 2), p] for t, p in rows]}
+
+
+def key(e): return f"{e['kind']}:{e['exchange']}:{e['base']}:{int(e['ts'])}"
+
+
+groups = {}
+for e in todo:
+    if e.get("day_only") or key(e) in out: continue   # day_only: no listing hour known (s1_trades skips it too)
+    if e["kind"] == "A": g = e["exchange"]
+    else: g = next((v for v in REF if v.replace("_ref", "") in e["prior_venues"]), "none")
+    groups.setdefault(g, []).append(e)
+for g in [g for g in groups if g == "binance" and len(groups[g]) > 400]:
+    es = groups.pop(g)
+    for k in range(4): groups[f"{g}#{k}"] = es[k::4]
+total = sum(len(v) for v in groups.values())
+print("to price:", total, "already done:", len(out), "groups:", {g: len(v) for g, v in sorted(groups.items(), key=lambda kv: -len(kv[1]))}, flush=True)
+state = {"n": 0}
+
+
+def run(g):
+    for e in groups[g]:
+        try: r = price(e)
+        except Exception as err:  # noqa: BLE001
+            print(f"{g} {e['base']} error {type(err).__name__}: {str(err)[:100]}", flush=True); continue
+        with lock:
+            out[key(e)] = r; state["n"] += 1
+            if state["n"] % 25 == 0:
+                json.dump(out, open("cex/prices.json.tmp", "w")); os.replace("cex/prices.json.tmp", "cex/prices.json")
+                print(state["n"], total, flush=True)
+    print(f"{g} finished {len(groups[g])}", flush=True)
+
+
+import os
+with ThreadPoolExecutor(max_workers=24) as pool:
+    list(pool.map(run, sorted(groups, key=lambda g: -len(groups[g]))))
 json.dump(out, open("cex/prices.json", "w")); print("done", len(out), flush=True)

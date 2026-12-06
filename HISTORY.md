@@ -2,6 +2,10 @@
 
 Full dated status history of this repo, moved verbatim out of CLAUDE.md on 2026-11-28 to keep CLAUDE.md small. Newest entries first. Add detailed entries here; keep only a short summary in CLAUDE.md "Current state".
 
+## 2026-12-06 07:55 UTC: shortbook expansion step 8 (prices) sped up
+
+Step 6 finished after the threaded rewrite. Step 8 `cex_prices.py` had 13,926 events to price one at a time (775 done after a while, many hours left). Rewritten the same way: one thread per venue group (A = listing venue, B = first reference venue it tries; the Binance group split into 4), same per-event logic, checkpoint to `cex/prices.json` every 25 (atomic replace), resumes from what is already there; per-event errors are logged and retried on the next run. Tested offline on a fake venue.
+
 ## 2026-12-06 06:25 UTC: shortbook expansion full run, step 6 sped up
 
 Full run (started ~04:58 UTC) probe: all 33 venues USABLE (Bitfinex/WhiteBIT pass the first-day guard after the window fix). Steps 1-5 done: catalogue 18,277 rows, 16,737 events kept. Step 6 `cex_hours.py` ran 35+ min with no output: it asked each event's hour one call at a time across ~24 venues and wrote only at the end. Rewritten: one thread per venue (each venue still sequential), progress lines per venue, checkpoint `cex/hours_ckpt.json` (event key -> first hour or null) so a restart skips finished events; same results (tested offline on a fake venue: day_only / hour_fixed / price-key drop as before).
