@@ -2,6 +2,10 @@
 
 Full dated status history of this repo, moved verbatim out of CLAUDE.md on 2026-11-28 to keep CLAUDE.md small. Newest entries first. Add detailed entries here; keep only a short summary in CLAUDE.md "Current state".
 
+## 2026-12-07 00:15 UTC: hold sweep for the 180-second ceiling (`ceiling180.py --holds`)
+
+Jerome (23:44): "re-run the ceiling check to see what hold would actually make money". `ceiling180.py --holds 2,3,4,6,8,12,20,30,50,100 --fixed-sol 0.15` runs every hold in one process (data loaded once) and prints a summary table: oracle $/day before and after a 0.15 SOL fixed live cost per trade (the 12-05 dip runner's unexplained cost), and the filter's out-of-sample top 10% per time half (sized mean after the 1% fee, SOL per trade, net of the fixed cost, $/day), flagging the shortest hold that clears both on both halves. Long holds lose late-age candidates where the record ends (candidate count per hold shown). Steps `/mnt/project-files/creationbuy/step7_hold_sweep.txt` -> `ceiling_holds.out`. Results pending. Test `test_main_holds_sweep`.
+
 ## 2026-12-07 00:05 UTC: 180-second ceiling at 3- and 4-slot holds (`ceiling180.py --hold`)
 
 Jerome (12-06 23:36): "run the same test for ceilings on 3 and 4 slot holds in the first 180s". `research/tenx/ceiling180.py` gained `--hold N` (default 2): N+1 entry sells at the end of N+hold, same-slot at the end of N+hold-1, non-overlap and the filter's one-position rule use the same hold; nothing else changed (1% cost, 0.5% of pool, rugs -100%, joint_gate features, time halves both ways). Mac runs: `--hold 3 > ceiling180_h3.out`, `--hold 4 > ceiling180_h4.out` (steps `/mnt/project-files/creationbuy/step6_ceiling_h34.txt`). Results pending. Test `test_main_hold_flag`.

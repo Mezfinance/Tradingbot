@@ -54,3 +54,16 @@ def test_main_hold_flag(tmp_path, capsys):
         assert "hold 4 slots (sell lands 4 slots after the buy)" in out and "verdict" in out
     finally:
         c.HOLD = 2
+
+
+def test_main_holds_sweep(tmp_path, capsys):
+    rnd = random.Random(5)
+    f = tmp_path / "f.jsonl"
+    with open(f, "w") as fh:
+        for i in range(60):
+            fh.write(json.dumps({"pool": "P%d" % i, "token_mint": "M%d" % i, "create_ts": 1000 + i,
+                                 "rec": {"txs": _pool(rnd), "create_ts": 1000 + i}}) + "\n")
+    c.main(["--flows", str(f), "--holds", "2,4,8", "--fixed-sol", "0.01"])
+    out = capsys.readouterr().out
+    assert "# HOLD 8" in out and "SUMMARY BY HOLD" in out and "shortest hold where" in out
+    assert c.HOLD == 2

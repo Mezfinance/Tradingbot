@@ -48,6 +48,7 @@ from tradingbot import flurry_study as fl  # noqa: E402
 import joint_gate as jg  # noqa: E402
 
 HOLD = 2
+FIXED_SOL = 0.15          # live fixed cost per round trip (dip runner 12-05), on top of COST
 COST = 0.01
 FRAC = 0.005
 MIN_SOL = 20.0
@@ -164,7 +165,7 @@ def oracle_block(label, per_pool, n_pools, pools_day, sol_usd, by_file):
           f"with a winner")
     if not picks:
         print("    no winners")
-        return
+        return {"wpp": 0.0, "sol_w": float("nan"), "usd_day": 0.0}
     rets = np.asarray([x[3] for x in picks])
     wsol = np.asarray([x[2] for x in picks])
     print(f"    winners picked {len(picks)} = {len(picks) / max(n_pools, 1):.2f}/pool -> "
@@ -183,6 +184,7 @@ def oracle_block(label, per_pool, n_pools, pools_day, sol_usd, by_file):
         s = sum(x[2] for x in sub)
         print(f"      {os.path.basename(path):26} {len(pools):5d} pools  {len(sub) / max(len(pools), 1):5.2f} "
               f"winners/pool  {s / max(len(pools), 1):.4f} SOL/pool")
+    return {"wpp": len(picks) / max(n_pools, 1), "sol_w": float(wsol.mean()), "usd_day": per * pools_day * sol_usd}
 
 
 def filter_cuts(train_s, test_s, meta, test_rs, test_sol, n_pools, pools_day, sol_usd, cuts=(10, 5, 2)):
@@ -203,7 +205,12 @@ def filter_cuts(train_s, test_s, meta, test_rs, test_sol, n_pools, pools_day, so
         print(f"    top {c:>2}%: sized {stat(rs)}  {len(taken) / max(n_pools, 1):.2f} trades/pool  "
               f"SOL/pool {per:+.4f} -> ${per * pools_day * sol_usd:+,.0f}/day")
         if c == 10:
-            top10 = float(rs.mean()) if len(rs) else float("nan")
+            prof = rs * FRAC * test_sol[taken]
+            top10 = {"mean": float(rs.mean()) if len(rs) else float("nan"), "n": len(taken),
+                     "sol_trade": float(prof.mean()) if len(prof) else float("nan"),
+                     "net_fixed": float((prof - FIXED_SOL).mean()) if len(prof) else float("nan"),
+                     "per_pool": len(taken) / max(n_pools, 1),
+                     "net_day_usd": float((prof - FIXED_SOL).sum()) / max(n_pools, 1) * pools_day * sol_usd}
     return top10
 
 
@@ -214,19 +221,64 @@ def main(argv=None):
     ap.add_argument("--pools-day", type=float, default=958.0)
     ap.add_argument("--sol-usd", type=float, default=57.0)
     ap.add_argument("--hold", type=int, default=2, help="slots from buy landing to sell landing (default 2)")
+    ap.add_argument("--holds", help="comma list, e.g. 2,3,4,6,8,12,20,30,50,100: run each in turn + summary table")
+    ap.add_argument("--fixed-sol", type=float, default=0.15, help="live fixed cost per trade in SOL (default 0.15)")
     a = ap.parse_args(argv)
-    global HOLD
-    HOLD = max(1, a.hold)
+    global HOLD, FIXED_SOL
+    FIXED_SOL = a.fixed_sol
+    holds = [max(1, int(h)) for h in a.holds.split(",")] if a.holds else [max(1, a.hold)]
     pulled = json.load(open(a.pulled)) if a.pulled else {}
     fl.PULL_GUARD, fl.DROP_ARTIFACTS, fl.MIN_SOL_RES = True, True, MIN_SOL
-    max_age = int(AGE_S / SLOT_S)
     comb = al.Combined(a.flows)
+    summary = []
+    try:
+        for h in holds:
+            HOLD = h
+            if len(holds) > 1:
+                print("\n" + "#" * 100 + f"\n# HOLD {h}\n" + "#" * 100)
+            summary.append((h, run_hold(a, comb, pulled)))
+            sys.stdout.flush()
+    finally:
+        HOLD = 2
+    if len(holds) > 1:
+        print_summary(summary, a)
+
+
+def print_summary(summary, a):
+    print("\n" + "=" * 100)
+    print(f"SUMMARY BY HOLD (N+1 entry, 0.5% of pool, {COST * 100:g}% fee in every return, live fixed cost "
+          f"{FIXED_SOL:g} SOL/trade, SOL ${a.sol_usd:g}, {a.pools_day:g} pools/day)")
+    print("  oracle = perfect foresight; filter = out-of-sample top 10%, fit early->test late / fit late->test early")
+    print(f"  {'hold':>4} {'sec':>5} {'cands':>8} {'all mean':>9} | {'orc w/pool':>10} {'SOL/win':>8} {'orc $/day':>10} {'orc-fixed':>10} "
+          f"| {'top10 mean A/B':>16} {'SOL/trade A/B':>16} {'net-fixed SOL A/B':>19} {'net $/day A/B':>16}")
+    first_ok = None
+    for h, r in summary:
+        o, f = r["oracle"], r["filter"]
+        def pair(k, fmt):
+            vals = [x.get(k, float("nan")) if isinstance(x, dict) else float("nan") for x in f] or [float("nan")] * 2
+            return "/".join(fmt.format(v) for v in vals)
+        fee_ok = all(isinstance(x, dict) and x["mean"] > 0 for x in f) and len(f) == 2
+        fix_ok = all(isinstance(x, dict) and x["net_fixed"] > 0 for x in f) and len(f) == 2
+        tag = "CLEARS fixed cost" if fix_ok else ("clears fee only" if fee_ok else "")
+        if fix_ok and first_ok is None:
+            first_ok = h
+        print(f"  {h:>4} {h * SLOT_S:>5.1f} {r['n']:>8} {100 * r['all_mean']:>+8.2f}% | {o['wpp']:>10.2f} "
+              f"{o['sol_w']:>8.4f} {o['usd_day']:>10,.0f} {o.get('usd_day_fixed', 0):>10,.0f} | {pair('mean', '{:+.2%}'):>16} "
+              f"{pair('sol_trade', '{:.4f}'):>16} {pair('net_fixed', '{:+.4f}'):>19} "
+              f"{pair('net_day_usd', '{:+,.0f}'):>16}  {tag}")
+    print("  shortest hold where the filter's top 10% clears fee AND fixed cost on both halves: "
+          + (f"{first_ok} slots" if first_ok else "none"))
+
+
+def run_hold(a, comb, pulled):
+    max_age = int(AGE_S / SLOT_S)
     metas = sorted(comb.metas, key=lambda m: m.get("create_ts") or 0)
     prior = Counter()
     win_n1, win_ss = {}, {}
     by_file_n1, by_file_ss = defaultdict(list), defaultdict(list)
     X, RS, SOL, META, CT = [], [], [], [], []
     all_n1, all_ss = [], []
+    orc_fixed_sol = 0.0
     for m in metas:
         pool = m["pool"]
         rec = comb.get(pool)
@@ -257,6 +309,8 @@ def main(argv=None):
         if rows:
             by_file_n1[path].append(pool)
             win_n1[pool] = best_schedule(cand)
+            fx = [(b, e, sol - FIXED_SOL, r_, ag) for b, e, sol, r_, ag in cand if sol > FIXED_SOL]
+            orc_fixed_sol += sum(x[2] for x in best_schedule(fx))
         # same slot
         pull = pull_estimate(flow, create_ts, pulled.get(pool))
         ss = same_slot_rows(rec, flow, pull, HOLD, COST, FRAC, MIN_SOL, max_age)
@@ -277,15 +331,21 @@ def main(argv=None):
     print(f"  every N+1 candidate  sized {stat(all_n1)}")
     print(f"  every same-slot one  sized {stat(all_ss)}")
     print("\n=== part 1: oracle (only winners, best non-overlapping set per pool) ===")
-    oracle_block("N+1 entry (live fills)", win_n1, sum(len(v) for v in by_file_n1.values()), a.pools_day,
+    orc = oracle_block("N+1 entry (live fills)", win_n1, sum(len(v) for v in by_file_n1.values()), a.pools_day,
                  a.sol_usd, by_file_n1)
     oracle_block("same-slot entry (best case)", win_ss, sum(len(v) for v in by_file_ss.values()), a.pools_day,
                  a.sol_usd, by_file_ss)
 
     print("\n=== part 2: filter at N+1 (features at the end of N, time halves both ways) ===")
+    n1_pools = sum(len(v) for v in by_file_n1.values())
+    orc["usd_day_fixed"] = orc_fixed_sol / max(n1_pools, 1) * a.pools_day * a.sol_usd
+    print(f"    oracle after the {FIXED_SOL:g} SOL fixed cost (only winners making more than it): "
+          f"${orc['usd_day_fixed']:,.0f}/day")
+    res = {"n": len(all_n1), "all_mean": float(np.mean(all_n1)) if all_n1 else float("nan"), "oracle": orc,
+           "filter": []}
     if len(X) < 200:
         print("  too few candidates")
-        return
+        return res
     X, RS, SOL, CT = np.asarray(X, dtype=np.float64), np.asarray(RS), np.asarray(SOL), np.asarray(CT)
     Y = (RS > 0).astype(np.float64)
     pools_sorted = []
@@ -300,14 +360,20 @@ def main(argv=None):
         if Y[tr].sum() < 10 or (~tr).sum() < 100:
             print(f"  {name}: too few rows")
             verdict.append(float("nan"))
+            res["filter"].append(None)
             continue
         model = jg.fit(X[tr], Y[tr])
         tr_s, te_s = jg.score(model, X[tr]), jg.score(model, X[~tr])
         te_idx = np.where(~tr)[0]
         n_pools = len({META[j][0] for j in te_idx})
         print(f"  {name} ({n_pools} test pools): all test slots sized {stat(RS[~tr])}")
-        verdict.append(filter_cuts(tr_s, te_s, [META[j] for j in te_idx], RS[~tr], SOL[~tr], n_pools,
-                                   a.pools_day, a.sol_usd))
+        t10 = filter_cuts(tr_s, te_s, [META[j] for j in te_idx], RS[~tr], SOL[~tr], n_pools,
+                          a.pools_day, a.sol_usd)
+        res["filter"].append(t10)
+        verdict.append(t10["mean"] if t10 else float("nan"))
+        if t10:
+            print(f"    top 10% per trade: {t10['sol_trade']:+.4f} SOL after the fee, {t10['net_fixed']:+.4f} SOL after "
+                  f"the {FIXED_SOL:g} SOL fixed cost -> ${t10['net_day_usd']:+,.0f}/day")
     beta, se, _mu, _sd = jg.fit(X, Y)
     print("  coefficients on everything (standardised; z = beta/se), top 8:")
     for nm, b, s in sorted(zip(jg.FEATS, beta[1:], se[1:]), key=lambda t: -abs(t[1] / t[2]) if t[2] else 0)[:8]:
@@ -315,6 +381,7 @@ def main(argv=None):
     ok = all(v == v and v > 0 for v in verdict)
     print("  verdict: top-10% sized mean " + " / ".join(f"{100 * v:+.2f}%" for v in verdict) +
           ("  PASS (positive both ways)" if ok else "  FAIL"))
+    return res
 
 
 if __name__ == "__main__":
