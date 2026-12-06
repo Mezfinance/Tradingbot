@@ -2,6 +2,10 @@
 
 Full dated status history of this repo, moved verbatim out of CLAUDE.md on 2026-11-28 to keep CLAUDE.md small. Newest entries first. Add detailed entries here; keep only a short summary in CLAUDE.md "Current state".
 
+## 2026-12-06 06:25 UTC: shortbook expansion full run, step 6 sped up
+
+Full run (started ~04:58 UTC) probe: all 33 venues USABLE (Bitfinex/WhiteBIT pass the first-day guard after the window fix). Steps 1-5 done: catalogue 18,277 rows, 16,737 events kept. Step 6 `cex_hours.py` ran 35+ min with no output: it asked each event's hour one call at a time across ~24 venues and wrote only at the end. Rewritten: one thread per venue (each venue still sequential), progress lines per venue, checkpoint `cex/hours_ckpt.json` (event key -> first hour or null) so a restart skips finished events; same results (tested offline on a fake venue: day_only / hour_fixed / price-key drop as before).
+
 ## 2026-12-06 05:15 UTC: shortbook expansion probe 3 and round-3 fixes; full run next
 
 Probe 2 rest: binance_perp USABLE (933 markets incl. delisted from the S3 index, 528 s). Probe 3: bingx, wazirx, bitkub (476 quote-ok after the symbol fix), hyperliquid_perp (232 launch times), gate_perp USABLE; bithumb and toobit NO. Bithumb's hourly reply had data but ended 20:00 UTC the day before: `to` is read as Korea time, now sent +9 h. Toobit: June 2025 hourly empty, last 6 h has 6 bars, so hourly history is recent only (accepted like HTX: older listings get no hour -> day_only, skipped). BingX probe 3 'first day 2025-05-05' for BTC was fake: it returns the latest `limit` bars before endTime; windows now 450 bars. Probe guard: a non-precise spot venue whose first day for its old test pair is missing or after 2024-01-04 is NO (it would invent new listings) - Bitfinex and WhiteBIT showed no first day in probe 1; base `first_day` windows no longer end in the future. Next: copy, step 4 full run (step 0 reruns the full probe).
