@@ -11,6 +11,7 @@ Jerome: before the step 11 rerun, look for money-making rules in the other excha
 - Losers: low-tier A spot (LBank/XT/MEXC/BingX/Phemex/KuCoin...) -9.8% (ex LBank -2.7%), B perp listings -4.5%, offshore B spot ~0, EM local B (Turkey/Thailand/Indonesia/India) -1.3%.
 - Live four ex B Coinbase: ~81/yr +13.1%. B Coinbase -2.7% here vs +5.9% in the old file; drift check pending (step 11 rerun + s1_compare).
 Not decided; live config unchanged.
+Follow-up 19:50: `s1_compare.py` also prints R1 (deduped, trade level) and tier-1 A combos; step 11 S1_ONLY list now adds A OKX, A Kraken, B Bitvavo, A Binance perp, A Hyperliquid perp.
 
 ## 2026-12-06 19:30 UTC: s1x data wiped, subset rerun for the overlap check
 

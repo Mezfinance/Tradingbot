@@ -111,7 +111,7 @@ for g, s, ov, nw in rows:
     pos, nh, _ = halves([(t["ts"], t["net"]) for t in nw]) if nw else (0, 0, "")
     flag = "PASS" if len(x) >= 20 and ci(x)[0] > 0 and pos == nh else ""
     print(f"{g:18}{len(s):6d}{len(ov):5d}{len(nw):5d}  {stats(x, yrs)}  {pos}/{nh}  dup mean {mean_s([t['net'] for t in ov]):>7}  {flag}")
-CANDS = ["A bithumb", "B bithumb", "B bitstamp", "A okx_perp", "B kraken", "B whitebit", "A binance", "B mexc"]
+CANDS = ["A bithumb", "B bithumb", "B bitstamp", "A okx_perp", "B kraken", "B whitebit", "A binance", "A okx", "A kraken", "B bitvavo", "A binance_perp", "A hyperliquid_perp"]
 print("\nnew-only half-years for the candidates:")
 for g, s, ov, nw in rows:
     if g in CANDS and nw:
@@ -125,7 +125,17 @@ def combo(names):
     return add
 print("\ncore + new-only trades of (deduped against core and each other):")
 for names in (["A bithumb"], ["B bithumb"], ["B bitstamp"], ["A bithumb", "B bithumb"],
+              ["A binance", "A okx", "A bithumb", "A kraken"], ["A binance", "A okx", "A bithumb", "A kraken", "B bithumb"],
+              ["A okx_perp", "A binance_perp", "A hyperliquid_perp"],
               ["A bithumb", "B bithumb", "B bitstamp"], ["A bithumb", "B bithumb", "B bitstamp", "A okx_perp", "B kraken", "B whitebit"]):
     add = combo(set(names)); allx = corenet + [t["net"] for t in add]
     print(f"  + {'+'.join(names):52} adds {len(add):3d} ({len(add)/yrs:4.0f}/yr, mean {mean_s([t['net'] for t in add]):>7})  total {stats(allx, yrs)}")
+ncx = [t for t in nc if t["group"] != "B coinbase"]
+seen = [(base(t["key"]), t["ts"]) for t in ncx]; add = []
+for t in sorted([t for t in new if t["group"] in {"A binance", "A okx", "A bithumb", "A kraken"} and sh(t)], key=lambda t: t["ts"]):
+    if any(bb == base(t["key"]) and abs(ts - t["ts"]) <= WIN for bb, ts in seen): continue
+    seen.append((base(t["key"]), t["ts"])); add.append(t)
+r1 = ncx + add
+pos, nh, txt = halves([(t["ts"], t["net"]) for t in r1])
+print(f"\nR1 (live four minus B coinbase + A binance/okx/bithumb/kraken, deduped): {stats([t['net'] for t in r1], yrs)}  {pos}/{nh} halves+  {txt}")
 print("\ndone")
