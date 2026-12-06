@@ -97,3 +97,46 @@ def test_main_writes(monkeypatch, tmp_path):
     m.main(["--only", "kucoin", "--x-accounts", "", "--out", str(tmp_path)])
     rows = json.load(open(tmp_path / "ann_kucoin.json"))
     assert rows[0]["syms"] == ["FOO"] and rows[0]["kind"] == "spot"
+
+
+def load_prices2():
+    spec = importlib.util.spec_from_file_location("prices2", os.path.join(HERE, "..", "research", "annrun2", "prices2.py"))
+    m = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(m)
+    return m
+
+
+def test_prices2_events_and_kraken(monkeypatch, tmp_path):
+    m = load_prices2()
+    json.dump([{"venue": "kucoin", "title": "Permacast (PWT) Listed on KuCoin", "ts": 1796266620.0, "kind": "spot",
+                "syms": ["PWT"], "raw_times": ["2026-12-03 09:00"]},
+               {"venue": "kucoin", "title": "margin", "ts": 1796266000.0, "kind": "other", "syms": ["X"]}],
+              open(tmp_path / "ann_kucoin.json", "w"))
+    json.dump([{"venue": "kraken", "title": "Trading for Foo (FOO) starts now", "ts": 1796000000.0, "kind": "spot",
+                "syms": ["FOO"]}], open(tmp_path / "ann_kraken.json", "w"))
+    evs, skipped = m.events_from2(str(tmp_path))
+    assert [(e["venue"], e["sym"]) for e in evs] == [("kraken", "FOO"), ("kucoin", "PWT")]
+    assert evs[1]["stated_ts"] == 1796288400 and skipped[("kucoin", "other")] == 1
+
+    def fake_get(url, params=None):
+        if params["pair"] != "FOOUSD":
+            return {"error": ["EQuery:Unknown asset pair"]}
+        t0 = 1796000000 + 600
+        return {"error": [], "result": {"FOOUSD": [["1.5", "10", t0, "b", "m", ""], ["1.6", "5", t0 + 9, "s", "m", ""]],
+                                        "last": "x"}}
+    monkeypatch.setattr(m.P, "_get", fake_get)
+    lst = m.kraken_first_trade("FOO", 1796000000, 30)
+    assert lst["list_ts"] == 1796000600 and lst["list_open"] == 1.5 and not lst["pre_listed"]
+    assert m.kraken_first_trade("BAR", 1796000000, 30) is None
+
+
+def test_prices2_ref_skips_announcing_venue(monkeypatch):
+    m = load_prices2()
+    ann = 1796266620
+    rows = lambda vol: [[ann - 3600 * k, 1, 1, 1, 1.0, vol] for k in range(5, 0, -1)]
+    fakes = {n: (lambda s, a, b, iv: []) for n in m.P.USD_REFS}
+    fakes["kucoin"] = lambda s, a, b, iv: rows(9e9)
+    fakes["gate"] = lambda s, a, b, iv: rows(100)
+    monkeypatch.setattr(m.P, "USD_REFS", fakes)
+    ref, seen = m.pick_ref2({"venue": "kucoin", "sym": "PWT", "ann_ts": ann}, {"list_open_usd": 1.1})
+    assert ref["name"] == "gate" and [s["name"] for s in seen] == ["gate"]
