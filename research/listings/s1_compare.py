@@ -138,4 +138,27 @@ for t in sorted([t for t in new if t["group"] in {"A binance", "A okx", "A bithu
 r1 = ncx + add
 pos, nh, txt = halves([(t["ts"], t["net"]) for t in r1])
 print(f"\nR1 (live four minus B coinbase + A binance/okx/bithumb/kraken, deduped): {stats([t['net'] for t in r1], yrs)}  {pos}/{nh} halves+  {txt}")
+# PART 3 (12-06 19:45, Jerome: do the losing short groups work as LONGS?). Long on the same 7-day window under the same
+# cost model: long = -(short net) - 0.4% (0.2% round trip each way of the short's cost, funding sign flips).
+# Prints median / win / tails (ex-top-3, top-3 share of P&L) and the early path (hour 1 / hour 24) to spot a stale
+# first print (a jump in hour 1 = the entry price was not really available).
+print("\n=== PART 3: groups as LONGS (7-day long from the same entry, -0.4% vs the short's net), Bybit/Gate-listed coins ===")
+def at_h(path, h):
+    v = [r for hh, r in path if hh <= h]
+    return v[-1] if v else None
+print(f"{'group':18}{'n':>5}{'/yr':>5}{'mean':>8}{'med':>8}{'win':>5}  {'90% CI':>16}  {'ex-top3':>8} {'top3 share':>10}  halves      h1 med  h24 med  top trades")
+for g in sorted({t["group"] for t in new}):
+    s_ = [t for t in new if t["group"] == g and sh(t)]
+    if len(s_) < 15: continue
+    L = sorted(s_, key=lambda t: -(-t["net"] - 0.004))
+    x = [-t["net"] - 0.004 for t in L]
+    lo, hi = ci(x); tot = sum(x); ex3 = np.mean(x[3:]) if len(x) > 3 else float("nan")
+    pos, nh, _ = halves([(t["ts"], -t["net"] - 0.004) for t in s_])
+    h1 = [at_h(t.get("path") or [], 1) for t in s_]; h24 = [at_h(t.get("path") or [], 24) for t in s_]
+    h1 = [v for v in h1 if v is not None]; h24 = [v for v in h24 if v is not None]
+    top = ", ".join(f"{t['key'].split(':')[2]} {pct(-t['net'] - 0.004)}" for t in L[:3])
+    print(f"{g:18}{len(x):5d}{len(x)/yrs:5.0f}{pct(np.mean(x)):>8}{pct(np.median(x)):>8}{np.mean(np.array(x) > 0)*100:4.0f}%  [{lo*100:+6.1f},{hi*100:+6.1f}]  "
+          f"{pct(ex3):>8} {(sum(x[:3]) / tot * 100 if tot > 0 else float('nan')):9.0f}%  {pos}/{nh} halves+  "
+          f"{(pct(np.median(h1)) if h1 else '-'):>7} {(pct(np.median(h24)) if h24 else '-'):>8}  {top}")
+print("read: a long rule needs median > 0, win > 50%, ex-top3 mean > 0 and every half positive; h1 med far above 0 = suspect entry print.")
 print("\ndone")

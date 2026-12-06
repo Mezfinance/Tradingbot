@@ -2,6 +2,10 @@
 
 Full dated status history of this repo, moved verbatim out of CLAUDE.md on 2026-11-28 to keep CLAUDE.md small. Newest entries first. Add detailed entries here; keep only a short summary in CLAUDE.md "Current state".
 
+## 2026-12-06 20:00 UTC: losing short groups as longs (totals read + rerun readout)
+
+Jerome: do the venues that lose as shorts work as longs? Under the backtest's cost model long = -(short net) - 0.4%, so from results_1206 (Bybit/Gate set): long mean = -short mean, long median = -short median, long win = 100 - short win. Most losers (A Bybit/KuCoin/Crypto.com/XT/Phemex/Poloniex/MEXC, B Gate perp/Bybit perp/Phemex/KuCoin perp...) have a POSITIVE short median and short win 54-64%: as longs the median loses and win < 50%; the positive long mean comes from a few moonshots (worst short trades -200..-500%), i.e. a lottery, not a rule. Exceptions worth a trade-level look: A LBank (long median ~+50%, win 71%, 22/yr, short 0/5 halves; likely a stale/illiquid first print on LBank's own candles, needs the hour-1 check), B BingX (long median +5.4%, win 64%, 17/yr), B Indodax (+1.4%, 55%), B Gate perp (long 5/5 halves but median -2.2%). `s1_compare.py` part 3 prints each group as a long (mean, median, win, CI, ex-top-3, top-3 share of P&L, halves, hour-1 / hour-24 median move, top trades); step 11 S1_ONLY now also includes the loser groups (~3,000 events, ~3-4 h).
+
 ## 2026-12-06 19:45 UTC: rules scan on the expansion group totals
 
 Jerome: before the step 11 rerun, look for money-making rules in the other exchanges using results_1206 only. Pooled the per-group half-year tables into baskets (n-weighted; CI approximated from group CIs, same-coin overlap ignored, so optimistic). Output `/mnt/project-files/shortbook-expand/rules_1206.txt` (scripts `parse.py`, `bask.py` beside it). Bybit+Gate:
