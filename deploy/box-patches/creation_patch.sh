@@ -23,12 +23,16 @@ here = os.path.dirname(os.path.abspath(path))
 for mod in ("creation_watch.py", "pumpswap.py", "localshred_consumer.py"):
     if not os.path.exists(os.path.join(here, mod)):
         sys.exit("%s missing beside the runner: copy it first, nothing written" % mod)
+# the prev2 runner finds the shred modules beside it or one level up (/root/ls): check with the same path
+env = dict(os.environ, PYTHONPATH=os.pathsep.join([here, os.path.dirname(here)] +
+                                                   [p for p in [os.environ.get("PYTHONPATH")] if p]))
 chk = subprocess.run([sys.executable, "-c",
-                      "import localshred_consumer as lc, creation_watch as cw, pumpswap as ps\n"
+                      "import localshred_consumer as lc, creation_watch as cw, pumpswap as ps, frontrun_live as fl\n"
+                      "print('consumer', lc.__file__, '| frontrun_live', fl.__file__)\n"
                       "for a in ('classify_instruction', 'is_handmade', 'PROGRAM', 'WSOL', 'Consumer'):\n"
                       "    getattr(lc, a)\n"
                       "assert cw.ps is not None and ps.parse_pool\n"
-                      "print('imports ok', cw.CREATE_POOL.hex())"], cwd=here, capture_output=True, text=True)
+                      "print('imports ok', cw.CREATE_POOL.hex())"], cwd=here, env=env, capture_output=True, text=True)
 if chk.returncode != 0:
     sys.exit("box modules don't import cleanly, nothing written:\n" + chk.stderr[-800:])
 print(chk.stdout.strip())

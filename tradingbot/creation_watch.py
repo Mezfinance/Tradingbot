@@ -34,7 +34,13 @@ try:                                       # in-package and box-flat both work
     from . import localshred_consumer as lc
     from .data import pumpswap as ps
 except ImportError:                        # noqa: E722
-    import localshred_consumer as lc
+    try:
+        import localshred_consumer as lc
+    except ImportError:                    # box: frontrun_live etc. live one level up (/root/ls) from prev2/
+        import os as _os
+        import sys as _sys
+        _sys.path.append(_os.path.dirname(_os.path.dirname(_os.path.abspath(__file__))))
+        import localshred_consumer as lc
     try:
         import pumpswap as ps
     except ImportError:
