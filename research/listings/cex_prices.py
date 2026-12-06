@@ -82,7 +82,7 @@ todo = [e for e in events if not (e["kind"] == "A" and e["exchange"] == "bitget"
 if ALL:  # fresh expansion run: price the 400-event Bitget A sample too
     todo += [e for e in events if id(e) in keep_bitget]
 # 12-06: one thread per venue group (A = listing venue, B = first reference venue it would try; the big Binance
-# group split into 4), same per-event logic, checkpoint to cex/prices.json every 25 events, resumes on restart.
+# group split into 4; since 12-06 11:20 UTC every group over 300), same per-event logic, checkpoint to cex/prices.json every 25 events, resumes on restart.
 import threading
 from concurrent.futures import ThreadPoolExecutor
 lock = threading.Lock()
@@ -111,7 +111,8 @@ for e in todo:
     if e["kind"] == "A": g = e["exchange"]
     else: g = next((v for v in REF if v.replace("_ref", "") in e["prior_venues"]), "none")
     groups.setdefault(g, []).append(e)
-for g in [g for g in groups if g == "binance" and len(groups[g]) > 400]:
+# any group over 300 events is split into 4 threads (12-06: the long single-venue tails set the run time)
+for g in [g for g in groups if len(groups[g]) > 300]:
     es = groups.pop(g)
     for k in range(4): groups[f"{g}#{k}"] = es[k::4]
 total = sum(len(v) for v in groups.values())

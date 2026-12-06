@@ -2,6 +2,10 @@
 
 Full dated status history of this repo, moved verbatim out of CLAUDE.md on 2026-11-28 to keep CLAUDE.md small. Newest entries first. Add detailed entries here; keep only a short summary in CLAUDE.md "Current state".
 
+## 2026-12-06 08:30 UTC: shortbook expansion step 8 tail split wider
+
+Step 8 reached 9,575 / 12,303 but slowed to ~20 events/min: the small venue groups had finished and the remaining long single-venue groups ran one thread each. `cex_prices.py` now splits every group over 300 events into 4 threads (it did this for Binance only). The 'binance#1..#3 finished 403' log lines are each shard's event count, not HTTP 403 errors. Swap = steps file step 9 (kill via /proc, chunked copy, md5 d0eb07e8, rerun s1_expand.sh; resumes from cex/prices.json).
+
 ## 2026-12-06 07:55 UTC: shortbook expansion step 8 (prices) sped up
 
 Step 6 finished after the threaded rewrite. Step 8 `cex_prices.py` had 13,926 events to price one at a time (775 done after a while, many hours left). Rewritten the same way: one thread per venue group (A = listing venue, B = first reference venue it tries; the Binance group split into 4), same per-event logic, checkpoint to `cex/prices.json` every 25 (atomic replace), resumes from what is already there; per-event errors are logged and retried on the next run. Tested offline on a fake venue.
