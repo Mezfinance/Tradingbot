@@ -2,6 +2,10 @@
 
 Full dated status history of this repo, moved verbatim out of CLAUDE.md on 2026-11-28 to keep CLAUDE.md small. Newest entries first. Add detailed entries here; keep only a short summary in CLAUDE.md "Current state".
 
+## 2026-12-06 21:00 UTC: carry paper book revived on the settled-average rule
+
+Jerome: 'let's turn the carry book back on but use your old rule of check the average funding'. No code change: the step 18 build from 12-05 (commit 2174333, md5 7e042df1c9022eb008580aa4bee7b1c7, 15 tests in tests/test_carry_paper.py) was never deployed before the 12-05 kill and is the version to run. Rule: entry when live funding <= -2%/d, borrow below it, and the next 2 expected settlements pay >= 2x the round-trip cost (tier fees + touch spreads + book walk); exit only when the settled 24 h average funding (since entry while younger) falls under 1%/d or borrow %/d >= it, never before the first settlement after entry; no exit on a live flip or a single positive print; 6 h cooldown after every close; entries sized to <= 0.5% round-trip slippage, fills at VWAP. Steps 18a (stop) -> 18b (3-part base64 upload, check md5) -> 18c (restart) -> 18d (tail) in /mnt/project-files/carry/step8_paper.txt. Open question to Jerome: should entry also wait for the settled average instead of the live rate.
+
 ## 2026-12-06 20:30 UTC: shorter holds readout (s1_compare part 4)
 
 Jerome: do shorter holds work just as well? The group totals only have the 7-day exit, so this needs the per-trade price paths from the rerun. `s1_compare.py` part 4 (md5 4d527fb6) exits each trade at 1h, 4h, 12h, 1d, 2d, 3d, 5d and 7d (last hourly price at or before the hold; short = -move - 0.2% + funding pro rata; long = move - 0.2% - funding pro rata) and prints mean, median, win, 90% CI, positive half-years and return per day held for the live four, R1, each candidate short group (n >= 10) and the long candidates (A LBank, B BingX, B Indodax, B Gate perp, B Bybit perp). A shorter hold only helps if it keeps the CI/halves bar AND the book is capital-bound (per-day return beats 7d). Copy step: steps file step 12, after ALL_DONE only (the running rerun is untouched).
