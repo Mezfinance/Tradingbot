@@ -161,4 +161,35 @@ for g in sorted({t["group"] for t in new}):
           f"{pct(ex3):>8} {(sum(x[:3]) / tot * 100 if tot > 0 else float('nan')):9.0f}%  {pos}/{nh} halves+  "
           f"{(pct(np.median(h1)) if h1 else '-'):>7} {(pct(np.median(h24)) if h24 else '-'):>8}  {top}")
 print("read: a long rule needs median > 0, win > 50%, ex-top3 mean > 0 and every half positive; h1 med far above 0 = suspect entry print.")
+
+# PART 4 (12-06 19:45, Jerome: do shorter holds work as well?). Same entry, exit after h hours on the hourly path;
+# short = -r(h) - 0.2% + funding x h/168 (funding is the event's 7-day figure); long = r(h) - 0.2% - funding x h/168.
+HOLDS = [1, 4, 12, 24, 48, 72, 120, 168]
+def at_hold(t, h):
+    v = [r for hh, r in (t.get("path") or []) if hh <= h]
+    return v[-1] if v else None
+def hold_rows(label, trades_, side):
+    print(f"  {label} (n {len(trades_)}, {side})")
+    for h in HOLDS:
+        x, tsn = [], []
+        for t in trades_:
+            r = at_hold(t, h)
+            if r is None: continue
+            f = (t.get("funding") or 0) * h / 168
+            v = (-r - 0.002 + f) if side == "short" else (r - 0.002 - f)
+            x.append(v); tsn.append((t["ts"], v))
+        if not x: continue
+        pos, nh, _ = halves(tsn); lo, hi = ci(x)
+        print(f"    {h:4d}h  mean {pct(np.mean(x)):>7}  med {pct(np.median(x)):>7}  win {np.mean(np.array(x) > 0)*100:3.0f}%  "
+              f"CI [{lo*100:+5.1f}, {hi*100:+5.1f}]  {pos}/{nh} halves+  per day held {pct(np.mean(x) * 24 / h):>7}")
+print("\n=== PART 4: hold length (same entry, exit after 1h .. 7d), Bybit/Gate-listed coins ===")
+hold_rows("live four", nc, "short")
+hold_rows("R1 (no B coinbase, + tier-1 first listings, deduped)", r1, "short")
+for g in ["B upbit", "B binance", "B coinbase", "A upbit", "A binance", "A okx", "A bithumb", "A kraken", "B bithumb", "B bitstamp", "A okx_perp"]:
+    sub = [t for t in new if t["group"] == g and sh(t)]
+    if len(sub) >= 10: hold_rows(g, sub, "short")
+for g in ["A lbank", "B bingx", "B indodax", "B gate_perp", "B bybit_perp"]:
+    sub = [t for t in new if t["group"] == g and sh(t)]
+    if len(sub) >= 10: hold_rows(g + " as LONG", sub, "long")
+print("read: 'per day held' = mean / days held; a shorter hold frees capital for more trades only if per-day beats 7d AND the book is capital-bound.")
 print("\ndone")
