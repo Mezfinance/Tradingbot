@@ -2,6 +2,10 @@
 
 Full dated status history of this repo, moved verbatim out of CLAUDE.md on 2026-11-28 to keep CLAUDE.md small. Newest entries first. Add detailed entries here; keep only a short summary in CLAUDE.md "Current state".
 
+## 2026-12-06 01:45 UTC: annrun2 step 3 analyse2.py
+
+Built `research/annrun2/analyse2.py` (stdlib, reads events.jsonl from prices2.py or prices.py). Entry = open of the first reference 1-minute candle at or after the notice minute + lag (1, 2, 5, 15 min); exit = open at the listing + 0/1/5/15/60 min; 0.3% round trip; events where the listing comes before the entry are skipped. Tables: by lag; venue x ref kind (cex/dex); venue x lead bucket; exit offset; halves by notice time; best/worst 5 and without the best 3; 'listing>=pre' = share of trades where the listing-open price is at or above the last close before the notice (tests Jerome's 'never below' claim). Peak only covers the stored candle windows (notice..+2 h, listing-60..+60 min). Offline test added (10 annrun2 tests pass). Waiting on Jerome's full prices2 run on machine annrun2 (8edde1a760d758); steps `/mnt/project-files/annrun2/step3_analyse.txt`.
+
 ## 2026-12-06 01:30 UTC: annrun2 notices fetched; prices2 probe ok
 
 Fetch (annrun2): KuCoin 641 rows (563 spot, 7 perp, 71 other) 2024-10-01..2026-12-03; Kraken 505 rows (240 spot) 2026-02-05..2026-12-03 (RSS + @krakenlistings). Gate via X @Gate: 746 posts back to 2026-07-26 (18 spot, 92 perp); MEXC via X @MEXC: 817 posts back to 2026-09-28 (17 spot, 63 perp); the X timelines ended well short of the 3,200 cap. Price probe: KuCoin PWT first 1 m candle 1796288400 = 09:00 UTC as stated in the notice (open 0.29 vs first-5-min median 0.59, so the opening print is unreliable); Kraken Trades API works (XTEN); KuCoin/MEXC FET 1 m full, Gate 1 m none (hourly only). prices2.py now mirrors prices.py's same-moment ref check (prices.RATIO_BAND), list_px (Kraken: median trade price over the first 5 min) and the pre_listed drop.
