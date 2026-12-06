@@ -2,6 +2,10 @@
 
 Full dated status history of this repo, moved verbatim out of CLAUDE.md on 2026-11-28 to keep CLAUDE.md small. Newest entries first. Add detailed entries here; keep only a short summary in CLAUDE.md "Current state".
 
+## 2026-12-06 01:00 UTC: announcement fetch done (annrun)
+
+Full fetch since 2024-10-01: Binance 755 notices (54 spot, 266 perp, 435 other: Earn/Margin/Convert adds, stock/TradFi), Bybit 1,218 (777 perp, 343 spot), OKX 171 (133 spot, 14 perp), Upbit 371 (220 KRW new-listing), Coinbase 843 @CoinbaseAssets posts back to Oct 2024 (timeline reached the start date), Bithumb only 5 (the v1 notices API returns the latest page only and ignores paging: no Bithumb history; Bithumb out of the backtest). prices.py now splits Binance titles itself: any 'Futures' title = perp event, 'Will List' without Alpha/Futures = spot (the fetch tagged 'Will List X on Binance Alpha and Binance Futures' as spot). md5 516915f8.
+
 ## 2026-12-06 00:15 UTC: announcement study step 2 built (prices.py)
 
 `research/annrun/prices.py`: per (venue, market, sym) earliest notice -> listing time from the announcing market's first candle (1 h then 1 m; `pre_listed` flag when the market already traded in the 3 days before, e.g. margin/earn adds or relaunches; notices after the listing dropped), reference = the deepest pre-existing USD CEX market (Binance spot/perp, Bybit spot/linear, OKX spot/swap, Coinbase, KuCoin, MEXC, Gate hourly) or a DexScreener pair priced on GeckoTerminal minute candles, with a 3x price check against the new market's first print to drop same-ticker tokens. Stores ref 1 m candles around both moments, 1 h path, Binance 1 s where available. No exchange is reachable from the sandbox, so every fetcher is unverified until the probe in `/mnt/project-files/annrun/step2_prices.txt` runs; known limits: no historical order books (impact will come from minute volume), Gate has no 1 m history, CEX-only coins on venues outside the list (Bitget, HTX, ...) fall to DEX or no_ref.

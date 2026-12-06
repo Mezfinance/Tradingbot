@@ -266,12 +266,17 @@ def events_from(ann_dir):
             if any(w in t for w in ("TradFi", "Stock", "stock", "Pre-Market", "Pre-market")):
                 continue
             if v == "coinbase":
-                market = "spot"
+                markets = ["spot"]
+            elif v == "binance":   # 'Binance Will List X on Binance Alpha and Binance Futures' etc.
+                markets = (["perp"] if "Futures" in t else []) + \
+                          (["spot"] if "Will List" in t and "Alpha" not in t and "Futures" not in t else [])
+                if not markets and r["kind"] in ("spot", "perp"):
+                    markets = [r["kind"]]
             elif r["kind"] in ("spot", "perp", "krw"):
-                market = r["kind"]
+                markets = [r["kind"]]
             else:
                 continue
-            for s in r.get("syms") or []:
+            for market, s in [(m, x) for m in markets for x in (r.get("syms") or [])]:
                 if s in ("USDT", "USDC", "USD", "KRW", "BTC", "ETH", "FDUSD", "USD1", "EUR"):
                     continue
                 k = (v, market, s)
