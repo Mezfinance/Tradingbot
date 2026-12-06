@@ -51,6 +51,8 @@ F_N1 = F_N + ["other_buys_C", "other_buy_rel", "sells_C", "move_C", "failed_C"]
 F_CREATE = ["log_seed_sol", "log_seed_tok", "hour_sin", "hour_cos"]
 # + creator history (known at the create shred, but the box needs a creator history file to serve it)
 F_CREATE_PRIOR = F_CREATE + ["creator_prior", "creator_prior_pulled"]
+# fire on the creator's first slot-C buy (entry right behind it): what is known at that moment
+F_CBUY = F_CREATE_PRIOR + ["creator_first_buy_rel", "txs_before_creator_buy"]
 
 
 def features(results, pulled):
@@ -77,6 +79,8 @@ def features(results, pulled):
             "sells_C": math.log1p(b["sells_C"]),
             "move_C": max(-1.0, min(mv, 1.0)),
             "failed_C": math.log1p(b["failed_C"]),
+            "creator_first_buy_rel": min((b.get("creator_first_buy_sol") or 0.0) / seed, 10.0) if seed else 0.0,
+            "txs_before_creator_buy": math.log1p(b.get("txs_before_creator_buy") or 0),
         }
         by_creator.setdefault(b["creator"], []).append(r["pool"])
 
@@ -200,6 +204,7 @@ def main(argv=None):
     ap.add_argument("--pulled", help="json {pool: pulled_ts or 0} (pulled_all.json)")
     ap.add_argument("--pools-day", type=float, default=958.0)
     ap.add_argument("--sol-usd", type=float, default=57.0)
+    ap.add_argument("--export-model-cbuy", help="write the creator-first-buy (F_CBUY) model json")
     ap.add_argument("--export-model", help="write the creation-time (F_CREATE) N bundle model json for the live probe")
     a = ap.parse_args(argv)
     pulled = json.load(open(a.pulled)) if a.pulled else {}
@@ -218,6 +223,11 @@ def main(argv=None):
     L += evaluate(results, "N bundle", F_CREATE, a.pools_day, a.sol_usd, export=a.export_model)
     L += ["", "== Part 3b: creation-time filter + creator history (prior pools, prior LP pulls)"]
     L += evaluate(results, "N bundle", F_CREATE_PRIOR, a.pools_day, a.sol_usd)
+    L += ["", "== Part 4: fire on the creator's first slot-C buy (entry right behind it; only pools where the creator "
+          "buys in C)", "-- every such pool, no filter: mid " + _st([t[1] for t in trades(results, "N creator 1st buy")])
+          + " | 0.5% " + _st([t[2] for t in trades(results, "N creator 1st buy")])]
+    L += oracle(results, "N creator 1st buy", a.pools_day, a.sol_usd)
+    L += evaluate(results, "N creator 1st buy", F_CBUY, a.pools_day, a.sol_usd, export=a.export_model_cbuy)
     print("\n".join(L), flush=True)
     return 0
 

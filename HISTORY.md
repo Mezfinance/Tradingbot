@@ -2,6 +2,10 @@
 
 Full dated status history of this repo, moved verbatim out of CLAUDE.md on 2026-11-28 to keep CLAUDE.md small. Newest entries first. Add detailed entries here; keep only a short summary in CLAUDE.md "Current state".
 
+## 2026-12-06 23:55 UTC: creation filter Part 4 (fire on the creator's first buy)
+
+Jerome: "we need to know if the creator buys, so test it on seeing the creator's first buy as well". `creation_buy.pool_result` adds the row "N creator 1st buy" (buy right behind the creator's first slot-C buy, sell 2 slots later; only pools where the creator buys in C) plus `creator_first_buy_sol` and `txs_before_creator_buy`. `creation_filter.py` Part 4 prints the unfiltered row, its oracle ceiling and a time-half filter on F_CBUY (creation-time features + creator history + first-buy SOL / seed + txs before it); `--export-model-cbuy` writes that model. Smoke-tested on a synthetic flows file. If Part 4 is the one that holds, the probe needs a fire-on-creator-buy mode (not built).
+
 ## 2026-12-06 23:40 UTC: creation filter Part 3b (creator history)
 
 Jerome asked why the creation-time model leaves out creator_bought_C / creator_buy_rel / creator_txs_C / creator_prior / creator_prior_pulled (hour sin/cos are already in). The probe fires on the create_pool shred to make slot C. The creator's slot-C buys come after that, and in the 48% of pools where the creator doesn't buy in C, "no buy" is only known once the slot is over. Creator history is known at creation, but the box has no creator history store yet. `creation_filter.py` now prints Part 3b (F_CREATE + creator_prior + creator_prior_pulled on time halves) so we can see whether history is worth serving before building it. Part 2 (N bundle, all features incl. the creator's slot-C buys) shows what waiting for the creator's buy would buy.

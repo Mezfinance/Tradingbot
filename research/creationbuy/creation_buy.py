@@ -150,8 +150,10 @@ def pool_result(rec, create_ts=None, pulled_ts=None):
     # bundling / activity
     b = {"creator_buys_C": 0, "other_buys_C": 0, "sells_C": 0, "creator_buys_C1_2": 0, "other_buys_C1_2": 0,
          "failed_C": 0, "chain_ok": 0, "chain_n": 0, "first_swap": None, "first_other_swap": None,
-         "snipe_sol": [0.0, 0.0, 0.0], "snipe_n": [0, 0, 0], "creator_sol_C": 0.0}
+         "snipe_sol": [0.0, 0.0, 0.0], "snipe_n": [0, 0, 0], "creator_sol_C": 0.0,
+         "creator_first_buy_sol": None, "txs_before_creator_buy": None}
     last_creator_C = ci
+    first_creator_buy = None
     prev = rows[ci]
     for i in range(ci + 1, len(rows)):
         r = rows[i]
@@ -183,6 +185,10 @@ def pool_result(rec, create_ts=None, pulled_ts=None):
             prev = r
             if kind == "buy":
                 if r[_PAYER] == creator:
+                    if first_creator_buy is None:
+                        first_creator_buy = i
+                        b["creator_first_buy_sol"] = float(r[_SOLD] or 0.0)
+                        b["txs_before_creator_buy"] = b["chain_n"] - 1
                     b["creator_buys_C"] += 1
                 else:
                     b["other_buys_C"] += 1
@@ -201,6 +207,9 @@ def pool_result(rec, create_ts=None, pulled_ts=None):
     out = {}
     out["N best"] = trade(rows, ci, C + HOLD - 1, pull_est)
     out["N bundle"] = trade(rows, last_creator_C, C + HOLD - 1, pull_est)
+    # right behind the creator's FIRST buy in slot C (12-06, Jerome: fire on seeing it); only pools where it exists
+    out["N creator 1st buy"] = (trade(rows, first_creator_buy, C + HOLD - 1, pull_est)
+                                if first_creator_buy is not None else None)
     k1 = last_index_at_or_before(rows, C)
     out["N+1"] = trade(rows, k1, C + HOLD, pull_est)
     return {"rows": out, "bundle": b, "C": C}
