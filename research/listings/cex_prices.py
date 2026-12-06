@@ -58,45 +58,19 @@ def upbit(sym, a, b):
         if to <= a or len(d) < 200: break
         time.sleep(0.12)
     return [x for x in out if a <= x[0] <= b]
-def bithumb(sym, a, b):  # Upbit-compatible v1 API, KRW
-    out, to = [], b
-    for _ in range(3):
-        d = get("https://api.bithumb.com/v1/candles/minutes/60", {"market": sym, "count": 200, "to": iso(to).replace("T", " ").replace("Z", "")})
-        if not d or not isinstance(d, list): break
-        out += [(dt.datetime.strptime(x["candle_date_time_utc"], "%Y-%m-%dT%H:%M:%S").replace(tzinfo=dt.timezone.utc).timestamp(), float(x["trade_price"])) for x in d]
-        to = min(x[0] for x in out)
-        if to <= a or len(d) < 200: break
-        time.sleep(0.12)
-    return [x for x in out if a <= x[0] <= b]
-def bybit(sym, a, b):  # spot 1h, newest first, <= 1000 rows per call
-    out = []
-    for s in range(int(a), int(b), 900 * H):
-        d = get("https://api.bybit.com/v5/market/kline", {"category": "spot", "symbol": sym, "interval": "60",
-                                                           "start": s * 1000, "end": min(int(b), s + 899 * H) * 1000, "limit": 1000})
-        out += [(int(r[0]) / 1000, float(r[4])) for r in ((d or {}).get("result") or {}).get("list") or []]; time.sleep(0.1)
-    return out
-def kucoin(sym, a, b):  # spot 1h, rows [time s, open, close, ...], <= 1500 per call
-    out = []
-    for s in range(int(a), int(b), 1400 * H):
-        d = get("https://api.kucoin.com/api/v1/market/candles", {"symbol": sym, "type": "1hour", "startAt": s, "endAt": min(int(b), s + 1399 * H)})
-        out += [(int(r[0]), float(r[2])) for r in (d or {}).get("data") or []]; time.sleep(0.12)
-    return out
-def mexc(sym, a, b):  # spot 60m, rows [open ms, o, h, l, c, ...], <= 1000 per call
-    out = []
-    for s in range(int(a), int(b), 900 * H):
-        d = get("https://api.mexc.com/api/v3/klines", {"symbol": sym, "interval": "60m", "startTime": s * 1000, "endTime": min(int(b), s + 899 * H) * 1000, "limit": 1000})
-        out += [(int(r[0]) / 1000, float(r[4])) for r in (d if isinstance(d, list) else [])]; time.sleep(0.1)
-    return out
 FETCH = {"binance": lambda e, a, b: binance(e["base"], a, b), "okx": lambda e, a, b: okx(e["base"], a, b),
          "gate": lambda e, a, b: gate(e["base"], a, b), "coinbase": lambda e, a, b: coinbase(e["symbol"], a, b),
-         "bitget": lambda e, a, b: bitget(e["base"], a, b), "upbit": lambda e, a, b: upbit(e["symbol"], a, b),
-         "bithumb": lambda e, a, b: bithumb(e["symbol"], a, b), "bybit": lambda e, a, b: bybit(e["symbol"], a, b),
-         "kucoin": lambda e, a, b: kucoin(e["symbol"], a, b), "mexc": lambda e, a, b: mexc(e["symbol"], a, b)}
+         "bitget": lambda e, a, b: bitget(e["base"], a, b), "upbit": lambda e, a, b: upbit(e["symbol"], a, b)}
+if EXTRA:  # expansion venues: A events read the listing venue's own 1h candles through its adapter
+    from xvenues import REGISTRY
+    for _n, _v in REGISTRY.items():
+        FETCH.setdefault(_n, (lambda v: lambda e, a, b: v.candles(e["symbol"], "1h", a, b))(_v))
 REF = ["binance", "okx", "gate", "bitget"]  # reference venues fetched by base ticker
 if ALL:  # expansion run: B events whose only prior venues are KuCoin / Bybit spot can still be priced
-    FETCH["kucoin_ref"] = lambda e, a, b: kucoin(e["base"] + "-USDT", a, b)
-    FETCH["bybit_ref"] = lambda e, a, b: bybit(e["base"] + "USDT", a, b)
-    FETCH["mexc_ref"] = lambda e, a, b: mexc(e["base"] + "USDT", a, b)
+    from xvenues import REGISTRY as _R
+    FETCH["kucoin_ref"] = lambda e, a, b: _R["kucoin"].candles(e["base"] + "-USDT", "1h", a, b)
+    FETCH["bybit_ref"] = lambda e, a, b: _R["bybit"].candles(e["base"] + "USDT", "1h", a, b)
+    FETCH["mexc_ref"] = lambda e, a, b: _R["mexc"].candles(e["base"] + "USDT", "1h", a, b)
     REF = REF + ["kucoin_ref", "bybit_ref", "mexc_ref"]
 events = json.load(open("cex/events.json"))
 rng = random.Random(1)
@@ -111,9 +85,10 @@ for i, e in enumerate(todo):
     key = f"{e['kind']}:{e['exchange']}:{e['base']}:{int(e['ts'])}"
     if key in out: continue
     t0 = e["ts"]
+    if e.get("day_only"): continue   # no listing hour known (s1_trades skips it too)
     if e["kind"] == "A":
         venue, a, b = e["exchange"], t0 - H, t0 + 7 * 86400 + H
-        rows = FETCH[venue](e, a, b)
+        rows = FETCH[venue](e, a, b) if venue in FETCH else []
     else:
         rows, venue = [], None
         for v in [v for v in REF if v.replace("_ref", "") in e["prior_venues"]]:

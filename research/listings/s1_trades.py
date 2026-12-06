@@ -13,7 +13,8 @@ CORE_NAMES = {f"{a} {b}" for a, b in GROUPS}
 if ALL:  # expansion run: every group present in the events, core first
     GROUPS += sorted({(e["kind"], e["exchange"]) for e in ev.values()} - set(GROUPS))
 SETS = {"binance+bybit": {"binance", "bybit"}, "binance+bybit+gate": {"binance", "bybit", "gate"}}
-if ALL: SETS = {"bybit+gate (live venues)": {"bybit", "gate"}, **SETS}
+if ALL: SETS = {"bybit+gate (live venues)": {"bybit", "gate"}, "bybit+gate+hyperliquid": {"bybit", "gate", "hyperliquid"}, **SETS,
+                "any perp venue": {"binance", "bybit", "gate", "hyperliquid", "okx", "mexc", "kucoin", "aster"}}
 def norm(b):
     for p in ("1000000", "100000", "10000", "1000", "1M"):
         if b.startswith(p) and len(b) > len(p) + 1: return b[len(p):]
@@ -23,7 +24,7 @@ def half(ts):
 trades = []
 for k, v in px.items():
     e = ev.get(k)
-    if not e or (e["kind"], e["exchange"]) not in GROUPS: continue
+    if not e or (e["kind"], e["exchange"]) not in GROUPS or e.get("day_only"): continue
     s = v["series"]
     if e["kind"] == "A":
         h0 = min((h for h, p in s if h >= 0), default=None)

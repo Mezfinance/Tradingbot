@@ -35,32 +35,44 @@ probe("hyperliquid meta", lambda: len(c.post("https://api.hyperliquid.xyz/info",
 probe("bybit public trade files", lambda: c.get("https://public.bybit.com/trading/").status_code)
 probe("binance funding archive", lambda: c.get("https://data.binance.vision/data/futures/um/monthly/fundingRate/BTCUSDT/BTCUSDT-fundingRate-2025-06.zip").status_code)
 
-# --- new listing venues (expect: market count, then a list of daily candles whose first item has the fields used)
-def bithumb():
-    m = j("https://api.bithumb.com/v1/market/all")
-    krw = [x["market"] for x in m if x["market"].startswith("KRW-")]
-    d = j("https://api.bithumb.com/v1/candles/days", {"market": "KRW-BTC", "count": 3})
-    h = j("https://api.bithumb.com/v1/candles/minutes/60", {"market": "KRW-BTC", "count": 2, "to": "2025-06-01 00:00:00"})
-    return f"{len(krw)} KRW markets; day row keys {sorted(d[0])[:6]}...; 1h at 2025-06-01: {[x['candle_date_time_utc'] for x in h]}"
-probe("bithumb (new)", bithumb)
-
-def bybit():
-    ins = j("https://api.bybit.com/v5/market/instruments-info", {"category": "spot"})["result"]["list"]
-    usdt = [x for x in ins if x.get("quoteCoin") == "USDT"]
-    k = j("https://api.bybit.com/v5/market/kline", {"category": "spot", "symbol": "BTCUSDT", "interval": "60", "start": DAY0 * 1000, "end": (DAY0 + 3 * 3600) * 1000, "limit": 1000})["result"]["list"]
-    return f"{len(usdt)} USDT spot pairs; 1h 2025-06-01 00-03 UTC: {[dt.datetime.fromtimestamp(int(r[0]) / 1000, dt.timezone.utc).strftime('%H:%M') for r in k]} close {k[0][4]}"
-probe("bybit spot (new)", bybit)
-
-def kucoin():
-    s = j("https://api.kucoin.com/api/v2/symbols")["data"]
-    usdt = [x for x in s if x.get("quoteCurrency") == "USDT"]
-    k = j("https://api.kucoin.com/api/v1/market/candles", {"symbol": "BTC-USDT", "type": "1hour", "startAt": DAY0, "endAt": DAY0 + 3 * 3600})["data"]
-    return f"{len(usdt)} USDT pairs; 1h 2025-06-01 00-03 UTC: {[dt.datetime.fromtimestamp(int(r[0]), dt.timezone.utc).strftime('%H:%M') for r in k]} close {k[0][2]}"
-probe("kucoin spot (new)", kucoin)
-def mexc():
-    s = j("https://api.mexc.com/api/v3/exchangeInfo")["symbols"]
-    usdt = [x for x in s if x.get("quoteAsset") == "USDT"]
-    k = j("https://api.mexc.com/api/v3/klines", {"symbol": "BTCUSDT", "interval": "60m", "startTime": DAY0 * 1000, "endTime": (DAY0 + 3 * 3600) * 1000, "limit": 1000})
-    return f"{len(usdt)} USDT pairs; 1h 2025-06-01 00-03 UTC: {[dt.datetime.fromtimestamp(int(r[0]) / 1000, dt.timezone.utc).strftime('%H:%M') for r in k]} close {k[0][4]}"
-probe("mexc spot (new)", mexc)
+# --- every expansion venue (xvenues.py): market list, a known pair's daily + hourly candles in June 2025, first-day
+#     search, and for perp sources how many markets carry a launch time. Usable venues -> cex/venues_ok.json, which
+#     s1_expand.sh reads. One line per venue: USABLE / NO (reason).
+import json, os
+import xvenues as X
+os.makedirs("cex", exist_ok=True)
+D0, D1 = DAY0, DAY0 + 10 * 86400
+ok = []
+for v in X.ALL_VENUES:
+    t = time.time()
+    try:
+        mk = v.markets()
+        nq = sum(1 for m in mk if X.quote_ok(m.get("quote")))
+        nl = sum(1 for m in mk if m.get("listed_ts"))
+        d = v.candles(v.test_symbol, "1d", D0, D1)
+        if v.name == "htx":
+            h = v.candles(v.test_symbol, "1h", time.time() - 6 * 3600, time.time())
+        elif v.name == "kraken":
+            h = v.candles(v.test_symbol, "1h", D0, D0 + 2 * 3600)
+        else:
+            h = v.candles(v.test_symbol, "1h", D0, D0 + 6 * 3600)
+        fd = None if v.kind == "perp" or v.precise else v.first_day(v.test_symbol)
+        if v.name == "kraken": fd = v.first_day(v.test_symbol)
+        why = []
+        if not mk: why.append("no market list")
+        if v.kind == "spot" and not nq: why.append("no USD/USDT/KRW/EUR/... pairs")
+        if v.kind == "perp" and not nl: why.append("no launch times")
+        if len(h) < 2: why.append(f"hourly candles {len(h)}")
+        if v.kind == "spot" and not v.precise and v.name != "htx" and len(d) < 5: why.append(f"daily candles {len(d)}")
+        verdict = "USABLE" if not why else "NO (" + "; ".join(why) + ")"
+        if not why: ok.append(v.name)
+        fds = dt.datetime.fromtimestamp(fd, dt.timezone.utc).strftime("%Y-%m-%d") if fd else "-"
+        print(f"{verdict:8} {v.name:17} {v.kind:4} markets {len(mk):>5} quote-ok {nq:>5} launch-times {nl:>5} | {v.test_symbol}: "
+              f"1d {len(d):>3}  1h {len(h):>3}  first day {fds}  ({time.time() - t:.0f}s)"
+              + (f"  last error: {X.LAST_ERROR[v.name]}" if why and v.name in X.LAST_ERROR else ""), flush=True)
+    except Exception as e:  # noqa: BLE001
+        print(f"NO       {v.name:17} crashed: {type(e).__name__}: {str(e)[:200]}", flush=True)
+json.dump(ok, open("cex/venues_ok.json", "w"))
+print(f"usable venues ({len(ok)}): {','.join(ok)}", flush=True)
+print("not trackable:", "; ".join(f"{k} ({v})" for k, v in X.NOT_TRACKABLE.items()), flush=True)
 print("done", flush=True)

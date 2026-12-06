@@ -45,66 +45,45 @@ for m in get("https://api.upbit.com/v1/market/all") or []:
                                    "first_day": ts, "complete": True}
     if len(out) % 50 == 0: json.dump(out, open("cex/catalog_b.json", "w")); print("upbit", len(out), flush=True)
 json.dump(out, open("cex/catalog_b.json", "w"))
-# Extra listing venues (S1_EXTRA_VENUES, expansion run only). Same idea: first daily candle of each market.
-def first_by_windows(fetch, span_d=200):
-    """fetch(start_ts, end_ts) -> list of candle open times (s). Walk forward from START; first non-empty window wins."""
-    t = START
-    while t < time.time():
-        ts = fetch(t, t + span_d * 86400)
-        if ts: return min(ts)
-        t += span_d * 86400
-    return None
-if "bithumb" in EXTRA:  # Bithumb v1 API is Upbit-compatible (market/all, candles/days)
-    for m in get("https://api.bithumb.com/v1/market/all") or []:
-        if not m["market"].startswith("KRW-") or f"bithumb:{m['market']}" in out: continue
-        to, first = None, None
-        for _ in range(6):
-            d = get("https://api.bithumb.com/v1/candles/days", {"market": m["market"], "count": 200, **({"to": to} if to else {})})
-            time.sleep(0.12)
-            if not d or not isinstance(d, list): break
-            first = d[-1]["candle_date_time_utc"]
-            if len(d) < 200: break
-            to = first.replace("T", " ")
-        ts = dt.datetime.strptime(first, "%Y-%m-%dT%H:%M:%S").replace(tzinfo=dt.timezone.utc).timestamp() if first else None
-        out[f"bithumb:{m['market']}"] = {"exchange": "bithumb", "base": m["market"][4:], "quote": "KRW", "symbol": m["market"],
-                                         "first_day": ts}
-        if len(out) % 50 == 0: json.dump(out, open("cex/catalog_b.json", "w")); print("bithumb", len(out), flush=True)
-    json.dump(out, open("cex/catalog_b.json", "w"))
-if "bybit" in EXTRA:  # Bybit spot USDT pairs; kline list is newest first, rows [start ms, o, h, l, c, vol, turnover]
-    d = get("https://api.bybit.com/v5/market/instruments-info", {"category": "spot"}) or {}
-    for it in (d.get("result") or {}).get("list") or []:
-        if it.get("quoteCoin") != "USDT" or f"bybit:{it['symbol']}" in out: continue
-        def fb(a, b, sym=it["symbol"]):
-            k = get("https://api.bybit.com/v5/market/kline", {"category": "spot", "symbol": sym, "interval": "D",
-                                                              "start": int(a * 1000), "end": int(b * 1000), "limit": 1000})
-            time.sleep(0.1)
-            return [int(r[0]) / 1000 for r in ((k or {}).get("result") or {}).get("list") or []]
-        out[f"bybit:{it['symbol']}"] = {"exchange": "bybit", "base": it["baseCoin"], "quote": "USDT", "symbol": it["symbol"],
-                                        "first_day": first_by_windows(fb), "status": it.get("status")}
-        if len(out) % 50 == 0: json.dump(out, open("cex/catalog_b.json", "w")); print("bybit", len(out), flush=True)
-    json.dump(out, open("cex/catalog_b.json", "w"))
-if "kucoin" in EXTRA:  # KuCoin spot USDT pairs; candles newest first, rows [time s, o, c, h, l, vol, turnover], <= 1500
-    d = get("https://api.kucoin.com/api/v2/symbols") or {}
-    for it in d.get("data") or []:
-        if it.get("quoteCurrency") != "USDT" or f"kucoin:{it['symbol']}" in out: continue
-        def fk(a, b, sym=it["symbol"]):
-            k = get("https://api.kucoin.com/api/v1/market/candles", {"symbol": sym, "type": "1day", "startAt": int(a), "endAt": int(b)})
-            time.sleep(0.12)
-            return [int(r[0]) for r in (k or {}).get("data") or []]
-        out[f"kucoin:{it['symbol']}"] = {"exchange": "kucoin", "base": it["baseCurrency"], "quote": "USDT", "symbol": it["symbol"],
-                                         "first_day": first_by_windows(fk), "status": it.get("enableTrading")}
-        if len(out) % 50 == 0: json.dump(out, open("cex/catalog_b.json", "w")); print("kucoin", len(out), flush=True)
-    json.dump(out, open("cex/catalog_b.json", "w"))
-if "mexc" in EXTRA:  # MEXC spot USDT pairs (current list only); exchangeInfo has no listing time
-    d = get("https://api.mexc.com/api/v3/exchangeInfo") or {}
-    for it in d.get("symbols") or []:
-        if it.get("quoteAsset") != "USDT" or f"mexc:{it['symbol']}" in out: continue
-        def fm(a, b, sym=it["symbol"]):
-            k = get("https://api.mexc.com/api/v3/klines", {"symbol": sym, "interval": "1d", "startTime": int(a * 1000), "endTime": int(b * 1000), "limit": 1000})
-            time.sleep(0.1)
-            return [int(r[0]) / 1000 for r in (k if isinstance(k, list) else [])]
-        out[f"mexc:{it['symbol']}"] = {"exchange": "mexc", "base": it["baseAsset"], "quote": "USDT", "symbol": it["symbol"],
-                                      "first_day": first_by_windows(fm), "status": it.get("status")}
-        if len(out) % 50 == 0: json.dump(out, open("cex/catalog_b.json", "w")); print("mexc", len(out), flush=True)
-    json.dump(out, open("cex/catalog_b.json", "w"))
+# Extra listing venues (S1_EXTRA_VENUES, expansion run only; adapters in xvenues.py), one thread per venue (each
+# its own host). Spot venues -> this file (first daily candle, or the exact listing time where the venue publishes
+# one); perp-listing sources -> cex/catalog_perps.json rows like catalog_all (market "perp", exact launch times).
+# Per-venue checkpoints in cex/catalog_x/<venue>.json, so a rerun resumes.
+if EXTRA:
+    import os
+    from concurrent.futures import ThreadPoolExecutor
+    from xvenues import REGISTRY, quote_ok
+    os.makedirs("cex/catalog_x", exist_ok=True)
+
+    def run_venue(name):
+        v = REGISTRY.get(name)
+        if v is None: return name, {}, [], "unknown venue"
+        path = f"cex/catalog_x/{name}.json"
+        try: st = json.load(open(path))
+        except Exception: st = {"spot": {}, "perp": [], "done": False}
+        if st.get("done"): return name, st["spot"], st["perp"], "cached"
+        mk = [m for m in v.markets() if m.get("symbol") and m.get("base")]
+        if not mk: return name, st["spot"], st["perp"], "no markets"
+        for n, m in enumerate(mk):
+            if v.kind == "perp":
+                if m.get("listed_ts"):
+                    st["perp"].append({"exchange": name, "market": "perp", "base": m["base"].upper(), "quote": m.get("quote"),
+                                       "symbol": m["symbol"], "listed_ts": int(float(m["listed_ts"])), "status": "current"})
+                continue
+            key = f"{name}:{m['symbol']}"
+            if key in st["spot"] or not quote_ok(m.get("quote")): continue
+            ts = m.get("listed_ts") or v.first_day(m["symbol"])
+            st["spot"][key] = {"exchange": name, "base": m["base"].upper(), "quote": (m.get("quote") or "").upper(), "symbol": m["symbol"],
+                               "first_day": ts, "precise": bool(m.get("listed_ts")) or v.precise}
+            if n % 50 == 0:
+                json.dump(st, open(path, "w")); print(name, n, len(mk), flush=True)
+        st["done"] = True; json.dump(st, open(path, "w"))
+        return name, st["spot"], st["perp"], f"{len(mk)} markets"
+
+    perps = []
+    with ThreadPoolExecutor(max_workers=12) as ex:
+        for name, spot, prow, msg in ex.map(run_venue, EXTRA):
+            out.update(spot); perps += prow
+            print(f"venue {name}: {msg}, spot rows {len(spot)}, perp rows {len(prow)}", flush=True)
+    json.dump(out, open("cex/catalog_b.json", "w")); json.dump(perps, open("cex/catalog_perps.json", "w"))
 print("done", len(out), flush=True)

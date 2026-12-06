@@ -1,7 +1,7 @@
 """Shared settings for the Strategy 1 rebuild chain (s1_rebuild.sh / s1_expand.sh).
 Defaults reproduce the original core rebuild; the expansion run sets the env vars below.
   S1_GROUPS=all            keep every (kind, exchange) group instead of the four traded ones
-  S1_EXTRA_VENUES=a,b      extra listing venues for the catalogue: bithumb, bybit (spot), kucoin, mexc (spot)
+  S1_EXTRA_VENUES=a,b      extra listing venues (names in xvenues.REGISTRY; s1_expand.sh fills it from the probe)
   S1_CA=path               CA bundle (default: the research sandbox's, else the system store)"""
 import os
 _SANDBOX_CA = "/root/.ccr/ca-bundle.crt"

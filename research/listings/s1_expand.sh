@@ -1,11 +1,16 @@
-# Strategy 1 EXPANSION run: the s1_rebuild.sh chain with every listing group kept and Bithumb / Bybit spot / KuCoin / MEXC spot
-# added as listing sources (same rules, same costs). Run from an empty working folder holding scripts/ = copies of
-# research/listings/*.py. Result table: logs/12.txt ('GROUP SUMMARY'); trades in cex/s1_trades_all.json. ~2-3 h.
+# Strategy 1 EXPANSION run: the s1_rebuild.sh chain with every listing group kept and every trackable venue added as
+# a listing source (adapters in xvenues.py; spot venues + perp-listing sources), same rules, same costs.
+# Step 0 = the probe: only venues it marks USABLE (cex/venues_ok.json) go in. Run from an empty working folder holding
+# scripts/ = copies of research/listings/*.py. Result: logs/12.txt ('GROUP SUMMARY'); trades cex/s1_trades_all.json.
+# Several hours (catalogue of ~30 venues, then prices). Rerunning resumes from the last finished step.
 set -x
 cd "$(dirname "$0")"
-export S1_GROUPS=all S1_EXTRA_VENUES=bithumb,bybit,kucoin,mexc
 step() { [ -f "done.$1" ] && return 0; python -u scripts/$2 > logs/$1.txt 2>&1 && touch "done.$1" || { echo "FAILED $1"; exit 1; }; }
 mkdir -p logs liquid cex
+step 0 s1_probe_extra.py
+export S1_GROUPS=all
+export S1_EXTRA_VENUES=$(python -c "import json;print(','.join(json.load(open('cex/venues_ok.json'))))")
+echo "venues: $S1_EXTRA_VENUES"
 step 1 bn_list.py
 step 2 cex_catalog_all.py
 step 3 cex_catalog_b.py
