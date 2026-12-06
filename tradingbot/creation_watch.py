@@ -53,7 +53,28 @@ I_POOL, I_CREATOR, I_BASE, I_QUOTE, I_LP, I_BVAULT, I_QVAULT = 0, 2, 3, 4, 5, 9,
 FOLLOW_SLOTS = 2                           # follow swaps on a new pool through C+2
 VERIFY_DELAY_S = 5.0
 SUMMARY_S = 60.0
-VERIFY_KEYS = ("base_mint", "quote_mint", "lp_mint", "base_vault", "quote_vault", "creator_acct")
+# Swap discriminators decoded here directly (v1 + v2, same account layout: 0 pool, 3 base mint, 4 quote mint), so
+# the queue doesn't depend on the box's localshred_consumer version: the 12-06 box copy predates v2 decode and
+# its first live run listed sell_v2 / buy_v2 / buy_exact_quote_in_v2 as unknown.
+_V2 = {"sell": bytes.fromhex("5df6823ce7e940b2"), "buy": bytes.fromhex("b817ee6167c5d33d"),
+       "buy_q": bytes.fromhex("c2ab1c46684d5b2f")}
+SELL_ALL = frozenset(getattr(lc, "SELL_DISCS", frozenset())) | {_V2["sell"]}
+BUY_ALL = (frozenset(getattr(lc, "DIRECT_BUY_DISCS", getattr(lc, "BUY_DISCS", frozenset())))
+           | {_V2["buy"], _V2["buy_q"]})
+TOKEN_PROGRAMS = ("TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA", "TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb")
+VERIFY_KEYS = ("base_mint", "quote_mint", "lp_mint", "base_vault", "quote_vault", "creator_acct", "coin_creator")
+
+
+def lc_b58(b):
+    """base58 of raw bytes (Solana alphabet), stdlib only."""
+    alphabet = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz"
+    n = int.from_bytes(bytes(b), "big")
+    out = ""
+    while n:
+        n, r = divmod(n, 58)
+        out = alphabet[r] + out
+    pad = len(bytes(b)) - len(bytes(b).lstrip(b"\0"))
+    return "1" * pad + out
 
 
 def decode_create(program_id, accts, data, account_keys):
@@ -71,18 +92,44 @@ def decode_create(program_id, accts, data, account_keys):
     raw = bytes(data)
     base_in = int.from_bytes(raw[10:18], "little")
     quote_in = int.from_bytes(raw[18:26], "little")
+    coin_creator = lc_b58(raw[26:58]) if len(raw) >= 58 else None
     return {"pool": k[I_POOL], "creator_acct": k[I_CREATOR], "base_mint": base, "quote_mint": quote,
             "lp_mint": k[I_LP], "base_vault": k[I_BVAULT], "quote_vault": k[I_QVAULT], "token_mint": token,
             "sol_pair": WSOL in (base, quote), "handmade": lc.is_handmade(token),
             "index": int.from_bytes(raw[8:10], "little"), "base_in": base_in, "quote_in": quote_in,
-            "sol_in": quote_in if quote == WSOL else (base_in if base == WSOL else None)}
+            "sol_in": quote_in if quote == WSOL else (base_in if base == WSOL else None),
+            "coin_creator": coin_creator}
+
+
+def decode_swap(program_id, accts, data, account_keys, payer):
+    """-> (pool, is_token_buy, payer) for a top-level pumpswap swap (v1 or v2) on a SOL pair; None if not a swap;
+    'unreadable' if it is a swap whose accounts we can't resolve (e.g. behind an unresolved lookup table)."""
+    disc = bytes(data[:8]) if data is not None and len(data) >= 8 else None
+    if program_id != PROGRAM or disc is None:
+        return None
+    if disc in SELL_ALL:
+        inst_buy = False
+    elif disc in BUY_ALL:
+        inst_buy = True
+    else:
+        return None
+    try:
+        pool, base, quote = account_keys[accts[0]], account_keys[accts[3]], account_keys[accts[4]]
+    except (IndexError, TypeError, KeyError):
+        return "unreadable"
+    if (base == WSOL) == (quote == WSOL):
+        return "unreadable"
+    token_is_base = base != WSOL
+    return pool, inst_buy == token_is_base, payer
 
 
 class CreationWatch:
     """Feed it every transaction the consumer sees (`on_tx`); it never touches the consumer's own state."""
 
-    def __init__(self, write, fetch=None, clock=time.time, log=print, handmade_only=True):
+    def __init__(self, write, fetch=None, clock=time.time, log=print, handmade_only=True, on_create=None):
         self.write, self.fetch, self.clock, self.log = write, fetch, clock, log
+        self.on_create = on_create         # live probe hook: called with the event right after the create shred
+        self.on_mint = None                # live probe hook: (mint, decimals, token program) from InitializeMint(2)
         self.handmade_only = handmade_only
         self.slot_first = {}               # slot -> wall time its first tx reached us
         self.slot_n = Counter()            # slot -> txs seen so far (stream position)
@@ -115,15 +162,23 @@ class CreationWatch:
         creates, swaps = [], []
         for program_id, accts, data in instructions:
             if program_id != PROGRAM:
+                if (self.on_mint is not None and program_id in TOKEN_PROGRAMS and data is not None
+                        and len(data) >= 2 and data[0] in (0, 20) and accts):
+                    try:                   # InitializeMint (0) / InitializeMint2 (20): data[1] = decimals, acct 0 = mint
+                        self.on_mint(account_keys[accts[0]], data[1], program_id)
+                    except Exception:      # noqa: BLE001
+                        pass
                 continue
             c = decode_create(program_id, accts, data, account_keys)
             if c is not None:
                 creates.append(c)
                 continue
-            sw = lc.classify_instruction(program_id, accts, data, account_keys, payer)
-            if sw is not None:
+            sw = decode_swap(program_id, accts, data, account_keys, payer)
+            if sw == "unreadable":
+                self.n["swap_unreadable"] += 1
+            elif sw is not None:
                 swaps.append(sw)
-            elif len(data) >= 8:
+            elif data is not None and len(data) >= 8:
                 self.unknown[bytes(data[:8]).hex()] += 1
         for c in creates:
             self.n["creates"] += 1
@@ -135,21 +190,26 @@ class CreationWatch:
                       ms_left_in_slot=None, intx_buys=0, follow=[])
             self.open[c["pool"]] = ev
             self.n["handmade_creates"] += 1
+            if self.on_create is not None:
+                try:
+                    self.on_create(dict(ev))
+                except Exception as e:     # the probe must never break the stream
+                    self.log("[creation] on_create error %r" % (e,))
             if self.fetch is not None:
                 self._expected[c["pool"]] = {k: c[k] for k in VERIFY_KEYS}
                 self._verify_q.append((now + VERIFY_DELAY_S, c["pool"]))
-        for sw in swaps:
-            ev = self.open.get(sw.pool)
+        for sw_pool, sw_buy, sw_payer in swaps:
+            ev = self.open.get(sw_pool)
             if ev is None:
                 continue
-            if creates and any(c["pool"] == sw.pool for c in creates):
-                if sw.is_buy:
+            if creates and any(c["pool"] == sw_pool for c in creates):
+                if sw_buy:
                     ev["intx_buys"] += 1   # a buy in the creation tx itself
                 continue
             d = slot - ev["slot"]
             if 0 <= d <= FOLLOW_SLOTS:
-                ev["follow"].append([d, pos, "creator" if sw.payer == ev["payer"] else "other",
-                                     "buy" if sw.is_buy else "sell", round(1000 * (now - ev["seen_ts"]), 1)])
+                ev["follow"].append([d, pos, "creator" if sw_payer == ev["payer"] else "other",
+                                     "buy" if sw_buy else "sell", round(1000 * (now - ev["seen_ts"]), 1)])
         self._maybe_summary(now)
 
     def _on_new_slot(self, slot, now):
@@ -200,7 +260,7 @@ class CreationWatch:
                 else:
                     chain = {"base_mint": p["base_mint"], "quote_mint": p["quote_mint"], "lp_mint": p["lp_mint"],
                              "base_vault": p["base_vault"], "quote_vault": p["quote_vault"],
-                             "creator_acct": p["creator"]}
+                             "creator_acct": p["creator"], "coin_creator": p["coin_creator"]}
                     bad = [k for k in VERIFY_KEYS if chain[k] != exp[k]]
                     rec["ok"] = not bad
                     rec["fields_checked"] = list(VERIFY_KEYS)
@@ -231,10 +291,10 @@ class CreationWatch:
             return
         self._last_summary = now
         top = ", ".join("%s x%d" % (h, c) for h, c in self.unknown.most_common(4))
-        self.log("[creation] creates %d (hand-made SOL %d, closed %d) verify ok %d bad %d unknown %d | other "
-                 "pumpswap discs: %s" % (self.n["creates"], self.n["handmade_creates"], self.n["closed"],
+        self.log("[creation] creates %d (hand-made SOL %d, closed %d) verify ok %d bad %d unknown %d | swaps unreadable %d | "
+                 "other pumpswap discs: %s" % (self.n["creates"], self.n["handmade_creates"], self.n["closed"],
                                          self.n["verify_ok"], self.n["verify_bad"], self.n["verify_unknown"],
-                                         top or "none"))
+                                         self.n["swap_unreadable"], top or "none"))
 
 
 def summarize(path):

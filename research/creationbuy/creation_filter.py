@@ -46,6 +46,9 @@ CUTS = (10.0, 5.0, 2.0)
 F_N = ["log_seed_sol", "log_seed_tok", "creator_bought_C", "creator_buy_rel", "creator_txs_C", "creator_prior",
        "creator_prior_pulled", "hour_sin", "hour_cos"]
 F_N1 = F_N + ["other_buys_C", "other_buy_rel", "sells_C", "move_C", "failed_C"]
+# what the live creation probe can compute the moment it sees the create_pool shred (12-06, train = serve):
+# seed SOL / tokens from the instruction data (tokens in UI units via the mint's decimals) and the UTC hour.
+F_CREATE = ["log_seed_sol", "log_seed_tok", "hour_sin", "hour_cos"]
 
 
 def features(results, pulled):
@@ -140,7 +143,7 @@ def score(model, X):
     return np.hstack([np.ones((len(X), 1)), (X - mu) / sd]) @ beta
 
 
-def evaluate(results, entry, names, pools_day, sol_usd):
+def evaluate(results, entry, names, pools_day, sol_usd, export=None):
     tr = sorted(trades(results, entry), key=lambda t: t[0]["ts"])
     h = len(tr) // 2
     halves = (("fit early -> test late", tr[:h], tr[h:]), ("fit late -> test early", tr[h:], tr[:h]))
@@ -173,6 +176,17 @@ def evaluate(results, entry, names, pools_day, sol_usd):
         beta, se, _mu, _sd = fit(Xall, yall)
         L.append("  coefficients (fit on all, z = beta/se): " +
                  ", ".join(f"{n} {b:+.2f} (z {b / s:+.1f})" for n, b, s in zip(names, beta[1:], se[1:])))
+        if export:
+            m_all = fit(Xall, yall)
+            s_all = score(m_all, Xall)
+            model = {"entry": entry, "features": list(names), "beta": [float(x) for x in m_all[0]],
+                     "mu": [float(x) for x in m_all[2]], "sd": [float(x) for x in m_all[3]],
+                     "cuts": {str(c): float(np.percentile(s_all, 100 - c)) for c in CUTS},
+                     "n": len(tr), "winners": int(yall.sum()), "verdict_halves": passes,
+                     "units": "seed SOL and seed tokens in UI units (decimals applied); hour from create_ts UTC"}
+            with open(export, "w") as fh:
+                json.dump(model, fh, indent=1)
+            L.append(f"  model written to {export} (fit on all {len(tr)} pools; top-10% cut {model['cuts']['10.0']:+.4f})")
     L.append(f"  VERDICT {entry}: {'PASS' if passes and all(passes) else 'FAIL'} "
              f"(top-10% sized mean > 0 in both directions: {passes})")
     return L
@@ -184,6 +198,7 @@ def main(argv=None):
     ap.add_argument("--pulled", help="json {pool: pulled_ts or 0} (pulled_all.json)")
     ap.add_argument("--pools-day", type=float, default=958.0)
     ap.add_argument("--sol-usd", type=float, default=57.0)
+    ap.add_argument("--export-model", help="write the creation-time (F_CREATE) N bundle model json for the live probe")
     a = ap.parse_args(argv)
     pulled = json.load(open(a.pulled)) if a.pulled else {}
     results, skips, per_file = cb.run(a.flows, pulled)
@@ -197,6 +212,8 @@ def main(argv=None):
     L += ["", "== Part 2: winner filter, time halves"]
     L += evaluate(results, "N bundle", F_N, a.pools_day, a.sol_usd)
     L += evaluate(results, "N+1", F_N1, a.pools_day, a.sol_usd)
+    L += ["", "== Part 3: creation-time filter for the live probe (features known at the create_pool shred)"]
+    L += evaluate(results, "N bundle", F_CREATE, a.pools_day, a.sol_usd, export=a.export_model)
     print("\n".join(L), flush=True)
     return 0
 

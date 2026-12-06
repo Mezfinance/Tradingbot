@@ -10,13 +10,17 @@ KEYS = ["Creator1", "Pool1", "Cfg", TOK, WSOL, "Lp1", "x6", "x7", "x8", "BVault"
 
 
 def _create_ix(sol=30_000_000_000):
-    data = cw.CREATE_POOL + (0).to_bytes(2, "little") + (10**15).to_bytes(8, "little") + sol.to_bytes(8, "little")
+    data = (cw.CREATE_POOL + (0).to_bytes(2, "little") + (10**15).to_bytes(8, "little") + sol.to_bytes(8, "little")
+            + b"\0" * 32)                                     # coin_creator = none (hand-made)
     #       pool cfg creator base quote lp  6  7  8 bvault qvault
     return (lc.PROGRAM, [1, 2, 0, 3, 4, 5, 6, 7, 8, 9, 10], data)
 
 
-def _swap_ix(buy=True):
-    disc = next(iter(lc.BUY_DISCS)) if buy else next(iter(lc.SELL_DISCS))   # token is base: no orientation flip
+def _swap_ix(buy=True, v2=False):
+    if v2:
+        disc = bytes.fromhex("b817ee6167c5d33d") if buy else bytes.fromhex("5df6823ce7e940b2")
+    else:
+        disc = next(iter(lc.BUY_DISCS)) if buy else next(iter(lc.SELL_DISCS))   # token is base: no flip
     return (lc.PROGRAM, [1, 0, 2, 3, 4], disc + b"\0" * 16)
 
 
@@ -44,7 +48,7 @@ def test_event_latency_and_queue():
     clk.t += 0.010
     w.on_tx(50, KEYS, [_swap_ix()], "Creator1")               # creator buy in C
     clk.t += 0.020
-    w.on_tx(50, ["Other1"] + KEYS[1:], [_swap_ix()], "Other1")  # other buy in C
+    w.on_tx(50, ["Other1"] + KEYS[1:], [_swap_ix(v2=True)], "Other1")  # other buy in C (buy_v2)
     clk.t += 0.250
     w.on_tx(51, ["Other1"] + KEYS[1:], [_swap_ix(False)], "Other1")  # C+1 starts 400 ms after the creation
     w.on_tx(53, ["a"], [])                                    # past C+2: closes the event
@@ -95,3 +99,9 @@ def test_on_tx_never_raises_and_summarize(tmp_path, capsys):
     w.on_tx(53, ["a"], [])
     cw.summarize(str(f))
     assert "creations 1" in capsys.readouterr().out
+
+
+def test_unreadable_swap_counted():
+    w = cw.CreationWatch(lambda r: None, log=lambda s: None)
+    w.on_tx(50, ["a"], [(lc.PROGRAM, [1, 0, 2, 30, 40], bytes.fromhex("5df6823ce7e940b2") + b"\0" * 16)])
+    assert w.n["swap_unreadable"] == 1 and not w.unknown
