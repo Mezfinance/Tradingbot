@@ -31,7 +31,7 @@ def test_html_next_data(monkeypatch):
     html = '<html><script id="__NEXT_DATA__" type="application/json">' + json.dumps(
         {"props": {"pageProps": {"list": items, "nav": [{"x": 1}]}}}) + "</script></html>"
     pages = {1: html, 2: html.replace("Coin", "Old").replace('"id": ', '"id": 10')}
-    monkeypatch.setattr(m, "get", lambda url, params=None, raw=False, tries=4: pages.get(int(url.split("page=")[1]), ""))
+    monkeypatch.setattr(m, "get_html", lambda url, tries=3: pages.get(int(url.split("page=")[1]), ""))
     monkeypatch.setattr(m.time, "sleep", lambda s: None)
     rows = m.gate(0, False)
     assert len(rows) == 10 and rows[0]["ts"] == 1760000000 and rows[0]["time_key"] == "release_timestamp"
@@ -49,23 +49,45 @@ def test_html_next_f(monkeypatch):
     assert rows[0]["ts"] == 1746093600
 
 
-def test_bitget_windows(monkeypatch):
+def test_bitget_cursor_then_windows(monkeypatch):
     m = load()
-    calls = []
 
     def fake(url, params=None, raw=False, tries=4):
-        calls.append(params)
-        if params.get("cursor"):
-            return {"code": "00000", "data": []}
-        e = params["endTime"] / 1000
-        return {"code": "00000", "data": [{"annId": str(int(e)) + str(i), "annTitle": "Bitget Will List Foo (FOO)",
-                                           "cTime": str(int((e - 3600 * (i + 1)) * 1000)), "annDesc": ""}
-                                          for i in range(10)]}
+        now = m.time.time()
+        if "startTime" not in params:   # cursor walk: 3 pages of 10, newest first
+            k = int(params.get("cursor") or 0)
+            if k >= 30:
+                return {"data": []}
+            return {"data": [{"annId": str(k + i + 1), "annTitle": "Bitget Will List Foo (FOO)", "annSubType": "spot",
+                              "cTime": str(int((now - 3600 * (k + i + 1)) * 1000))} for i in range(10)]}
+        return {"data": [{"annId": "w" + str(params["endTime"]), "annTitle": "Bitget Will Launch FOOUSDT Perpetual",
+                          "annSubType": "futures", "cTime": str(params["endTime"] - 1000)}]}
     monkeypatch.setattr(m, "get", fake)
     monkeypatch.setattr(m.time, "sleep", lambda s: None)
-    since = m.time.time() - 65 * 86400
-    rows = m.bitget(since, False)
-    assert len(rows) == 30 and all(r["ts"] >= since for r in rows)
+    rows = m.bitget(m.time.time() - 65 * 86400, False)
+    assert len(rows) == 30 + 3
+    assert m.kind_bitget("futures", "x") == "perp" and m.kind_bitget("copy_trading", "Bitget spot copy trade") == "other"
+    assert m.kind_bitget("spot", "Bitget Will List Foo (FOO)") == "spot"
+
+
+def test_kucoin_desc_time_and_kind():
+    m = load()
+    assert m.times_in("Trading: 09:00 on December 3, 2026 (UTC)") == ["2026-12-03 09:00"]
+    assert m.kind2("kucoin", "Permacast (PWT) Listed on KuCoin") == "spot"
+    assert m.kind2("kucoin", "KuCoin Spot to List Tokenized Stocks: GOOGLX, SPYX") == "other"
+
+
+def test_feed_and_articles():
+    m = load()
+    xml = ("<rss><channel><item><title><![CDATA[Trading for LayerZero (ZRO) starts now]]></title>"
+           "<link>https://blog.kraken.com/a</link><pubDate>Thu, 20 Jun 2024 15:00:00 +0000</pubDate>"
+           "<description>Trading starts 2024-06-20 16:00 UTC</description></item></channel></rss>")
+    r = m.parse_feed(xml, "kraken")[0]
+    assert r["ts"] == 1718895600 and r["raw_times"] == ["2024-06-20 16:00"]
+    html = ('<article class="c"><a href="/p/1"><h3>KTA is available for trading</h3></a>'
+            '<time datetime="2025-07-01T12:00:00+00:00">Jul 1</time></article>')
+    a = m.parse_articles_html(html, "kraken")[0]
+    assert a["title"] == "KTA is available for trading" and a["ts"] == 1751371200
 
 
 def test_main_writes(monkeypatch, tmp_path):

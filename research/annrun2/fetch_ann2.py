@@ -9,14 +9,16 @@ own folder, own output dir (default /tmp/ann2), own Fly machine. It imports help
   python fetch_ann2.py --since 2024-10-01 --out /tmp/ann2   # full fetch -> <out>/ann_<venue>.json
 
 Sources (each fails soft; a failed source prints FAILED and the rest still run):
-  bitget      api.bitget.com /api/v2/public/annoucements (sic) annType=coin_listings, walked back in 30-day
-              startTime/endTime windows (the API serves about one month per query), cursor = last annId.
-  kucoin      api.kucoin.com /api/v3/announcements annType=new-listings, 30-day windows, currentPage paging.
-  gate        www.gate.com/announcements/newlisting?page=N  (no REST history: the page's embedded JSON).
+  bitget      api.bitget.com /api/v2/public/annoucements (sic) annType=coin_listings: cursor walk (annId) with no
+              time window, then 30-day windows; kind from annSubType (spot / futures / copy_trading / ...).
+  kucoin      api.kucoin.com /api/v3/announcements annType=new-listings, 30-day windows, currentPage paging;
+              annDesc 'Trading: 09:00 on December 3, 2026 (UTC)' -> raw_times.
+  gate        gate.com / gate.io newlisting pages (no REST history; the page's embedded JSON). Probe 1: 403.
   mexc        www.mexc.com/announcements/new-listings?page=N (no public API: the page's embedded JSON).
-  kraken      blog.kraken.com WordPress REST (category asset-listings), date_gmt; titles say either
-              'Trading for X starts <date>' (a real pre-announcement) or 'X is available for trading' (at listing).
-  robinhood   X timeline (default @RobinhoodApp); Robinhood mostly posts when the coin is already live.
+  kraken      blog.kraken.com: WordPress REST via ?rest_route= (the /wp-json path 404s), else the category RSS feed
+              (?paged=N), else the listing pages' <article> cards. 'Trading for X starts <date>' posts are real
+              pre-announcements, 'X is available for trading' posts come at listing.
+  robinhood   X timeline (default @RobinhoodCrypto; @RobinhoodApp is mostly marketing). Mostly posts at go-live.
   hyperliquid X timeline (default @HyperliquidX); listings usually go live with the post.
 X needs X_BEARER_TOKEN in env (the supermeme secret). Pay-per-use X bills per post read: --x-max-posts caps each
 account (default 3200, the timeline limit). --x-accounts venue:handle,... overrides; e.g. add gate:<handle> or
@@ -31,16 +33,16 @@ sys.path[:0] = [HERE, os.path.join(HERE, "..", "annrun")]
 from fetch_ann import get, iso, syms_of, UA  # noqa: E402
 
 DAY = 86400
-X_CANDIDATES = ["RobinhoodApp", "RobinhoodCrypto", "HyperliquidX", "krakenfx", "gate", "gate_io", "MEXC_Listings",
-                "MEXC_Official", "MEXC", "bitgetglobal", "kucoincom"]
-X_DEFAULT = "robinhood:RobinhoodApp,hyperliquid:HyperliquidX"
+X_CANDIDATES = ["bitget", "Bitget_Listing", "BitgetListing", "GateListing", "Gate_Listing", "MEXC_Listing",
+                "MEXCListing", "MEXC_NewListing", "KrakenListings", "KuCoinListings"]
+X_DEFAULT = "robinhood:RobinhoodCrypto,hyperliquid:HyperliquidX"
 UTC_ANY = re.compile(r"(20\d\d-\d\d-\d\d[ T]\d\d:\d\d)(?::\d\d)?\s*\(?UTC\)?")
 
 
 def kind2(venue, title):
     t = title.lower()
     if any(w in t for w in ("delist", "removal", "will remove", "cease", "suspend", "maintenance", "rename",
-                            "migration", "swap of", "token swap", "rebrand")):
+                            "migration", "swap of", "token swap", "rebrand", "tokenized", "stock", "copy trade")):
         return "other"
     if any(w in t for w in ("perpetual", "futures", "usdt-m", "usdⓢ-m", "contract", " perp", "perps",
                             "pre-market", "premarket", "leverage")):
@@ -55,10 +57,37 @@ def kind2(venue, title):
                                 "listing", "listed", "#cryptolisting", "spot")):
             return "spot" if venue != "hyperliquid" or "spot" in t else "perp"
         return "other"
-    if any(w in t for w in ("will list", "listing", "lists", "spot", "world premiere", "launches", "will launch",
+    if any(w in t for w in ("will list", "listing", "lists", "listed", "spot", "world premiere", "launches", "will launch",
                             "available for trading", "trading starts", "gets listed", "now live")):
         return "spot"
     return "other"
+
+
+def kind_bitget(sub, title):
+    """Bitget tags every coin_listings notice with annSubType (spot, futures, copy_trading, margin, ...)."""
+    s = (sub or "").lower()
+    if not s:
+        return kind2("bitget", title)
+    if s in ("spot", "spot_listing", "new_listing", "innovation"):
+        return kind2("bitget", title) if kind2("bitget", title) == "other" else "spot"
+    if any(w in s for w in ("future", "contract", "perp", "swap", "usdt_m", "coin_m")):
+        return "perp"
+    return "other"
+
+
+MONTH_TIME = re.compile(r"(\d{1,2}:\d{2})\s*(?:\(UTC\)\s*)?on\s+([A-Z][a-z]+\s+\d{1,2},\s*20\d\d)\s*\(?UTC")
+
+
+def times_in(text):
+    """'2026-12-03 09:00 (UTC)' and KuCoin's '09:00 on December 3, 2026 (UTC)' -> ['YYYY-MM-DD HH:MM', ...]."""
+    out = [x.replace("T", " ") for x in UTC_ANY.findall(text or "")]
+    for hm, day in MONTH_TIME.findall(text or ""):
+        try:
+            out.append(dt.datetime.strptime(f"{' '.join(day.replace(',', ', ').split())} {hm}",
+                                            "%B %d, %Y %H:%M").strftime("%Y-%m-%d %H:%M"))
+        except ValueError:
+            pass
+    return out
 
 
 def _windows(since, step=30 * DAY):
@@ -71,8 +100,45 @@ def _windows(since, step=30 * DAY):
 
 # ---------------------------------------------------------------- API sources
 def bitget(since, probe):
+    """Cursor walk with no time window first (probe 1: a 30-day window back in 2024 returned nothing), then the
+    30-day windows, deduped by annId. Probe prints how far back the cursor walk reaches and the subtypes."""
     U = "https://api.bitget.com/api/v2/public/annoucements"
     out, seen = [], set()
+
+    def take(lst):
+        new = [a for a in lst if a.get("annId") not in seen]
+        for a in new:
+            seen.add(a.get("annId"))
+            out.append({"venue": "bitget", "id": a.get("annId"), "title": a.get("annTitle") or "",
+                        "ts": int(a["cTime"]) / 1000, "sub": a.get("annSubType"), "url": a.get("annUrl"),
+                        "desc": (a.get("annDesc") or "")[:300], "raw_times": times_in(a.get("annDesc"))})
+        return new
+
+    cursor = None
+    for page in range(1, 40 if probe else 3000):
+        p = {"annType": "coin_listings", "language": "en_US", "limit": 10}
+        if cursor:
+            p["cursor"] = cursor
+        d = get(U, p)
+        lst = d.get("data") or []
+        if probe and page == 1:
+            print("  code", d.get("code"), "msg", d.get("msg"), "items", len(lst))
+            print("  first raw item:", json.dumps(lst[0])[:500] if lst else json.dumps(d)[:300])
+        new = take(lst)
+        if not new or len(lst) < 10 or min(int(a["cTime"]) / 1000 for a in lst) < since:
+            break
+        cursor = lst[-1].get("annId")
+        if page % 50 == 0:
+            print(f"  bitget cursor page {page}: {len(out)} rows, oldest {iso(min(r['ts'] for r in out))}", flush=True)
+        time.sleep(0.25)
+    if out:
+        print(f"  bitget cursor walk: {len(out)} rows after {page} pages, oldest {iso(min(r['ts'] for r in out))}"
+              f"{' (probe stops at 39 pages)' if probe else ''}", flush=True)
+    if probe:
+        print("  subtypes:", dict(Counter(r["sub"] for r in out)))
+        for r in [r for r in out if r["sub"] != "copy_trading"][:25]:
+            print(f"    {iso(r['ts'])} [{r['sub']}] {r['title'][:90]}")
+        return out
     for s, e in _windows(since):
         cursor = None
         for _ in range(500):
@@ -80,33 +146,13 @@ def bitget(since, probe):
                  "startTime": int(s * 1000), "endTime": int(e * 1000)}
             if cursor:
                 p["cursor"] = cursor
-            d = get(U, p)
-            lst = d.get("data") or []
-            if probe:
-                print("  code", d.get("code"), "msg", d.get("msg"), "items", len(lst))
-                print("  first raw item:", json.dumps(lst[0])[:700] if lst else json.dumps(d)[:400])
-            new = [a for a in lst if a.get("annId") not in seen]
-            for a in new:
-                seen.add(a.get("annId"))
-                out.append({"venue": "bitget", "id": a.get("annId"), "title": a.get("annTitle") or "",
-                            "ts": int(a["cTime"]) / 1000, "sub": a.get("annSubType"), "url": a.get("annUrl"),
-                            "desc": (a.get("annDesc") or "")[:300],
-                            "raw_times": UTC_ANY.findall(a.get("annDesc") or "")})
-            if probe or len(lst) < 10 or not new:
+            lst = get(U, p).get("data") or []
+            if not take(lst) or len(lst) < 10:
                 break
             cursor = lst[-1].get("annId")
             time.sleep(0.25)
-        if out:
-            print(f"  bitget window to {iso(e)[:10]}: {len(out)} rows, oldest {iso(min(r['ts'] for r in out))}", flush=True)
-        if probe:
-            # one more call on an old window, to see whether history past a month is served
-            old = since + 5 * DAY
-            d = get(U, {"annType": "coin_listings", "language": "en_US", "limit": 10,
-                        "startTime": int(old * 1000), "endTime": int((old + 30 * DAY) * 1000)})
-            print(f"  old window {iso(old)[:10]}: items {len(d.get('data') or [])}",
-                  json.dumps((d.get("data") or [{}])[0])[:200])
-            break
-    return [r for r in out if r["ts"] >= since or probe]
+    print(f"  bitget total {len(out)} rows, oldest {iso(min(r['ts'] for r in out)) if out else None}", flush=True)
+    return [r for r in out if r["ts"] >= since]
 
 
 def kucoin(since, probe):
@@ -127,7 +173,7 @@ def kucoin(since, probe):
                 seen.add(a.get("annId"))
                 out.append({"venue": "kucoin", "id": a.get("annId"), "title": a.get("annTitle") or "",
                             "ts": int(a["cTime"]) / 1000, "url": a.get("annUrl"), "desc": (a.get("annDesc") or "")[:300],
-                            "raw_times": UTC_ANY.findall(a.get("annDesc") or "")})
+                            "raw_times": times_in(a.get("annDesc"))})
             if probe or page >= int(data.get("totalPage") or 1) or not lst:
                 break
             time.sleep(0.3)
@@ -149,6 +195,26 @@ TIME_KEYS = ("release_timestamp", "releaseTime", "release_time", "publishTime", 
              "time", "date", "updated_at")
 
 
+HTML_H = {"User-Agent": UA["User-Agent"], "Accept-Language": "en-US,en;q=0.9",
+          "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"}
+
+
+def get_html(url, tries=3):
+    last = None
+    for a in range(tries):
+        try:
+            with urllib.request.urlopen(urllib.request.Request(url, headers=HTML_H), timeout=25) as r:
+                return r.read().decode("utf-8", "replace")
+        except urllib.error.HTTPError as e:
+            last = f"HTTP {e.code}"
+            if e.code in (403, 404, 410, 451):
+                break
+        except Exception as e:  # noqa: BLE001
+            last = f"{type(e).__name__}: {e}"
+        time.sleep(1.5 * (a + 1))
+    raise RuntimeError(f"{url[:110]} -> {last}")
+
+
 def _blobs(html):
     out = []
     for m in re.finditer(r'<script[^>]*id="(__NEXT_DATA__|__NUXT_DATA__)"[^>]*>(.*?)</script>', html, re.S):
@@ -161,14 +227,27 @@ def _blobs(html):
             out.append((m.group(1), json.loads(m.group(2))))
         except ValueError:
             pass
-    # Next.js app router: self.__next_f.push([1,"..."]) string chunks; join, unescape, scan for JSON arrays
+    # Next.js app router: self.__next_f.push([1,"..."]) string chunks; join + unescape, then decode every
+    # JSON array that starts with an object (nesting-safe raw_decode)
     chunks = re.findall(r'self\.__next_f\.push\(\[1,"(.*?)"\]\)', html, re.S)
     if chunks:
         try:
             txt = json.loads('"' + "".join(chunks) + '"')
-            out.append(("__next_f", txt))
         except ValueError:
-            pass
+            txt = None
+        if txt:
+            dec, arrs, i = json.JSONDecoder(), [], 0
+            while True:
+                i = txt.find('[{"', i)
+                if i < 0:
+                    break
+                try:
+                    v, j = dec.raw_decode(txt, i)
+                    arrs.append(v)
+                    i = j
+                except ValueError:
+                    i += 3
+            out.append(("__next_f", arrs))
     return out
 
 
@@ -181,13 +260,13 @@ def _lists(obj, path="$", found=None):
         dicts = [x for x in obj if isinstance(x, dict)]
         if len(dicts) >= 3 and any(any(k in x for k in TITLE_KEYS) for x in dicts[:3]):
             found.append((path, dicts))
-        for i, v in enumerate(obj[:200]):
+        for i, v in enumerate(obj[:300]):
             _lists(v, f"{path}[{i}]", found)
     return found
 
 
 def _ts(v):
-    if isinstance(v, (int, float)) and v > 1e9:
+    if isinstance(v, (int, float)) and not isinstance(v, bool) and v > 1e9:
         return v / 1000 if v > 1e11 else float(v)
     if isinstance(v, str):
         if v.isdigit():
@@ -200,111 +279,232 @@ def _ts(v):
     return None
 
 
-def _rows_from_html(venue, html):
-    best = []
+def _time_key(a):
+    return next((k for k in TIME_KEYS if a.get(k) is not None and _ts(a.get(k))), None) or \
+        next((k for k, v in a.items() if re.search(r"(time|date|_at|At)$", k) and _ts(v)), None)
+
+
+def _candidates(html):
+    """Every list of titled dicts in the page's embedded JSON, best first: those with a time key, then size."""
+    c = []
     for name, blob in _blobs(html):
-        if isinstance(blob, str):   # __next_f text: pull every JSON array that holds titled dicts
-            for m in re.finditer(r'\[\{"[^\[\]]{0,4000}?"title"', blob):
-                depth, j = 0, m.start()
-                for j in range(m.start(), min(len(blob), m.start() + 400000)):
-                    c = blob[j]
-                    depth += c == "["
-                    depth -= c == "]"
-                    if depth == 0:
-                        break
-                try:
-                    arr = json.loads(blob[m.start():j + 1])
-                except ValueError:
-                    continue
-                for path, lst in _lists(arr, name):
-                    if len(lst) > len(best):
-                        best = lst
-            continue
         for path, lst in _lists(blob, name):
-            if len(lst) > len(best):
-                best = lst
+            tk = _time_key(lst[0])
+            c.append((bool(tk), len(lst), path, lst, tk))
+    c.sort(key=lambda x: (x[0], x[1]), reverse=True)
+    return c
+
+
+API_PATH = re.compile(r'["\'(]((?:https?://[a-z0-9.\-]+)?/[A-Za-z0-9_\-./]*(?:announce|article|notice|section|cms)'
+                      r'[A-Za-z0-9_\-./{}]*)')
+
+
+def _rows_from_html(venue, html):
+    c = _candidates(html)
+    best = c[0][3] if c and c[0][0] else []
     rows = []
     for a in best:
         title = next((a[k] for k in TITLE_KEYS if isinstance(a.get(k), str)), None)
-        tk = next((k for k in TIME_KEYS if a.get(k) is not None and _ts(a.get(k))), None)
+        tk = _time_key(a)
         if not title or not tk:
             continue
         rows.append({"venue": venue, "id": a.get("id") or a.get("articleId") or a.get("url") or title,
                      "title": title, "ts": _ts(a[tk]), "time_key": tk,
-                     "url": a.get("url") or a.get("link") or a.get("path")})
+                     "url": a.get("url") or a.get("link") or a.get("path") or a.get("urlLink")})
     return rows, best
+
+
+def discover(url):
+    """Probe helper: fetch a page and print what it holds (status, embedded lists with their keys, API paths)."""
+    try:
+        html = get_html(url, tries=1)
+    except Exception as e:  # noqa: BLE001
+        print(f"  {url} -> {e}")
+        return None
+    c = _candidates(html)
+    print(f"  {url} -> {len(html)} bytes, blobs {[n for n, _ in _blobs(html)]}, titled lists {len(c)}")
+    for has_t, n, path, lst, tk in c[:5]:
+        print(f"    list {n:3} time_key {tk} keys {list(lst[0])[:14]}")
+        print(f"      first: {json.dumps(lst[0], ensure_ascii=False)[:300]}")
+    paths = []
+    for m in API_PATH.findall(html):
+        if m not in paths and not m.endswith((".js", ".css", ".png", ".svg", ".webp")):
+            paths.append(m)
+    print(f"    paths: {paths[:15]}")
+    if html.lstrip()[:1] in "[{":
+        print("    json:", html.strip()[:300])
+    if "<item>" in html or "<entry>" in html:
+        print(f"    feed items {html.count('<item>') + html.count('<entry>')}, first:",
+              repr(html[html.find('<item>'):html.find('<item>') + 400]))
+    if not c:
+        i = html.find('"title"')
+        print("    html around first \"title\":", repr(html[max(0, i - 150):i + 300]) if i >= 0 else repr(html[:300]))
+    return html
 
 
 def web_list(venue, url_tmpl, since, probe, max_pages=1500):
     out, seen = [], set()
     for p in range(1, max_pages):
-        html = get(url_tmpl.format(page=p), raw=True)
-        rows, best = _rows_from_html(venue, html)
+        url = url_tmpl.format(page=p)
         if probe:
-            print(f"  page {p}: {len(html)} bytes, blobs {[n for n, _ in _blobs(html)]}, list {len(best)}, rows {len(rows)}")
-            print("  first raw item:", json.dumps(best[0], ensure_ascii=False)[:700] if best else None)
-            if not best:
-                i = html.find('"title"')
-                print("  no titled list found; html around first \"title\":", repr(html[max(0, i - 200):i + 400]) if i >= 0
-                      else repr(html[:500]))
+            html = discover(url)
+            if html is None:
+                raise RuntimeError("page not reachable")
+            rows, _ = _rows_from_html(venue, html)
+            print(f"  parsed rows {len(rows)}" + (f", first {rows[0]}" if rows else ""))
+            return rows
+        html = get_html(url)
+        rows, _ = _rows_from_html(venue, html)
         new = [r for r in rows if r["id"] not in seen]
         for r in new:
             seen.add(r["id"])
             out.append(r)
-        if out and not probe:
+        if out:
             print(f"  {venue} page {p}: {len(out)} rows, oldest {iso(min(r['ts'] for r in out))}", flush=True)
-        if probe or not new or min(r["ts"] for r in new) < since:
+        if not new or min(r["ts"] for r in new) < since:
             break
         time.sleep(0.8)
     return [r for r in out if r["ts"] >= since or probe]
 
 
+GATE_URLS = ["https://www.gate.com/announcements/newlisting?page={page}",
+             "https://www.gate.io/announcements/newlisting?page={page}",
+             "https://www.gate.com/en/announcements/newlisting?page={page}",
+             "https://www.gate.com/announcements/newlisting/{page}"]
+
+
+def _first_working(venue, urls, since, probe):
+    errs = []
+    for u in urls:
+        try:
+            rows = web_list(venue, u, since, probe)
+        except Exception as e:  # noqa: BLE001
+            errs.append(str(e)[:120])
+            continue
+        if rows:
+            return rows
+        errs.append(f"{u[:70]}: no rows")
+    if probe:
+        return []
+    raise RuntimeError("; ".join(errs))
+
+
 def gate(since, probe):
-    return web_list("gate", "https://www.gate.com/announcements/newlisting?page={page}", since, probe)
+    return _first_working("gate", GATE_URLS, since, probe)
 
 
 def mexc(since, probe):
-    return web_list("mexc", "https://www.mexc.com/announcements/new-listings?page={page}", since, probe)
+    return _first_working("mexc", ["https://www.mexc.com/announcements/new-listings?page={page}",
+                                   "https://www.mexc.com/en-GB/announcements/new-listings?page={page}"], since, probe)
 
 
-# ---------------------------------------------------------------- Kraken blog (WordPress REST)
-def kraken(since, probe):
-    B = "https://blog.kraken.com/wp-json/wp/v2"
-    cats = get(B + "/categories", {"slug": "asset-listings"})
-    if probe:
-        print("  categories:", json.dumps(cats)[:300])
-    if not cats:
-        raise RuntimeError("no asset-listings category")
-    cid = cats[0]["id"]
-    after = dt.datetime.fromtimestamp(since, dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%S")
+# ---------------------------------------------------------------- Kraken blog (REST, RSS feed, or HTML)
+def _clean(t):
+    t = re.sub(r"<!\[CDATA\[(.*?)\]\]>", r"\1", t or "", flags=re.S)
+    t = re.sub(r"<[^>]+>", "", t)
+    for k, v in (("&#8211;", "-"), ("&#8217;", "'"), ("&amp;", "&"), ("&#038;", "&"), ("&quot;", '"'), ("&#8220;", '"'),
+                 ("&#8221;", '"'), ("&nbsp;", " ")):
+        t = t.replace(k, v)
+    return " ".join(t.split())
+
+
+def parse_feed(xml, venue):
+    import email.utils
     out = []
-    for p in range(1, 100):
-        try:
-            lst = get(B + "/posts", {"categories": cid, "per_page": 5 if probe else 100, "page": p, "after": after,
-                                     "_fields": "id,date_gmt,modified_gmt,title,link,excerpt"})
-        except RuntimeError as e:
-            if "400" in str(e) and p > 1:
-                break   # WordPress answers 400 past the last page
-            raise
-        if probe:
-            print("  first raw item:", json.dumps(lst[0])[:700] if lst else None)
-        if not lst:
-            break
-        for a in lst:
-            title = re.sub(r"<[^>]+>", "", (a.get("title") or {}).get("rendered", ""))
-            title = title.replace("&#8211;", "-").replace("&#8217;", "'").replace("&amp;", "&")
-            exc = re.sub(r"<[^>]+>", "", (a.get("excerpt") or {}).get("rendered", ""))
-            ts = dt.datetime.fromisoformat(a["date_gmt"]).replace(tzinfo=dt.timezone.utc).timestamp()
-            out.append({"venue": "kraken", "id": a.get("id"), "title": title, "ts": ts, "url": a.get("link"),
-                        "desc": exc[:400], "raw_times": UTC_ANY.findall(exc)})
-        print(f"  kraken page {p}: {len(out)} rows, oldest {iso(min(r['ts'] for r in out))}", flush=True)
-        if probe or len(lst) < 100:
-            break
-        time.sleep(0.5)
-    for r in out:   # blog titles often carry only the name: 'Trading for LayerZero (ZRO) starts now'
-        if not syms_of(r["title"]):
-            r["syms_from_desc"] = syms_of(r.get("desc") or "")
+    for it in re.findall(r"<item>(.*?)</item>", xml, re.S):
+        title = _clean((re.search(r"<title>(.*?)</title>", it, re.S) or [None, ""])[1])
+        pub = (re.search(r"<pubDate>(.*?)</pubDate>", it, re.S) or [None, ""])[1].strip()
+        link = _clean((re.search(r"<link>(.*?)</link>", it, re.S) or [None, ""])[1])
+        desc = _clean((re.search(r"<description>(.*?)</description>", it, re.S) or [None, ""])[1])
+        if not title or not pub:
+            continue
+        ts = email.utils.parsedate_to_datetime(pub).timestamp()
+        out.append({"venue": venue, "id": link or title, "title": title, "ts": ts, "url": link, "desc": desc[:400],
+                    "raw_times": times_in(desc)})
     return out
+
+
+def parse_articles_html(html, venue):
+    """Blog listing pages without embedded JSON: one <article> (or card) per post with a <time datetime=...>."""
+    out = []
+    for chunk in re.split(r"<article\b", html)[1:]:
+        tm = re.search(r'<time[^>]*datetime="([^"]+)"', chunk)
+        hd = re.search(r"<h[1-4][^>]*>(.*?)</h[1-4]>", chunk, re.S)
+        ln = re.search(r'href="([^"]+)"', chunk)
+        if tm and hd and _ts(tm.group(1)):
+            out.append({"venue": venue, "id": ln.group(1) if ln else _clean(hd.group(1)), "title": _clean(hd.group(1)),
+                        "ts": _ts(tm.group(1)), "url": ln.group(1) if ln else None})
+    return out
+
+
+KRAKEN_REST = "https://blog.kraken.com/?rest_route=/wp/v2/"
+KRAKEN_FEEDS = ["https://blog.kraken.com/category/product/asset-listings/feed?paged={page}",
+                "https://blog.kraken.com/category/asset-listings/feed?paged={page}"]
+KRAKEN_HTML = ["https://blog.kraken.com/category/product/asset-listings/page/{page}",
+               "https://blog.kraken.com/category/asset-listings/page/{page}"]
+
+
+def kraken(since, probe):
+    if probe:   # show what each route returns; the full run uses the first that yields rows
+        for u in [KRAKEN_REST + "categories&slug=asset-listings"] + [f.format(page=1) for f in KRAKEN_FEEDS] + \
+                 [h.format(page=1) for h in KRAKEN_HTML]:
+            html = discover(u)
+            if html and "<item>" in html:
+                rows = parse_feed(html, "kraken")
+                print(f"    feed rows {len(rows)}" + (f", oldest {iso(min(r['ts'] for r in rows))}" if rows else ""))
+            elif html and "<article" in html:
+                rows = parse_articles_html(html, "kraken")
+                print(f"    article rows {len(rows)}" + (f", first {rows[0]}" if rows else ""))
+        return []
+    errs = []
+    # 1. WordPress REST through ?rest_route= (the /wp-json path answered 404)
+    try:
+        cats = get(KRAKEN_REST + "categories", {"slug": "asset-listings"})
+        cid = cats[0]["id"]
+        out = []
+        for p in range(1, 100):
+            try:
+                lst = get(KRAKEN_REST + "posts", {"categories": cid, "per_page": 100, "page": p,
+                                                  "_fields": "id,date_gmt,title,link,excerpt"})
+            except RuntimeError:
+                break
+            if not lst:
+                break
+            for a in lst:
+                exc = _clean((a.get("excerpt") or {}).get("rendered", ""))
+                out.append({"venue": "kraken", "id": a.get("id"), "title": _clean((a.get("title") or {}).get("rendered")),
+                            "ts": dt.datetime.fromisoformat(a["date_gmt"]).replace(tzinfo=dt.timezone.utc).timestamp(),
+                            "url": a.get("link"), "desc": exc[:400], "raw_times": times_in(exc)})
+            print(f"  kraken rest page {p}: {len(out)} rows, oldest {iso(min(r['ts'] for r in out))}", flush=True)
+            if min(r["ts"] for r in out) < since or len(lst) < 100:
+                break
+        if out:
+            return [r for r in out if r["ts"] >= since]
+    except Exception as e:  # noqa: BLE001
+        errs.append(f"rest: {str(e)[:100]}")
+    # 2. RSS feed pages, 3. HTML listing pages
+    for tmpls, parse in ((KRAKEN_FEEDS, parse_feed), (KRAKEN_HTML, parse_articles_html)):
+        for tmpl in tmpls:
+            out, seen = [], set()
+            for p in range(1, 300):
+                try:
+                    rows = parse(get_html(tmpl.format(page=p)), "kraken")
+                except Exception as e:  # noqa: BLE001
+                    if p == 1:
+                        errs.append(f"{tmpl[:60]}: {str(e)[:80]}")
+                    break
+                new = [r for r in rows if r["id"] not in seen]
+                if not new:
+                    break
+                seen.update(r["id"] for r in new)
+                out += new
+                print(f"  kraken page {p}: {len(out)} rows, oldest {iso(min(r['ts'] for r in out))}", flush=True)
+                if min(r["ts"] for r in new) < since:
+                    break
+                time.sleep(0.6)
+            if out:
+                return [r for r in out if r["ts"] >= since]
+    raise RuntimeError("; ".join(errs) or "no kraken route gave rows")
 
 
 # ---------------------------------------------------------------- X timelines (Robinhood, Hyperliquid, fallbacks)
@@ -413,8 +613,8 @@ def main(argv=None):
                 print(f"  {name} FAILED: {e}", flush=True)
                 failed = True
         for r in rows:
-            r["syms"] = syms_of(r["title"]) or r.get("syms_from_desc") or []
-            r["kind"] = kind2(r["venue"], r["title"])
+            r["syms"] = syms_of(r["title"]) or (syms_of(r.get("desc") or "") if r["venue"] == "kraken" else [])
+            r["kind"] = kind_bitget(r.get("sub"), r["title"]) if r["venue"] == "bitget" else kind2(r["venue"], r["title"])
         if rows and not a.probe:
             json.dump(rows, open(os.path.join(a.out, f"ann_{name}.json"), "w"), ensure_ascii=False)
         k = Counter(r["kind"] for r in rows)
