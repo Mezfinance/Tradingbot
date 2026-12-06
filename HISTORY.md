@@ -2,6 +2,10 @@
 
 Full dated status history of this repo, moved verbatim out of CLAUDE.md on 2026-11-28 to keep CLAUDE.md small. Newest entries first. Add detailed entries here; keep only a short summary in CLAUDE.md "Current state".
 
+## 2026-12-06 03:30 UTC: annrun2 (smaller-venue listing study) CLOSED (Jerome)
+
+Jerome closed it at 03:28 UTC ('not working'). The full prices2 run had done 50 of 670 events after ~28 min (about 6 h for the full run). Early rows were mostly no_listing_found or no_ref on KuCoin; the likely causes are KuCoin's candle API returning nothing for delisted pairs, and small coins with no other CEX market and no DEX history. Only 2 Gate and 4 MEXC events came from the X posts. analyse2.py was never run on real data. Machine annrun2 (8edde1a760d758) is to be destroyed. Code stays in research/annrun2/.
+
 ## 2026-12-06 03:05 UTC: annrun2 (smaller venues) stays open
 
 Jerome closed the main announcement study at 02:58 UTC, then said the smaller-exchange study is worth finishing. annrun2 continues: full prices2 run on machine 8edde1a760d758 (do not destroy), then `analyse2.py` (step 3). The main study's result (move priced within ~5 s, +60 s entry -1.7% median) sets the bar: annrun2 is only interesting if KuCoin/Kraken/Gate/MEXC notices leave a positive return at a 1-15 minute lag.
