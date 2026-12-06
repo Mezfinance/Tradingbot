@@ -2,6 +2,16 @@
 
 Full dated status history of this repo, moved verbatim out of CLAUDE.md on 2026-11-28 to keep CLAUDE.md small. Newest entries first. Add detailed entries here; keep only a short summary in CLAUDE.md "Current state".
 
+## 2026-12-06 19:45 UTC: rules scan on the expansion group totals
+
+Jerome: before the step 11 rerun, look for money-making rules in the other exchanges using results_1206 only. Pooled the per-group half-year tables into baskets (n-weighted; CI approximated from group CIs, same-coin overlap ignored, so optimistic). Output `/mnt/project-files/shortbook-expand/rules_1206.txt` (scripts `parse.py`, `bask.py` beside it). Bybit+Gate:
+- Tier-1 first listings (A Binance/OKX/Bithumb/Kraken, ex Coinbase): 88 trades, ~41/yr, +12.7% mean, CI ~[+5, +20], 5/5 halves; 25H2+ +19.0%. Best new rule. A Coinbase drags (-23%, n 9).
+- R1 = A Upbit + those four + B Upbit + B Binance (drop B Coinbase): ~122/yr, +12.9% (CI ~[+9, +17]) vs live four ~113/yr +8.6%; 25H2+ +16.2%. Only 2024H2 negative (B Binance -66% on 5 trades).
+- + B Bithumb: ~186/yr +11.4%; + West regulated B (Bitstamp/Kraken/Bitvavo, +2.9% alone, 5/5): ~323/yr +7.7% 5/5; + top A perps (OKX/Binance/Hyperliquid perp listings, +5.0%, 5/5, CI low ~-1.5): ~275/yr +9.3%.
+- Losers: low-tier A spot (LBank/XT/MEXC/BingX/Phemex/KuCoin...) -9.8% (ex LBank -2.7%), B perp listings -4.5%, offshore B spot ~0, EM local B (Turkey/Thailand/Indonesia/India) -1.3%.
+- Live four ex B Coinbase: ~81/yr +13.1%. B Coinbase -2.7% here vs +5.9% in the old file; drift check pending (step 11 rerun + s1_compare).
+Not decided; live config unchanged.
+
 ## 2026-12-06 19:30 UTC: s1x data wiped, subset rerun for the overlap check
 
 Jerome re-ran the step-2 copy block (it starts with `rm -rf /tmp/s1x`), so the full run's cex data and trades on s1x were deleted before `s1_compare.py` ran. `results_1206.txt` only holds aggregates, not per-trade rows, so the overlap can't come from it. `s1env.py` gained `S1_ONLY=K:ex,...`: expansion mode (ALL) but `wanted()` keeps only the listed groups, so `core_only.py` and every later step handle ~1,100 events instead of 12,303 while the catalogue still covers every venue. Rerun = live four + A/B Bithumb, B Bitstamp, A OKX perp, B Kraken, B WhiteBIT, A Binance (steps file step 11; step 2 must never be rerun).
