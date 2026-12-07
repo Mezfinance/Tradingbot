@@ -1,0 +1,103 @@
+"""basisrev: fetch parsers on fixture payloads, study on a synthetic mean-reverting gap."""
+import gzip
+import importlib.util
+import json
+import os
+import subprocess
+import sys
+
+import numpy as np
+
+ROOT = os.path.join(os.path.dirname(__file__), "..", "research", "basisrev")
+
+
+def _mod(name):
+    spec = importlib.util.spec_from_file_location("br_" + name, os.path.join(ROOT, name + ".py"))
+    m = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(m)
+    return m
+
+
+class NoPace:
+    def wait(self):
+        pass
+
+
+def test_fetch_parsers(monkeypatch):
+    fe = _mod("fetch")
+    t0 = 1_800_000_000 // 60 * 60
+
+    def fake(url, params=None, **k):
+        if "bybit.com/v5/market/kline" in url:
+            return {"result": {"list": [[str((t0 + 60) * 1000), "1", "1", "1", "2.5", "10", "25"],
+                                        [str(t0 * 1000), "1", "1", "1", "2.0", "10", "20"]]}}
+        if "okx.com/api/v5/market/history-candles" in url:
+            return {"data": [[str(t0 * 1000), "1", "1", "1", "3.0", "5", "5", "15", "1"]]}
+        if "gateio.ws/api/v4/futures/usdt/candlesticks" in url:
+            return [{"t": t0, "v": 3, "c": "4.0", "h": "4", "l": "4", "o": "4", "sum": "12"}]
+        if "gateio.ws/api/v4/spot/candlesticks" in url:
+            return [[str(t0), "11", "5.0", "5", "5", "5", "2", "true"]]
+        if "bitget.com" in url:
+            return {"data": [[str(t0 * 1000), "1", "1", "1", "6.0", "2", "12"]]}
+        if "binance.com" in url:
+            return [[t0 * 1000, "1", "1", "1", "7.0", "2", t0 * 1000 + 59999, "14"]]
+        if "gateio.ws/api/v4/futures/usdt/order_book" in url:
+            return {"bids": [{"p": "1.0", "s": 10}], "asks": [{"p": "1.1", "s": -5}]}
+        return None
+    monkeypatch.setattr(fe, "get", fake)
+    m = {"m": "bybit_perp", "s": "XUSDT", "base": "X"}
+    assert fe.bars_bybit(m, t0, t0 + 120, NoPace()) == {t0: (2.0, 20.0), t0 + 60: (2.5, 25.0)}
+    assert fe.bars_okx(dict(m, m="okx_perp"), t0, t0 + 120, NoPace()) == {t0: (3.0, 15.0)}
+    assert fe.bars_gate(dict(m, m="gate_perp"), t0, t0 + 60, NoPace())[t0] == (4.0, 12.0)
+    assert fe.bars_gate(dict(m, m="gate_spot"), t0, t0 + 60, NoPace())[t0] == (5.0, 11.0)
+    assert fe.bars_bitget(dict(m, m="bitget_spot"), t0, t0 + 60, NoPace()) == {t0: (6.0, 12.0)}
+    assert fe.bars_binance(dict(m, m="binance_spot"), t0, t0 + 60, NoPace()) == {t0: (7.0, 14.0)}
+    b, a = fe.book({"m": "gate_perp", "s": "X_USDT", "mult": 10}, NoPace())
+    assert b == [(1.0, 100.0)] and a == [(1.1, 50.0)]
+
+
+def _write(d, m, s, base, t0, c, q, fund=None):
+    p = os.path.join(d, "bars", m, s + ".json.gz")
+    os.makedirs(os.path.dirname(p), exist_ok=True)
+    rec = {"m": m, "s": s, "base": base, "t0": t0, "c": [None if np.isnan(x) else float(x) for x in c], "q": list(map(float, q))}
+    if fund is not None:
+        rec["fund"] = fund
+    with gzip.open(p, "wt") as fh:
+        json.dump(rec, fh)
+
+
+def test_study_finds_reverting_gap(tmp_path):
+    rng = np.random.default_rng(1)
+    n, t0 = 4 * 1440, 1_800_000_000 // 60 * 60
+    spot = 100 * np.exp(np.cumsum(rng.normal(0, 0.001, n)))
+    gap = np.zeros(n)
+    for i in range(1, n):   # AR(1), half-life ~3.5 min, plus rare 2% shocks
+        gap[i] = 0.82 * gap[i - 1] + rng.normal(0, 0.0005) + (0.02 if rng.random() < 0.002 else 0)
+    perp = spot * np.exp(gap)
+    q = np.full(n, 5000.0)
+    d = str(tmp_path)
+    _write(d, "bybit_spot", "XUSDT", "X", t0, spot, q)
+    _write(d, "bybit_perp", "XUSDT", "X", t0, perp, q, fund=[[t0 + 8 * 3600 * k, 0.0001] for k in range(12)])
+    _write(d, "bitget_spot", "XUSDT", "X", t0, spot * np.exp(rng.normal(0, 0.0002, n)), q)
+    mk = lambda m, fee: {"m": m, "s": "XUSDT", "base": "X", "mult": 1, "fee": fee, "bid": 99.99, "ask": 100.01, "qv": 1e7}
+    uni = {"t0": t0, "t1": t0 + n * 60, "markets": [mk("bybit_spot", 0.001), mk("bybit_perp", 0.00055), mk("bitget_spot", 0.001)],
+           "borrow": {"bybit": ["X"]}}
+    json.dump(uni, open(os.path.join(d, "universe.json"), "w"))
+    lv = [[100 - 0.01 * i, 50.0] for i in range(100)]
+    with gzip.open(os.path.join(d, "books.jsonl.gz"), "wt") as fh:
+        for m in ("bybit_spot", "bybit_perp", "bitget_spot"):
+            fh.write(json.dumps({"m": m, "s": "XUSDT", "base": "X", "ts": t0, "b": lv,
+                                 "a": [[100.01 + 0.01 * i, 50.0] for i in range(100)]}) + "\n")
+    out = subprocess.run([sys.executable, os.path.join(ROOT, "study.py"), "--dir", d, "--procs", "1", "--min-n", "3"],
+                         capture_output=True, text=True, timeout=300)
+    assert out.returncode == 0, out.stderr
+    txt = out.stdout
+    assert "PS-same" in txt and "SS-x" in txt and "PS-x" in txt and "DONE" in txt
+    # the 2% shocks revert: the 1% / H 60 cell on the same-venue pair must be clearly positive after costs
+    line = next(ln for ln in txt.splitlines() if ln.startswith("X 1.00% H    60 ef 0.0") and "n " in ln)
+    sec = txt.split("-- PS-same --")[1].split("-- ")[0]
+    line = next(ln for ln in sec.splitlines() if ln.startswith("X 1.00% H    60 ef 0.0"))
+    mean = float(line.split("mean ")[1].split("%")[0])
+    assert mean > 0.5, line
+    hl = float(txt.split("PS-same")[1].split("half-life med ")[1].split(" m")[0])
+    assert 1 < hl < 10
