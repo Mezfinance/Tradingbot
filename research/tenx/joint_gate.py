@@ -52,13 +52,22 @@ def _clip(x, lo=-0.6, hi=0.6):
     return max(lo, min(hi, x))
 
 
-def pool_rows(pool, rec, create_ts, prior, pulled_ts, hold, cost, frac, min_sol):
-    """[(feats list, ret_mid, ret_sized, slot, trap)] for every active slot of one pool."""
+def pool_rows(pool, rec, create_ts, prior, pulled_ts, hold, cost, frac, min_sol, rug_floor=None):
+    """[(feats list, ret_mid, ret_sized, slot, trap)] for every active slot of one pool.
+
+    rug_floor None = the old rule (LP pull row in the hold, SOL <= 50% of SOL at N, or scorer pulled_ts = -100%).
+    rug_floor x (Jerome 12-07, e.g. 0.05) = -100% only when the SOL reserve falls BELOW x * SOL at N anywhere in the
+    hold (or a scorer pulled_ts lands in it: no reserves are known for those, so they stay -100%). Otherwise the trade
+    exits normally and the SIZED return prices the sell with constant-product maths against the real reserves at
+    exit, so a partial pull or a dump shows up as the loss our tokens would really take in the thinner pool. The mid
+    return ignores impact (an LP pull leaves the price unchanged), so read the sized column under this rule."""
     flow = fl.slot_flow(rec) if rec else None
     if not flow:
         return [], set()
     slots, pull = flow["slots"], flow["pull_slot"]
     first = slots[0]["slot"]
+    if rug_floor is not None:
+        pull = None                                # the pull row is judged by the reserves it leaves
     if pulled_ts and create_ts:
         est = first + int((float(pulled_ts) - float(create_ts)) / 0.4)
         if est >= first:
@@ -83,10 +92,11 @@ def pool_rows(pool, rec, create_ts, prior, pulled_ts, hold, cost, frac, min_sol)
         exit_p = price_at(n + hold)
         if not exit_p:
             return None
-        floor = (1.0 - fl.PULL_DROP_FRAC) * sol0
+        floor = (1.0 - fl.PULL_DROP_FRAC) * sol0 if rug_floor is None else rug_floor * sol0
         j = i + 1
         while j < len(sl) and sl[j] <= n + hold:
-            if slots[j].get("sol") is not None and slots[j]["sol"] <= floor:
+            sj = slots[j].get("sol")
+            if sj is not None and (sj <= floor if rug_floor is None else sj < floor):
                 return -1.0
             j += 1
         return max(-1.0, min(exit_p / px_[i] - 1.0 - cost, fl.RET_CAP))
@@ -212,6 +222,9 @@ def main():
     ap.add_argument("--min-sol", type=float, default=20.0)
     ap.add_argument("--pools-day", type=float, default=958.0)
     ap.add_argument("--train-frac", type=float, default=0.6)
+    ap.add_argument("--rug-floor", type=float, default=None,
+                    help="rug = SOL below this fraction of SOL at N in the hold (e.g. 0.05); exits otherwise priced "
+                         "on the real exit reserves. Default: the old rule (pull row or SOL <= 50%%)")
     a = ap.parse_args()
     import json
     cost = a.cost_pct / 100
@@ -227,7 +240,7 @@ def main():
         if rec is None or not isinstance(rec, dict) or "txs" not in rec:
             continue
         rows, buyers = pool_rows(m["pool"], rec, m.get("create_ts") or rec.get("create_ts"), prior,
-                                 pulled.get(m["pool"]), a.hold, cost, a.frac, a.min_sol)
+                                 pulled.get(m["pool"]), a.hold, cost, a.frac, a.min_sol, a.rug_floor)
         for b in buyers:
             prior[b] += 1
         if not rows:
@@ -245,8 +258,10 @@ def main():
     R, RS, Y = np.asarray(R), np.asarray(RS), np.asarray(Y)
     grp, ct = np.asarray(grp), np.asarray(ct)
     print(f"JOINT LOGIT GATE  hold {a.hold}  entry front of N+1  cost {a.cost_pct}%  size {a.frac*100:.1f}% of pool "
-          f"SOL  min SOL {a.min_sol:g}  rugs: pull/SOL<=50% + pulled_ts ({sum(1 for v in pulled.values() if v)} "
-          f"pulled pools in file)")
+          f"SOL  min SOL {a.min_sol:g}  rugs: "
+          + ("pull/SOL<=50%" if a.rug_floor is None else
+             f"SOL < {a.rug_floor * 100:g}% of SOL at N (else exit priced on the real exit reserves)")
+          + f" + pulled_ts ({sum(1 for v in pulled.values() if v)} pulled pools in file)")
     for path, n_all, n_new in comb.per_file:
         print(f"  {os.path.basename(path)}: {n_all} pools, {n_new} new, {npools[path]} with candidates, "
               f"{int((grp == path).sum())} slots")
