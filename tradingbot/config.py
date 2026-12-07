@@ -234,6 +234,8 @@ class Config:
     launch_canary_fresh_fund_sol: float = 0.04  # 12-05 fan-out: SOL sent to each fresh wallet per trade (its $1 buy + two
     # account rents + fees + float), +-20% jitter; swept back to the canary wallet after the sell
     shortbook_feed_url: str = ""  # MZF Short Only on the dashboard: the shortbook app's /api/feed (Fly private network)
+    # 12-07: extra shortbook paper books on the same page, "name=url,name=url" (R3: its own feed on port 8081)
+    shortbook_extra_feeds: str = ""
     # One-off fresh start for some books (comma list): their history is kept as '<book>@<reset_books_id>' and
     # their cash goes back to the starting amount. Runs once per reset_books_id, at engine start.
     reset_books: str = ""

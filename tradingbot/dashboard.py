@@ -975,18 +975,29 @@ class Dashboard:
         url = self.cfg.shortbook_feed_url
         if not url:
             return
-        try:
-            if get is None:
+        if get is None:
+            def get(u):
                 import httpx
-                resp = httpx.get(url, timeout=SHORTS_TIMEOUT_S)
+                resp = httpx.get(u, timeout=SHORTS_TIMEOUT_S)
                 resp.raise_for_status()
-                data = resp.json()
-            else:
-                data = get(url)
-            data = {**data, "fetched_ts": time.time(), "stale": False}
-        except Exception as exc:  # noqa: BLE001 (the short book is another app: it may be down or redeploying)
-            log.warning("dashboard: short book feed failed: %s", exc)
-            data = {**(self.shorts or {}), "stale": True, "error": f"{type(exc).__name__}: {str(exc)[:120]}"}
+                return resp.json()
+
+        def one(u, old):
+            try:
+                return {**get(u), "fetched_ts": time.time(), "stale": False}
+            except Exception as exc:  # noqa: BLE001 (the short book is another app: it may be down or redeploying)
+                log.warning("dashboard: short book feed %s failed: %s", u, exc)
+                return {**(old or {}), "stale": True, "error": f"{type(exc).__name__}: {str(exc)[:120]}"}
+        prev = self.shorts or {}
+        data = one(url, {k: v for k, v in prev.items() if k != "extra_books"})
+        # 12-07: extra paper books (R3), each its own feed, shown on the same tab with a book switch
+        extras = {}
+        for item in (self.cfg.shortbook_extra_feeds or "").split(","):
+            name, _, u = item.partition("=")
+            if name.strip() and u.strip():
+                extras[name.strip()] = one(u.strip(), (prev.get("extra_books") or {}).get(name.strip()))
+        if extras:
+            data["extra_books"] = extras
         with self._lock:
             self.shorts, self.shorts_ver = data, self.shorts_ver + 1
 
@@ -1599,6 +1610,7 @@ th.l,td.l{text-align:left}.stat .v.nm{font-size:26px;letter-spacing:-.02em}.tag.
 <main id="v-shorts" hidden>
 <div><p class="label eyebrow"><a class="lk" href="#/">MZFq</a> · program</p><h1>MZF Short Only</h1>
 <p class="lead" id="sh-about">Short-only strategies on centralised-exchange perps.</p></div>
+<div id="sh-books" class="win"></div>
 <div id="sh-note"></div>
 <div class="stats" id="sh-stats"></div>
 <section class="card"><p class="label eyebrow">Strategy</p><h2 id="sh-strat">Strategy 1: listing shorts</h2><p class="sub">Per group, against the research expectation per trade (after costs and funding). Judge after 30+ closed trades.</p><div class="scroll"><table id="sh-groups"></table></div></section>
@@ -1782,7 +1794,7 @@ const mean=a=>a.length?a.reduce((x,y)=>x+y,0)/a.length:null;
 /* mean trade weighted by size: total P&L / total cost (a plain average counts a $25 trade like a $250 one) */
 const wmean=tr=>{const c=tr.reduce((a,x)=>a+(x.cost||0),0);return c?100*tr.reduce((a,x)=>a+x.pnl,0)/c:null};
 const median=a=>{if(!a.length)return null;const b=[...a].sort((x,y)=>x-y),m=b.length>>1;return b.length%2?b[m]:(b[m-1]+b[m])/2};
-const S={market:null,marketEnabled:false,shorts:null,shortsEnabled:false,pos:new Map(),launch:new Map(),books:[],fams:[],cash:10000,stuck:0,pc:[],lc:[],skew:0,health:null,extra:null,feints:[],canary:false,canaryHalted:false,wallets:null,pools:null,cset:null,csetLoading:false};
+const S={shBook:"main",market:null,marketEnabled:false,shorts:null,shortsEnabled:false,pos:new Map(),launch:new Map(),books:[],fams:[],cash:10000,stuck:0,pc:[],lc:[],skew:0,health:null,extra:null,feints:[],canary:false,canaryHalted:false,wallets:null,pools:null,cset:null,csetLoading:false};
 let sortKey="return_pct",sortDir=-1,win=21600,pending=false;
 const R={v:"overview",arg:null},LIM={ledger:200,b:200,f:200};
 const now=()=>Date.now()/1000-S.skew;
@@ -1967,7 +1979,7 @@ V.profiles.map(p=>{const b=(V.backtest||{})[String(p.lev)];return`<tr><td class=
 (b?`<td style="border-left:2px solid var(--rule)">${n(b[0])}</td><td>${b[1]}%</td><td>+${b[2]}%</td><td>${b[3]}%</td>`:'<td style="border-left:2px solid var(--rule)">-</td><td>-</td><td>-</td><td>-</td>')+"</tr>"}).join("");
 chart("sh-levchart",V.profiles.map(p=>({name:p.lev+"x",pts:p.equity||[],ret:p.return_pct})),V.start_usd)}
 function renderShortMarket(){const M=S.shorts&&S.shorts.market,sel=$("sh-mh");if(!M||!M.horizons){$("sh-market").innerHTML=`<tr><td class="muted">${M&&M.error?esc(M.error):"No market analysis yet (the short book fills prices for every listing as horizons come due)."}</td></tr>`;$("sh-mgap").textContent="";return}
-const hs=Object.keys(M.horizons);if(sel.options.length!==hs.length){const cur=sel.value||"168";sel.innerHTML=hs.map(h=>`<option value="${h}"${h===cur?" selected":""}>${h==="168"?"7 days (the book's hold)":h==="72"?"3 days":h==="24"?"24 hours":h+" hour"}</option>`).join("");sel.onchange=renderShortMarket}
+const hs=Object.keys(M.horizons);if(sel.options.length!==hs.length){const cur=sel.value||"168";sel.innerHTML=hs.map(h=>`<option value="${h}"${h===cur?" selected":""}>${h==="168"?"7 days (the book's hold)":h==="72"?"3 days":h==="24"?"24 hours":h+" hour"}</option>`).join("");sel.onchange=renderShorts}
 const hz=M.horizons[sel.value]||M.horizons[hs[hs.length-1]],pc=v=>v==null?"-":`<span class="${cls(v)}">${sgn(v)}</span>`,ci=c=>c?`<span class="mono">${sgn(c[0],1)} .. ${sgn(c[1],1)}</span>`:"-";
 const sec=t=>`<tr><td class="l muted" colspan="7" style="border-top:2px solid var(--rule)">${t}</td></tr>`,row=(k,v,b)=>`<tr${b?' style="font-weight:700"':""}><td class="l book">${esc(k)}</td><td>${fmt(v.n||0,0)}</td><td>${pc(v.mean_pct)}</td><td>${pc(v.median_pct)}</td><td>${v.n?fmt(v.win_pct,0,"%"):"-"}</td><td>${v.n?pc(v.worst_pct):"-"}</td><td>${ci(v.ci90)}</td></tr>`;
 const part=o=>Object.entries(o||{}).map(([k,v])=>row(k,v)).join("");
@@ -1975,7 +1987,11 @@ $("sh-market").innerHTML='<tr><th class="l">Group</th><th>n</th><th>Mean</th><th
 Object.entries(hz.groups).map(([k,v])=>row(k,v,true)).join("")+sec("Skipped, by reason (short)")+part(hz.skip_reasons)+sec("Every listing by kind (short)")+part(hz.kinds)+sec("Every listing by venue (short)")+part(hz.venues);
 const g=(t,x)=>x?`${t} ${sgn(x.pts,1," pts")} (90% CI ${sgn(x.ci90[0],1)} .. ${sgn(x.ci90[1],1)})`:"";const r=M.picks_real||{};
 $("sh-mgap").textContent=[g("Picks minus skipped:",hz.picks_vs_skipped),g("Picks minus every listing:",hz.picks_vs_every),r.n?`Picks' real book result: ${r.n} closed, mean ${sgn(r.mean_pct)} (perp fills, fees, funding).`:""].filter(Boolean).join(" · ")}
-function renderShorts(){const[st,msg]=shortsState();$("sh-note").innerHTML=st==="ok"?"":`<p class="note">${esc(msg)}</p>`;const f=S.shorts,sh=shortStats();
+function shortBooks(){const x=(S.shorts&&S.shorts.extra_books)||{};return[["main","Main book (live-mirrored)"],...Object.keys(x).map(k=>[k,k.toUpperCase()+" paper book"])]}
+function renderShorts(){const bs=shortBooks();if(!bs.some(b=>b[0]===S.shBook))S.shBook="main";
+$("sh-books").hidden=bs.length<2;$("sh-books").innerHTML=bs.length>1?'<span class="label">Book</span>'+bs.map(([k,l])=>`<button class="${k===S.shBook?"on":""}" onclick="S.shBook='${k}';renderShorts()">${esc(l)}</button>`).join(" "):"";
+if(S.shBook==="main")return renderShortsOne();const keep=S.shorts;S.shorts={...S.shorts.extra_books[S.shBook]};try{renderShortsOne()}finally{S.shorts=keep}}
+function renderShortsOne(){const[st,msg]=shortsState();$("sh-note").innerHTML=st==="ok"?"":`<p class="note">${esc(msg)}</p>`;const f=S.shorts,sh=shortStats();
 if(!sh){["sh-stats","sh-groups","sh-chart","sh-open","sh-closed","sh-listings"].forEach(i=>$(i).innerHTML="");return}
 renderShortMarket();renderShortLev();
 const strat=(f.strategies||[])[0]||{groups:{}};$("sh-strat").textContent=strat.name||"Strategy";$("sh-about").textContent=strat.about||"";

@@ -971,3 +971,21 @@ def test_probe_endpoints_are_behind_the_password(cfg, monkeypatch):
         assert code == 400 and "error" in json.loads(body)
     finally:
         server.shutdown()
+
+
+def test_short_book_extra_feeds_ride_along_and_go_stale_alone(cfg):
+    """12-07: the R3 paper book's own feed is fetched beside the main one and sent inside the same shorts event."""
+    cfg.shortbook_feed_url = "http://shortbook-paper.internal:8080/api/feed"
+    cfg.shortbook_extra_feeds = "r3=http://shortbook-paper.internal:8081/api/feed"
+    board = dash.Dashboard(Journal(":memory:"), cfg)
+    feeds = {"8080": {"nav_usd": 1.0e6, "start_usd": 1e6}, "8081": {"nav_usd": 9.9e5, "start_usd": 1e6}}
+    board.fetch_shorts(get=lambda url: feeds[url.split(":")[2][:4]])
+    assert board.shorts["nav_usd"] == 1.0e6 and board.shorts["extra_books"]["r3"]["nav_usd"] == 9.9e5
+
+    def r3_down(url):
+        if ":8081" in url:
+            raise ConnectionError("r3 restarting")
+        return feeds["8080"]
+    board.fetch_shorts(get=r3_down)
+    r3 = board.shorts["extra_books"]["r3"]
+    assert board.shorts["stale"] is False and r3["stale"] and r3["nav_usd"] == 9.9e5 and "r3 restarting" in r3["error"]
