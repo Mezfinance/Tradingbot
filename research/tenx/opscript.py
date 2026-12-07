@@ -71,7 +71,8 @@ MAX_OFF = 450                 # ~180 s of slots
 SIZES = (0.002, 0.005, 0.01)
 MAIN_SIZE = 0.005
 BIG = 0.04                    # 'big' operator up leg (slot close / previous close - 1)
-BIG_W = 0.03                  # 'big' wallet buy (own constant-product price impact)
+DUST = 0.001                  # up legs below 0.1% are fee / rounding noise, ignored for leg-size features
+BIG_W = 0.03                 # 'big' wallet buy (own constant-product price impact)
 REL_MAX = 60                  # wallet rel delays considered (slots after the wallet's first tx)
 WALLET_HIST = 5               # earlier pools kept per wallet
 
@@ -106,7 +107,9 @@ def profile(pool, rec, ser, ops):
     gaps = [b - a for a, b in zip(up, up[1:]) if 1 <= b - a <= 10]
     gc = Counter(gaps)
     g, gn = gc.most_common(1)[0] if gc else (None, 0)
-    ups_rel = [r for s, sg, r, _d in ser.legs if sg > 0 and 0 <= s - c0 <= MAX_OFF]
+    # non-dust up legs only: most slot-level 'legs' are fee / rounding moves of ~1e-6, which made the median
+    # meaningless (12-07 run: op_prev_med_leg cuts 4.6e-07 / 6.6e-05, every bigop row empty)
+    ups_rel = [r for s, sg, r, _d in ser.legs if sg > 0 and r >= DUST and 0 <= s - c0 <= MAX_OFF]
     in_c0 = [t for t in txs if t[1] == c0]
     first3 = {t[2] for t in txs if c0 <= t[1] <= c0 + 2 and t[2]}
     sells = [t[1] - c0 for t in txs if t[4] is not None and t[4] < 0]
@@ -123,6 +126,7 @@ def profile(pool, rec, ser, ops):
         "modal_gap": g,
         "gap_share": (gn / len(gaps)) if gaps else None,
         "med_up_leg": statistics.median(ups_rel) if ups_rel else None,
+        "big_leg_share": (sum(1 for r in ups_rel if r >= BIG) / len(ups_rel)) if ups_rel else None,
         "lifetime_s": txs[-1][0] - txs[0][0],
         "hour": int(((rec.get("create_ts") or 0) % 86400) // 3600),
         "name_len": len(name) if name else None,
@@ -385,7 +389,10 @@ def run(a):
             ohf["op_prev_pull_rate"] = (sum(pl) / len(pl)) if pl else None
             ml = [prof[x]["f"]["med_up_leg"] for x in hist if prof[x]["f"]["med_up_leg"] is not None]
             ohf["op_prev_med_leg"] = statistics.median(ml) if ml else None
-        big_op = (ohf.get("op_prev_med_leg") or 0) >= BIG      # operator whose earlier pools ran big up legs
+            bs = [prof[x]["f"]["big_leg_share"] for x in hist if prof[x]["f"]["big_leg_share"] is not None]
+            ohf["op_prev_big_share"] = (sum(bs) / len(bs)) if bs else None
+        # operators whose earlier pools ran big up legs (median non-dust up leg), two cut levels
+        big_ops = [t for t, cut in (("bigop2", 0.02), ("bigop4", BIG)) if (ohf.get("op_prev_med_leg") or 0) >= cut]
         ohf["seed_sol"] = p["f"]["seed_sol"]
         ohf["payers_first3"] = p["f"]["payers_first3"]
         ohf["c0_txs"] = p["f"]["c0_txs"]
@@ -445,20 +452,19 @@ def run(a):
                 if j < len(ls) and ls[j] <= n:            # a leg already came before the decision slot
                     continue
                 add("op clock 1", n)
-                if big_op:
-                    add("op clock 1 bigop", n)
                 if i and s - ups[i - 1] == g:
                     add("op clock 2", n)
-                    if big_op:
-                        add("op clock 2 bigop", n)
+                    for t in big_ops:
+                        add("op clock 2 " + t, n)
         # generic clocks
         fires = wr.pool_fires(ser, rec)
         cb2 = []
         for rule in ("clock buys 2", "clock buys 3", "clock buys"):
             for n in fires.get(rule, ()):
                 add(rule if rule != "clock buys" else "clock buys 4", n)
-                if big_op:
-                    add((rule if rule != "clock buys" else "clock buys 4") + " bigop", n)
+                if rule != "clock buys 2":
+                    for t in big_ops:
+                        add((rule if rule != "clock buys" else "clock buys 4") + " " + t, n)
                 if rule == "clock buys 2":
                     t = ser.trade(n, 3, cost)
                     if t:
@@ -517,8 +523,8 @@ def run(a):
 
     order = ["script 1/1", "script 2/2", "script 2/3", "script 3/3", "script 3/5", "script shuffle",
              "script big 1/1", "script big 2/3", "op clock 2", "op clock 1", "clock buys 2", "clock buys 3",
-             "clock buys 4", "op clock 2 bigop", "op clock 1 bigop", "clock buys 2 bigop", "clock buys 3 bigop",
-             "clock buys 4 bigop", "wallet clock x", "wallet slot 2/3", "wallet slot 3/3", "wallet rel 2/3", "wallet rel 3/3",
+             "clock buys 4", "op clock 2 bigop2", "clock buys 3 bigop2", "clock buys 4 bigop2", "op clock 2 bigop4",
+             "clock buys 3 bigop4", "clock buys 4 bigop4", "wallet clock x", "wallet slot 2/3", "wallet slot 3/3", "wallet rel 2/3", "wallet rel 3/3",
              "wallet rel shuffle", "wallet slot big 1/1", "wallet slot big 2/3", "wallet rel big 1/1",
              "wallet rel big 2/3"]
     for h in holds:

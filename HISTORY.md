@@ -11,6 +11,7 @@ Added (Jerome: funder links / wash bots buying across pools at the same timing; 
 - `export_ops.py`: sizing table for a targeted repeat-operator fetch (`--days 56`: operators with 2/3/5/10/20+ pools and top 50/100/200 by creator and funder, pools x 71 credits) and `--pools-out` (`--pools-by`, `--min-pools`, `--top`).
 - `fetch_grad.py --pools FILE`: fetch exactly the listed pools.
 - (07:30, Jerome: 'same clock gap but no money?') `bigop` rows: op clock 1/2 and clock buys 2/3/4 restricted to operators whose earlier pools had a median up leg >= 4% (walk-forward), plus `op_prev_med_leg` in the Part 4 sweep. Same-op med_up_leg is stable (rel diff 0.21 vs 0.98 random), so leg size is the operator trait to test.
+- (07:35) wtiming.out (Jerome, hold 3): every new rule negative; wallet slot/rel no better than `wallet rel shuffle` (-0.021 vs -0.023 SOL/trade); script big 1/1 -0.011, 2/3 -0.010 (least bad). bigop rows were all n 0: med_up_leg was the median of every slot leg incl. fee/rounding moves (~1e-6; tercile cuts 4.6e-07/6.6e-05). Fixed: leg-size features ignore up legs < 0.1% (`DUST`), add `big_leg_share` / `op_prev_big_share`, rows `bigop2` (operator's earlier median non-dust up leg >= 2%) and `bigop4` (>= 4%) on op clock 2 and clock buys 3/4.
 Steps `/mnt/project-files/washhist/step2_wallet_timing.txt` (A Mac free, A2 cluster, B helper free sizing, C fetch only after a size is chosen). Full-universe 8-week fetch ~46k pools x 71 ~ 3.3M credits (not proposed).
 
 ### 2026-12-07 ~07:20 UTC: 2/3-leg clock drill on the 8-week history: shorter clocks fail
