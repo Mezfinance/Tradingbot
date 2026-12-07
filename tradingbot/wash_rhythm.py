@@ -30,6 +30,7 @@ Part 2 TRADE (causal: each rule reads only slots <= the decision slot N; entry f
   clock pair     last 4 legs evenly spaced (gaps within 1), alternating, last a sell -> next buy predicted at
                  last + gap; decide at that slot - 1 (land just before it), only if no leg came in between
   clock buys     last 4 legs evenly spaced and all buys (a buy bot on a clock) -> next buy at last + gap
+  clock buys 3 / clock buys 2   the same with the last 3 / 2 up legs (predicted leg = median of those legs)
   wallet clock   a buyer wallet whose last 3 buys are evenly spaced -> its next buy at last + gap
 Clock rules are also split by the predicted gap (1, 2-3, 4-10, 11+ slots). hit% = an up leg lands in (N, N+h]
 before any down leg (did the predicted buy come?). Returns: mid-to-mid and with a buy of 0.2/0.5/1/2% of the pool's
@@ -331,6 +332,19 @@ def pool_fires(ser, rec):
                     if all(x > 0 for x in sg):
                         fires["clock buys"].add(n)
                         fires[f"clock buys {_gap_label(g)}"].add(n)
+        for k in (2, 3):                                      # shorter clocks (12-07, Jerome): last k legs up, evenly spaced
+            if j < k - 1 or sign <= 0:
+                continue
+            sl = ls[j - k + 1:j + 1]
+            gaps = [b - a for a, b in zip(sl, sl[1:])]
+            if not _even(gaps) or not all(L[x][1] > 0 for x in range(j - k + 1, j + 1)):
+                continue
+            g = int(statistics.median(gaps))
+            n = slot + g - 1
+            nxt = ls[j + 1] if j + 1 < len(ls) else None
+            if nxt is None or nxt > n:
+                fires[f"clock buys {k}"].add(n)
+                fires[f"clock buys {k} {_gap_label(g)}"].add(n)
     for _w, bs in buyer_slots(rec).items():
         for j in range(2, len(bs)):
             gaps = [bs[j - 1] - bs[j - 2], bs[j] - bs[j - 1]]
@@ -347,7 +361,7 @@ def pool_fires(ser, rec):
 
 RULE_ORDER = ["ctrl all", "ctrl sell", "alt4", "alt6", "alt4 size", "clock pair"] \
     + [f"clock pair {lab}" for *_x, lab in GAP_BUCKETS] + ["clock buys"] \
-    + [f"clock buys {lab}" for *_x, lab in GAP_BUCKETS] + ["wallet clock"] \
+    + [f"clock buys {lab}" for *_x, lab in GAP_BUCKETS] + ["clock buys 3", "clock buys 2"] + ["wallet clock"] \
     + [f"wallet clock {lab}" for *_x, lab in GAP_BUCKETS]
 
 
@@ -680,8 +694,9 @@ def drill(comb, rule, lo, hi, holds, cost, files, bands=None, fixed_sol=0.0):
             continue
         ser = Series(flow)
         fires = pool_fires(ser, rec)
+        kk = int(rule.split()[-1]) if rule.startswith("clock buys ") and rule.split()[-1] in ("2", "3") else 4
         for n in fires.get(rule, ()):
-            pred = predicted_impact(ser, n)
+            pred = predicted_impact(ser, n, kk)
             if pred is None or not lo <= pred < hi:
                 continue
             gap = next((lab for *_x, lab in GAP_BUCKETS if n in fires.get(f"{rule} {lab}", ())), "?")
