@@ -244,6 +244,9 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--mid-slot", action="store_true", help="flurry-study --frontrun: the re-fit for front-of-N+1. A complete slot is only knowable once the NEXT slot starts, so a complete-slot gate tops out at front-of-N+2 (feed-lag 2-3). Fit the gate on the PARTIAL current slot at its FIRST tx (the earliest DURING-slot decision) + completed prior slots, predicting N+1 -- served by frontrun_live.StreamingRunner (first-tx-only), so train == serve. Read the holdout AUC + FRONT-RUN GATE net at the mid-slot decision point. Plain single full-feed path (not --ws-only/--hybrid).")
     parser.add_argument("--min-liq-usd", type=float, default=0.0, help="flurry-study --frontrun (and the other flow modes): keep only capture pools whose scorer-recorded liquidity at second 4 (watch_launch_live.liq_usd) is >= this, matching the LIVE bot's model_book_min_liq_usd. A WS-only/LocalShred capture has no liquidity floor, so sub-$5k pools (where the raw reserve ratio is most inflated and genuine moves largest) otherwise swamp the ceiling. 0 = off. Pools with no scorer liq record are dropped. Use 5000 for the honest 'what we can bank' read.")
     parser.add_argument("--replay", action="store_true", help="frontrun-verify --replay --flows <merged capture> --gate <gate.json>: score the FIXED gate on every slot of a localshred-merge output (our shred counts + Helius reserves; no fetch, no credits) and scalp each fire front of N+1 for holds 1/2/3/5, with and without the pull guard")
+    parser.add_argument("--open-drop", type=float, default=0.0, help="frontrun-verify --replay: also count a fire -100%% when pool SOL falls to (1 - this) x its OPENING SOL during the hold (0.9 = SOL to 10%% of the open)")
+    parser.add_argument("--replay-frac", type=float, default=0.0, help="frontrun-verify --replay: re-price each fire at this fraction of pool SOL at N (impact ~2x, plus --replay-fixed-sol)")
+    parser.add_argument("--replay-fixed-sol", type=float, default=0.0, help="frontrun-verify --replay: fixed SOL cost per trade (e.g. 0.0025 direct send)")
     parser.add_argument("--replay-vis", action="store_true", help="frontrun-verify --replay: use --gate-vis instead of the gate's stamped vis")
     parser.add_argument("--front-span", type=int, default=1, help="flurry-study --frontrun: the target move spans this many slots combined (2 = end of T+1 vs end of T-1 >= --move-pct); default 1 = the single slot T")
     parser.add_argument("--front-abs", action="store_true", help="flurry-study --frontrun: the target is the ABSOLUTE combined move (up or down) instead of up-only")
@@ -860,9 +863,17 @@ def main(argv: list[str] | None = None) -> None:
                 _rp_fl.MIN_SOL_RES = float(args.min_sol_res)
             if args.pull_drop is not None:
                 _rp_fl.PULL_DROP_FRAC = float(args.pull_drop)
-            _, _rp_have = _rp_fl.flows_from_file(args.flows)
+            _rp_have, _rp_ts = {}, {}
+            for _rp_path in [p for p in args.flows.split(",") if p]:   # several files: first copy of a pool wins
+                _rp_metas, _rp_h = _rp_fl.flows_from_file(_rp_path)
+                for _m in _rp_metas:
+                    if _m["pool"] not in _rp_have and _m["pool"] in _rp_h:
+                        _rp_have[_m["pool"]] = _rp_h[_m["pool"]]
+                        _rp_ts[_m["pool"]] = _m.get("create_ts") or 0
             _rp = _fv.replay_gate(_rp_have, _gate, tier=args.tier, flurry_min=args.flurry_min,
-                                  cost=args.cost_pct / 100.0, vis=(args.gate_vis if args.replay_vis else None))
+                                  cost=args.cost_pct / 100.0, vis=(args.gate_vis if args.replay_vis else None),
+                                  open_drop=args.open_drop, size_frac=args.replay_frac,
+                                  fixed_sol=args.replay_fixed_sol, create_ts=_rp_ts)
             print(json.dumps({k: v for k, v in _rp.items() if k != "rows"}, indent=2, default=str) if args.json
                   else _fv.render_replay(_rp))
             return

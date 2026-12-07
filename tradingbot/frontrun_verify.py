@@ -387,8 +387,40 @@ def render(out: dict) -> str:
 REPLAY_HOLDS = (1, 2, 3, 5)
 
 
+def _open_sol(slots: list[dict]) -> float | None:
+    """The pool's opening SOL reserve: the first known end-of-slot SOL reserve in the flow."""
+    for s in slots:
+        if s.get("sol") is not None:
+            return float(s["sol"])
+    return None
+
+
+def _open_trap(slots: list[dict], s0: int, end: int, open_sol: float | None, frac: float) -> bool:
+    """True when the SOL reserve is at or below frac x the pool's OPENING SOL anywhere in (s0, end] (Jerome's
+    post-hoc rug rule: SOL falls to 10% of the open)."""
+    if not open_sol or frac <= 0:
+        return False
+    floor = frac * open_sol
+    return any(s0 < s["slot"] <= end and s.get("sol") is not None and s["sol"] <= floor for s in slots)
+
+
+def _sized(ret: float | None, sol_n: float | None, size_frac: float, fixed_sol: float) -> float | None:
+    """A mid-to-mid scalp return re-priced at a trade of size_frac x the pool's SOL at N: minus the round-trip
+    constant-product impact (~2 x size_frac) and the fixed per-trade SOL cost over the notional. -100% stays -100%."""
+    if ret is None:
+        return None
+    if ret <= -0.999 or size_frac <= 0:
+        return ret
+    notional = size_frac * (sol_n or 0.0)
+    if notional <= 0:
+        return None
+    return max(-1.0, ret - 2.0 * size_frac - fixed_sol / notional)
+
+
 def replay_gate(have: dict, gate: dict, tier: str = "1", flurry_min: int = 3, holds=REPLAY_HOLDS,
-                cost: float = COST_PCT, stake: float = STAKE_USD, vis: str | None = None) -> dict:
+                cost: float = COST_PCT, stake: float = STAKE_USD, vis: str | None = None,
+                open_drop: float = 0.0, size_frac: float = 0.0, fixed_sol: float = 0.0,
+                create_ts: dict | None = None) -> dict:
     """Score a FIXED exported gate on every slot of an already-merged capture (localshred-merge output: our shred
     counts + the Helius end-of-slot reserves per slot), with no Helius fetch. A slot fires where precursor_gate.eta
     clears the tier threshold, exactly as the live box decides (SlotBank over the gate's vis); each fire is scalped
@@ -415,15 +447,22 @@ def replay_gate(have: dict, gate: dict, tier: str = "1", flurry_min: int = 3, ho
             n_pools += 1
             slots = flow["slots"]
             n_slots += len(slots)
+            osol = _open_sol(slots)
             bank = live.SlotBank(flurry_min)
             for i, s in enumerate(slots):
                 r = bank.push(s)
                 if pg.eta(r, gate) < float(thr):
                     continue
-                f = {"pool": pool, "slot": s["slot"], "sol_n": fl._sol_at(slots, s["slot"])}
+                f = {"pool": pool, "slot": s["slot"], "sol_n": fl._sol_at(slots, s["slot"]),
+                     "ts": (create_ts or {}).get(pool) or (rec.get("create_ts") or 0)}
                 for h in holds:
                     fl.PULL_GUARD = guard_on
-                    f["g%d" % h] = fl._scalp(slots, flow["pull_slot"], i, h, cost)
+                    g = fl._scalp(slots, flow["pull_slot"], i, h, cost)
+                    if g is not None and open_drop > 0 and _open_trap(slots, s["slot"], s["slot"] + h, osol,
+                                                                      1.0 - open_drop):
+                        g = -1.0                               # SOL fell to (1-open_drop) of the open: rug
+                    f["g%d" % h] = g
+                    f["s%d" % h] = _sized(g, f["sol_n"], size_frac, fixed_sol) if size_frac > 0 else None
                     f["guard%d" % h] = fl.pull_guard(slots, s["slot"], s["slot"] + h) if guard_on else None
                     fl.PULL_GUARD = False
                     f["raw%d" % h] = fl._scalp(slots, flow["pull_slot"], i, h, cost)
@@ -438,12 +477,28 @@ def replay_gate(have: dict, gate: dict, tier: str = "1", flurry_min: int = 3, ho
         return {"n": len(v), "mean": sum(v) / len(v), "median": v[len(v) // 2],
                 "win": sum(1 for x in v if x > 0) / len(v), "rugged": sum(1 for x in v if x <= -0.999) / len(v),
                 "usd": stake * sum(v)}
+    ts_sorted = sorted(f["ts"] for f in fires if f.get("ts"))
+    cut = ts_sorted[len(ts_sorted) // 2] if ts_sorted else None
+
+    def agg_half(key, first):
+        if cut is None:
+            return {"n": 0}
+        v = sorted(f[key] for f in fires if f.get(key) is not None and f.get("ts")
+                   and ((f["ts"] < cut) if first else (f["ts"] >= cut)))
+        if not v:
+            return {"n": 0}
+        return {"n": len(v), "mean": sum(v) / len(v), "median": v[len(v) // 2],
+                "win": sum(1 for x in v if x > 0) / len(v), "rugged": sum(1 for x in v if x <= -0.999) / len(v)}
+    halves = {h: {"g1": agg_half("g%d" % h, True), "g2": agg_half("g%d" % h, False),
+                  "s": agg("s%d" % h), "s1": agg_half("s%d" % h, True), "s2": agg_half("s%d" % h, False)}
+              for h in holds}
     table = {h: {"guard": agg("g%d" % h), "noguard": agg("raw%d" % h),
                  "trap": sum(1 for f in fires if f.get("guard%d" % h) == "trap"),
                  "skip": sum(1 for f in fires if f.get("guard%d" % h) == "skip")} for h in holds}
     return {"tier": str(tier), "vis": view, "threshold": float(thr), "pools": n_pools, "slots": n_slots,
             "fires": len(fires), "fire_pools": len({f["pool"] for f in fires}), "guard_on": guard_on,
-            "cost": cost, "stake": stake, "table": table, "rows": fires}
+            "cost": cost, "stake": stake, "table": table, "rows": fires, "halves": halves,
+            "open_drop": open_drop, "size_frac": size_frac, "fixed_sol": fixed_sol}
 
 
 def render_replay(out: dict, top: int = 10) -> str:
@@ -461,6 +516,22 @@ def render_replay(out: dict, top: int = 10) -> str:
             return ("%4d %+7.1f%% %+6.1f%% %+9.2f" % (a["n"], 100 * a["mean"], 100 * a["median"], a["usd"])) if a["n"] \
                 else "   0      -       -          -"
         L.append("  N+%-3d | %s | %s | %4d %4d" % (h, c(g), c2(r), t["trap"], t["skip"]))
+    hv = out.get("halves") or {}
+    if hv:
+        def c3(a):
+            return ("%4d %+7.1f%% %+6.1f%% %4.0f%% %4.0f%%" % (a["n"], 100 * a["mean"], 100 * a["median"],
+                    100 * a["win"], 100 * a["rugged"])) if a.get("n") else "   0      -       -     -     -"
+        L += ["", "  TIME HALVES (pools split at the median create_ts; rug = pull / guard trap%s)"
+              % ("; or SOL <= %.0f%% of the open" % (100 * (1 - out["open_drop"])) if out.get("open_drop") else ""),
+              "  hold  | 1st half: n   mean  median  win  rug | 2nd half: n   mean  median  win  rug"]
+        for h, t in hv.items():
+            L.append("  N+%-3d | %s | %s" % (h, c3(t["g1"]), c3(t["g2"])))
+        if out.get("size_frac"):
+            L += ["", "  SIZED: %.2f%% of pool SOL at N, impact ~2x size, fixed %.4f SOL/trade"
+                  % (100 * out["size_frac"], out["fixed_sol"]),
+                  "  hold  |  all: n   mean  median  win  rug | 1st half                          | 2nd half"]
+            for h, t in hv.items():
+                L.append("  N+%-3d | %s | %s | %s" % (h, c3(t["s"]), c3(t["s1"]), c3(t["s2"])))
     h2 = 2 if 2 in out["table"] else list(out["table"])[0]
     best = sorted((f for f in out["rows"] if f.get("g%d" % h2) is not None), key=lambda f: -f["g%d" % h2])[:top]
     if best:

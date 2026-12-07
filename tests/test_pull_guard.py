@@ -96,3 +96,21 @@ def test_two_slot_front_target_combines_slots(monkeypatch):
     assert fl._up_event_slots(slots, 0.15) == [2]                    # slots 2+3 combined: 1.21/1.0 = +21%
     monkeypatch.setattr(fl, "FRONT_ABS", True)
     assert fl._up_event_slots(slots, 0.15) == [2, 4, 5]              # 4..5 and 5..6: 1.0/1.21 = -17% counts as abs
+
+
+def test_replay_open_drop_halves_and_sizing():
+    from tradingbot import frontrun_verify as fv
+    slots = [{"slot": 100 + i, "sol": v} for i, v in enumerate([50.0, 40.0, 30.0, 4.0, 4.0])]
+    assert fv._open_sol(slots) == 50.0
+    assert fv._open_trap(slots, 100, 103, 50.0, 0.1)          # 4 SOL <= 10% of the 50 SOL open
+    assert not fv._open_trap(slots, 100, 102, 50.0, 0.1)
+    assert fv._sized(-1.0, 50.0, 0.02, 0.0025) == -1.0
+    assert abs(fv._sized(0.10, 50.0, 0.02, 0.0025) - (0.10 - 0.04 - 0.0025)) < 1e-12
+    from tests.test_frontrun_verify import GATE
+    from tests.test_flurry_study import _cre_front
+    have = {"P%d" % k: _cre_front(k) for k in range(4)}
+    out = fv.replay_gate(have, dict(GATE), tier="1", holds=(2,), open_drop=0.9, size_frac=0.01,
+                         fixed_sol=0.0025, create_ts={"P%d" % k: 1000 + k for k in range(4)})
+    h = out["halves"][2]
+    assert h["g1"]["n"] + h["g2"]["n"] == out["table"][2]["guard"]["n"]
+    assert "TIME HALVES" in fv.render_replay(out) and "SIZED" in fv.render_replay(out)
