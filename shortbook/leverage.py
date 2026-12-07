@@ -8,6 +8,9 @@ leverage L takes every short the book opened and scales it, from the same entry 
 - isolated margin = notional / L; liquidated once the highest price seen since entry (`positions.max_px`, read every
   manage pass, so spikes between passes are missed) is 1/L - MM above the entry: the loss is the margin plus
   LIQ_FEE of notional, and the short stops counting for that profile.
+Stop variants (`stop_profiles`, e.g. "25", 12-07): the same profile with a cover once the highest price seen is
+that % above entry (only where the stop sits below the liquidation level): loss = stop x notional + costs, funding
+to date kept. Stored in `lev_equity_s` (ts, lev, stop). View only: the book's own exits don't change.
 Profits are not reinvested: each profile = starting cash + the sum of its shorts' results. NAV per profile is
 stored hourly in `lev_equity` (from `Book.snapshot`), which gives drawdown and a Sharpe ratio."""
 from __future__ import annotations
@@ -24,6 +27,8 @@ def ensure(store) -> None:
     if "max_px" not in cols:
         store.x("ALTER TABLE positions ADD COLUMN max_px REAL")
     store.x("CREATE TABLE IF NOT EXISTS lev_equity (ts REAL, lev REAL, nav REAL, open_usd REAL, PRIMARY KEY (ts, lev))")
+    store.x("CREATE TABLE IF NOT EXISTS lev_equity_s (ts REAL, lev REAL, stop REAL, nav REAL, open_usd REAL,"
+            " PRIMARY KEY (ts, lev, stop))")
 
 
 def levels(cfg) -> list[float]:
@@ -38,7 +43,24 @@ def levels(cfg) -> list[float]:
     return sorted(set(out))
 
 
-def position(p, L: float, cfg) -> dict:
+def stops(cfg) -> list[float]:
+    """Stop variants as fractions (0 = no stop, always first)."""
+    out = [0.0]
+    for x in str(getattr(cfg, "stop_profiles", "") or "").split(","):
+        try:
+            v = float(x) / 100
+        except ValueError:
+            continue
+        if v > 0 and v not in out:
+            out.append(v)
+    return out
+
+
+def combos(cfg) -> list[tuple[float, float]]:
+    return [(L, st) for st in stops(cfg) for L in levels(cfg) if st == 0 or st < 1 / L - MM]
+
+
+def position(p, L: float, cfg, stop: float = 0.0) -> dict:
     """One short at leverage L: notional, P&L now (open) or final (closed), liquidated or not."""
     data = json.loads(p["data"] or "{}")
     size, entry = p["size_usd"], p["entry_px"]
@@ -48,32 +70,42 @@ def position(p, L: float, cfg) -> dict:
     impact = min(MAX_IMPACT, cfg.impact_k * math.sqrt(notional / vol)) if vol else DEFAULT_IMPACT
     fees = notional * (cfg.fee_round_trip_pct / 100 + 2 * impact)
     hi = max(x for x in (p["max_px"], p["last_px"], p["exit_px"], entry) if x)
-    liquidated = hi / entry - 1 >= 1 / L - MM
+    stopped = bool(stop) and stop < 1 / L - MM and hi / entry - 1 >= stop   # the price passes the stop first
+    liquidated = not stopped and hi / entry - 1 >= 1 / L - MM
+    funding_now = (p["funding_usd"] or 0) * notional / size if size else 0
     if liquidated:
         pnl = -notional / L - LIQ_FEE * notional
+    elif stopped:
+        pnl = -notional * stop + funding_now - fees
     else:
         px = p["exit_px"] if p["status"] == "closed" else p["last_px"]
         funding = (p["funding_usd"] or 0) * notional / size if size else 0
         pnl = notional * (entry - px) / entry + funding - fees
-    return {"notional": notional, "pnl": pnl, "liquidated": liquidated,
-            "open": p["status"] == "open" and not liquidated, "ret": pnl / (notional / L) if notional else 0}
+    return {"notional": notional, "pnl": pnl, "liquidated": liquidated, "stopped": stopped,
+            "open": p["status"] == "open" and not liquidated and not stopped, "ret": pnl / (notional / L) if notional else 0}
 
 
-def navs(book) -> dict[float, dict]:
+def navs(book) -> dict:
+    """Keyed by L for the no-stop profiles (as before) and by (L, stop) for stop variants."""
     ensure(book.s)
     rows = book.s.q("SELECT * FROM positions")
     out = {}
-    for L in levels(book.cfg):
-        ps = [position(p, L, book.cfg) for p in rows]
-        out[L] = {"nav": book.cfg.cash_usd + sum(x["pnl"] for x in ps),
-                  "open_usd": sum(x["notional"] for x in ps if x["open"]),
-                  "liquidated": sum(x["liquidated"] for x in ps), "positions": ps}
+    for L, st in combos(book.cfg):
+        ps = [position(p, L, book.cfg, st) for p in rows]
+        out[L if not st else (L, st)] = {"nav": book.cfg.cash_usd + sum(x["pnl"] for x in ps),
+                                         "open_usd": sum(x["notional"] for x in ps if x["open"]),
+                                         "liquidated": sum(x["liquidated"] for x in ps),
+                                         "stopped": sum(x["stopped"] for x in ps), "positions": ps}
     return out
 
 
 def snapshot(book, ts: float) -> None:
-    for L, v in navs(book).items():
-        book.s.x("INSERT OR REPLACE INTO lev_equity (ts, lev, nav, open_usd) VALUES (?, ?, ?, ?)", (ts, L, v["nav"], v["open_usd"]))
+    for k, v in navs(book).items():
+        if isinstance(k, tuple):
+            book.s.x("INSERT OR REPLACE INTO lev_equity_s (ts, lev, stop, nav, open_usd) VALUES (?, ?, ?, ?, ?)",
+                     (ts, k[0], k[1], v["nav"], v["open_usd"]))
+        else:
+            book.s.x("INSERT OR REPLACE INTO lev_equity (ts, lev, nav, open_usd) VALUES (?, ?, ?, ?)", (ts, k, v["nav"], v["open_usd"]))
 
 
 def track_high(book, p, price: float) -> None:
@@ -114,13 +146,18 @@ def profiles(book) -> dict:
     start = book.cfg.cash_usd
     cur = navs(book)
     out = []
-    for L, v in cur.items():
-        pts = [(r["ts"], r["nav"]) for r in book.s.q("SELECT ts, nav FROM lev_equity WHERE lev=? ORDER BY ts", (L,))]
+    for k, v in cur.items():
+        L, st = k if isinstance(k, tuple) else (k, 0.0)
+        if st:
+            pts = [(r["ts"], r["nav"]) for r in book.s.q("SELECT ts, nav FROM lev_equity_s WHERE lev=? AND stop=? ORDER BY ts", (L, st))]
+        else:
+            pts = [(r["ts"], r["nav"]) for r in book.s.q("SELECT ts, nav FROM lev_equity WHERE lev=? ORDER BY ts", (L,))]
         closed = [x for x in v["positions"] if not x["open"]]
         rets = [x["ret"] for x in closed]
         step = max(1, len(pts) // EQUITY_POINTS)
         curve = [[t, round(n, 2)] for t, n in pts[::step]]
-        out.append({"lev": L, "nav_usd": round(v["nav"], 2), "return_pct": round((v["nav"] / start - 1) * 100, 3),
+        out.append({"lev": L, "stop_pct": round(st * 100, 2), "stopped": v["stopped"],
+                    "label": f"{L:g}x" + (f" stop +{st * 100:g}%" if st else ""), "nav_usd": round(v["nav"], 2), "return_pct": round((v["nav"] / start - 1) * 100, 3),
                     "pnl_usd": round(v["nav"] - start, 2), "open_usd": round(v["open_usd"], 2),
                     "gross_x": round(v["open_usd"] / v["nav"], 3) if v["nav"] > 0 else None,
                     "shorts": len(v["positions"]), "closed": len(closed), "liquidated": v["liquidated"],
@@ -140,12 +177,12 @@ BACKTEST = {"1": [1.27, -27, 43, 6, 0], "1.5": [1.43, -32, 64, 17, 0], "2": [1.6
 def render(out: dict) -> str:
     lines = [f"LEVERAGE PROFILES (same shorts as the 1x book, isolated margin, liquidated at 1/L - {out['mm_pct']:.1f}%"
              f" above entry, profits not reinvested; start ${out['start_usd']:,.0f})",
-             f"{'L':>4} {'NAV $':>12} {'return':>8} {'max DD':>7} {'Sharpe':>6} {'shorts':>6} {'closed':>6} {'liq':>4} "
+             f"{'profile':>12} {'NAV $':>12} {'return':>8} {'max DD':>7} {'Sharpe':>6} {'shorts':>6} {'closed':>6} {'liq':>4} "
              f"{'mean on margin':>14} {'win':>5} {'gross':>6}   backtest half edge: Sharpe / DD / 1y median / P(DD>30%)"]
     for p in out["profiles"]:
-        b = out["backtest"].get(f"{p['lev']:g}")
+        b = None if p.get("stop_pct") else out["backtest"].get(f"{p['lev']:g}")
         f = lambda x, s="": "-" if x is None else f"{x:+.1f}{s}"
-        lines.append(f"{p['lev']:>4g} {p['nav_usd']:>12,.0f} {p['return_pct']:>+7.2f}% {p['max_drawdown_pct']:>6.1f}% "
+        lines.append(f"{p.get('label', p['lev']):>12} {p['nav_usd']:>12,.0f} {p['return_pct']:>+7.2f}% {p['max_drawdown_pct']:>6.1f}% "
                      f"{('-' if p['sharpe'] is None else format(p['sharpe'], '.2f')):>6} {p['shorts']:>6} {p['closed']:>6} "
                      f"{p['liquidated']:>4} {f(p['mean_on_margin_pct'], '%'):>14} {('-' if p['win_pct'] is None else str(p['win_pct']) + '%'):>5} "
                      f"{('-' if p['gross_x'] is None else format(p['gross_x'], '.2f') + 'x'):>6}"

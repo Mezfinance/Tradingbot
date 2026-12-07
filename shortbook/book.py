@@ -3,13 +3,14 @@
 Rules follow the research model (research/listings/s1_fund.py): each short = min(trade_pct of NAV, oi_cap_pct of the
 venue's open interest), total open shorts <= gross_cap_pct of NAV, cost = fee_round_trip_pct + 2 x impact where
 impact = impact_k x sqrt(size / 24h perp volume), funding from the venue's own funding history (a positive rate
-means longs pay shorts), no stop. The venue with the largest open interest among those listing the perp is used."""
+means longs pay shorts), no stop unless `stop_pct` is set. The venue with the largest open interest among those
+listing the perp (restricted to `trade_venues` when set) is used. Binance bStocks tokenized stocks/ETFs are skipped."""
 from __future__ import annotations
 import json, logging, math, time
 from .config import Config
 from .store import Store
 from . import leverage, market
-from .venues import STABLE, Contract, Quote
+from .venues import STABLE, Contract, Quote, is_bstock
 
 log = logging.getLogger("shortbook")
 CONTRACTS_TTL_S = 600
@@ -88,7 +89,8 @@ class Book:
                 ev[f"perp:{name}"] = c.launch_ts
         if self.ages:
             for name, t in self.ages.ages().get(base, {}).items():
-                ev[f"spot:{name}"] = t
+                if name != venue:            # the listing venue's own listing time is not evidence of age
+                    ev[f"spot:{name}"] = t
         if self.spot_age and venue != "binance":
             t = self.spot_age.first_trade_base(base)
             if t:
@@ -101,6 +103,8 @@ class Book:
         base, venue, trade_ts = r["base"], r["venue"], r["trade_ts"]
         data: dict = {}
         now = self.now()
+        if self.cfg.exclude_bstocks and is_bstock(venue, base, any(base in cs for cs in self.contracts().values())):
+            return self._skip(lid, "tokenized stock/ETF (Binance bStocks 'B' ticker, no perp)", data)
         if now - trade_ts > self.cfg.max_entry_delay_h * 3600:
             return self._skip(lid, f"trading began {(now - trade_ts) / 3600:.1f} h before we saw it", data)
         ev = self._age_evidence(base, venue, trade_ts)
@@ -135,6 +139,11 @@ class Book:
                 quotes.pop(n)
             if not quotes:
                 return self._skip(lid, "perp price doesn't match the listing (different token with the same ticker?)", data)
+        tv = self.cfg.names("trade_venues")
+        if tv:
+            quotes = {n: x for n, x in quotes.items() if n in tv}
+            if not quotes:
+                return self._skip(lid, "no perp on " + "/".join(tv), data)
         name, (c, q) = max(quotes.items(), key=lambda kv: kv[1][1].oi_usd or 0)
         if not q.oi_usd:
             return self._skip(lid, f"no open interest reported on {name}", data)
@@ -207,6 +216,11 @@ class Book:
                     fund += usd
                     last = ts
                 self.s.x("UPDATE positions SET funding_usd=?, funding_last_ts=? WHERE id=?", (fund, last, p["id"]))
+            if self.cfg.stop_pct > 0 and q:
+                stop_px = p["entry_px"] * (1 + self.cfg.stop_pct / 100)
+                if q.price >= stop_px:          # filled at the stop or worse if the price gapped through it
+                    self.close(p["id"], max(stop_px, q.price), f"stop +{self.cfg.stop_pct:g}%")
+                    continue
             if now >= p["due_ts"]:
                 self.close(p["id"], last_px, "7 days" if q else "7 days (no live quote: last known price)")
 

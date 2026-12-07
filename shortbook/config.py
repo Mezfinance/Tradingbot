@@ -14,7 +14,11 @@ class Config:
     fee_round_trip_pct: float = 0.2        # taker fees + spread, round trip
     impact_k: float = 0.10                 # impact per side = k * sqrt(size / 24h perp volume)
     groups: str = "B:upbit,B:binance,B:coinbase,A:upbit"  # which listing groups are traded
-    perp_venues: str = "binance,bybit,gate"
+    perp_venues: str = "binance,bybit,gate"   # read for age evidence and quotes
+    trade_venues: str = ""                 # venues a short may be placed on ("" = every perp venue)
+    exclude_bstocks: int = 1               # skip Binance bStocks tokenized stocks/ETFs ('B'-suffix tickers, no perp)
+    stop_pct: float = 0.0                  # cover when the price is this % above entry (0 = off, as backtested)
+    stop_profiles: str = ""                # extra leverage-profile variants with a stop, e.g. "25" (view only)
     listing_venues: str = "upbit,coinbase,binance"
     b_min_age_days: float = 7.0            # B: token traded elsewhere at least this long
     a_max_age_days: float = 3.0            # A: token's first listing at most this long ago
@@ -39,7 +43,9 @@ class Config:
     watchdog_s: float = 900.0              # /health fails if the loop is older than this
 
     @classmethod
-    def from_env(cls, env=os.environ) -> "Config":
+    def from_env(cls, env=os.environ, book: str | None = None) -> "Config":
+        """SB_<FIELD>; with book='r3', SB_R3_<FIELD> wins over SB_<FIELD> (a second paper book in the same app)."""
+        env = book_env(env, book) if book else env
         cfg = cls()
         for f in dataclasses.fields(cls):
             v = env.get("SB_" + f.name.upper())
@@ -59,3 +65,21 @@ class Config:
 
     def names(self, field: str) -> list[str]:
         return [x.strip().lower() for x in getattr(self, field).split(",") if x.strip()]
+
+
+# a second paper book never runs the live mirror and keeps its own database and health port
+BOOK_FORCED = {"SB_LIVE": "0"}
+
+
+def book_env(env, book: str) -> dict:
+    """Environment for an extra paper book: SB_<BOOK>_X overrides SB_X; own db/port defaults; never live."""
+    pre = f"SB_{book.upper()}_"
+    out = {k: v for k, v in env.items()}
+    out["SB_DB_PATH"] = f"/data/shortbook_{book.lower()}.db"
+    out["SB_HEALTH_PORT"] = "8081"
+    for k, v in env.items():
+        if k.startswith(pre):
+            out["SB_" + k[len(pre):]] = v
+    out.update(BOOK_FORCED)
+    out.pop("SB_LIVE_CONFIRM", None)
+    return out

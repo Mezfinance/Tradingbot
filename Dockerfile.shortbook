@@ -7,4 +7,4 @@ ENV PYTHONUNBUFFERED=1 PYTHONDONTWRITEBYTECODE=1 PIP_NO_CACHE_DIR=1 SB_DB_PATH=/
 WORKDIR /app
 RUN pip install "httpx>=0.27"
 COPY shortbook ./shortbook
-CMD ["python", "-m", "shortbook", "run"]
+CMD ["python", "-m", "shortbook.multi"]

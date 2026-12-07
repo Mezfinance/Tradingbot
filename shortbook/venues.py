@@ -1,6 +1,7 @@
 """Exchange clients (public endpoints only, no keys). All fail soft: None / {} / [] when a venue doesn't answer.
 
-Listing venues (where a new spot market appears): Upbit KRW, Coinbase USD/USDC, Binance spot.
+Listing venues (where a new spot market appears): Upbit KRW, Coinbase USD/USDC, Binance spot, Bithumb KRW (12-07),
+OKX spot USDT/USDC (12-07), Kraken spot USD/USDT/USDC (12-07).
 Perp venues (where we short): Binance USD-M, Bybit linear, Gate USDT futures.
 Age sources (when a token first traded anywhere): perp launch times, Binance spot first candle, Gate and OKX
 spot listing times."""
@@ -185,6 +186,116 @@ class BinanceSpot:
             return None
         px = _f(d.get("price"))
         return px if symbol.endswith(("USDT", "USDC", "FDUSD")) else None
+
+
+class Bithumb(Upbit):
+    """Bithumb KRW market: the Upbit-compatible v1 API. Its candle 'to' is read as Korea time (UTC+9), so price_at
+    shifts it (research/listings/xvenues.py probe 3). KRW -> USD through Bithumb's own KRW-USDT market."""
+    name = "bithumb"
+    B = "https://api.bithumb.com/v1"
+
+    def _close_before(self, symbol: str, ts: float) -> float | None:
+        to = time.strftime("%Y-%m-%d %H:%M:%S", time.gmtime(ts + 60 + 9 * 3600))
+        d = self.h.get(f"{self.B}/candles/minutes/1", {"market": symbol, "to": to, "count": 1})
+        return _f(d[0].get("trade_price")) if isinstance(d, list) and d else None
+
+
+class OKXSpot:
+    name = "okx"
+    B = "https://www.okx.com/api/v5"
+
+    def __init__(self, http: Http):
+        self.h = http
+
+    def markets(self) -> dict[str, str] | None:
+        d = self.h.get(f"{self.B}/public/instruments", {"instType": "SPOT"})
+        if not isinstance(d, dict) or not isinstance(d.get("data"), list):
+            return None
+        out: dict[str, str] = {}
+        for p in sorted(d["data"], key=lambda p: p.get("quoteCcy") != "USDT"):   # prefer USDT over USDC
+            if p.get("quoteCcy") in ("USDT", "USDC") and p.get("state") in (None, "live", "preopen"):
+                out.setdefault(p["baseCcy"].upper(), p["instId"])
+        return out
+
+    def _candles(self, symbol: str, **p) -> list:
+        d = self.h.get(f"{self.B}/market/history-candles", {"instId": symbol, "bar": "1m", **p})
+        rows = d.get("data") if isinstance(d, dict) else None
+        return rows if isinstance(rows, list) else []
+
+    def first_trade(self, symbol: str) -> float | None:
+        d = self.h.get(f"{self.B}/market/candles", {"instId": symbol, "bar": "1m", "limit": 300})
+        rows = d.get("data") if isinstance(d, dict) else None
+        if not isinstance(rows, list) or not rows:
+            return None
+        return min(int(r[0]) for r in rows) / 1000
+
+    def price_at(self, symbol: str, ts: float) -> float | None:
+        rows = self._candles(symbol, after=int((ts + 60) * 1000), limit=1)   # 'after' = candles older than this
+        return _f(rows[0][4]) if rows else None
+
+    def price_usd(self, symbol: str) -> float | None:
+        d = self.h.get(f"{self.B}/market/ticker", {"instId": symbol})
+        try:
+            return _f(d["data"][0]["last"])
+        except (TypeError, KeyError, IndexError):
+            return None
+
+
+KRAKEN_ALIAS = {"XBT": "BTC", "XXBT": "BTC", "XDG": "DOGE", "XXDG": "DOGE", "XETH": "ETH"}
+
+
+class KrakenSpot:
+    """AssetPairs (wsname BASE/QUOTE), first trade from Trades since=0, price from Ticker / 1-minute OHLC."""
+    name = "kraken"
+    B = "https://api.kraken.com/0/public"
+
+    def __init__(self, http: Http):
+        self.h = http
+
+    def markets(self) -> dict[str, str] | None:
+        d = self.h.get(f"{self.B}/AssetPairs")
+        res = d.get("result") if isinstance(d, dict) else None
+        if not isinstance(res, dict) or not res:
+            return None
+        rank = {"USD": 0, "USDT": 1, "USDC": 2}
+        out: dict[str, tuple[int, str]] = {}
+        for k, v in res.items():
+            ws = (v or {}).get("wsname") or ""
+            if "/" not in ws or k.endswith(".d"):
+                continue
+            b, qc = (KRAKEN_ALIAS.get(x.upper(), x.upper()) for x in ws.split("/", 1))
+            if qc in rank and (b not in out or rank[qc] < out[b][0]):
+                out[b] = (rank[qc], k)
+        return {b: k for b, (_, k) in out.items()}
+
+    def first_trade(self, symbol: str) -> float | None:
+        d = self.h.get(f"{self.B}/Trades", {"pair": symbol, "since": 0, "count": 1})
+        for k, v in ((d or {}).get("result") or {}).items() if isinstance(d, dict) else []:
+            if k != "last" and v:
+                return float(v[0][2])
+        return None
+
+    def price_at(self, symbol: str, ts: float) -> float | None:
+        d = self.h.get(f"{self.B}/OHLC", {"pair": symbol, "interval": 1, "since": int(ts - 3600)})
+        res = (d or {}).get("result") if isinstance(d, dict) else None
+        rows = next((v for k, v in (res or {}).items() if k != "last"), [])
+        c = [r for r in rows if float(r[0]) <= ts]
+        return _f(max(c, key=lambda r: float(r[0]))[4]) if c else None
+
+    def price_usd(self, symbol: str) -> float | None:
+        d = self.h.get(f"{self.B}/Ticker", {"pair": symbol})
+        res = (d or {}).get("result") if isinstance(d, dict) else None
+        try:
+            return _f(next(iter(res.values()))["c"][0])
+        except (TypeError, KeyError, IndexError, StopIteration, AttributeError):
+            return None
+
+
+def is_bstock(venue: str, base: str, has_perp: bool) -> bool:
+    """Binance bStocks tokenized stocks/ETFs (since mid-2026: IBITB, SOXXB, TENCENTB, ...): a 'B'-suffix ticker of
+    4+ letters on Binance spot with no perp of that exact base. A crypto token ending in B that has a perp still trades."""
+    b = base.upper()
+    return venue == "binance" and len(b) >= 4 and b.endswith("B") and b.isalpha() and not has_perp
 
 
 # ---------------------------------------------------------------- perp venues
@@ -375,5 +486,6 @@ class SpotAges:
         return self._ages
 
 
-LISTING = {"upbit": Upbit, "coinbase": Coinbase, "binance": BinanceSpot}
+LISTING = {"upbit": Upbit, "coinbase": Coinbase, "binance": BinanceSpot, "bithumb": Bithumb, "okx": OKXSpot,
+           "kraken": KrakenSpot}
 PERPS = {"binance": BinancePerp, "bybit": BybitPerp, "gate": GatePerp}

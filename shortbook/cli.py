@@ -23,7 +23,9 @@ from .store import Store
 from . import leverage, market, live as livemod
 from .venues import LISTING, PERPS, SpotAges, BinanceSpot
 
-EXPECTED = {"B upbit": 13.3, "B binance": 16.7, "A upbit": 29.5, "B coinbase": 6.0, "all": 14.3}  # research, % per trade
+EXPECTED = {"B upbit": 13.3, "B binance": 16.7, "A upbit": 29.5, "B coinbase": 6.0, "all": 14.3,  # research, % per trade
+            # R3 book (12-06 expansion, step 12): B Bithumb new-only trades, A tier-1 adds (combined, 43 trades)
+            "B bithumb": 8.3, "A binance": 7.0, "A okx": 7.0, "A bithumb": 7.0, "A kraken": 7.0}
 
 
 def build(cfg: Config, http: Http | None = None) -> Book:
@@ -282,10 +284,14 @@ def main(argv=None) -> int:
     ap.add_argument("cmd", choices=["run", "status", "report", "market", "leverage", "check",
                                     "live-check", "live-setup", "live-status", "live-stop", "live-resume"])
     ap.add_argument("--json", action="store_true")
+    ap.add_argument("--book", default=None, help="an extra paper book from SB_EXTRA_BOOKS, e.g. r3 (its own db, never live)")
     a = ap.parse_args(argv)
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
     logging.getLogger("httpx").setLevel(logging.WARNING)
-    cfg = Config.from_env()
+    cfg = Config.from_env(book=a.book)
+    if a.book and a.cmd.startswith("live"):
+        print("extra paper books have no live mirror")
+        return 1
     if a.cmd == "check":
         for k, v in check(cfg).items():
             print(f"{k:16} {v}")

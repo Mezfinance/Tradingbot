@@ -236,6 +236,13 @@ fly logs -a shortbook-paper                                           # new mark
 The first pass records every existing market as a baseline; only markets that appear after that are traded.
 Settings are `SB_*` env vars (`shortbook/config.py`), e.g. `SB_CASH_USD`, `SB_GROUPS`, `SB_TRADE_PCT`, `SB_OI_CAP_PCT`.
 
+### R3 paper book (12-07, second paper book, never live)
+
+`SB_EXTRA_BOOKS = "r3"` plus `SB_R3_*` in `fly.shortbook.toml` start a second paper book beside the main one
+(`shortbook/multi.py`; db `/data/shortbook_r3.db`, port 8081, SB_LIVE forced 0). Read it with
+`python -m shortbook --book r3 status|report|leverage|check`. Deploy steps: `/mnt/project-files/shortbook-expand/r3_deploy.txt`.
+A deploy restarts the machine; the detached carry paper book must be restarted after it.
+
 ### Live mirror (REAL MONEY, `shortbook/live.py`)
 
 The paper book keeps deciding; `SB_LIVE=1` copies each new paper short to Bybit (Gate if Bybit has no perp) at

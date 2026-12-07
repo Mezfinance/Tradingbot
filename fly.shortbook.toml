@@ -11,6 +11,13 @@ primary_region = "syd"
   SB_DB_PATH = "/data/shortbook.db"
   SB_CASH_USD = "1000000"
   SB_GROUPS = "B:upbit,B:binance,B:coinbase,A:upbit"
+  # Second paper book (12-07, Jerome: "build the R3 paper book"): own db /data/shortbook_r3.db, port 8081, never live.
+  # R3 = live four minus B Coinbase, plus B Bithumb and A Binance/OKX/Bithumb/Kraken; shorts only on Bybit/Gate
+  # (as backtested); Binance bStocks skipped; 7-day hold, 1x isolated, no stop (Jerome 12-07).
+  SB_EXTRA_BOOKS = "r3"
+  SB_R3_GROUPS = "B:upbit,B:binance,B:bithumb,A:upbit,A:binance,A:okx,A:bithumb,A:kraken"
+  SB_R3_LISTING_VENUES = "upbit,binance,bithumb,okx,kraken"
+  SB_R3_TRADE_VENUES = "bybit,gate"
 
 [mounts]
   source = "shortbook_data"
@@ -22,7 +29,7 @@ primary_region = "syd"
 
 [[vm]]
   size = "shared-cpu-1x"
-  memory = "512mb"   # each process peaks ~160 MB (Binance spot exchangeInfo); book + an exec command OOMed at 256
+  memory = "1gb"     # two books (main + r3), each process peaks ~160 MB (Binance spot exchangeInfo); 256 OOMed with one
 
 [checks]
   [checks.alive]
