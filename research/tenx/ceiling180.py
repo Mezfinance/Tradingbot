@@ -27,6 +27,11 @@ Untouched pools, mid-to-mid prices: a hypothesis generator only (CLAUDE.md conve
 
     python research/tenx/ceiling180.py --flows flows-cache.jsonl ourflows-ABC-cov.jsonl ourflows-lut.jsonl \
         ourflows.jsonl ourflows-full.jsonl --pulled pulled_all.json > ceiling180.out
+
+12-07 (up-move predictor hunt, step 1): --fracs 0.002,0.005,0.01 runs every hold at each size (summary row per
+hold x size); the oracle block also splits the ceiling by winner size (share of the oracle SOL from +0-1%, 1-2%,
+2-5%, 5-10%, 10%+ winners: tells a predictor how big a move it must catch) and by week of pool creation (is the
+ceiling stable over time). Real live cost: --fixed-sol 0.0025 (direct send, no Jito).
 """
 from __future__ import annotations
 
@@ -155,6 +160,10 @@ def stat(xs):
     return jg.stat(xs)
 
 
+RET_BUCKETS = ((0.0, 0.01), (0.01, 0.02), (0.02, 0.05), (0.05, 0.10), (0.10, float("inf")))
+CT_OF = {}                # pool -> create_ts, for the by-week split
+
+
 def oracle_block(label, per_pool, n_pools, pools_day, sol_usd, by_file):
     """per_pool {pool: [(buy, sell, sol, ret, age)]} chosen winners; n_pools = pools with candidates."""
     picks = [x for v in per_pool.values() for x in v]
@@ -179,6 +188,27 @@ def oracle_block(label, per_pool, n_pools, pools_day, sol_usd, by_file):
         s = sum(x[2] for x in sub)
         print(f"      age {lo:>3}-{int(hi):<3}s: {len(sub):6d} winners  {s:9.2f} SOL  "
               f"({100 * s / sol if sol else 0:4.1f}% of the ceiling)")
+    for lo, hi in RET_BUCKETS:
+        sub = [x for x in picks if lo <= x[3] < hi]
+        s = sum(x[2] for x in sub)
+        hs = "+" if hi == float("inf") else f"-{100 * hi:g}%"
+        print(f"      winner {100 * lo:>3g}%{hs:<5}: {len(sub):6d} winners ({100 * len(sub) / len(picks):4.1f}%)  "
+              f"{s:9.2f} SOL ({100 * s / sol if sol else 0:4.1f}% of the ceiling)")
+    pools_wk = defaultdict(set)
+    for v in by_file.values():
+        for p in v:
+            ct = CT_OF.get(p) or 0
+            if ct > 1.6e9:
+                pools_wk[int(ct // (7 * 86400))].add(p)
+    if len(pools_wk) > 1:
+        import datetime as _dt
+        for wk in sorted(pools_wk):
+            pp = pools_wk[wk]
+            sub = [x for p in pp for x in per_pool.get(p, [])]
+            s = sum(x[2] for x in sub)
+            d = _dt.datetime.fromtimestamp(wk * 7 * 86400, _dt.timezone.utc).strftime("%Y-%m-%d")
+            print(f"      week of {d}: {len(pp):5d} pools  {len(sub) / len(pp):5.2f} winners/pool  "
+                  f"{s / len(pp):.4f} SOL/pool -> ${s / len(pp) * pools_day * sol_usd:,.0f}/day")
     for path, pools in sorted(by_file.items()):
         sub = [x for p in pools for x in per_pool.get(p, [])]
         s = sum(x[2] for x in sub)
@@ -223,33 +253,52 @@ def main(argv=None):
     ap.add_argument("--hold", type=int, default=2, help="slots from buy landing to sell landing (default 2)")
     ap.add_argument("--holds", help="comma list, e.g. 2,3,4,6,8,12,20,30,50,100: run each in turn + summary table")
     ap.add_argument("--fixed-sol", type=float, default=0.15, help="live fixed cost per trade in SOL (default 0.15)")
+    ap.add_argument("--fracs", help="comma list of sizes as a fraction of pool SOL, e.g. 0.002,0.005,0.01 "
+                    "(default 0.005 only)")
     a = ap.parse_args(argv)
-    global HOLD, FIXED_SOL
+    global HOLD, FIXED_SOL, FRAC
     FIXED_SOL = a.fixed_sol
+    fracs = [float(x) for x in a.fracs.split(",")] if a.fracs else [FRAC]
     holds = [max(1, int(h)) for h in a.holds.split(",")] if a.holds else [max(1, a.hold)]
     pulled = json.load(open(a.pulled)) if a.pulled else {}
+    saved = (fl.PULL_GUARD, fl.DROP_ARTIFACTS, fl.MIN_SOL_RES)
     fl.PULL_GUARD, fl.DROP_ARTIFACTS, fl.MIN_SOL_RES = True, True, MIN_SOL
-    comb = al.Combined(a.flows)
-    summary = []
     try:
-        for h in holds:
-            HOLD = h
-            if len(holds) > 1:
-                print("\n" + "#" * 100 + f"\n# HOLD {h}\n" + "#" * 100)
-            summary.append((h, run_hold(a, comb, pulled)))
-            sys.stdout.flush()
+        _run(a, holds, fracs, pulled)
     finally:
-        HOLD = 2
-    if len(holds) > 1:
+        fl.PULL_GUARD, fl.DROP_ARTIFACTS, fl.MIN_SOL_RES = saved     # don't leak the study's guards
+
+
+def _run(a, holds, fracs, pulled):
+    global HOLD, FRAC
+    comb = al.Combined(a.flows)
+    for m in comb.metas:
+        CT_OF[m["pool"]] = m.get("create_ts") or 0
+    summary = []
+    frac0 = FRAC
+    try:
+        for fr in fracs:
+            FRAC = fr
+            for h in holds:
+                HOLD = h
+                if len(holds) > 1 or len(fracs) > 1:
+                    print("\n" + "#" * 100 + f"\n# HOLD {h}  SIZE {100 * fr:g}% of pool SOL\n" + "#" * 100)
+                r = run_hold(a, comb, pulled)
+                r["frac"] = fr
+                summary.append((h, r))
+                sys.stdout.flush()
+    finally:
+        HOLD, FRAC = 2, frac0
+    if len(summary) > 1:
         print_summary(summary, a)
 
 
 def print_summary(summary, a):
     print("\n" + "=" * 100)
-    print(f"SUMMARY BY HOLD (N+1 entry, 0.5% of pool, {COST * 100:g}% fee in every return, live fixed cost "
+    print(f"SUMMARY BY HOLD x SIZE (N+1 entry, {COST * 100:g}% fee in every return, live fixed cost "
           f"{FIXED_SOL:g} SOL/trade, SOL ${a.sol_usd:g}, {a.pools_day:g} pools/day)")
     print("  oracle = perfect foresight; filter = out-of-sample top 10%, fit early->test late / fit late->test early")
-    print(f"  {'hold':>4} {'sec':>5} {'cands':>8} {'all mean':>9} | {'orc w/pool':>10} {'SOL/win':>8} {'orc $/day':>10} {'orc-fixed':>10} "
+    print(f"  {'size':>5} {'hold':>4} {'sec':>5} {'cands':>8} {'all mean':>9} | {'orc w/pool':>10} {'SOL/win':>8} {'orc $/day':>10} {'orc-fixed':>10} "
           f"| {'top10 mean A/B':>16} {'SOL/trade A/B':>16} {'net-fixed SOL A/B':>19} {'net $/day A/B':>16}")
     first_ok = None
     for h, r in summary:
@@ -262,12 +311,12 @@ def print_summary(summary, a):
         tag = "CLEARS fixed cost" if fix_ok else ("clears fee only" if fee_ok else "")
         if fix_ok and first_ok is None:
             first_ok = h
-        print(f"  {h:>4} {h * SLOT_S:>5.1f} {r['n']:>8} {100 * r['all_mean']:>+8.2f}% | {o['wpp']:>10.2f} "
+        print(f"  {100 * r.get('frac', FRAC):>4g}% {h:>4} {h * SLOT_S:>5.1f} {r['n']:>8} {100 * r['all_mean']:>+8.2f}% | {o['wpp']:>10.2f} "
               f"{o['sol_w']:>8.4f} {o['usd_day']:>10,.0f} {o.get('usd_day_fixed', 0):>10,.0f} | {pair('mean', '{:+.2%}'):>16} "
               f"{pair('sol_trade', '{:.4f}'):>16} {pair('net_fixed', '{:+.4f}'):>19} "
               f"{pair('net_day_usd', '{:+,.0f}'):>16}  {tag}")
-    print("  shortest hold where the filter's top 10% clears fee AND fixed cost on both halves: "
-          + (f"{first_ok} slots" if first_ok else "none"))
+    print("  first row where the filter's top 10% clears fee AND fixed cost on both halves: "
+          + (f"hold {first_ok} slots" if first_ok else "none"))
 
 
 def run_hold(a, comb, pulled):

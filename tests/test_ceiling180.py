@@ -65,5 +65,21 @@ def test_main_holds_sweep(tmp_path, capsys):
                                  "rec": {"txs": _pool(rnd), "create_ts": 1000 + i}}) + "\n")
     c.main(["--flows", str(f), "--holds", "2,4,8", "--fixed-sol", "0.01"])
     out = capsys.readouterr().out
-    assert "# HOLD 8" in out and "SUMMARY BY HOLD" in out and "shortest hold where" in out
+    assert "# HOLD 8" in out and "SUMMARY BY HOLD" in out and "first row where" in out
     assert c.HOLD == 2
+
+
+def test_main_fracs_and_weeks(tmp_path, capsys):
+    rnd = random.Random(6)
+    f = tmp_path / "f.jsonl"
+    week = 7 * 86400
+    with open(f, "w") as fh:
+        for i in range(60):
+            ct = 1_760_000_000 + (i % 3) * week + i
+            fh.write(json.dumps({"pool": "P%d" % i, "token_mint": "M%d" % i, "create_ts": ct,
+                                 "rec": {"txs": _pool(rnd), "create_ts": ct}}) + "\n")
+    c.main(["--flows", str(f), "--holds", "2,3", "--fracs", "0.002,0.01", "--fixed-sol", "0.0025"])
+    out = capsys.readouterr().out
+    assert "SIZE 0.2% of pool SOL" in out and "SIZE 1% of pool SOL" in out
+    assert "SUMMARY BY HOLD x SIZE" in out and "week of " in out and "winner   0%-1%" in out
+    assert c.HOLD == 2 and c.FRAC == 0.005
