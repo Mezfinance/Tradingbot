@@ -384,6 +384,24 @@ def summarize(path, sol_usd, out=sys.stdout, strict=True):
         ms[" ".join(a["mints"][:5])].append(a["usd"])
     for k, xs in sorted(ms.items(), key=lambda kv: -len(kv[1]))[:15]:
         p("  %-50s n %5d  mean $%7.3f  sum $%8.2f" % (k[:50], len(xs), statistics.mean(xs), sum(xs)))
+    p("\n-- WHERE IT STILL SHOWS UP: per cycle (mint set) and per venue combo, by net $")
+    p("   few bots + positive median = under-covered; many bots or 1 bot >80% = contested")
+    for label, keyf in (("mint set", lambda a: " ".join(a["mints"][:5])),
+                        ("venue combo", lambda a: "+".join(sorted(set(a["dex"]))) or "(unlisted venues only)")):
+        groups = defaultdict(list)
+        for a in priced:
+            groups[keyf(a)].append(a)
+        p("  by %s:" % label)
+        p("    %-46s %5s %9s %8s %8s %5s %6s" % ("", "n", "sum$", "med$", "p90$", "bots", "top%"))
+        for k, xs in sorted(groups.items(), key=lambda kv: -sum(a["usd"] for a in kv[1]))[:20]:
+            nets = [a["usd"] for a in xs]
+            payer_sum = defaultdict(float)
+            for a in xs:
+                payer_sum[a["payer"]] += a["usd"]
+            pos = sum(v for v in payer_sum.values() if v > 0) or 1
+            top = max(payer_sum.values()) / pos if payer_sum else 0
+            p("    %-46s %5d %9.2f %8.4f %8.3f %5d %5.0f%%" % (
+                k[:46], len(xs), sum(nets), _q(nets, .5), _q(nets, .9), len(payer_sum), 100 * max(0, top)))
     p("\n-- top 10 arbs (spot-check on solscan)")
     for a in sorted(priced, key=lambda a: -a["usd"])[:10]:
         p("  $%9.2f  %-6s legs %d  %s  %s" % (a["usd"], a["asset"][:6], a["legs"], ",".join(a["dex"])[:40], a["sig"]))

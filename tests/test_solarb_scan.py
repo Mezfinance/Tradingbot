@@ -94,3 +94,15 @@ def test_strict_filter_keeps_only_closed_stable_or_sol_cycles():
     assert not sb.is_strict({"asset": "SOL", "mints": ["abc", "def"], "legs": 4})   # SOL pools never moved
     assert not sb.is_strict({"asset": "XYZ", "mints": ["XYZ", "SOL"], "legs": 2})   # unpriced asset
     assert not sb.is_strict({"asset": "USDC", "mints": ["USDC", "SOL"], "legs": 1})
+
+
+def test_report_has_where_table(tmp_path):
+    rec, arbs = sb.scan_block({"blockTime": 1000, "transactions": [arb_tx(), arb_tx()]}, 5)
+    rec2, _ = sb.scan_block({"blockTime": 1400, "transactions": []}, 1005)
+    p = tmp_path / "a.jsonl"
+    p.write_text("\n".join(json.dumps(x) for x in arbs + [rec, rec2]) + "\n")
+    import io
+    buf = io.StringIO()
+    sb.summarize(str(p), 200.0, out=buf)
+    out = buf.getvalue()
+    assert "WHERE IT STILL SHOWS UP" in out and "Orca Whirlpool+Phoenix" in out
