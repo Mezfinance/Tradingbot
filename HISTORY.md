@@ -2,6 +2,24 @@
 
 Full dated status history of this repo, moved verbatim out of CLAUDE.md on 2026-11-28 to keep CLAUDE.md small. Newest entries first. Add detailed entries here; keep only a short summary in CLAUDE.md "Current state".
 
+### 2026-12-07 ~07:20 UTC: 2/3-leg clock drill on the 8-week history: shorter clocks fail
+
+`wash_rhythm --drill 'clock buys 2'|'clock buys 3'|'clock buys' --drill-bands 0.05-inf,0.04-inf,0.04-0.05,0.03-0.04 --holds 2,3 --fixed-sol 0.0025` on flows-hist.jsonl (3,999 pools, Jerome's run, drill-legs.out). Market fires/day = fires per 1,000 pools x ~0.73 (~730 GT-listed hand-made pools/day).
+
+| rule, band | hold 3 n / pools | median / mean | next leg up/down/none | best SOL/trade after 0.0025 fixed | market fires/day |
+|---|---|---|---|---|---|
+| 2-leg 5%+ | 557 / 217 | -1.0 / -2.8 | 31/52/17 | -0.0077 (0.2%) | ~100 |
+| 2-leg 4%+ | 1,298 / 379 | -1.0 / -2.4 | 31/52/17 | -0.0075 | ~240 |
+| 2-leg 3-4% | 2,290 / 685 | -1.0 / -1.7 | 36/48/16 | -0.0070 | ~420 |
+| 3-leg 5%+ | 98 / 60 | -1.0 / +0.2 | 42/51/7 | -0.0033 | ~18 |
+| 3-leg 4%+ | 320 / 167 | -1.0 / -0.6 | 47/46/7 | -0.0048 | ~58 |
+| 3-leg 3-4% | 900 / 341 | +0.2 / -0.0 | 58/35/7 | -0.0033 | ~165 |
+| 4-leg 5%+ | 17 / 9 | +5.0 / +5.9 | 71/24/6 | +0.0250 (1%) | ~3 |
+| 4-leg 4%+ | 64 / 37 | +1.8 / +2.2 | 69/30/2 | +0.0022 (0.5%) | ~12 |
+| 4-leg 3-4% | 256 / 122 | +1.6 / +1.0 | 71/27/3 | -0.0012 | ~47 |
+
+Hold 2 is worse everywhere. Every 2- and 3-leg row loses at every size after the 15c fixed cost, all seeds; the next leg is more often a sell (2-leg up only 27-31%). Only the 4-leg run predicts the next buy (~70% up). Best case: 4-leg 5%+ hold 3 at 1% of pool ~3 fires/day x 0.025 SOL ~0.08 SOL/day (~$4-5); 4%+ at 0.5% ~0.026 SOL/day. Shorter clocks add trades but no edge; the clock lead stays 4-leg 5%+ only. Repeat-operator study (opscript) results still pending.
+
 ### 2026-12-07 ~07:30 UTC: repeat-operator study built (scripted slot buys, operator clocks, same bot across pools)
 Jerome (07:03-07:06): test both cross-pool readings (same bot wallet across pools; sister pools of one operator), and study repeat operators for anything beyond the clock that predicts a 2-4 slot hold that makes money: "a bot operator may run the same clock in each pool they start", "maybe there's always a buy in a particular slot with one operator", other identifying features across an operator's pools; a live runner would later learn operators on the go, so the study must be walk-forward. Built `research/tenx/opscript.py` (Mac, free): operator = creator (seed-vault funder from launch_record) or `--by funder` (needs `--ops`); a pool is learned from only after its 180 s window has passed. Part 1 linkage; Part 2 stability of pool features within an operator vs random pairs, plus up-leg offset Jaccard and "previous pool's up-leg offsets up again"; Part 3 trades at holds 2/3/4 (1% round trip, impact, `--fixed-sol` 0.0025, rugs -100%): `script k/m` (offsets where the operator had an up leg in >= k of its last m pools, decide one slot before), `script shuffle` (same offsets in a nearby other-operator pool, control), `op clock 2` / `op clock 1` (operator's modal up-leg gap from earlier pools, after two legs / after one leg), generic `clock buys 2/3/4`, `wallet clock x` (a wallet with an even buy clock in an earlier pool, its next buy in a new pool); Part 4 terciles of operator-history features (earlier pools, their clock-fire return, pull rate, lifetime, seed SOL, first-3-slot payers, C0 txs) with both halves. `research/tenx/export_ops.py` (helper with a watch.db copy) writes creator / funder / name / symbol / pull per hand-made pool for `--ops`. Test `tests/test_opscript.py` (a synthetic operator with a fixed slot-10 buy: script 3/3 next up 100%, shuffle 18%).
 
