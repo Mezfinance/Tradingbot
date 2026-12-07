@@ -2,6 +2,9 @@
 
 Full dated status history of this repo, moved verbatim out of CLAUDE.md on 2026-11-28 to keep CLAUDE.md small. Newest entries first. Add detailed entries here; keep only a short summary in CLAUDE.md "Current state".
 
+### 2026-12-07 ~13:32 UTC: big L2TEx "arbs" are inventory moves; atomic arb closed
+- Solscan of mBd6... (Jerome): Phoenix GLT/SOL swap, Phoenix `withdrawFunds` pays 28.1 SOL from the signer's own seat, then 28.1 SOL -> 1,698 USDC on BisonFi. A Phoenix market maker unwinding; the seat balance isn't a payer token account so the scanner saw only +USDC. All five >$1k rows are inventory/reward moves. Atomic arb closed as a $6k/day route (~$80k/day market-wide). Scanner fix if ever reopened: drop txs with Phoenix withdrawFunds or reward claims. Next: CEX-DEX gap log (wide restart).
+
 ### 2026-12-07 ~13:35 UTC: solarb2 strict arb read, cexdex --max-search
 - `research/cexdex/gaplog.py --max-search` (64698dd): the first 24 h gap run matched only 41 coins (top 250 Bybit symbols searched, $300k turnover, $100k Jupiter liquidity); restart wide with `--max-search 800 --min-turnover 50000 --min-liq 20000 --max-tokens 120` (pending Jerome).
 - solarb2 scan (1,000 blocks, slots 478,168,602..478,600,270, 25.6 h, SOL $61.18): 360 non-vote txs/block, failed 32.9%; strict arbs 6,810 of 16,487 loose (6.8/block, ~2.76M/day). Net median $0.0001, p90 $0.003, 37% negative; 411 payers; tips $10.84 + fees $34 in sample. Positive profit excluding >$1k trades = $204 in the sample, ~$80k/day market-wide (consistent with Jito tips ~$110k/day), so atomic arb can't reach $6k/day.
