@@ -9,6 +9,8 @@ like s1_compare.py) as one compounding book, marked to market every hour on each
   Hourly closes miss intrahour wicks, so live liquidations / stops fire somewhat more often than here.
 Prints CAGR, final multiple, max drawdown (hourly MTM), worst calendar month, worst single trade as % of NAV,
 trades losing > 10% / > 20% of NAV, skipped trades, monthly Sharpe and CAGR / max DD.
+12-07 (Jerome): compares 10/15/20% margin at 1x with 10% margin at 2x and 3x isolated (notional 20%/30%, liquidated at
++47.5% / +30.8% = 1/lev - 2.5% maintenance, losing only the 10% margin); stop +50% (1x) and +25% (all) rows.
 Read-only on s1x: cd /tmp/s1x && python -u scripts/s1_sizing.py"""
 import json, sys, time, collections, math
 import numpy as np
@@ -37,8 +39,13 @@ def sets(new):
     return {"live four (now)": sorted(nc, key=lambda t: t["ts"]), "R2 (base + B bithumb)": build({"B bithumb"}),
             "R3 (R2 + A tier-1)": build({"B bithumb"} | t1), "R4 (R3 + B bitstamp)": build({"B bithumb", "B bitstamp"} | t1)}
 
-def replay(trades, w, gross, mode, stop=None):
-    """Hourly mark-to-market replay. Returns metrics dict."""
+MMR = 0.025   # maintenance margin used for liquidation (same as the 1x row's +97.5%); Bybit tier-1 is 0.5-2.5% by coin
+def liq_level(lev): return 1.0 / lev - MMR   # isolated short is liquidated when price is up this much
+
+def replay(trades, w, gross, mode, stop=None, lev=1.0):
+    """Hourly mark-to-market replay. w = margin per trade as a share of NAV, notional = lev x margin.
+    gross caps total open MARGIN at gross x NAV. Returns metrics dict."""
+    liq_at = liq_level(lev)
     ev = collections.defaultdict(list)            # hour -> trade indexes entering
     for i, t in enumerate(trades): ev[int(t["ts"]) // H].append(i)
     paths = []
@@ -56,12 +63,13 @@ def replay(trades, w, gross, mode, stop=None):
         # exits / marks for open trades
         unreal = 0.0
         for i in list(open_):
-            size, h0, nav0 = open_[i]
+            size, h0, nav0 = open_[i]          # size = notional
             h = hr - h0
             r = paths[i][min(h, 168)]
             f = (trades[i].get("funding") or 0.0) * min(h, 168) / 168
             hit = None
-            if mode == "isolated" and r >= 0.975: hit = -1.0 - 0.002; liq += 1
+            if mode in ("isolated", "stop") and r >= liq_at and not (mode == "stop" and stop < liq_at):
+                hit = -1.0 / lev - 0.002; liq += 1            # loses the whole margin
             elif mode == "stop" and r >= stop: hit = -stop - 0.002 + f; stops += 1
             if hit is None and h >= 168: hit = -r + f - 0.002
             if hit is not None:
@@ -72,10 +80,10 @@ def replay(trades, w, gross, mode, stop=None):
             unreal += size * (-r + f)
         nav = cash + unreal
         for i in ev.get(hr, []):
-            room = gross * nav - sum(s for s, _, _ in open_.values())
-            size = min(w * nav, room)
-            if size < 0.01 * nav or nav <= 0: skipped += 1; continue
-            open_[i] = (size, hr, nav); n += 1
+            room = gross * nav - sum(s for s, _, _ in open_.values()) / lev
+            margin = min(w * nav, room)
+            if margin < 0.01 * nav or nav <= 0: skipped += 1; continue
+            open_[i] = (margin * lev, hr, nav); n += 1
         nav_path.append(nav); months[month(hr * H)] = nav
         if nav <= 0: break
     nav_path = np.array(nav_path)
@@ -93,20 +101,21 @@ def main():
     S = sets(new)
     worst = sorted(((t["short"], t["key"]) for t in S["R4 (R3 + B bitstamp)"]))[:5]
     print("worst trades in R4 (short return before funding):", ", ".join(f"{k} {s * 100:+.0f}%" for s, k in worst))
-    hdr = f"    {'size':>5} {'gross':>5} {'loss mode':12} {'trades':>6} {'skip':>4} {'x final':>9} {'CAGR':>9} {'max DD':>7} {'worst mo':>8} {'Sharpe':>6} {'CAGR/DD':>7} {'worst tr':>8} {'>10%':>4} {'>20%':>4} {'liq/stop':>8}"
+    hdr = f"    {'margin':>6} {'lev':>3} {'notional':>8} {'loss mode':11} {'liq at':>6} {'trades':>6} {'skip':>4} {'x final':>9} {'CAGR':>9} {'max DD':>7} {'worst mo':>8} {'Sharpe':>6} {'CAGR/DD':>7} {'worst tr':>8} {'>10%':>4} {'>20%':>4} {'liq':>4} {'stop':>4}"
+    configs = [(0.10, 1), (0.15, 1), (0.20, 1), (0.10, 2), (0.10, 3)]
     for name, tr in S.items():
         print(f"\n=== {name}: {len(tr)} trades ===\n{hdr}")
-        rows = []
-        for w in (0.10, 0.15, 0.20, 0.30):
-            for gross in (1.0,):   # 1x isolated: margin = position, so open shorts can never exceed NAV
-                for mode, stop in (("isolated", None), ("stop", 0.5), ("uncapped", None)):
-                    m = replay(tr, w, gross, mode, stop)
-                    label = {"uncapped": "uncapped", "isolated": "1x isolated"}.get(mode) or f"stop +{stop * 100:.0f}%"
-                    ratio = m["cagr"] / -m["dd"] if m["dd"] < 0 else float("inf")
-                    print(f"    {w * 100:4.0f}% {gross * 100:4.0f}% {label:12} {m['n']:6d} {m['skipped']:4d} {m['final']:9.2f} {m['cagr'] * 100:+8.0f}% {m['dd'] * 100:+6.0f}% "
-                          f"{m['worst_m'] * 100:+7.0f}% {m['sharpe']:6.2f} {ratio:7.2f} {m['worst_trade'] * 100:+7.1f}% {m['big10']:4d} {m['big20']:4d} {m['liq'] + m['stops']:8d}", flush=True)
+        for mode, stop in (("isolated", None), ("stop", 0.5), ("stop", 0.25)):
+            for w, lev in configs:
+                if mode == "stop" and stop >= liq_level(lev): continue   # liquidated before the stop: same as isolated
+                m = replay(tr, w, 1.0, mode, stop, lev)
+                label = "isolated" if mode == "isolated" else f"stop +{stop * 100:.0f}%"
+                ratio = m["cagr"] / -m["dd"] if m["dd"] < 0 else float("inf")
+                print(f"    {w * 100:5.0f}% {lev:2d}x {w * lev * 100:7.0f}% {label:11} {liq_level(lev) * 100:+5.1f}% {m['n']:6d} {m['skipped']:4d} {m['final']:9.2f} {m['cagr'] * 100:+8.0f}% {m['dd'] * 100:+6.0f}% "
+                      f"{m['worst_m'] * 100:+7.0f}% {m['sharpe']:6.2f} {ratio:7.2f} {m['worst_trade'] * 100:+7.1f}% {m['big10']:4d} {m['big20']:4d} {m['liq']:4d} {m['stops']:4d}", flush=True)
+            print()
     print("\nread: 'x final' = NAV multiple over the ~2.2 years; CAGR/DD = return per unit of worst drawdown (higher = better risk/reward);"
-          "\n'worst tr' = the worst single trade as % of NAV at its entry. No OI cap or impact here, so large books do worse than this.\ndone")
+          "\n'worst tr' = the worst single trade as % of NAV at its entry; margin = NAV share posted per trade, notional = margin x lev;\nliq at = adverse move that liquidates (margin lost, maintenance margin 2.5%); 2x/3x skip stop +50% (liquidated first). No OI cap or impact here, so large books do worse than this.\ndone")
 
 if __name__ == "__main__":
     main()

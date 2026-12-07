@@ -2,6 +2,10 @@
 
 Full dated status history of this repo, moved verbatim out of CLAUDE.md on 2026-11-28 to keep CLAUDE.md small. Newest entries first. Add detailed entries here; keep only a short summary in CLAUDE.md "Current state".
 
+## 2026-12-07 00:35 UTC: shortbook sizing vs leverage
+
+Step 14 (`s1_sizing.py`) result from Jerome: 1x isolated, compounding, no OI cap. live four 10% +170% CAGR / -32% max DD; R2 10% +297% / -28%, 15% +620% / -40%, 20% +985% / -54%, 30% +2122% / -71%; R3 10% +316% / -32%, 20% +1025% / -58%; R4 similar to R3 with more skips at 20-30%. Stop +50% raises CAGR/DD in every row (R2 20%: 28.7 vs 18.3). Uncapped rows at 20-30% hit NAV <= 0 early (PNUT -282%) and are meaningless. Jerome then asked for 10/15/20% at 1x vs 10% margin at 2x and 3x: `s1_sizing.py` now takes `lev` (notional = margin x lev, gross cap on margin, liquidation at 1/lev - 2.5% maintenance = +47.5% / +30.8%, liquidation loses the margin), rows isolated / stop +50% (1x only; 2x/3x liquidate first) / stop +25%. md5 c0087eb4, steps file step 15 -> `/tmp/s1x/sizing2.txt`.
+
 ## 2026-12-07 00:10 UTC: creation-slot test at 3- and 4-slot holds (`creation_filter.py --holds`)
 
 Jerome (00:03): "go back to the creation test, what about 3 and 4 slot holds in the same slot". `research/creationbuy/creation_filter.py --holds 2,3,4` reruns every part (oracle N best / N bundle / N+1, Part 2 filters, Part 3/3b creation-time filters, Part 4 behind the creator's first buy) at each hold in one process, same spec otherwise (entry in slot C, sell lands HOLD slots after the buy, 1% round trip, rugs -100%, SOL >= 20, 0.5% of pool), and prints SUMMARY BY HOLD (oracle $/day at 0.5% and each part's verdict). Hold 2 rows reproduce the closed 12-06 run. Steps `/mnt/project-files/creationbuy/step8_creation_holds.txt` -> `cfilter_holds.out`. Results pending. The creation test stays closed unless a hold passes and Jerome reopens it.
