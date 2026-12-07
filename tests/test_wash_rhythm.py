@@ -168,3 +168,34 @@ def test_drill_by_week_and_fixed_sol(tmp_path):
     g = [{"pool": "P", "ret": 0.05, "leg": (1.06, 100.0, 103.0), "sol": 100.0}]
     (r, q), = wr.fixed_cost_rets(g, 0.01, 0.01, 0.15)
     assert q < 1.0 * 0.05 and abs(q - r * 1.0) < 1e-9          # stake 1 SOL: fixed cost bites
+
+
+def _buy_clock_rec(period=2, n=8, size=3.0, sol=100.0, tok=1e6):
+    rows, slot = [], 0
+    for _ in range(n):
+        k = sol * tok
+        new_sol = sol + size
+        dtok = tok - k / new_sol
+        sol, tok = new_sol, k / new_sol
+        rows.append([0.0, slot, "bot", -dtok, size, tok, sol])
+        slot += period
+    return {"create_ts": 1.0, "txs": rows}
+
+
+def test_short_clock_buys_fire_earlier_than_the_four_leg_rule():
+    rec = _buy_clock_rec()
+    ser = _guard(lambda: wr.Series(fl.slot_flow(rec)))
+    fires = wr.pool_fires(ser, rec)
+    # buys at 0,2,4,...; legs from slot 2; k legs seen at slot 2k -> decide at 2k + 1
+    assert min(fires["clock buys 2"]) == 5 and min(fires["clock buys 3"]) == 7 and min(fires["clock buys"]) == 9
+    assert fires["clock buys"] <= fires["clock buys 3"] <= fires["clock buys 2"]
+    assert 5 in fires["clock buys 2 g2-3"]
+
+
+def test_drill_runs_on_short_clock_rules(tmp_path):
+    rec = _buy_clock_rec(n=20)
+    p = tmp_path / "flows.jsonl"
+    p.write_text(json.dumps({"pool": "P", "token_mint": "M", "create_ts": 1.7e9, "rec": rec}) + "\n")
+    for rule in ("clock buys 2", "clock buys 3"):
+        text = wr.main(["--flows", str(p), "--drill", rule, "--drill-band", "0.0,inf", "--fixed-sol", "0.0025"])
+        assert f"DRILL  rule '{rule}'" in text and "== hold 3: n 0," not in text and "by predicted gap: g2-3" in text

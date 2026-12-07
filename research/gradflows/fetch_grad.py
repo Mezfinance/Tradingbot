@@ -82,9 +82,17 @@ def main(argv=None):
     ap.add_argument("--per-week", type=int, default=0,
                     help="at most N pools per UTC week, dealt round robin across weeks (history over time)")
     ap.add_argument("--credits-per-pool", type=float, default=71.0, help="dry-run estimate (12-04 grad run: ~71)")
+    ap.add_argument("--pools", help="file with one pool per line (export_ops.py --pools-out): fetch exactly these, "
+                                    "in file order, if they are in the --days window of --kind")
     a = ap.parse_args(argv)
     rows = select(a.db, a.days, a.kind)
     print("%d %s pumpswap pools in watch.db over %g d" % (len(rows), a.kind, a.days), flush=True)
+    if a.pools:
+        want = [ln.strip() for ln in open(a.pools) if ln.strip()]
+        by = {r[0]: r for r in rows}
+        rows = [by[p] for p in want if p in by]
+        print("--pools: %d listed, %d found in the window; ~%d credits for all (cap %d)" % (
+            len(want), len(rows), len(rows) * a.credits_per_pool, a.max_credits), flush=True)
     if a.per_week:
         rows, counts = per_week(rows, a.per_week)
         for w in sorted(counts):
