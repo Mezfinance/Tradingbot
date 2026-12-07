@@ -1,6 +1,6 @@
 """Small fail-soft JSON client: per-host pacing, retries on 429/5xx/network errors, last error per host."""
 from __future__ import annotations
-import threading, time
+import ctypes, gc, threading, time
 from urllib.parse import urlparse
 import httpx
 
@@ -44,3 +44,13 @@ class Http:
                 self.errors[host] = "bad JSON"
                 return None
         return None
+
+
+def trim() -> None:
+    """Hand freed heap back to the OS after a big JSON parse (glibc keeps it otherwise, so RSS stays at the peak).
+    No-op where libc has no malloc_trim."""
+    gc.collect()
+    try:
+        ctypes.CDLL("libc.so.6").malloc_trim(0)
+    except Exception:
+        pass

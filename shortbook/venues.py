@@ -7,7 +7,7 @@ Age sources (when a token first traded anywhere): perp launch times, Binance spo
 spot listing times."""
 from __future__ import annotations
 import dataclasses, datetime as dt, time
-from .http import Http
+from .http import Http, trim
 
 STABLE = {"USDT", "USDC", "USD", "FDUSD", "TUSD", "DAI", "USDE", "PYUSD", "EUR", "EURC", "USD1", "RLUSD", "USDD",
           "BUSD", "WBTC", "WETH", "STETH", "WSTETH", "CBBTC", "BTC", "ETH", "KRW", "XUSD", "USDS"}
@@ -142,11 +142,17 @@ class BinanceSpot:
         self._full_ts = 0.0
 
     def _full(self) -> bool:
-        d = self.h.get(f"{self.B}/exchangeInfo")
+        # showPermissionSets=false drops the per-symbol permission lists, most of the payload (memory, 12-07);
+        # fall back to the plain call if the mirror ever refuses the parameter
+        d = self.h.get(f"{self.B}/exchangeInfo", {"showPermissionSets": "false"})
+        if not isinstance(d, dict) or "symbols" not in d:
+            d = self.h.get(f"{self.B}/exchangeInfo")
         if not isinstance(d, dict) or "symbols" not in d:
             return False
         self._sym_base = {s["symbol"]: s["baseAsset"].upper() for s in d["symbols"]}
         self._full_ts = time.time()
+        del d
+        trim()
         return True
 
     def markets(self) -> dict[str, str] | None:

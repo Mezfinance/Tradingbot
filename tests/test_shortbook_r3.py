@@ -4,7 +4,7 @@ from shortbook import leverage, multi
 from shortbook.book import Book
 from shortbook.config import Config, book_env
 from shortbook.store import Store
-from shortbook.venues import Bithumb, KrakenSpot, OKXSpot, is_bstock
+from shortbook.venues import BinanceSpot, Bithumb, KrakenSpot, OKXSpot, is_bstock
 from tests.test_shortbook import Clock, FakeListing, FakePerp, q, DAY
 
 
@@ -159,6 +159,7 @@ def test_multi_restarts_an_extra_book_and_stops_with_the_main_book(monkeypatch):
     def popen(env):
         started.append(env.get("SB_DB_PATH")); return next(procs)
     monkeypatch.setattr(multi, "RESTART_S", 0.0)
+    monkeypatch.setattr(multi, "START_DELAY_S", 0.0)
     rc = multi.main({"SB_EXTRA_BOOKS": "r3", "SB_DB_PATH": "/data/shortbook.db"}, popen=popen, sleep=lambda s: None, max_loops=20)
     assert started[0] == "/data/shortbook.db" and started.count("/data/shortbook_r3.db") == 2
     assert rc == 1
@@ -200,3 +201,18 @@ def test_kraken_spot_adapter():
     assert k.first_trade("NEWUSDT") == 1767225660.5
     assert k.price_usd("NEWUSDT") == 1.3
     assert k.price_at("NEWUSDT", 1767225700) == 1.02
+
+
+def test_binance_spot_asks_for_slim_exchangeinfo_and_falls_back():
+    slim = {"symbols": [{"symbol": "NEWUSDT", "baseAsset": "NEW"}]}
+    h = FakeHttp({"/exchangeInfo": lambda p: slim if p and p.get("showPermissionSets") == "false" else None,
+                  "/ticker/price": []})
+    assert BinanceSpot(h).markets() == {"NEW": "NEWUSDT"}
+    assert h.calls[0][1] == {"showPermissionSets": "false"}
+    h2 = FakeHttp({"/exchangeInfo": lambda p: None if p else slim, "/ticker/price": []})   # mirror refuses the param
+    assert BinanceSpot(h2).markets() == {"NEW": "NEWUSDT"}
+
+
+def test_multi_oom_adj_is_fail_soft():
+    class X: pid = 999999999
+    multi.oom_adj(X(), 800)   # no such /proc entry: must not raise

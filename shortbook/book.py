@@ -10,6 +10,7 @@ import json, logging, math, time
 from .config import Config
 from .store import Store
 from . import leverage, market
+from .http import trim
 from .venues import STABLE, Contract, Quote, is_bstock
 
 log = logging.getLogger("shortbook")
@@ -261,6 +262,7 @@ class Book:
                     log.exception("%s failed", name)
                     self.s.event("loop_error", job=name, error=f"{type(e).__name__}: {e}")
                 last[name] = now
+                trim()   # keep RSS low between jobs: two books + carry share a 512 MB VM (12-07)
         self.s.put("heartbeat", now)
 
     def run_forever(self, stop=None) -> None:

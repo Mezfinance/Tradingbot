@@ -2,6 +2,10 @@
 
 Full dated status history of this repo, moved verbatim out of CLAUDE.md on 2026-11-28 to keep CLAUDE.md small. Newest entries first. Add detailed entries here; keep only a short summary in CLAUDE.md "Current state".
 
+## 2026-12-07 03:00 UTC: shortbook memory fixes for the 512 MB VM
+
+After the 512 MB deploy the kernel OOM-killed a python process twice (02:34:19, during the first boot, then 02:36:13 pid 637, 151 MB RSS, likely the `--book r3 check` Jerome ran beside both books). R3 baselines were fine (upbit 304, binance 867, bithumb 487, okx 499, kraken 665); the main book logs no baseline lines because its db already has them. Fixes: (1) `BinanceSpot._full` asks `exchangeInfo?showPermissionSets=false` (drops the per-symbol permission lists; falls back to the plain call; size cut not measured from the sandbox, Binance blocked), then frees and `http.trim()` (gc + glibc malloc_trim) so RSS drops back after the parse; (2) `Book.step` trims after every job; (3) `shortbook.multi` starts extras 90 s after the main book (`START_DELAY_S`) and sets oom_score_adj +800 on extras and -500 on the main book, so the kernel kills the R3 book (restarted after 60 s) before the live-mirrored main book. Do not run `python -m shortbook check` on this VM while both books run.
+
 ## 2026-12-07 02:45 UTC: R3 deployed at 512 MB
 
 The first `fly deploy` with memory 1gb failed: the syd host that the /data volume pins the machine to had no free memory for 1 GB (then 768 MB), and Fly left the machine untouched on the old image. Deployed at 512 MB (the old size). Logs show both books started, R3 with live off; live-status fine (MON, STABLE open, NAV $1,062). `python -m shortbook check` prints only at the end and is a third process at 512 MB, so R3 venue health is read from the `baseline <venue>: N markets` startup log lines instead. fly.shortbook.toml now says 512mb; raise with `fly scale memory 1024 -a shortbook-paper` when the host has room.
