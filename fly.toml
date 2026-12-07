@@ -28,7 +28,7 @@ primary_region = "iad"
   TB_LAUNCH_HIST_BOOK = "0"  # launch4h_2/5 off (11-04): history model worse every exit minute (launch-exit-study)
   TB_LAUNCH_M5_BOOK = "1"  # launch4_2m5: launch4_2's picks sold at pool minute 5 (11-04)
   # REAL MONEY canary of launchrw50_sz: canary-stop to halt, canary-start to clear the kill switch (DEPLOY.md).
-  TB_LAUNCH_CANARY = "1"  # ON (user, 11-10: $5 run to test the $2.50 result). "1" = REAL MONEY: canary_rw50_sz
+  TB_LAUNCH_CANARY = "0"  # OFF (12-07: memecoin work shelved 12-05; was "1" = REAL MONEY canary_rw50_sz). Deploys now only bring the dashboard + paper books back
   TB_LAUNCH_CANARY_ROUTE = "direct"  # direct swaps on the pumpswap pool (12-05 sz clip run; 11-10 "lp" = buy half + deposit)
   TB_LAUNCH_CANARY_USD = "5"  # fallback size when a signal has no liquidity
   TB_LAUNCH_CANARY_MAX_LIQ_USD = "0"  # every sz pick, any liquidity (12-05; 11-11 clip run was thin only, 15000)
