@@ -14,12 +14,13 @@ deduped), replayed hourly as one book with the paper book's own rules (shortbook
 Prints per set / venue depth / mode: start NAV $1k..$10M -> yearly profit ($ and %), max DD, worst month, share of
 trades capped by OI, median impact. Also lists A Binance trades in R3 to check no tokenized stock/ETF 'B' listings.
 Read-only on s1x: cd /tmp/s1x && python -u scripts/s1_capacity.py (needs scripts/s1_sizing.py for the sets)."""
-import json, sys, time, collections, math
+import json, sys, time, collections, math, os
 import numpy as np
 from s1_sizing import sets, base, month
 H = 3600
 W, CAP_OI, MMR, K_IMP, MAX_IMP, FEE, WICK, STOP = 0.10, 0.02, 0.025, 0.10, 0.05, 0.002, 0.05, 0.25
-NAVS = (1e3, 1e4, 1e5, 1e6, 1e7)
+NAVS = tuple(float(x) for x in os.environ.get("CAP_NAVS", "1e3,1e4,1e5,1e6,1e7").split(","))
+QUICK = os.environ.get("CAP_QUICK") == "1"  # 12-07: R3 only, 1x isolated, fixed size (where does the cap bite)
 DEPTH = {0.3: "Bybit only (live today)", 0.5: "Bybit + Gate", 1.5: "Binance + Bybit + Gate"}
 MODES = (("1x isolated", 1, None), ("1x stop +25%", 1, STOP), ("2x isolated", 2, None), ("2x stop +25%", 2, STOP))
 
@@ -89,10 +90,10 @@ def table(name, tr, depths):
     print(f"\n=== {name}: {len(tr)} trades, {est} with estimated OI (group 25th pct), median OI "
           f"{money(float(np.median([t.get('oi') or 0 for t in tr])))}, median 24h vol {money(float(np.median([t.get('vol24') or 0 for t in tr])))} ===", flush=True)
     for m in depths:
-        for compound in (False, True):
+        for compound in ((False,) if QUICK else (False, True)):
             print(f"\n  venue depth m={m} ({DEPTH[m]}), {'compounding' if compound else 'fixed size, profits not reinvested'}")
             print(f"    {'mode':13} {'start':>6} {'trades':>6} {'OI-capped':>9} {'impact':>6} {'end NAV':>9} {'per year':>9} {'%/yr':>8} {'max DD':>7} {'worst mo':>8} {'liq':>4} {'stop':>4}")
-            for label, lev, stop in MODES:
+            for label, lev, stop in (MODES[:1] if QUICK else MODES):
                 for nav0 in NAVS:
                     r = replay(tr, P, nav0, lev, stop, m, compound)
                     pct = r["cagr"] if compound else r["yr_usd"] / nav0
@@ -118,6 +119,8 @@ def stock_check(S, new):
 def main():
     new = json.load(open(sys.argv[1] if len(sys.argv) > 1 else "cex/s1_trades_all.json"))
     S = sets(new)
+    if QUICK:
+        table("R3 (R2 + A tier-1)", S["R3 (R2 + A tier-1)"], (0.3, 0.5, 1.5)); print("done"); return
     stock_check(S, new)
     table("R3 (R2 + A tier-1)", S["R3 (R2 + A tier-1)"], (0.3, 0.5, 1.5))
     table("R2 (base + B bithumb)", S["R2 (base + B bithumb)"], (0.3,))
