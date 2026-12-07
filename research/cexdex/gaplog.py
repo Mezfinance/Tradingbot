@@ -35,6 +35,22 @@ BYBIT = "https://api.bybit.com/v5/market"
 USDC = "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v"
 STABLES = {"USDT", "USDC", "DAI", "USDE", "FDUSD", "PYUSD", "USD1", "TUSD", "BUSD", "USDD", "EURC", "USDS"}
 UA = {"User-Agent": "gaplog-research"}
+# Report groups (by Bybit base symbol, a heuristic list): a gap on a bridged coin is mostly a bridge premium
+# (closing it means bridging), tokenized stocks gap when US markets are shut; everything else = Solana-native.
+STOCKS = {"NVDAX", "TSLAX", "CRCLX", "HOODX", "COINX", "SPCXX", "AAPLX", "METAX", "GOOGLX", "AMZNX", "MSTRX",
+          "SPYX", "QQQX", "MSFTX", "NFLXX", "GMEX", "AMDX", "PLTRX"}
+BRIDGED = {"BTC", "WBTC", "CBBTC", "ETH", "WETH", "DOGE", "AVAX", "LINK", "UNI", "ARB", "INJ", "PEPE", "STRK",
+           "HYPE", "VIRTUAL", "ONDO", "FLUID", "SPX", "AAVE", "LDO", "SHIB", "XRP", "SUI", "APT", "TON", "BNB",
+           "OP", "POL", "MATIC", "TIA", "SEI", "WLD", "ENA", "MON", "LTC", "BCH", "ADA", "DOT", "NEAR", "ATOM"}
+
+
+def group_of(sym):
+    base = sym[:-4] if sym.endswith("USDT") else sym
+    if base in STOCKS:
+        return "stock"
+    if base in BRIDGED:
+        return "bridged"
+    return "native"
 
 
 class Http:
@@ -223,9 +239,10 @@ def summarize(path, thr_list=(0.0, 0.002, 0.005), out=sys.stdout):
     p("gap = net after Bybit taker fee; A = buy Solana/sell Bybit, B = buy Bybit/sell Solana. 'persist' = gap > thr in "
       "this AND the previous round for the token. $/day = one trade per persisting episode at that size (upper-ish bound).")
     tot_day = defaultdict(float)
+    grp_day = defaultdict(float)
     for s in sizes:
         p("\n-- size $%s" % s)
-        p("  %-14s %5s %7s %7s | %6s %6s %6s | %8s %8s | %9s" % ("token", "rnds", "medA%", "medB%", ">0%", ">.2%", ">.5%",
+        p("  %-14s %-7s %5s %7s %7s | %6s %6s %6s | %8s %8s | %9s" % ("token", "group", "rnds", "medA%", "medB%", ">0%", ">.2%", ">.5%",
                                                                    "episodes", "meanGap%", "$/day"))
         lines = []
         for sym, rs in by.items():
@@ -254,13 +271,15 @@ def summarize(path, thr_list=(0.0, 0.002, 0.005), out=sys.stdout):
                 prev = x
             day = (sum(gains) * float(s)) / hours * 24
             tot_day[s] += day
-            lines.append((day, "  %-14s %5d %7.3f %7.3f | %6.1f %6.1f %6.1f | %8d %8.3f | %9.0f" % (
-                sym[:14], len(got), 100 * statistics.median(A) if A else float("nan"),
+            grp_day[(s, group_of(sym))] += day
+            lines.append((day, "  %-14s %-7s %5d %7.3f %7.3f | %6.1f %6.1f %6.1f | %8d %8.3f | %9.0f" % (
+                sym[:14], group_of(sym), len(got), 100 * statistics.median(A) if A else float("nan"),
                 100 * statistics.median(B) if B else float("nan"), share[0], share[1], share[2], eps,
                 100 * statistics.mean(gains) if gains else 0.0, day)))
         for _, ln in sorted(lines, key=lambda x: -x[0])[:40]:
             p(ln)
-        p("  TOTAL $/day at $%s (persisting episodes > 0.2%%): %.0f" % (s, tot_day[s]))
+        p("  TOTAL $/day at $%s (persisting episodes > 0.2%%): %.0f  [native %.0f, bridged %.0f, stock %.0f]" % (
+            s, tot_day[s], grp_day[(s, "native")], grp_day[(s, "bridged")], grp_day[(s, "stock")]))
 
 
 def main(argv=None):

@@ -39,3 +39,9 @@ def test_summarize_counts_persisting_episode(tmp_path):
     assert "XUSDT" in out
     line = [l for l in out.splitlines() if l.strip().startswith("XUSDT")][0]
     assert " 2 " in line.split("|")[2]  # two persisting episodes (rounds 2-3 and 5-6)
+
+
+def test_group_of():
+    assert g.group_of("NVDAXUSDT") == "stock"
+    assert g.group_of("ETHUSDT") == "bridged"
+    assert g.group_of("JUPUSDT") == "native"
