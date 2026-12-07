@@ -83,3 +83,10 @@ def test_clock_fire_and_trade(tmp_path):
     out = io.StringIO()
     ws.report(str(_write(tmp_path, plan)), 100.0, 0.0025, out=out)
     assert "5%+" in out.getvalue() and "PumpSwap-grad" in out.getvalue()
+
+
+def test_netted_wash_txs_stay_out_of_the_lp_fee():
+    class P:
+        fees = [0.0025, 0.0026, 0.0024, 0.30, 0.45]
+    assert abs(ws.pool_fee(P) - 0.0025) < 1e-4
+    assert abs(ws.netted_share(P) - 0.4) < 1e-9

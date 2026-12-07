@@ -340,7 +340,7 @@ def build(recs):
                     dy, dx = qpost - qpre, bpre - bpost
                     if dx > 0 and dy > 0:
                         f = 1.0 - dx * qpre / ((bpre - dx) * dy)   # LP fee kept in the vault (CP pools only)
-                        if -0.01 < f < 0.2:
+                        if f > -0.01:
                             pl.fees.append(f)
             # every change to a known vault updates reserves (LP moves, multi-pool groups)
             for _owner, accts in groups:
@@ -360,6 +360,21 @@ def build(recs):
                     else:
                         pl.bal.append((r["slot"], txi, lq, lb))
     return pools, win_slots, win_t
+
+
+FEE_OK = 0.03     # implied LP fee above this = not one clean swap (buy + sell netted in one tx, multi-hop)
+
+
+def pool_fee(pl):
+    """Median implied LP fee of the pool's clean buys (0..3%), None if fewer than 3. A wash tx that buys and
+    sells the same pool nets both legs into one vault change and implies a huge fee; those are left out."""
+    ok = [f for f in pl.fees if 0.0 <= f <= FEE_OK]
+    return statistics.median(ok) if len(ok) >= 3 else None
+
+
+def netted_share(pl):
+    """Share of the pool's buy-direction vault changes that can't be one clean swap (implied fee > 3%)."""
+    return sum(f > FEE_OK for f in pl.fees) / len(pl.fees) if pl.fees else None
 
 
 def venue_of(pl):
@@ -516,7 +531,7 @@ def report(path, sol_usd, fixed_sol, out=sys.stdout):
         return v * sol_usd if pl.qmint == SOL else v
 
     # ---- (A) universe
-    uni = defaultdict(lambda: [0, 0, [], [], []])
+    uni = defaultdict(lambda: [0, 0, [], [], [], []])
     info = {}
     for k, pl in pools.items():
         if len(pl.swaps) < 2:
@@ -531,10 +546,14 @@ def report(path, sol_usd, fixed_sol, out=sys.stdout):
         u[1] += len(pl.swaps)
         u[2].append(len(pl.payers))
         u[3].append(pl.payers.most_common(1)[0][1] / len(pl.swaps))
-        if pl.fees:
-            u[4].append(statistics.median(pl.fees))
+        pf, ns = pool_fee(pl), netted_share(pl)
+        if pf is not None:
+            u[4].append(pf)
+        if ns is not None:
+            u[5].append(ns)
     p("\n(A) universe: pools with >= 2 swaps in a window, by venue x pool size (2 x quote reserve)")
-    p("%-26s %-10s %6s %8s %8s %9s %9s" % ("venue", "size", "pools", "swaps", "payers/p", "top-payer", "LP fee"))
+    p("%-26s %-10s %6s %8s %8s %9s %9s %8s" % ("venue", "size", "pools", "swaps", "payers/p", "top-payer", "LP fee",
+                                               "netted"))
     tot_v = Counter()
     for (ven, band), u in uni.items():
         tot_v[ven] += u[1]
@@ -543,9 +562,10 @@ def report(path, sol_usd, fixed_sol, out=sys.stdout):
             u = uni.get((ven, lab))
             if not u:
                 continue
-            p("%-26s %-10s %6d %8d %8.1f %8.0f%% %8s" % (
+            p("%-26s %-10s %6d %8d %8.1f %8.0f%% %8s %8s" % (
                 ven, lab, u[0], u[1], statistics.median(u[2]), 100 * statistics.median(u[3]),
-                ("%.2f%%" % (100 * statistics.median(u[4]))) if u[4] else "-"))
+                ("%.2f%%" % (100 * statistics.median(u[4]))) if u[4] else "-",
+                ("%.0f%%" % (100 * statistics.mean(u[5]))) if u[5] else "-"))
 
     # ---- (B)+(C) clock fires and trades
     rows = []      # dict per fire
@@ -557,7 +577,8 @@ def report(path, sol_usd, fixed_sol, out=sys.stdout):
         ser = Series(pl, cp)
         if len(ser.legs) < 4:
             continue
-        fee = max(FEE_SIDE.get(ven, FEE_DEFAULT), statistics.median(pl.fees) if (cp and pl.fees) else 0.0)
+        pf = pool_fee(pl) if cp else None
+        fee = max(FEE_SIDE.get(ven, FEE_DEFAULT), pf or 0.0)
         fixed_q = fixed_sol * 10 ** pl.qdec if pl.qmint == SOL else fixed_sol * sol_usd * 10 ** pl.qdec
         for n, g, pred in clock_fires(ser):
             lb = _band(pred, LEG_BANDS)
@@ -623,7 +644,9 @@ def report(path, sol_usd, fixed_sol, out=sys.stdout):
                 block(sel, "   %s %s, 4%%+" % (ven, lab))
     p("\ncaveats: one-off sample of %d windows; pools that only appear inside a window have no history before it; "
       "concentrated venues ('~') use execution prices and a lower-bound impact; LP fee is measured only where the "
-      "fee stays in the vault (protocol/creator fees paid out are not seen, so the venue table is the floor)."
+      "fee stays in the vault (protocol/creator fees paid out are not seen, so the venue table is the floor); 'netted' = "
+      "share of buy-direction vault changes implying > 3%% fee, i.e. a buy and a sell of the same pool in one tx "
+      "(a wash pattern) or a multi-hop through it; those are left out of the LP fee."
       % len(wins))
 
 
