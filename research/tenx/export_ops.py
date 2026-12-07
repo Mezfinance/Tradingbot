@@ -8,6 +8,10 @@ seed SOL from watch_launch_live (pulled_ts 0 = scored and not pulled, null = nev
 pools each creator / funder runs, so the coverage of --by funder is visible before the study.
 
     python export_ops.py --db /tmp/wh/watch.db --out /tmp/wh/ops.json.gz
+
+Also prints a sizing table for a targeted fetch of repeat operators over the last --days (operators with 2/3/5/10/20+
+pools and the top 50/100/200 by creator and by funder, pools and credits at --credits-per-pool), and with --pools-out
+writes the chosen pool list (--pools-by, --min-pools, --top) for research/gradflows/fetch_grad.py --pools.
 """
 import argparse
 import gzip
@@ -20,6 +24,12 @@ def main(argv=None):
     ap = argparse.ArgumentParser()
     ap.add_argument("--db", required=True)
     ap.add_argument("--out", required=True)
+    ap.add_argument("--days", type=float, default=56, help="window for the targeted-fetch sizing table")
+    ap.add_argument("--pools-out", help="write the selected repeat operators' pools (one per line) for fetch_grad --pools")
+    ap.add_argument("--pools-by", choices=("creator", "funder"), default="creator")
+    ap.add_argument("--min-pools", type=int, default=3)
+    ap.add_argument("--top", type=int, default=0, help="only the N operators with the most pools (0 = all)")
+    ap.add_argument("--credits-per-pool", type=float, default=71.0)
     a = ap.parse_args(argv)
     c = sqlite3.connect(f"file:{a.db}?mode=ro", uri=True)
     tables = {r[0] for r in c.execute("SELECT name FROM sqlite_master WHERE type='table'")}
@@ -59,6 +69,34 @@ def main(argv=None):
           f"fund 2+ creators' pools, {sum(v for v in fu.values() if v >= 2)} pools)")
     print("  top creators: " + ", ".join(f"{k[:8]} {v}" for k, v in cr.most_common(8)))
     print("  top funders:  " + ", ".join(f"{k[:8]} {v}" for k, v in fu.most_common(8)))
+    # targeted fetch sizing (12-07): every pool of repeat operators in the last --days, by creator and by funder
+    import time
+    since = time.time() - a.days * 86400
+    recent = {p: d for p, d in pools.items() if (d.get("created_ts") or 0) >= since}
+    print(f"\nlast {a.days:g} d: {len(recent)} hand-made pools, {sum(1 for d in recent.values() if d.get('creator'))} "
+          f"with a creator, {sum(1 for d in recent.values() if d.get('funder'))} with a creator funder")
+    sel = {}
+    for key in ("creator", "funder"):
+        cnt = Counter(d.get(key) for d in recent.values() if d.get(key))
+        print(f"  by {key}: operators with N+ pools -> pools, credits at {a.credits_per_pool:g}/pool")
+        for n in (2, 3, 5, 10, 20):
+            ps = sum(v for v in cnt.values() if v >= n)
+            print(f"    {n:>3}+ : {sum(1 for v in cnt.values() if v >= n):6d} operators  {ps:7d} pools  "
+                  f"~{ps * a.credits_per_pool:,.0f} credits")
+        for top in (50, 100, 200):
+            ps = sum(v for _k, v in cnt.most_common(top))
+            print(f"    top {top:>3}: {ps:7d} pools  ~{ps * a.credits_per_pool:,.0f} credits")
+        if key == a.pools_by:
+            keep = {k for k, v in cnt.items() if v >= a.min_pools}
+            if a.top:
+                keep &= {k for k, _v in cnt.most_common(a.top)}
+            sel = {p: d for p, d in recent.items() if d.get(key) in keep}
+    if a.pools_out:
+        with open(a.pools_out, "w") as fh:
+            for p, d in sorted(sel.items(), key=lambda kv: kv[1].get("created_ts") or 0):
+                fh.write(f"{p}\n")
+        print(f"\nwrote {len(sel)} pools of {a.pools_by}s with >= {a.min_pools} pools"
+              f"{f' (top {a.top})' if a.top else ''} -> {a.pools_out} (~{len(sel) * a.credits_per_pool:,.0f} credits)")
 
 
 if __name__ == "__main__":

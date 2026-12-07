@@ -2,6 +2,16 @@
 
 Full dated status history of this repo, moved verbatim out of CLAUDE.md on 2026-11-28 to keep CLAUDE.md small. Newest entries first. Add detailed entries here; keep only a short summary in CLAUDE.md "Current state".
 
+### 2026-12-07 ~07:45 UTC: opscript run 1 (all rules lose) + same-timing wallet rules, creator clusters, repeat-operator fetch sizing
+
+Run 1 (Jerome, flows-hist + flows-cache, 5,611 pools, operator = creator, holds 2-4, 0.0025 SOL fixed): 3,465 creators, 2,146 pools with an earlier same-creator pool (top creator 55 pools). Operators are stable on seed SOL/tokens, creator buys in C0, modal gap, med up leg (same-op med rel diff ~0 vs 0.5-1.0 random), but up-leg offsets do not repeat (prev offsets again 0.250 vs random 0.246). Every rule at every hold and size is negative: script k/m -0.016 SOL/trade at 0.5% (next up 39-59% vs shuffle 40-48%), op clock -0.015, clock buys 2/3/4 (no band filter) -0.015..-0.018 with next up 63-82%, wallet clock x -0.018; mid median -1.0 everywhere (predicted legs too small for the 1% round trip). Run used creator only (no funder).
+
+Added (Jerome: funder links / wash bots buying across pools at the same timing; 'wallet clock x' only tested a wallet's even gap):
+- `opscript.py`: `script big 1/1, 2/3` (operator offsets with a >= 4% up leg), `wallet slot 2/3, 3/3` (a wallet's buy offsets from C0 repeated in its earlier pools of any operator, fired once the wallet is seen in the pool), `wallet rel 2/3, 3/3` (delays from the wallet's first tx in each pool), `big` versions (wallet's own >= 3% impact buys), `wallet rel shuffle` control; one trade per rule per decision slot; `--by cluster` (creators linked by a shared wallet seen in 2..`--cluster-max-pools` (8) pools, union-find).
+- `export_ops.py`: sizing table for a targeted repeat-operator fetch (`--days 56`: operators with 2/3/5/10/20+ pools and top 50/100/200 by creator and funder, pools x 71 credits) and `--pools-out` (`--pools-by`, `--min-pools`, `--top`).
+- `fetch_grad.py --pools FILE`: fetch exactly the listed pools.
+Steps `/mnt/project-files/washhist/step2_wallet_timing.txt` (A Mac free, A2 cluster, B helper free sizing, C fetch only after a size is chosen). Full-universe 8-week fetch ~46k pools x 71 ~ 3.3M credits (not proposed).
+
 ### 2026-12-07 ~07:20 UTC: 2/3-leg clock drill on the 8-week history: shorter clocks fail
 
 `wash_rhythm --drill 'clock buys 2'|'clock buys 3'|'clock buys' --drill-bands 0.05-inf,0.04-inf,0.04-0.05,0.03-0.04 --holds 2,3 --fixed-sol 0.0025` on flows-hist.jsonl (3,999 pools, Jerome's run, drill-legs.out). Market fires/day = fires per 1,000 pools x ~0.73 (~730 GT-listed hand-made pools/day).

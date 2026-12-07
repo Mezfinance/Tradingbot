@@ -4,6 +4,8 @@ with one operator", "other identifying features that work across the same operat
 
 Input: per-tx flows files that start at pool creation (helius.launch_record shape: flows-hist.jsonl from
 fetch_grad, flows-cache.jsonl from watch.db), rows [t, slot, payer, d_tok, d_sol, tok_after, sol_after].
+--by cluster (12-07, free): creators joined into one operator when their pools share a 'private' wallet (a wallet
+seen in 2..--cluster-max-pools pools; public cross-pool bots trade in many more), union-find; Part 1 prints the result.
 Optional --ops ops.json.gz (research/tenx/export_ops.py on a watch.db copy): creator funder, name/symbol, pull time.
 
 Operator = the pool's creator (the wallet that funded the empty SOL vault, as launch_record), or with --by funder the
@@ -25,6 +27,14 @@ Part 3  trade tests (entry front of N+1 = end-of-N price, exit end of N+h, h = 2
           clock buys 2/3/4  the generic wash_rhythm rules in the same pools (baseline)
           wallet clock x a buy by a wallet that ran an even clock (>= 4 buys, gaps within 1) in an EARLIER pool of any
                          operator -> its next buy at + its gap (Jerome's same-bot-across-pools reading)
+          script big k/m offsets where the operator had an up leg of >= BIG (4%) in >= k of its m most recent pools
+          wallet slot k/m  (12-07, Jerome: wash bots that buy across pools at the same timing) once a wallet is seen in
+                         the pool, its buy offsets from C0 that repeated in >= k of its m most recent earlier pools (of
+                         ANY operator) -> fire one slot before each still-ahead offset
+          wallet rel k/m the same with offsets counted from the wallet's FIRST tx in each pool (a bot that joins at a
+                         random time, then buys at a fixed delay after it joins); 'big' = only buys whose own price
+                         impact was >= BIG_W (3%) in those pools; 'wallet rel shuffle' = the rel 2/3 delays applied
+                         from another wallet's first tx in the same pool (control)
         Each row: n, pools, operators, next leg up / down / none, median and mean mid return, net SOL per trade at
         0.5% of pool after the fixed cost, both time halves (pool create time), fires per 1,000 pools.
 Part 4  open feature sweep on 'clock buys 2' and 'script' fires at hold 3: each operator-history feature (earlier
@@ -60,6 +70,10 @@ from tradingbot import wash_rhythm as wr  # noqa: E402
 MAX_OFF = 450                 # ~180 s of slots
 SIZES = (0.002, 0.005, 0.01)
 MAIN_SIZE = 0.005
+BIG = 0.04                    # 'big' operator up leg (slot close / previous close - 1)
+BIG_W = 0.03                  # 'big' wallet buy (own constant-product price impact)
+REL_MAX = 60                  # wallet rel delays considered (slots after the wallet's first tx)
+WALLET_HIST = 5               # earlier pools kept per wallet
 
 
 # ------------------------------------------------------------------ pool profiles
@@ -116,7 +130,68 @@ def profile(pool, rec, ser, ops):
         "funder": o.get("funder"),
         "pulled": (o.get("pulled_ts") not in (None, 0)) if o else None,
     }
-    return {"pool": pool, "op": cr, "c0": c0, "ts": rec.get("create_ts") or 0.0, "up": set(up), "f": f}
+    upbig = {(s - c0) for s, sg, r, _d in ser.legs if sg > 0 and r is not None and r >= BIG and 0 <= s - c0 <= MAX_OFF}
+    return {"pool": pool, "op": cr, "c0": c0, "ts": rec.get("create_ts") or 0.0, "up": set(up), "upbig": upbig,
+            "f": f}
+
+
+def buy_impact(t):
+    """Price impact of one buy row [t, slot, payer, d_tok, d_sol, tok_after, sol_after] on a constant-product pool."""
+    d, after = t[4], t[6]
+    if not d or d <= 0 or not after or after - d <= 0:
+        return 0.0
+    return (after / (after - d)) ** 2 - 1.0
+
+
+def wallet_timing(rec, c0):
+    """{wallet: (abs offsets, rel offsets, abs big offsets, rel big offsets)} of each wallet's buys in one pool.
+    abs = slots after C0 (1..MAX_OFF); rel = slots after the wallet's first tx in the pool (1..REL_MAX)."""
+    first, out = {}, {}
+    for t in rec.get("txs") or []:
+        if len(t) < 7 or not t[2] or t[1] is None:
+            continue
+        w = t[2]
+        if w not in first:
+            first[w] = t[1]
+        if t[4] and t[4] > 0:
+            a = t[1] - c0
+            r = t[1] - first[w]
+            big = buy_impact(t) >= BIG_W
+            o = out.setdefault(w, (set(), set(), set(), set()))
+            if 1 <= a <= MAX_OFF:
+                o[0].add(a)
+                if big:
+                    o[2].add(a)
+            if 1 <= r <= REL_MAX:
+                o[1].add(r)
+                if big:
+                    o[3].add(r)
+    return out
+
+
+def cluster_creators(prof, recs, max_pools):
+    """{creator: root}: creators whose pools share a wallet seen in 2..max_pools pools (union-find)."""
+    parent = {}
+
+    def find(x):
+        parent.setdefault(x, x)
+        while parent[x] != x:
+            parent[x] = parent[parent[x]]
+            x = parent[x]
+        return x
+    w_pools = defaultdict(set)
+    for q, rec in recs.items():
+        for t in rec.get("txs") or []:
+            if len(t) > 2 and t[2]:
+                w_pools[t[2]].add(q)
+    for _w, qs in w_pools.items():
+        if 2 <= len(qs) <= max_pools:
+            cs = list({prof[q]["op"] for q in qs})
+            for c in cs[1:]:
+                ra, rb = find(cs[0]), find(c)
+                if ra != rb:
+                    parent[rb] = ra
+    return {c: find(c) for c in {p["op"] for p in prof.values()}}
 
 
 # ------------------------------------------------------------------ trades
@@ -215,6 +290,16 @@ def run(a):
             p["op"] = p["f"]["funder"] or p["op"]
         p["ts"] = m.get("create_ts") or p["ts"]
         prof[m["pool"]], sers[m["pool"]], recs[m["pool"]] = p, ser, rec
+    cluster_note = None
+    if a.by == "cluster" and prof:
+        n_cr = len({p["op"] for p in prof.values()})
+        root = cluster_creators(prof, recs, a.cluster_max_pools)
+        for p in prof.values():
+            p["op"] = root[p["op"]]
+        csz = Counter(Counter(root.values()).values())
+        cluster_note = (f"  clusters: {n_cr} creators -> {len(set(root.values()))} operators (shared wallets seen in "
+                        f"2..{a.cluster_max_pools} pools); creators per operator: " +
+                        ", ".join(f"{k}: {csz[k]}" for k in sorted(csz)[:10]) + f"  largest {max(csz)}")
     pools = sorted(prof, key=lambda q: prof[q]["ts"])
     n_pools = len(pools)
     ops_of = {q: prof[q]["op"] for q in pools}
@@ -236,6 +321,8 @@ def run(a):
             f"3+: {prior[3]}",
             "  top operators: " + ", ".join(f"{o[:8]} {len(v)}" for o, v in
                                              sorted(by_op.items(), key=lambda kv: -len(kv[1]))[:8])]
+    if cluster_note:
+        out.append(cluster_note)
 
     # Part 2
     rng = random.Random(7)
@@ -267,6 +354,7 @@ def run(a):
     # Part 3
     rules = defaultdict(lambda: defaultdict(list))        # rule -> h -> rows
     seen_wallet_clock = {}                                # wallet -> gap from earlier pools
+    wallet_hist = defaultdict(list)                       # wallet -> wallet_timing tuples of its earlier pools
     op_hist = defaultdict(list)                           # op -> earlier pools (time order)
     pool_fire_ret = {}                                    # pool -> mean clock-buys-2 mid return at hold 3
     feat_rows = defaultdict(list)                         # (rule) -> rows with op-history features at hold 3
@@ -279,6 +367,11 @@ def run(a):
             op_hist[ops_of[done]].append(done)
             for w, g in even_wallet_clocks(recs[done]).items():
                 seen_wallet_clock[w] = g
+            for w, tm in wallet_timing(recs[done], prof[done]["c0"]).items():
+                h_ = wallet_hist[w]
+                h_.append(tm)
+                if len(h_) > WALLET_HIST:
+                    del h_[0]
         op = p["op"]
         hist = op_hist[op]
         c0 = p["c0"]
@@ -293,8 +386,12 @@ def run(a):
         ohf["seed_sol"] = p["f"]["seed_sol"]
         ohf["payers_first3"] = p["f"]["payers_first3"]
         ohf["c0_txs"] = p["f"]["c0_txs"]
+        fired = set()
 
         def add(rule, n):
+            if (rule, n) in fired:                        # one trade per rule per decision slot
+                return
+            fired.add((rule, n))
             for h in holds:
                 r = row_for(ser, q, n, h, cost)
                 if r is not None:
@@ -325,6 +422,13 @@ def run(a):
                             if r is not None:
                                 r["ts"] = prof[z]["ts"]
                                 rules["script shuffle"][h].append(r)
+        for k, mm in ((1, 1), (2, 3)):                    # big operator legs at a repeated offset
+            recent = hist[-mm:]
+            if len(recent) < mm:
+                continue
+            cnt = Counter(o for x in recent for o in prof[x]["upbig"])
+            for o in sorted(o for o, c in cnt.items() if c >= k and o >= 1):
+                add(f"script big {k}/{mm}", c0 + o - 1)
         # operator clock from earlier pools
         gs = [prof[x]["f"]["modal_gap"] for x in hist if prof[x]["f"]["modal_gap"] and
               (prof[x]["f"]["gap_share"] or 0) >= 0.5]
@@ -361,10 +465,52 @@ def run(a):
                 if j < len(ser.leg_slots) and ser.leg_slots[j] <= n:
                     continue
                 add("wallet clock x", n)
+        # same wallet, same timing across pools (any operator); a wallet counts once it has traded in this pool
+        first_seen = {}
+        for t in rec.get("txs") or []:
+            if len(t) > 6 and t[2] and t[1] is not None and t[2] not in first_seen:
+                first_seen[t[2]] = t[1]
+        others = list(first_seen)
+        for w, s0 in first_seen.items():
+            wh = wallet_hist.get(w)
+            if not wh:
+                continue
+            for k, mm in ((2, 3), (3, 3)):
+                recent = wh[-mm:]
+                if len(recent) < mm:
+                    continue
+                ca = Counter(o for x in recent for o in x[0])
+                cr_ = Counter(o for x in recent for o in x[1])
+                for o, c in ca.items():
+                    if c >= k and c0 + o - 1 >= s0:
+                        add(f"wallet slot {k}/{mm}", c0 + o - 1)
+                rel = [d for d, c in cr_.items() if c >= k]
+                for d in rel:
+                    add(f"wallet rel {k}/{mm}", s0 + d - 1)
+                if (k, mm) == (2, 3) and rel and len(others) > 1:
+                    z = rng.choice(others)
+                    if z != w:
+                        for d in rel:
+                            add("wallet rel shuffle", first_seen[z] + d - 1)
+            for k, mm in ((1, 1), (2, 3)):
+                recent = wh[-mm:]
+                if len(recent) < mm:
+                    continue
+                ca = Counter(o for x in recent for o in x[2])
+                cr_ = Counter(o for x in recent for o in x[3])
+                for o, c in ca.items():
+                    if c >= k and c0 + o - 1 >= s0:
+                        add(f"wallet slot big {k}/{mm}", c0 + o - 1)
+                for d, c in cr_.items():
+                    if c >= k:
+                        add(f"wallet rel big {k}/{mm}", s0 + d - 1)
         heapq.heappush(pending, (p["ts"] + a.window_s, q))
 
     order = ["script 1/1", "script 2/2", "script 2/3", "script 3/3", "script 3/5", "script shuffle",
-             "op clock 2", "op clock 1", "clock buys 2", "clock buys 3", "clock buys 4", "wallet clock x"]
+             "script big 1/1", "script big 2/3", "op clock 2", "op clock 1", "clock buys 2", "clock buys 3",
+             "clock buys 4", "wallet clock x", "wallet slot 2/3", "wallet slot 3/3", "wallet rel 2/3", "wallet rel 3/3",
+             "wallet rel shuffle", "wallet slot big 1/1", "wallet slot big 2/3", "wallet rel big 1/1",
+             "wallet rel big 2/3"]
     for h in holds:
         out += ["", f"PART 3  TRADES  hold {h}  (0.5% of pool SOL, 1% round trip, impact, {a.fixed_sol} SOL fixed; "
                     f"halves = pool create time before/after {half_ts:.0f})"]
@@ -401,7 +547,9 @@ def main(argv=None):
     ap = argparse.ArgumentParser()
     ap.add_argument("--flows", nargs="+", required=True)
     ap.add_argument("--ops", help="ops.json(.gz) from export_ops.py (funder, name, pull)")
-    ap.add_argument("--by", choices=("creator", "funder"), default="creator")
+    ap.add_argument("--by", choices=("creator", "funder", "cluster"), default="creator")
+    ap.add_argument("--cluster-max-pools", type=int, default=8,
+                    help="--by cluster: a shared wallet links creators only if it traded in at most this many pools")
     ap.add_argument("--holds", default="2,3,4")
     ap.add_argument("--fixed-sol", type=float, default=0.0025)
     ap.add_argument("--cost-pct", type=float, default=1.0)
