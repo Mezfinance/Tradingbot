@@ -178,9 +178,9 @@ def block_groups(block):
 
 
 def fetch(a):
-    key = os.environ.get("HELIUS_API_KEY")
+    key = os.environ.get(a.key_env)
     if not key:
-        print("set HELIUS_API_KEY (main key): read -s HELIUS_API_KEY && export HELIUS_API_KEY", file=sys.stderr)
+        print("set %s (Helius key) in the environment" % a.key_env, file=sys.stderr)
         return 2
     rpc = Rpc(HELIUS + key, a.max_credits)
     tip = rpc.call("getSlot", [{"commitment": "finalized"}])["result"]
@@ -649,6 +649,7 @@ def main(argv=None):
     ap.add_argument("--max-credits", type=int, default=3300)
     ap.add_argument("--max-errors", type=int, default=20)
     ap.add_argument("--seed", type=int, default=1)
+    ap.add_argument("--key-env", default="HELIUS_API_KEY", help="env var holding the Helius key (never on the CLI)")
     ap.add_argument("--report", metavar="JSONL")
     ap.add_argument("--sol-usd", type=float, default=0, help="SOL price (default: CoinGecko now)")
     ap.add_argument("--fixed-sol", type=float, default=0.0025)
