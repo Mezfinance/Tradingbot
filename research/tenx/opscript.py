@@ -383,6 +383,9 @@ def run(a):
             ohf["op_prev_n_up"] = statistics.median(prof[x]["f"]["n_up_450"] for x in hist)
             pl = [prof[x]["f"]["pulled"] for x in hist if prof[x]["f"]["pulled"] is not None]
             ohf["op_prev_pull_rate"] = (sum(pl) / len(pl)) if pl else None
+            ml = [prof[x]["f"]["med_up_leg"] for x in hist if prof[x]["f"]["med_up_leg"] is not None]
+            ohf["op_prev_med_leg"] = statistics.median(ml) if ml else None
+        big_op = (ohf.get("op_prev_med_leg") or 0) >= BIG      # operator whose earlier pools ran big up legs
         ohf["seed_sol"] = p["f"]["seed_sol"]
         ohf["payers_first3"] = p["f"]["payers_first3"]
         ohf["c0_txs"] = p["f"]["c0_txs"]
@@ -442,14 +445,20 @@ def run(a):
                 if j < len(ls) and ls[j] <= n:            # a leg already came before the decision slot
                     continue
                 add("op clock 1", n)
+                if big_op:
+                    add("op clock 1 bigop", n)
                 if i and s - ups[i - 1] == g:
                     add("op clock 2", n)
+                    if big_op:
+                        add("op clock 2 bigop", n)
         # generic clocks
         fires = wr.pool_fires(ser, rec)
         cb2 = []
         for rule in ("clock buys 2", "clock buys 3", "clock buys"):
             for n in fires.get(rule, ()):
                 add(rule if rule != "clock buys" else "clock buys 4", n)
+                if big_op:
+                    add((rule if rule != "clock buys" else "clock buys 4") + " bigop", n)
                 if rule == "clock buys 2":
                     t = ser.trade(n, 3, cost)
                     if t:
@@ -508,7 +517,8 @@ def run(a):
 
     order = ["script 1/1", "script 2/2", "script 2/3", "script 3/3", "script 3/5", "script shuffle",
              "script big 1/1", "script big 2/3", "op clock 2", "op clock 1", "clock buys 2", "clock buys 3",
-             "clock buys 4", "wallet clock x", "wallet slot 2/3", "wallet slot 3/3", "wallet rel 2/3", "wallet rel 3/3",
+             "clock buys 4", "op clock 2 bigop", "op clock 1 bigop", "clock buys 2 bigop", "clock buys 3 bigop",
+             "clock buys 4 bigop", "wallet clock x", "wallet slot 2/3", "wallet slot 3/3", "wallet rel 2/3", "wallet rel 3/3",
              "wallet rel shuffle", "wallet slot big 1/1", "wallet slot big 2/3", "wallet rel big 1/1",
              "wallet rel big 2/3"]
     for h in holds:
