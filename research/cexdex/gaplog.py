@@ -292,6 +292,7 @@ def main(argv=None):
     ap.add_argument("--min-liq", type=float, default=100_000, help="min Jupiter-reported liquidity (USD)")
     ap.add_argument("--max-dev", type=float, default=0.03)
     ap.add_argument("--max-tokens", type=int, default=40)
+    ap.add_argument("--max-search", type=int, default=250, help="Bybit pairs (by turnover) looked up on Jupiter")
     ap.add_argument("--map", help="pinned token map json (skip discovery)")
     ap.add_argument("--out", default="gaps.jsonl")
     ap.add_argument("--summarize", metavar="JSONL")
@@ -306,7 +307,7 @@ def main(argv=None):
     if a.map:
         tokens = json.load(open(a.map))
     else:
-        tokens = build_map(http, a.min_turnover, a.max_dev, a.max_tokens, a.min_liq)
+        tokens = build_map(http, a.min_turnover, a.max_dev, a.max_tokens, a.min_liq, a.max_search)
         json.dump(tokens, open(a.out + ".map.json", "w"), indent=1)
     print("tokens %d: %s" % (len(tokens), " ".join(t["base"] for t in tokens)), flush=True)
     if not tokens:
