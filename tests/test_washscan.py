@@ -3,10 +3,12 @@ import importlib.util
 import io
 import json
 import pathlib
+import sys
 
 _p = pathlib.Path(__file__).resolve().parents[1] / "research" / "washscan" / "washscan.py"
 _spec = importlib.util.spec_from_file_location("washscan", _p)
 ws = importlib.util.module_from_spec(_spec)
+sys.modules["washscan"] = ws          # worker processes pickle functions by module name
 _spec.loader.exec_module(ws)
 
 SOL, MINT = ws.SOL, "Tok1111111111111111111111111111111111111pump"
@@ -90,3 +92,34 @@ def test_netted_wash_txs_stay_out_of_the_lp_fee():
         fees = [0.0025, 0.0026, 0.0024, 0.30, 0.45]
     assert abs(ws.pool_fee(P) - 0.0025) < 1e-4
     assert abs(ws.netted_share(P) - 0.4) < 1e-9
+
+
+def test_fetch_with_worker_processes_and_resume(tmp_path, monkeypatch):
+    calls = {"n": 0}
+
+    def fake_call(self, method, params, tries=6):
+        self.credits += 1
+        if method == "getSlot":
+            return {"result": 10_000_000}
+        return {"result": 1_700_000_000 + params[0] // 4}
+
+    def fake_block(rpc, slot):
+        rpc.credits += 1
+        if slot % 97 == 0:
+            return None, {"code": -32007}
+        tx, _q, _b = _swap_tx("bot", 100 * 10 ** 9, 10 ** 15, 10 ** 9)
+        return {"transactions": [tx], "blockTime": 1_700_000_000 + slot}, None
+
+    monkeypatch.setattr(ws.Rpc, "call", fake_call)
+    monkeypatch.setattr(ws, "fetch_block", fake_block)
+    monkeypatch.setenv("HELIUS_API_KEY", "x")
+    out = tmp_path / "f.jsonl"
+    args = ["--windows", "3", "--window-slots", "50", "--hours", "1", "--procs", "2", "--threads", "2",
+            "--max-credits", "1000", "--out", str(out)]
+    assert ws.main(args) == 0
+    lines = out.read_text().splitlines()
+    slots = {json.loads(x)["slot"] for x in lines}
+    assert 140 <= len(slots) <= 150 and all(json.loads(x)["g"] for x in lines)
+    # resume: nothing new to fetch, same windows kept
+    assert ws.main(args + ["--resume"]) == 0
+    assert len(out.read_text().splitlines()) == len(lines)
