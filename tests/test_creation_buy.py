@@ -63,3 +63,7 @@ def test_filter_runs(tmp_path, capsys):
     assert cf.main(["--flows", str(f)]) == 0
     out = capsys.readouterr().out
     assert "oracle" in out and "VERDICT N bundle" in out and "VERDICT N+1" in out
+    assert cf.main(["--flows", str(f), "--holds", "2,3,4"]) == 0
+    out = capsys.readouterr().out
+    assert "# HOLD 4" in out and "SUMMARY BY HOLD" in out and "strict 4-slot hold" in out
+    assert cf.cb.HOLD == 2

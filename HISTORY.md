@@ -2,6 +2,10 @@
 
 Full dated status history of this repo, moved verbatim out of CLAUDE.md on 2026-11-28 to keep CLAUDE.md small. Newest entries first. Add detailed entries here; keep only a short summary in CLAUDE.md "Current state".
 
+## 2026-12-07 00:10 UTC: creation-slot test at 3- and 4-slot holds (`creation_filter.py --holds`)
+
+Jerome (00:03): "go back to the creation test, what about 3 and 4 slot holds in the same slot". `research/creationbuy/creation_filter.py --holds 2,3,4` reruns every part (oracle N best / N bundle / N+1, Part 2 filters, Part 3/3b creation-time filters, Part 4 behind the creator's first buy) at each hold in one process, same spec otherwise (entry in slot C, sell lands HOLD slots after the buy, 1% round trip, rugs -100%, SOL >= 20, 0.5% of pool), and prints SUMMARY BY HOLD (oracle $/day at 0.5% and each part's verdict). Hold 2 rows reproduce the closed 12-06 run. Steps `/mnt/project-files/creationbuy/step8_creation_holds.txt` -> `cfilter_holds.out`. Results pending. The creation test stays closed unless a hold passes and Jerome reopens it.
+
 ## 2026-12-07 00:15 UTC: hold sweep for the 180-second ceiling (`ceiling180.py --holds`)
 
 Jerome (23:44): "re-run the ceiling check to see what hold would actually make money". `ceiling180.py --holds 2,3,4,6,8,12,20,30,50,100 --fixed-sol 0.15` runs every hold in one process (data loaded once) and prints a summary table: oracle $/day before and after a 0.15 SOL fixed live cost per trade (the 12-05 dip runner's unexplained cost), and the filter's out-of-sample top 10% per time half (sized mean after the 1% fee, SOL per trade, net of the fixed cost, $/day), flagging the shortest hold that clears both on both halves. Long holds lose late-age candidates where the record ends (candidate count per hold shown). Steps `/mnt/project-files/creationbuy/step7_hold_sweep.txt` -> `ceiling_holds.out`. Results pending. Test `test_main_holds_sweep`.

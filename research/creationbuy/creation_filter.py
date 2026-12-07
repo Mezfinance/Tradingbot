@@ -206,8 +206,35 @@ def main(argv=None):
     ap.add_argument("--sol-usd", type=float, default=57.0)
     ap.add_argument("--export-model-cbuy", help="write the creator-first-buy (F_CBUY) model json")
     ap.add_argument("--export-model", help="write the creation-time (F_CREATE) N bundle model json for the live probe")
+    ap.add_argument("--holds", default="2",
+                    help="comma list of holds in slots (buy landing -> sell landing), e.g. 2,3,4; run in turn")
     a = ap.parse_args(argv)
     pulled = json.load(open(a.pulled)) if a.pulled else {}
+    holds = [max(1, int(h)) for h in a.holds.split(",")]
+    old, summary = cb.HOLD, []
+    try:
+        for h in holds:
+            cb.HOLD = h
+            if len(holds) > 1:
+                print("\n" + "#" * 100 + f"\n# HOLD {h}\n" + "#" * 100, flush=True)
+            L = run_hold(a, pulled, export=len(holds) == 1)
+            summary.append((h, [x for x in L if x.startswith(("== Part", "-- ", "  oracle 0.5%", "  VERDICT"))
+                                and not x.startswith("-- every")]))
+    finally:
+        cb.HOLD = old
+    if len(holds) > 1:
+        print("\n" + "=" * 100 + "\nSUMMARY BY HOLD (oracle at 0.5% of pool, filter verdicts; models not exported)")
+        for h, lines in summary:
+            print(f"\n hold {h}:")
+            for x in lines:
+                if x.startswith("== Part"):
+                    print("  " + x.split(" (")[0].strip("= ").split(":")[0] + ":")
+                elif not x.startswith("-- ") or "features" not in x:
+                    print("    " + x.strip()[:160])
+    return 0
+
+
+def run_hold(a, pulled, export=True):
     results, skips, per_file = cb.run(a.flows, pulled)
     features(results, pulled)
     L = [f"Creation-slot buy filter: strict {cb.HOLD}-slot hold, {100 * cb.COST:g}% round trip, rugs -100%, "
@@ -220,16 +247,16 @@ def main(argv=None):
     L += evaluate(results, "N bundle", F_N, a.pools_day, a.sol_usd)
     L += evaluate(results, "N+1", F_N1, a.pools_day, a.sol_usd)
     L += ["", "== Part 3: creation-time filter for the live probe (features known at the create_pool shred)"]
-    L += evaluate(results, "N bundle", F_CREATE, a.pools_day, a.sol_usd, export=a.export_model)
+    L += evaluate(results, "N bundle", F_CREATE, a.pools_day, a.sol_usd, export=a.export_model if export else None)
     L += ["", "== Part 3b: creation-time filter + creator history (prior pools, prior LP pulls)"]
     L += evaluate(results, "N bundle", F_CREATE_PRIOR, a.pools_day, a.sol_usd)
     L += ["", "== Part 4: fire on the creator's first slot-C buy (entry right behind it; only pools where the creator "
           "buys in C)", "-- every such pool, no filter: mid " + _st([t[1] for t in trades(results, "N creator 1st buy")])
           + " | 0.5% " + _st([t[2] for t in trades(results, "N creator 1st buy")])]
     L += oracle(results, "N creator 1st buy", a.pools_day, a.sol_usd)
-    L += evaluate(results, "N creator 1st buy", F_CBUY, a.pools_day, a.sol_usd, export=a.export_model_cbuy)
+    L += evaluate(results, "N creator 1st buy", F_CBUY, a.pools_day, a.sol_usd, export=a.export_model_cbuy if export else None)
     print("\n".join(L), flush=True)
-    return 0
+    return L
 
 
 if __name__ == "__main__":
