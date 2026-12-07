@@ -176,13 +176,10 @@ BACKTEST = {"1": [1.27, -27, 43, 6, 0], "1.5": [1.43, -32, 64, 17, 0], "2": [1.6
             "3": [1.50, -26, 95, 47, 3], "4": [1.40, -40, 107, 54, 6]}
 BACKTEST_COLS = [["Backtest Sharpe", ""], ["DD", "%"], ["1y median", "+%"], ["P(DD>30%)", "%"]]
 BACKTEST_NOTE = "Backtest column: half the historical edge, $1M."
-# 12-07 R3 (research/listings/s1_capacity.py, step 16): R3 set, 2024H2-2026H2 (~2.2 y), shorts on Bybit only (depth
-# m 0.3), $100k fixed size (10% margin per trade), notional <= 2% of Binance OI x m, sqrt impact, liquidation on close
-# + 5% wick, full edge. Yearly return / max drawdown; Sharpe and 3x/4x were not run for R3.
-BOOK_BACKTEST = {"r3": {"backtest": {"1": [149, -29], "2": [315, -60]},
-                        "cols": [["Backtest return/yr", "+%"], ["Max DD", "%"]],
-                        "note": "Backtest columns: R3 set 2024-26, Bybit-only depth, $100k fixed 10% margin, full edge "
-                                "(s1_capacity, 12-07); 3x/4x not run."}}
+# 12-07 R3: same columns, same method as BACKTEST (research/listings/s1_leverage_r3.py runs s1_leverage.py's replay +
+# Monte Carlo on the R3 trades, $1M, half edge). Empty until that run's numbers are pasted in: the table shows dashes.
+BOOK_BACKTEST = {"r3": {"backtest": {},
+                        "note": "Backtest columns: same method as the main book (half edge, $1M); R3 run pending."}}
 
 
 def render(out: dict) -> str:

@@ -230,7 +230,7 @@ def test_r3_feed_carries_its_own_groups_research_backtest_and_venues():
     assert len(g) == 8 and g["A okx"]["research_pct"] == 12.0 and g["B bithumb"]["open"] == 0
     assert "Bybit/Gate" in f["strategies"][0]["about"] and "OKX" in f["strategies"][0]["about"] and f["book"] == "r3"
     lev = f["leverage"]
-    assert lev["backtest"]["1"] == [149, -29] and len(lev["backtest_cols"]) == 2 and "R3" in lev["backtest_note"]
+    assert lev["backtest_cols"] == leverage.BACKTEST_COLS and "R3" in lev["backtest_note"]
     main, _ = make(clock)
     m = cli.feed(main, now=clock.t)
     assert m["leverage"]["backtest"]["1"][0] == 1.27 and m["strategies"][0]["groups"]["B upbit"]["research_pct"] == 13.3
