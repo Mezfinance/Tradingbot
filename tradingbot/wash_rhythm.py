@@ -462,6 +462,22 @@ def next_up_leg(ser, n, h):
     return None
 
 
+def next_leg_sign(ser, n, h):
+    """+1 / -1 for the first leg in (n, n+h], 0 if no leg comes in the hold (the live trigger counts 0 as a miss)."""
+    j = bisect.bisect_right(ser.leg_slots, n)
+    if j < len(ser.legs) and ser.legs[j][0] <= n + h:
+        return ser.legs[j][1]
+    return 0
+
+
+def _legsplit(xs):
+    k = [x.get("nxt") for x in xs if x.get("nxt") is not None]
+    if not k:
+        return ""
+    return (f"next leg up {100 * sum(v > 0 for v in k) / len(k):.0f}% / down {100 * sum(v < 0 for v in k) / len(k):.0f}%"
+            f" / none {100 * sum(v == 0 for v in k) / len(k):.0f}%")
+
+
 def slot_volume(rec, flow):
     """{slot: SOL traded both sides}: per-swap sizes where the rec has them, else the merge's Helius `amt`
     (via slot_flow's buy_sol/sell_sol). None if the rec carries no sizes at all."""
@@ -674,7 +690,8 @@ def drill(comb, rule, lo, hi, holds, cost, files, bands=None, fixed_sol=0.0):
                 if t is not None:
                     rows[h].append({"pool": m["pool"], "n": n, "ret": t[0], "leg": t[1], "gap": gap, "pred": pred,
                                     "sol": ser.sol_at(n), "file": comb.file_of.get(m["pool"]),
-                                    "ts": meta_ts.get(m["pool"], 0.0), "real": next_up_leg(ser, n, h)})
+                                    "ts": meta_ts.get(m["pool"], 0.0), "real": next_up_leg(ser, n, h),
+                                    "nxt": next_leg_sign(ser, n, h)})
 
     def med(xs):
         return statistics.median(xs) * 100 if xs else float("nan")
@@ -754,7 +771,7 @@ def _drill_band(rule, lo, hi, rows, span, holds, cost, files, med, fixed_sol=0.0
             out.append(f"  pool SOL at N: p10 {sols[len(sols) // 10]:.0f}  p50 {sols[len(sols) // 2]:.0f}  "
                        f"p90 {sols[9 * len(sols) // 10]:.0f}")
         real = [x["real"] for x in g if x["real"] is not None]
-        out.append(f"  realised next up leg: {len(real)} of {len(g)}, p50 {med(real):.1f}%")
+        out.append(f"  realised next up leg: {len(real)} of {len(g)}, p50 {med(real):.1f}%  ({_legsplit(g)})")
         out.append("  top pools by summed return (pool, file, n, median, SOL at N):")
         for p in contrib[:10]:
             xs = [x for x in g if x["pool"] == p]
@@ -801,7 +818,7 @@ def by_week(g, cost, med, fixed_sol=0.0):
         sz = al.sized_frac([(x["pool"], None, x["ret"], x["leg"]) for x in xs], cost, 0.01)
         row = (f"    {time.strftime('%Y-%m-%d', time.gmtime(4 * 86400 + w * 7 * 86400))}  n {len(xs):4d}  pools "
                f"{len({x['pool'] for x in xs}):3d}  median {med(rs):+6.1f}  mean {statistics.fmean(rs) * 100:+6.1f}  "
-               f"traps {sum(r <= -0.999 for r in rs):2d}  1%: {med(sz):+6.1f}")
+               f"traps {sum(r <= -0.999 for r in rs):2d}  1%: {med(sz):+6.1f}  {_legsplit(xs)}")
         if fixed_sol:
             fx = fixed_cost_rets(xs, cost, 0.01, fixed_sol)
             row += f"  {(statistics.fmean([q for _, q in fx]) if fx else float('nan')):+.4f}"
