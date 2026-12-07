@@ -2,6 +2,12 @@
 
 Full dated status history of this repo, moved verbatim out of CLAUDE.md on 2026-11-28 to keep CLAUDE.md small. Newest entries first. Add detailed entries here; keep only a short summary in CLAUDE.md "Current state".
 
+### 2026-12-07 ~19:50 UTC: listing-day gap backtest built (research/listgap)
+- Jerome said yes to backtesting the listing-day gap: when a Solana token gets a new CEX perp while deposits/withdrawals are closed, buy on Solana and short the perp at the premium, close both when the gap collapses.
+- `research/listgap/gapscan.py` (md5 3971c56d1f3d8f9a2e29daa412e70f6a, stdlib): `events` lists every USDT perp on Bybit/Binance/OKX/Bitget/Gate/MEXC/KuCoin with its listing field, keeps bases with a listing in the last 175 days that trade mainly on Solana (DexScreener), flags `first` (no older perp on these venues). `bars` pulls 5m perp bars (1h fallback), funding settlements and GeckoTerminal 5m bars of the top 3 pools (free GT keeps ~6 months), moves the listing to the first traded perp bar and drops perp/DEX ratio mismatches (wrong mint). `report` prints the gap at 5m..72h, max in 24 h and hours to < 1% per event and by venue x first/later, then a one-trade-per-event grid (signal at a close, fill at the next close; E 2-20%, X 0.5-2%, cap 24/72 h) net of DEX 0.3%/side + perp 0.055%/side + impact (max of 0.10 sqrt(S/24 h vol) and S/(half the pool reserve now), > 10% unfillable) + funding to the short, $/day at $1k/$5k/$25k/$100k, halves and top trades.
+- Caveats in the script: delisted perps missing (survivorship); pool reserve is today's; deposit status not modelled (no history), so collapse time is read off the gap; a perp short needs no transfer, so a lasting gap means arbs are capital/risk-limited, not blocked.
+- Bitget listing adapter is new and unprobed; Gate/MEXC/KuCoin/OKX/Binance/Bybit perp list fields were probed 12-06 (xvenues). Runs on the `cexdex` helper (syd). Tests `tests/test_listgap.py`.
+
 ### 2026-12-07 ~13:32 UTC: big L2TEx "arbs" are inventory moves; atomic arb closed
 - Solscan of mBd6... (Jerome): Phoenix GLT/SOL swap, Phoenix `withdrawFunds` pays 28.1 SOL from the signer's own seat, then 28.1 SOL -> 1,698 USDC on BisonFi. A Phoenix market maker unwinding; the seat balance isn't a payer token account so the scanner saw only +USDC. All five >$1k rows are inventory/reward moves. Atomic arb closed as a $6k/day route (~$80k/day market-wide). Scanner fix if ever reopened: drop txs with Phoenix withdrawFunds or reward claims. Next: CEX-DEX gap log (wide restart).
 
