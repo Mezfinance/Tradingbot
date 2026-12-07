@@ -2,6 +2,10 @@
 
 Full dated status history of this repo, moved verbatim out of CLAUDE.md on 2026-11-28 to keep CLAUDE.md small. Newest entries first. Add detailed entries here; keep only a short summary in CLAUDE.md "Current state".
 
+## 2026-12-07 02:45 UTC: R3 deployed at 512 MB
+
+The first `fly deploy` with memory 1gb failed: the syd host that the /data volume pins the machine to had no free memory for 1 GB (then 768 MB), and Fly left the machine untouched on the old image. Deployed at 512 MB (the old size). Logs show both books started, R3 with live off; live-status fine (MON, STABLE open, NAV $1,062). `python -m shortbook check` prints only at the end and is a third process at 512 MB, so R3 venue health is read from the `baseline <venue>: N markets` startup log lines instead. fly.shortbook.toml now says 512mb; raise with `fly scale memory 1024 -a shortbook-paper` when the host has room.
+
 ## 2026-12-07 01:10 UTC: R3 paper book built (second paper book in shortbook-paper)
 
 Step 16 capacity result (Jerome's run): R3 at Bybit-only depth, 1x isolated, fixed size: +149%/yr ($1k-$100k), +98% at $1M (69% of trades capped at 2% of OI), +12% at $10M, max DD -29%, worst month -25%, 14 liquidations; compounding $1k -> $18.5k over the period (+283%/yr); +25% stop +114% / DD -24% (83 stops); 2x +315% with DD -60% below $300k, +122% / DD -21% at $1M. 109 of 328 trades had estimated OI. Tokenized-stock check: none of R3's A trades is a bStocks ticker (A Binance in R3 = 15 crypto listings, e.g. SCR, KAITO, PENGU, TREE, ESP); the events.json count failed (events.json rows aren't keyed strings; harmless). Jerome: keep 1x isolated, no stop, no leverage; 'let's go' on R3 paper.

@@ -29,7 +29,7 @@ primary_region = "syd"
 
 [[vm]]
   size = "shared-cpu-1x"
-  memory = "1gb"     # two books (main + r3), each process peaks ~160 MB (Binance spot exchangeInfo); 256 OOMed with one
+  memory = "512mb"   # two books (main + r3) + carry; 12-07 the syd host (volume-pinned) had no room for 768mb/1gb. Raise with `fly scale memory 1024` when it does
 
 [checks]
   [checks.alive]
