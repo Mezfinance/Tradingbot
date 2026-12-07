@@ -34,7 +34,8 @@ def test_fetch_parsers(monkeypatch):
         if "okx.com/api/v5/market/history-candles" in url:
             return {"data": [[str(t0 * 1000), "1", "1", "1", "3.0", "5", "5", "15", "1"]]}
         if "gateio.ws/api/v4/futures/usdt/candlesticks" in url:
-            return [{"t": t0, "v": 3, "c": "4.0", "h": "4", "l": "4", "o": "4", "sum": "12"}]
+            return [{"t": t0, "v": 3, "c": "4.0", "h": "4", "l": "4", "o": "4", "sum": "12"},
+                    {"t": t0 + 60, "v": 3, "c": "4.0", "h": "4", "l": "4", "o": "4", "sum": "0"}]
         if "gateio.ws/api/v4/spot/candlesticks" in url:
             return [[str(t0), "11", "5.0", "5", "5", "5", "2", "true"]]
         if "bitget.com" in url:
@@ -48,7 +49,9 @@ def test_fetch_parsers(monkeypatch):
     m = {"m": "bybit_perp", "s": "XUSDT", "base": "X"}
     assert fe.bars_bybit(m, t0, t0 + 120, NoPace()) == {t0: (2.0, 20.0), t0 + 60: (2.5, 25.0)}
     assert fe.bars_okx(dict(m, m="okx_perp"), t0, t0 + 120, NoPace()) == {t0: (3.0, 15.0)}
-    assert fe.bars_gate(dict(m, m="gate_perp"), t0, t0 + 60, NoPace())[t0] == (4.0, 12.0)
+    monkeypatch.setattr(fe.time, "time", lambda: t0 + 3600)
+    gp = fe.bars_gate(dict(m, m="gate_perp", mult=10), t0, t0 + 120, NoPace())
+    assert gp[t0] == (4.0, 12.0) and gp[t0 + 60] == (4.0, 120.0)   # sum 0 -> contracts x mult x close
     assert fe.bars_gate(dict(m, m="gate_spot"), t0, t0 + 60, NoPace())[t0] == (5.0, 11.0)
     assert fe.bars_bitget(dict(m, m="bitget_spot"), t0, t0 + 60, NoPace()) == {t0: (6.0, 12.0)}
     assert fe.bars_binance(dict(m, m="binance_spot"), t0, t0 + 60, NoPace()) == {t0: (7.0, 14.0)}

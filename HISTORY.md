@@ -2,6 +2,9 @@
 
 Full dated status history of this repo, moved verbatim out of CLAUDE.md on 2026-11-28 to keep CLAUDE.md small. Newest entries first. Add detailed entries here; keep only a short summary in CLAUDE.md "Current state".
 
+### 2026-12-08 ~00:00 UTC: basisrev probe passed on 8 of 10 markets; Gate history + volume fix
+- Probe (helper basisrev, syd): Bybit, Binance, OKX, Bitget spot+perp return full 1m history 13 days back, funding and books. Gate serves only the last 10,000 1m points (~6.9 days): fetch.py (md5 96da0131) now asks Gate for that window only, so Gate's minutes before it stay empty and Gate pairs fall almost entirely in the second time half (their walk-forward is one-sided). Gate futures candles report 'sum' (quote volume) as 0: USD volume now = contracts x multiplier x close when sum is 0/missing.
+
 ### 2026-12-08 ~00:15 UTC: perp-spot gap reversion + cross-venue gap study, steps 1-2 built (research/basisrev)
 - Jerome: much of the carry paper book's money was made or lost on the perp-spot gap, not funding, so study predicting and trading gap reversion on CEXs, and also arbitrage across CEX venues.
 - `fetch.py` (md5 54b33b7a, stdlib, reuses `research/cexwash/tapes.py` venue lists): 1m bars (close + USD volume) for 14 days on Bybit/Binance/OKX/Gate/Bitget spot + USDT perps (markets >= $200k 24 h volume on bases listed on >= 2 markets), funding settlements per perp, Bybit + Gate borrowable lists, and order-book snapshots (levels within 3%) for sizing. Sandbox can't reach exchanges: parsers tested on fixture payloads; `probe` checks them live and shows each venue's history depth (Gate's 1m history may stop short of 14 days).

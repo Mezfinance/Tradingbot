@@ -32,6 +32,7 @@ import tapes  # noqa: E402  (venue lists, bulk tickers, http get with retries)
 from tapes import f, get  # noqa: E402
 
 MIN = 60
+GATE_MAX_PTS = 9900   # Gate: "Maximum 10000 points ago are allowed" for 1m candles (margin for clock drift)
 MARKETS = ["bybit_spot", "bybit_perp", "binance_spot", "binance_perp", "okx_spot", "okx_perp",
            "gate_spot", "gate_perp", "bitget_spot", "bitget_perp"]
 RPS = {"bybit": 8.0, "binance": 6.0, "okx": 8.0, "gate": 7.0, "bitget": 8.0}
@@ -102,7 +103,8 @@ def bars_okx(m, t0, t1, pace):
 
 def bars_gate(m, t0, t1, pace):
     spot = m["m"].endswith("spot")
-    out, a = {}, int(t0)
+    # Gate serves only the last 10,000 1m points (~6.9 days): older minutes stay empty (null) in the file
+    out, a = {}, max(int(t0), int(time.time() // MIN * MIN) - GATE_MAX_PTS * MIN)
     step = 999 * MIN   # spot: 1000 points per call; futures allows 2000, 1000 keeps one code path
     while a < t1:
         b = min(int(t1), a + step)
@@ -117,7 +119,10 @@ def bars_gate(m, t0, t1, pace):
                                                                                   "from": a, "to": b}, tag=m["m"]) or []
             for r in rows if isinstance(rows, list) else []:
                 if isinstance(r, dict):
-                    out[int(r["t"])] = (f(r.get("c")), f(r.get("sum")))
+                    c, qv = f(r.get("c")), f(r.get("sum"))
+                    if not qv and c:   # 'sum' is often 0/missing: contracts x multiplier x close
+                        qv = abs(f(r.get("v")) or 0) * m.get("mult", 1.0) * c
+                    out[int(r["t"])] = (c, qv)
         a = b + MIN
     return out
 
@@ -327,8 +332,9 @@ def cmd_probe(a):
             if ks:
                 line += f" first {time.strftime('%H:%M', time.gmtime(ks[0]))} last {time.strftime('%H:%M', time.gmtime(ks[-1]))} close {b[ks[-1]][0]} usd/min {b[ks[-1]][1]}"
             # history depth check: one call 13 days back
-            old = BARS[v](m, t1 - 13 * 86400, t1 - 13 * 86400 + 3600, pace)
-            line += f" | 13d-ago 1h: {len(old)} bars"
+            back = 6 if v == "gate" else 13
+            old = BARS[v](m, t1 - back * 86400, t1 - back * 86400 + 3600, pace)
+            line += f" | {back}d-ago 1h: {len(old)} bars"
             if n.endswith("perp"):
                 fu = FUND[v](m, t1 - 3 * 86400, t1, pace)
                 line += f" | funding 3d: {len(fu)} rows, latest {max(fu) if fu else None}"
