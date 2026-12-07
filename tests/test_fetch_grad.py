@@ -42,3 +42,12 @@ def test_fetch_grad_selects_and_writes(tmp_path, monkeypatch):
     assert len(rows) == 1 and rows[0]["kind"] == "grad" and len(rows[0]["rec"]["txs"]) == 5
     fg.main(["--db", str(db), "--out", str(out), "--resume"])
     assert len(out.read_text().splitlines()) == 1                        # resume skips what is there
+
+
+def test_per_week_deals_round_robin():
+    w0 = fg.MONDAY0 + 100 * fg.WEEK
+    rows = [("a%d" % i, "m", w0 + i) for i in range(5)] + [("b%d" % i, "m", w0 + fg.WEEK + i) for i in range(2)]
+    out, counts = fg.per_week(rows, 3)
+    assert [r[0] for r in out] == ["a0", "b0", "a1", "b1", "a2"]
+    assert counts == {100: (5, 3), 101: (2, 2)}
+    assert fg.week_label(100).count("-") == 2

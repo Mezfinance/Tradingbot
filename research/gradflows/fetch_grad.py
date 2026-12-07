@@ -41,6 +41,32 @@ def select(db, days, kind, now=None):
     return rows
 
 
+WEEK = 7 * 86400
+MONDAY0 = 4 * 86400                     # 1970-01-05 00:00 UTC was a Monday
+
+
+def week_of(ts):
+    return int((ts - MONDAY0) // WEEK)
+
+
+def week_label(w):
+    return time.strftime("%Y-%m-%d", time.gmtime(MONDAY0 + w * WEEK))
+
+
+def per_week(rows, n):
+    """At most n pools per UTC week (Monday start), keeping the hash order inside a week, then dealt round robin
+    across weeks so a credit cap stops with every week evenly covered. Returns (rows, {week: (available, kept)})."""
+    by = {}
+    for r in rows:
+        by.setdefault(week_of(r[2]), []).append(r)
+    counts = {w: (len(v), min(n, len(v))) for w, v in by.items()}
+    lists = [by[w][:n] for w in sorted(by)]
+    out = []
+    for i in range(max((len(x) for x in lists), default=0)):
+        out += [x[i] for x in lists if i < len(x)]
+    return out, counts
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser()
     ap.add_argument("--db", default="/data/watch.db")
@@ -53,9 +79,19 @@ def main(argv=None):
     ap.add_argument("--max-credits", type=int, default=30000)
     ap.add_argument("--resume", action="store_true")
     ap.add_argument("--dry-run", action="store_true")
+    ap.add_argument("--per-week", type=int, default=0,
+                    help="at most N pools per UTC week, dealt round robin across weeks (history over time)")
+    ap.add_argument("--credits-per-pool", type=float, default=71.0, help="dry-run estimate (12-04 grad run: ~71)")
     a = ap.parse_args(argv)
     rows = select(a.db, a.days, a.kind)
     print("%d %s pumpswap pools in watch.db over %g d" % (len(rows), a.kind, a.days), flush=True)
+    if a.per_week:
+        rows, counts = per_week(rows, a.per_week)
+        for w in sorted(counts):
+            print("  week of %s: %6d pools, take %d" % (week_label(w), counts[w][0], counts[w][1]))
+        k = min(len(rows), a.max_pools)
+        print("selected %d pools over %d weeks; first %d would cost ~%d credits (cap %d)" % (
+            len(rows), len(counts), k, k * a.credits_per_pool, a.max_credits), flush=True)
     if a.dry_run:
         for p, m, ts in rows[:10]:
             print("  %s %s %s" % (p, m, time.strftime("%m-%d %H:%M", time.gmtime(ts))))

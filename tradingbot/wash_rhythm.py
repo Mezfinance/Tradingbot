@@ -646,7 +646,7 @@ def capture_segments(ts_list, gap=SEG_GAP_S):
     return [tuple(x) for x in segs]
 
 
-def drill(comb, rule, lo, hi, holds, cost, files, bands=None):
+def drill(comb, rule, lo, hi, holds, cost, files, bands=None, fixed_sol=0.0):
     """One rule, one or several predicted-leg bands [(lo, hi)] (collected once at the lowest edge)."""
     bands = bands or [(lo, hi)]
     lo, hi = min(b[0] for b in bands), max(b[1] for b in bands)
@@ -683,11 +683,11 @@ def drill(comb, rule, lo, hi, holds, cost, files, bands=None):
     for blo, bhi in bands:
         out += [""] if out else []
         out += _drill_band(rule, blo, bhi, {h: [x for x in rows.get(h, []) if blo <= x["pred"] < bhi] for h in holds},
-                           span, holds, cost, files, med)
+                           span, holds, cost, files, med, fixed_sol)
     return out
 
 
-def _drill_band(rule, lo, hi, rows, span, holds, cost, files, med):
+def _drill_band(rule, lo, hi, rows, span, holds, cost, files, med, fixed_sol=0.0):
     out = [f"DRILL  rule '{rule}', predicted leg {_band_label(lo, hi)}  (entry front of N+1, {cost * 100:g}% cost)"]
     for h in holds:
         g = rows.get(h) or []
@@ -711,6 +711,12 @@ def _drill_band(rule, lo, hi, rows, span, holds, cost, files, med):
             sz = al.sized_frac([(x["pool"], None, x["ret"], x["leg"]) for x in g], cost, fr)
             out.append(f"  size {fr * 100:.1f}% of pool: median {med(sz):+.1f}  mean "
                        f"{(statistics.fmean(sz) * 100 if sz else float('nan')):+.1f}")
+            if fixed_sol:
+                fx = fixed_cost_rets(g, cost, fr, fixed_sol)
+                out.append(f"    + {fixed_sol:g} SOL fixed per trade: median {med([r for r, _ in fx]):+.1f}  mean "
+                           f"{(statistics.fmean([r for r, _ in fx]) * 100 if fx else float('nan')):+.1f}  "
+                           f"SOL/trade mean {(statistics.fmean([q for _, q in fx]) if fx else float('nan')):+.4f}")
+        out += by_week(g, cost, med, fixed_sol)
         out.append("  seed halves (median A / B): " + "  ".join(
             f"s{sd} {med([x['ret'] for x in g if _seed_half(x['pool'], sd) == 0]):+.1f}/"
             f"{med([x['ret'] for x in g if _seed_half(x['pool'], sd) == 1]):+.1f}" for sd in range(5)))
@@ -759,6 +765,50 @@ def _drill_band(rule, lo, hi, rows, span, holds, cost, files, med):
     return out
 
 
+def fixed_cost_rets(g, cost, fr, fixed_sol):
+    """[(return, SOL P&L)] at fr of the pool's SOL at N, after the 1% cost, impact both legs and a fixed SOL cost per
+    trade (the live dip runner lost ~0.15 SOL a trade beyond mid). Traps lose the stake plus the fixed cost."""
+    out = []
+    for x in g:
+        sol = x["sol"]
+        if not sol:
+            continue
+        stake = fr * sol
+        if x["ret"] <= -0.999:
+            r = -1.0
+        elif x["leg"] is not None:
+            r = al.sized_frac([(x["pool"], None, x["ret"], x["leg"])], cost, fr)[0]
+        else:
+            continue
+        q = stake * r - fixed_sol
+        out.append((q / stake, q))
+    return out
+
+
+def by_week(g, cost, med, fixed_sol=0.0):
+    """One row per UTC week of pool creation (Monday start): is the edge stable over time?"""
+    wk = defaultdict(list)
+    for x in g:
+        if x["ts"]:
+            wk[int((x["ts"] - 4 * 86400) // (7 * 86400))].append(x)
+    if len(wk) < 2:
+        return []
+    out = ["  by week of pool creation (n, pools, median, mean, traps, 1% of pool median" +
+           (f", 1% + {fixed_sol:g} SOL fixed mean SOL/trade" if fixed_sol else "") + "):"]
+    for w in sorted(wk):
+        xs = wk[w]
+        rs = [x["ret"] for x in xs]
+        sz = al.sized_frac([(x["pool"], None, x["ret"], x["leg"]) for x in xs], cost, 0.01)
+        row = (f"    {time.strftime('%Y-%m-%d', time.gmtime(4 * 86400 + w * 7 * 86400))}  n {len(xs):4d}  pools "
+               f"{len({x['pool'] for x in xs}):3d}  median {med(rs):+6.1f}  mean {statistics.fmean(rs) * 100:+6.1f}  "
+               f"traps {sum(r <= -0.999 for r in rs):2d}  1%: {med(sz):+6.1f}")
+        if fixed_sol:
+            fx = fixed_cost_rets(xs, cost, 0.01, fixed_sol)
+            row += f"  {(statistics.fmean([q for _, q in fx]) if fx else float('nan')):+.4f}"
+        out.append(row)
+    return out
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(prog="python -m tradingbot.wash_rhythm", description=__doc__.split("\n")[0])
     ap.add_argument("--flows", nargs="+", required=True, help="flows files (first file wins on a shared pool)")
@@ -772,6 +822,8 @@ def main(argv=None):
     ap.add_argument("--drill", metavar="RULE", help="robustness drill-down of one rule, e.g. 'clock buys'")
     ap.add_argument("--drill-band", default="0.05,inf", help="predicted-leg band lo,hi for --drill")
     ap.add_argument("--drill-bands", help="several bands, e.g. 0.02-0.03,0.03-0.04,0.04-0.05,0.05-inf,0.03-inf,0.04-inf")
+    ap.add_argument("--fixed-sol", type=float, default=0.0,
+                    help="--drill: also subtract this SOL per trade (live dip trades lost ~0.15 SOL each)")
     a = ap.parse_args(argv)
     holds = al._holds(a.holds)
     saved = (fl.PULL_GUARD, fl.DROP_ARTIFACTS, fl.MIN_SOL_RES)
@@ -786,7 +838,7 @@ def main(argv=None):
             lo, hi = (float(x) for x in a.drill_band.split(","))
             bands = [tuple(float(x) for x in b.split("-")) for b in a.drill_bands.split(",")] if a.drill_bands \
                 else None
-            body = drill(comb, a.drill, lo, hi, holds, a.cost_pct / 100.0, files, bands)
+            body = drill(comb, a.drill, lo, hi, holds, a.cost_pct / 100.0, files, bands, a.fixed_sol)
         else:
             body = size_report(comb, holds, a.cost_pct / 100.0, files, a.lp_fee_bps / 1e4) if a.size \
                 else run(comb, holds, a.cost_pct / 100.0, files)

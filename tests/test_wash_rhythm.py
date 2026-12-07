@@ -146,3 +146,25 @@ def test_drill_reports_concentration_seeds_and_rate(tmp_path):
     assert "DRILL  rule 'clock buys', predicted leg 5-inf%" in text and "== hold 3: n" in text
     assert "ex-top3" in text and "seed halves" in text and "fires/day on the" in text and "segment(s)" in text and "by predicted gap: g2-3" in text
     assert "top pools by summed return" in text
+
+
+def test_drill_by_week_and_fixed_sol(tmp_path):
+    def pump(ts):
+        sol, tok, rows = 100.0, 1e6, []
+        for k in range(20):
+            k_ = sol * tok
+            sol += 3.0
+            dtok = tok - k_ / sol
+            tok = k_ / sol
+            rows.append([0.0, 2 * k, "b%d" % k, -dtok, 3.0, tok, sol])
+        return {"create_ts": ts, "txs": rows}
+    ts = [1.7e9, 1.7e9 + 3600, 1.7e9 + 8 * 86400, 1.7e9 + 8 * 86400 + 60]
+    p = tmp_path / "flows.jsonl"
+    p.write_text("".join(json.dumps({"pool": "P%d" % i, "token_mint": "M", "create_ts": t, "rec": pump(t)}) + "\n"
+                         for i, t in enumerate(ts)))
+    text = wr.main(["--flows", str(p), "--drill", "clock buys", "--drill-band", "0.02,inf", "--fixed-sol", "0.15"])
+    assert "by week of pool creation" in text and text.count("    2023-") + text.count("    2024-") >= 2
+    assert "+ 0.15 SOL fixed per trade" in text
+    g = [{"pool": "P", "ret": 0.05, "leg": (1.06, 100.0, 103.0), "sol": 100.0}]
+    (r, q), = wr.fixed_cost_rets(g, 0.01, 0.01, 0.15)
+    assert q < 1.0 * 0.05 and abs(q - r * 1.0) < 1e-9          # stake 1 SOL: fixed cost bites
