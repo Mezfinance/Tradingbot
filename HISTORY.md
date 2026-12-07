@@ -2,6 +2,13 @@
 
 Full dated status history of this repo, moved verbatim out of CLAUDE.md on 2026-11-28 to keep CLAUDE.md small. Newest entries first. Add detailed entries here; keep only a short summary in CLAUDE.md "Current state".
 
+### 2026-12-07 ~13:35 UTC: solarb2 strict arb read, cexdex --max-search
+- `research/cexdex/gaplog.py --max-search` (64698dd): the first 24 h gap run matched only 41 coins (top 250 Bybit symbols searched, $300k turnover, $100k Jupiter liquidity); restart wide with `--max-search 800 --min-turnover 50000 --min-liq 20000 --max-tokens 120` (pending Jerome).
+- solarb2 scan (1,000 blocks, slots 478,168,602..478,600,270, 25.6 h, SOL $61.18): 360 non-vote txs/block, failed 32.9%; strict arbs 6,810 of 16,487 loose (6.8/block, ~2.76M/day). Net median $0.0001, p90 $0.003, 37% negative; 411 payers; tips $10.84 + fees $34 in sample. Positive profit excluding >$1k trades = $204 in the sample, ~$80k/day market-wide (consistent with Jito tips ~$110k/day), so atomic arb can't reach $6k/day.
+- The -$77k mean is a filter leak: 91 cycles with only USDC/USDT averaged -$846 (likely plain stable swaps). To fix.
+- 98% of positive profit = 5 trades over $1k: 4 Jupiter+Phoenix USDC cycles by program L2TExMFK... ($1,298 / $1,686 / $1,698 / $1,698, unknown mint CZFFYE in cycle, 16,280 failed txs = 2,713 per success; same bot made $1,300 in the 12-05 scan) and 1 $2,570 via FarmsPZ... (farm program, likely a reward claim). Unverified: may be inventory conversion. Next if real: pull all L2TEx txs for 24 h (getSignaturesForAddress) and size its daily take.
+- Small cycles: nothing under-covered (best 3NZ9JM/CiYjMv/SOL n 20, median $0.08, 15 bots).
+
 ### 2026-12-07 ~10:45 UTC: convention, commands in chat
 Jerome: give run commands directly in the chat as single-line code blocks (with check + expected output), never only in an attached .txt steps file. Added to CLAUDE.md conventions.
 
