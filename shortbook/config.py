@@ -6,6 +6,7 @@ import dataclasses, os
 @dataclasses.dataclass
 class Config:
     db_path: str = "shortbook.db"
+    book: str = ""                         # "" = the main (live-mirrored) book; "r3" etc. = an extra paper book
     cash_usd: float = 1_000_000.0          # paper fund size
     trade_pct: float = 10.0                # each short = up to this % of NAV
     oi_cap_pct: float = 2.0                # ... and at most this % of the venue's open interest
@@ -77,6 +78,7 @@ def book_env(env, book: str) -> dict:
     out = {k: v for k, v in env.items()}
     out["SB_DB_PATH"] = f"/data/shortbook_{book.lower()}.db"
     out["SB_HEALTH_PORT"] = "8081"
+    out["SB_BOOK"] = book.lower()
     for k, v in env.items():
         if k.startswith(pre):
             out["SB_" + k[len(pre):]] = v

@@ -26,6 +26,31 @@ from .venues import LISTING, PERPS, SpotAges, BinanceSpot
 EXPECTED = {"B upbit": 13.3, "B binance": 16.7, "A upbit": 29.5, "B coinbase": 6.0, "all": 14.3,  # research, % per trade
             # R3 book (12-06 expansion, step 12): B Bithumb new-only trades, A tier-1 adds (combined, 43 trades)
             "B bithumb": 8.3, "A binance": 7.0, "A okx": 7.0, "A bithumb": 7.0, "A kraken": 7.0}
+# 12-07: research per group for an extra book. R3 = the 12-06 expansion run, each group on its own, shortable on
+# Bybit+Gate at the listing hour, 7-day short net of funding, 2024H2-2026H2 (results_1206.txt); the R3 set as a whole
+# (overlaps counted once) was +10.5% per trade, 152/yr (s1_compare step 12).
+BOOK_EXPECTED = {"r3": {"B upbit": 11.2, "B binance": 9.3, "B bithumb": 8.4, "A upbit": 33.0, "A binance": 13.5,
+                        "A okx": 12.0, "A bithumb": 15.2, "A kraken": 9.7, "all": 10.5}}
+
+
+def expected(cfg: Config) -> dict:
+    return BOOK_EXPECTED.get(cfg.book or "", EXPECTED)
+
+
+def about(cfg: Config) -> str:
+    """The strategy line on the dashboard, from the book's own groups and venues."""
+    nm = lambda v: {"okx": "OKX", "mexc": "MEXC"}.get(v, v.capitalize())
+    gs = sorted(cfg.group_set(), key=lambda g: (g[0] != "B", g[1]))
+    b = ", ".join(nm(v) for k, v in gs if k == "B")
+    a = ", ".join(nm(v) for k, v in gs if k == "A")
+    ven = "/".join(nm(v) for v in (cfg.names("trade_venues") or cfg.names("perp_venues")))
+    parts = []
+    if b:
+        parts.append(f"tokens that already traded elsewhere (B) listing on {b}")
+    if a:
+        parts.append(f"brand-new tokens (A) listing first on {a}")
+    return (f"Short new CEX listings of {' and '.join(parts)} at the listing hour, cover after 7 days; "
+            f"perps on {ven}." + (" Paper only." if cfg.book else ""))
 
 
 def build(cfg: Config, http: Http | None = None) -> Book:
@@ -90,7 +115,7 @@ def report(book: Book) -> dict:
         by[p["group_name"]].append(r)
         by["all"].append(r)
     groups = {g: {"trades": len(v), "mean_pct": round(sum(v) / len(v), 2), "win_pct": round(100 * sum(x > 0 for x in v) / len(v)),
-                  "research_pct": EXPECTED.get(g)} for g, v in by.items()}
+                  "research_pct": expected(book.cfg).get(g)} for g, v in by.items()}
     eq = s.q("SELECT nav FROM equity ORDER BY ts")
     peak, dd = 0.0, 0.0
     for r in eq:
@@ -158,7 +183,9 @@ def feed(book: Book, now: float | None = None) -> dict:
     points = [[r["ts"], round(r["nav"], 2)] for r in eq[::step]]
     if eq and (not points or points[-1][0] != eq[-1]["ts"]):
         points.append([eq[-1]["ts"], round(eq[-1]["nav"], 2)])
-    groups: dict = {}
+    research = expected(book.cfg)
+    groups: dict = {f"{k} {v}": {"open": 0, "closed": 0, "pnl_usd": 0.0, "rets": []}
+                    for k, v in sorted(book.cfg.group_set(), key=lambda g: (g[0] != "B", g[1]))}
     for p in rows:
         g = groups.setdefault(p["group_name"], {"open": 0, "closed": 0, "pnl_usd": 0.0, "rets": []})
         if p["status"] == "open":
@@ -171,7 +198,7 @@ def feed(book: Book, now: float | None = None) -> dict:
     for name, g in groups.items():
         r = g.pop("rets")
         g.update(pnl_usd=round(g["pnl_usd"], 2), mean_pct=round(sum(r) / len(r), 2) if r else None,
-                 win_pct=round(100 * sum(x > 0 for x in r) / len(r)) if r else None, research_pct=EXPECTED.get(name))
+                 win_pct=round(100 * sum(x > 0 for x in r) / len(r)) if r else None, research_pct=research.get(name))
 
     def pos(p):
         is_open = p["status"] == "open"
@@ -192,9 +219,9 @@ def feed(book: Book, now: float | None = None) -> dict:
         "cash_usd": round(float(s.get("cash")), 2), "return_pct": round((nav / start - 1) * 100, 3) if start else None,
         "max_drawdown_pct": round(dd * 100, 2), "heartbeat_age_s": round(now - hb) if hb else None,
         "healthy": hb is not None and now - hb < book.cfg.watchdog_s, "started_ts": s.get("started"),
-        "strategies": [{"name": STRATEGY, "groups": groups,
-                        "about": "Short new CEX listings of tokens that already traded elsewhere (B) or brand-new tokens "
-                                 "on Upbit (A) at the listing hour, cover after 7 days; perps on Binance/Bybit/Gate."}],
+        "book": book.cfg.book or "main",
+        "strategies": [{"name": STRATEGY + (f" ({book.cfg.book.upper()} paper book)" if book.cfg.book else ""),
+                        "groups": groups, "about": about(book.cfg)}],
         "open": [pos(p) for p in rows if p["status"] == "open"],
         "closed": [pos(p) for p in closed[-FEED_CLOSED:]][::-1], "closed_total": len(closed),
         "equity": points,

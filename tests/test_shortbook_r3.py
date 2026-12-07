@@ -216,3 +216,22 @@ def test_binance_spot_asks_for_slim_exchangeinfo_and_falls_back():
 def test_multi_oom_adj_is_fail_soft():
     class X: pid = 999999999
     multi.oom_adj(X(), 800)   # no such /proc entry: must not raise
+
+
+def test_r3_feed_carries_its_own_groups_research_backtest_and_venues():
+    """12-07: the R3 view showed the main book's research, backtest and universe."""
+    from shortbook import cli
+    from tests.test_shortbook import make
+    clock = Clock()
+    groups = "B:upbit,B:binance,B:bithumb,A:upbit,A:binance,A:okx,A:bithumb,A:kraken"
+    book, _ = make(clock, book="r3", groups=groups, trade_venues="bybit,gate")
+    f = cli.feed(book, now=clock.t)
+    g = f["strategies"][0]["groups"]
+    assert len(g) == 8 and g["A okx"]["research_pct"] == 12.0 and g["B bithumb"]["open"] == 0
+    assert "Bybit/Gate" in f["strategies"][0]["about"] and "OKX" in f["strategies"][0]["about"] and f["book"] == "r3"
+    lev = f["leverage"]
+    assert lev["backtest"]["1"] == [149, -29] and len(lev["backtest_cols"]) == 2 and "R3" in lev["backtest_note"]
+    main, _ = make(clock)
+    m = cli.feed(main, now=clock.t)
+    assert m["leverage"]["backtest"]["1"][0] == 1.27 and m["strategies"][0]["groups"]["B upbit"]["research_pct"] == 13.3
+    assert book_env({}, "r3")["SB_BOOK"] == "r3"

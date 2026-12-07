@@ -164,14 +164,25 @@ def profiles(book) -> dict:
                     "mean_on_margin_pct": round(100 * sum(rets) / len(rets), 2) if rets else None,
                     "win_pct": round(100 * sum(r > 0 for r in rets) / len(rets)) if rets else None,
                     **_curve_stats(pts, start), "equity": curve})
+    bt = BOOK_BACKTEST.get(getattr(book.cfg, "book", "") or "", {})
     return {"start_usd": start, "mm_pct": MM * 100, "liq_fee_pct": LIQ_FEE * 100, "profiles": out,
-            "backtest": BACKTEST}
+            "backtest": bt.get("backtest", BACKTEST), "backtest_cols": bt.get("cols", BACKTEST_COLS),
+            "backtest_note": bt.get("note", BACKTEST_NOTE)}
 
 
 # research/listings/s1_leverage_results.txt, $1M, sized on starting capital, isolated margin, half edge (the planning
 # case): Sharpe / max drawdown / 1-year median / chance of a 30%+ drawdown in a year / chance NAV falls below half
 BACKTEST = {"1": [1.27, -27, 43, 6, 0], "1.5": [1.43, -32, 64, 17, 0], "2": [1.60, -26, 95, 18, 1],
             "3": [1.50, -26, 95, 47, 3], "4": [1.40, -40, 107, 54, 6]}
+BACKTEST_COLS = [["Backtest Sharpe", ""], ["DD", "%"], ["1y median", "+%"], ["P(DD>30%)", "%"]]
+BACKTEST_NOTE = "Backtest column: half the historical edge, $1M."
+# 12-07 R3 (research/listings/s1_capacity.py, step 16): R3 set, 2024H2-2026H2 (~2.2 y), shorts on Bybit only (depth
+# m 0.3), $100k fixed size (10% margin per trade), notional <= 2% of Binance OI x m, sqrt impact, liquidation on close
+# + 5% wick, full edge. Yearly return / max drawdown; Sharpe and 3x/4x were not run for R3.
+BOOK_BACKTEST = {"r3": {"backtest": {"1": [149, -29], "2": [315, -60]},
+                        "cols": [["Backtest return/yr", "+%"], ["Max DD", "%"]],
+                        "note": "Backtest columns: R3 set 2024-26, Bybit-only depth, $100k fixed 10% margin, full edge "
+                                "(s1_capacity, 12-07); 3x/4x not run."}}
 
 
 def render(out: dict) -> str:
