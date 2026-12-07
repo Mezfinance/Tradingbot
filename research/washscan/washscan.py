@@ -177,6 +177,44 @@ def block_groups(block):
     return out
 
 
+_W = {}
+
+
+def _chunks(xs, n):
+    return [xs[i:i + n] for i in range(0, len(xs), n)]
+
+
+def _worker_init(url, max_credits, threads):
+    _W["rpc"] = Rpc(url, max_credits)
+    _W["threads"] = threads
+
+
+def _worker_one(job):
+    """(kind, payload, credits used): kind ok (payload = one JSON line) / skip / err / cap."""
+    w, ws, slot = job
+    rpc = _W["rpc"]
+    before = rpc.credits
+    try:
+        block, err = fetch_block(rpc, slot)
+    except SystemExit:
+        return ("cap", "", rpc.credits - before)
+    except Exception as e:  # noqa: BLE001
+        block, err = None, {"code": "exc", "message": repr(e)[:200]}
+    used = rpc.credits - before
+    if not block:
+        if err and err.get("code") in SKIP_CODES:
+            return ("skip", "", used)
+        return ("err", "%d %s" % (slot, json.dumps(err)[:300]), used)
+    rec = {"slot": slot, "t": block.get("blockTime"), "win": w, "wstart": ws,
+           "ntx": len(block.get("transactions", [])), "g": block_groups(block)}
+    return ("ok", json.dumps(rec, separators=(",", ":")), used)
+
+
+def _worker_chunk(jobs):
+    with ThreadPoolExecutor(_W["threads"]) as ex:
+        return list(ex.map(_worker_one, jobs))
+
+
 def fetch(a):
     key = os.environ.get(a.key_env)
     if not key:
@@ -206,43 +244,43 @@ def fetch(a):
                 done.add(r["slot"])
                 if r.get("win") is not None:
                     starts[r["win"]] = r["wstart"]  # keep the original windows on resume
-    lock = threading.Lock()
+    jobs = [(w, ws, ws + k) for w, ws in enumerate(starts) for k in range(a.window_slots) if ws + k not in done]
+    print("resume: %d blocks already in %s, %d to fetch" % (len(done), a.out, len(jobs)) if a.resume else
+          "%d blocks to fetch" % len(jobs), flush=True)
     t0 = time.time()
     stats = Counter()
-
-    def one(job):
-        w, ws, slot = job
-        if stats["err"] > a.max_errors:
-            return
-        try:
-            block, err = fetch_block(rpc, slot)
-        except SystemExit:
-            raise
-        except Exception as e:  # noqa: BLE001
-            block, err = None, {"code": "exc", "message": repr(e)[:200]}
-        if not block:
-            with lock:
-                stats["skip" if err and err.get("code") in SKIP_CODES else "err"] += 1
-                if err and err.get("code") not in SKIP_CODES and stats["err"] <= 5:
-                    print("getBlock %d error: %s" % (slot, json.dumps(err)[:300]), flush=True)
-            return
-        rec = {"slot": slot, "t": block.get("blockTime"), "win": w, "wstart": ws,
-               "ntx": len(block.get("transactions", [])), "g": block_groups(block)}
-        with lock:
-            fo.write(json.dumps(rec, separators=(",", ":")) + "\n")
-            stats["ok"] += 1
-            if stats["ok"] % 100 == 0:
-                fo.flush()
-                print("blocks %d (skip %d err %d) credits %d %.0fs" % (
-                    stats["ok"], stats["skip"], stats["err"], rpc.credits, time.time() - t0), flush=True)
-
-    jobs = [(w, ws, ws + k) for w, ws in enumerate(starts) for k in range(a.window_slots) if ws + k not in done]
-    with open(a.out, "a") as fo:
-        with ThreadPoolExecutor(a.threads) as ex:
-            list(ex.map(one, jobs))
+    credits = rpc.credits
+    # getBlock parsing is CPU-bound (one full block is several MB of JSON), so blocks are fetched and reduced in
+    # worker PROCESSES (--procs), each with --threads threads; only the compact records come back.
+    import multiprocessing as mp
+    ctx = mp.get_context("fork")
+    per = max(1, (a.max_credits - credits) // max(1, a.procs))
+    with open(a.out, "a") as fo, ctx.Pool(a.procs, initializer=_worker_init,
+                                          initargs=(HELIUS + key, per, a.threads)) as pool:
+        for res in pool.imap_unordered(_worker_chunk, _chunks(jobs, 20)):
+            for kind, payload, used in res:
+                credits += used
+                if kind == "ok":
+                    fo.write(payload + "\n")
+                    stats["ok"] += 1
+                    if stats["ok"] % 200 == 0:
+                        fo.flush()
+                        print("blocks %d (skip %d err %d) credits %d %.0fs" % (
+                            stats["ok"], stats["skip"], stats["err"], credits, time.time() - t0), flush=True)
+                else:
+                    stats[kind] += 1
+                    if kind == "err" and stats["err"] <= 5:
+                        print("getBlock error: %s" % payload, flush=True)
+                    if kind == "cap":
+                        break
+            if stats["err"] > a.max_errors or stats["cap"]:
+                pool.terminate()
+                break
     if stats["err"] > a.max_errors:
         print("stopped early: %d RPC errors" % stats["err"], flush=True)
-    print("done: blocks %d skip %d err %d credits used %d" % (stats["ok"], stats["skip"], stats["err"], rpc.credits),
+    if stats["cap"]:
+        print("stopped: credit cap reached", flush=True)
+    print("done: blocks %d skip %d err %d credits used %d" % (stats["ok"], stats["skip"], stats["err"], credits),
           flush=True)
     return 0
 
@@ -666,7 +704,8 @@ def main(argv=None):
     ap.add_argument("--windows", type=int, default=10)
     ap.add_argument("--window-slots", type=int, default=300)
     ap.add_argument("--hours", type=float, default=24)
-    ap.add_argument("--threads", type=int, default=4)
+    ap.add_argument("--threads", type=int, default=2, help="threads per worker process")
+    ap.add_argument("--procs", type=int, default=max(1, (os.cpu_count() or 1)), help="worker processes")
     ap.add_argument("--out", default="ws.jsonl")
     ap.add_argument("--resume", action="store_true")
     ap.add_argument("--max-credits", type=int, default=3300)
