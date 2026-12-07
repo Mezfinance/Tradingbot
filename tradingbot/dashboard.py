@@ -1973,10 +1973,12 @@ shorts+=`<p class="more"><a class="lk" href="#/shorts">Open MZF Short Only</a></
 $("progs").innerHTML=meme+shorts}
 const days=s=>s==null?"-":(s/86400).toFixed(1)+"d";
 function renderShortLev(){const V=S.shorts&&S.shorts.leverage;if(!V||!V.profiles){$("sh-lev").innerHTML=`<tr><td class="muted">${V&&V.error?esc(V.error):"No leverage profiles yet."}</td></tr>`;$("sh-levchart").innerHTML="";return}
-const n=(x,d=2)=>x==null?"-":fmt(x,d);
-$("sh-lev").innerHTML='<tr><th class="l">Leverage</th><th>NAV $</th><th>Return</th><th>Max DD</th><th>Sharpe</th><th>Shorts</th><th>Liquidated</th><th>Mean on margin</th><th>Win</th><th>Gross</th><th style="border-left:2px solid var(--rule)">Backtest Sharpe</th><th>DD</th><th>1y median</th><th>P(DD&gt;30%)</th></tr>'+
+const n=(x,d=2)=>x==null?"-":fmt(x,d),bc=V.backtest_cols||[["Backtest Sharpe",""],["DD","%"],["1y median","+%"],["P(DD>30%)","%"]],
+bv=(x,u)=>x==null?"-":u===""?n(x):u==="+%"?(x>0?"+":"")+x+"%":x+"%",BL=' style="border-left:2px solid var(--rule)"';
+{const e=$("sh-lsub");if(!e.dataset.base)e.dataset.base=e.textContent.replace(/ Backtest column.*$/,"");e.textContent=e.dataset.base+" "+(V.backtest_note||"Backtest column: half the historical edge, $1M.")}
+$("sh-lev").innerHTML='<tr><th class="l">Leverage</th><th>NAV $</th><th>Return</th><th>Max DD</th><th>Sharpe</th><th>Shorts</th><th>Liquidated</th><th>Mean on margin</th><th>Win</th><th>Gross</th>'+bc.map((c,i)=>`<th${i?"":BL}>${esc(c[0])}</th>`).join("")+'</tr>'+
 V.profiles.map(p=>{const b=(V.backtest||{})[String(p.lev)];return`<tr><td class="l book">${p.lev}x</td><td>${fmt(p.nav_usd,0)}</td><td class="${cls(p.return_pct)}">${sgn(p.return_pct,2)}</td><td>${fmt(-p.max_drawdown_pct,1,"%")}</td><td>${n(p.sharpe)}</td><td>${p.shorts}</td><td>${p.liquidated}</td><td class="${cls(p.mean_on_margin_pct)}">${sgn(p.mean_on_margin_pct)}</td><td>${p.win_pct==null?"-":fmt(p.win_pct,0,"%")}</td><td>${p.gross_x==null?"-":n(p.gross_x)+"x"}</td>`+
-(b?`<td style="border-left:2px solid var(--rule)">${n(b[0])}</td><td>${b[1]}%</td><td>+${b[2]}%</td><td>${b[3]}%</td>`:'<td style="border-left:2px solid var(--rule)">-</td><td>-</td><td>-</td><td>-</td>')+"</tr>"}).join("");
+bc.map((c,i)=>`<td${i?"":BL}>${b?bv(b[i],c[1]):"-"}</td>`).join("")+"</tr>"}).join("");
 chart("sh-levchart",V.profiles.map(p=>({name:p.lev+"x",pts:p.equity||[],ret:p.return_pct})),V.start_usd)}
 function renderShortMarket(){const M=S.shorts&&S.shorts.market,sel=$("sh-mh");if(!M||!M.horizons){$("sh-market").innerHTML=`<tr><td class="muted">${M&&M.error?esc(M.error):"No market analysis yet (the short book fills prices for every listing as horizons come due)."}</td></tr>`;$("sh-mgap").textContent="";return}
 const hs=Object.keys(M.horizons);if(sel.options.length!==hs.length){const cur=sel.value||"168";sel.innerHTML=hs.map(h=>`<option value="${h}"${h===cur?" selected":""}>${h==="168"?"7 days (the book's hold)":h==="72"?"3 days":h==="24"?"24 hours":h+" hour"}</option>`).join("");sel.onchange=renderShorts}
