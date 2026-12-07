@@ -2,6 +2,11 @@
 
 Full dated status history of this repo, moved verbatim out of CLAUDE.md on 2026-11-28 to keep CLAUDE.md small. Newest entries first. Add detailed entries here; keep only a short summary in CLAUDE.md "Current state".
 
+### 2026-12-07 ~23:30 UTC: CEX wash-bot probe passed on all 19 markets; Gate perp timestamp fix
+- Probe (helper `cexwash`, syd): every market returns markets, tickers and trades. Tape depth as expected (Bybit spot 60, Bitget/KuCoin/MEXC perp 100, MEXC spot ~200, HTX ~2,900).
+- Bug: Gate futures `create_time_ms` is seconds with 3 decimals, so gate_perp tapes had second stamps (span 0 s). Fixed in tapes.py (md5 077962fe; any second stamp is also lifted to ms). rhythm.py (md5 eb1d1865) skips second-stamp records and takes several tape files (a later file replaces a market+symbol), so gate_perp is rerun into its own file with `--only gate_perp`.
+- No ticker bid/ask for kucoin_perp, Upbit, Bithumb, Coinbase: rhythm.py already falls back to the tape spread (median buy/sell print gap within 2 s) there; no change.
+
 ### 2026-12-07 ~23:40 UTC: CEX wash-bot rhythm study, steps 1-2 built (research/cexwash)
 - Jerome: CEX tapes have no addresses, but wash bots still show as rhythm (evenly spaced buys/sells, fixed sizes); run it on every venue the shortbook used and every listed coin, spot and perps.
 - `tapes.py` (md5 2d98abab): 19 markets, every USD-stable/KRW symbol, one REST call of the latest trades at the venue's max depth + bulk ticker. Tape depth is uneven: Bybit spot 60, KuCoin / MEXC perp / Bitget perp 100, the rest 500-2000, so the thin venues need the websocket capture before any call. Sandbox can't reach exchanges; parsing is tested on fixture payloads and `--probe` checks it live on the helper.

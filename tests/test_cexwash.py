@@ -78,7 +78,7 @@ def test_adapters_parse(monkeypatch):
         "api.bybit.com/v5/market/recent-trade": {"result": {"list": [{"price": "1.5", "size": "2", "side": "Buy", "time": "1700000000000"}]}},
         "www.okx.com/api/v5/market/trades": {"data": [{"px": "1.5", "sz": "2", "side": "sell", "ts": "1700000000000"}]},
         "api.gateio.ws/api/v4/spot/trades": [{"create_time_ms": "1700000000000.123", "side": "buy", "amount": "2", "price": "1.5"}],
-        "api.gateio.ws/api/v4/futures/usdt/trades": [{"create_time_ms": 1700000000000, "size": -3, "price": "1.5"}],
+        "api.gateio.ws/api/v4/futures/usdt/trades": [{"create_time": 1700000000, "create_time_ms": 1700000000.0, "size": -3, "price": "1.5"}],
         "api.bitget.com/api/v2/spot/market/fills": {"data": [{"ts": "1700000000000", "side": "Buy", "price": "1.5", "size": "2"}]},
         "api.kucoin.com/api/v1/market/histories": {"data": [{"time": 1700000000000000000, "side": "sell", "price": "1.5", "size": "2"}]},
         "contract.mexc.com/api/v1/contract/deals": {"data": [{"p": 1.5, "v": 4, "T": 2, "t": 1700000000000}]},
@@ -104,3 +104,22 @@ def test_adapters_parse(monkeypatch):
         assert ts == 1700000000000 and sd == side and p == 1.5, (name, tr)
     assert tapes.REG["gate_perp"].trades(m)[0][3] == 1.5       # |size| x quanto multiplier
     assert tapes.REG["mexc_perp"].trades(m)[0][3] == 2.0
+
+
+def test_gate_perp_ms_from_seconds(monkeypatch):
+    monkeypatch.setattr(tapes, "get", lambda *a, **k: [{"create_time_ms": 1796685189.123, "size": 2, "price": "1"}])
+    assert tapes.REG["gate_perp"].trades({"s": "X", "mult": 1.0})[0][0] == 1796685189123
+
+
+def test_rhythm_skips_second_stamps(tmp_path, capsys):
+    rec = _rec(_clock_tape(), bid=0.9999, ask=1.0001)
+    bad = dict(rec, v="gate_perp", t=[x // 1000 + 1700000000 for x in rec["t"]])
+    p1, p2 = tmp_path / "a.jsonl.gz", tmp_path / "b.jsonl.gz"
+    with gzip.open(p1, "wt") as fh:
+        fh.write(json.dumps(bad) + "\n")
+    with gzip.open(p2, "wt") as fh:
+        fh.write(json.dumps(dict(rec, v="gate_perp")) + "\n")
+    sys.argv = ["rhythm", str(p1), str(p2), "--holds", "1,5"]
+    rhythm.main()
+    out = capsys.readouterr().out
+    assert "skipped 1 records" in out and "analysed 1" in out and "gate_perp" in out
