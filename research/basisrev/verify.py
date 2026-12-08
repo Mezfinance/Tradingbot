@@ -123,6 +123,27 @@ def side_vwap(m, a, widen=3):
     return res
 
 
+_BARS = {}
+
+
+def bar_side(d, t0u, m, ts):
+    """No trade history (Bybit): the 1m bar close of that minute (or the last one before it, up to 3 min),
+    +- the ticker half-spread as the ask/bid; volume unknown (inf)."""
+    key = (m["m"], m["s"])
+    if key not in _BARS:
+        try:
+            with gzip.open(os.path.join(d, "bars", m["m"], m["s"].replace("/", "_") + ".json.gz"), "rt") as fh:
+                _BARS[key] = json.load(fh)["c"]
+        except (OSError, ValueError, KeyError):
+            _BARS[key] = []
+    c, i = _BARS[key], int((ts - t0u) // 60)
+    px = next((c[j] for j in range(i, max(i - 4, -1), -1) if 0 <= j < len(c) and c[j]), None)
+    if not px:
+        return {}
+    hs = ((m["ask"] / m["bid"] - 1) / 2) if m.get("bid") and m.get("ask") else 0.0005
+    return {1: (px * (1 + hs), float("inf")), -1: (px * (1 - hs), float("inf"))}
+
+
 # ------------------------------------------------------------------ main
 def main():
     ap = argparse.ArgumentParser()
@@ -134,6 +155,9 @@ def main():
     ap.add_argument("--borrow-pd", type=float, default=0.44)
     ap.add_argument("--vol-frac", type=float, default=0.25, help="fill at most this share of the side's $ in the minute")
     ap.add_argument("--max-events", type=int, default=400)
+    ap.add_argument("--pairs", default="", help="keep only these perp/spot market pairs, e.g. bybit_perp/binance_spot")
+    ap.add_argument("--hedge", default="", help="perp market of a standing short hedge on the spot inventory "
+                    "(e.g. bybit_perp): its funding over the whole window is charged per base at the base's max cap")
     a = ap.parse_args()
 
     uni = json.load(open(os.path.join(a.dir, "universe.json")))
@@ -146,7 +170,8 @@ def main():
             r = dict(zip(COLS, json.loads(line)))
             base, pair = r["name"].split(" ", 1)
             r["base"], (r["ma"], r["mb"]) = base, pair.split("/")
-            if r["kind"] in kinds and base not in drop:
+            pairs = {x for x in a.pairs.split(",") if x}
+            if r["kind"] in kinds and base not in drop and (not pairs or pair in pairs):
                 rows.append(r)
     print(f"basisrev verify | {len(rows)} saved {a.kinds} trades (dropped {sorted(drop) or '-'}) | window {days:.1f} d", flush=True)
 
@@ -196,10 +221,14 @@ def main():
         legs = []
         for nm, v in (("rich", re_), ("cheap", ce_)):
             legs.append(f"{nm}:{'bar' if v is None else ('ok' if len(v) == 2 else 'thin')}")
-        if None in (re_, ce_, rx_, cx_):
-            mode = "bar-leg"
+        if re_ is None or rx_ is None:
+            mode = "bar-leg"          # the spiking leg itself has no tape: can't verify
         else:
             mode = "tape"
+            if ce_ is None:
+                ce_ = bar_side(a.dir, t0u, cheap, ta)
+            if cx_ is None:
+                cx_ = bar_side(a.dir, t0u, cheap, tx)
         try:
             if mode == "tape":
                 ent = math.log(re_[-1][0] / ce_[1][0])       # sell rich at bid prints, buy cheap at ask prints
@@ -218,7 +247,8 @@ def main():
         ex_gross = ent - ext
         ex_net = ex_gross - fee + r["fund"] - borrow
         used = min(r["cap"], a.vol_frac * side_usd)
-        res.append(dict(r, mode="tape", ex_net=ex_net, ex_gross=ex_gross, ent=ent, used=used, side_usd=side_usd))
+        res.append(dict(r, mode="tape", ex_net=ex_net, ex_gross=ex_gross, ent=ent, used=used, side_usd=side_usd,
+                        legs=" ".join(legs)))
         print(f"  {r['base']:8s} {r['ma'] + '/' + r['mb']:28s} {time.strftime('%m-%d %H:%M', time.gmtime(ta))}  "
               f"{r['gain'] * 100:+6.2f}% {ent * 100:+5.2f}% | {r['net'] * 100:+6.2f}% {ex_net * 100:+6.2f}% | "
               f"{side_usd:9,.0f} {r['cap']:5.0f} {used:6.0f} | {' '.join(legs)}", flush=True)
@@ -227,7 +257,8 @@ def main():
 
     tp = [x for x in res if x["mode"] == "tape"]
     print(f"\n== SUMMARY == events re-priced {len(tp)} | no fill on a side {sum(x['mode'] == 'no-fill' for x in res)} | "
-          f"leg without history API (Bybit, kept on bars) {sum(x['mode'] == 'bar-leg' for x in res)}")
+          f"rich (spiking) leg without history API, not verifiable {sum(x['mode'] == 'bar-leg' for x in res)} | "
+          f"cheap leg priced on bar close +- ticker half-spread (Bybit) {sum(1 for x in tp if 'cheap:bar' in x.get('legs', ''))}")
     if tp:
         bn, en = [x["net"] * 100 for x in tp], [x["ex_net"] * 100 for x in tp]
         print(f"  bar net   mean {st.mean(bn):+.2f}% med {st.median(bn):+.2f}% win {sum(v > 0 for v in bn) / len(bn) * 100:.0f}%")
@@ -250,6 +281,31 @@ def main():
             byb.setdefault(x["base"], []).append(x)
         print("  by base (tape $/d): " + ", ".join(f"{b} {sum(x['ex_net'] * x['used'] for x in v) / days:+,.0f} (n{len(v)})"
                                                   for b, v in sorted(byb.items(), key=lambda kv: -sum(x['ex_net'] * x['used'] for x in kv[1]))[:20]))
+    if a.hedge and tp:
+        # standing short perp hedge on spot inventory held for the whole window, sized at the base's biggest cap
+        print(f"\n== STANDING HEDGE ({a.hedge} short held all {days:.1f} d on each traded base, size = its max cap) ==")
+        tot_tr = tot_h = 0.0
+        for b in sorted({x["base"] for x in tp}):
+            xs = [x for x in tp if x["base"] == b]
+            size = max(x["cap"] for x in xs)
+            m = mk.get((a.hedge, b))
+            fsum, nf = None, 0
+            if m:
+                pth = os.path.join(a.dir, "bars", a.hedge, m["s"].replace("/", "_") + ".json.gz")
+                try:
+                    with gzip.open(pth, "rt") as fh:
+                        fu = [(t, r) for t, r in (json.load(fh).get("fund") or []) if uni["t0"] < t <= uni["t1"]]
+                    fsum, nf = sum(r for _, r in fu), len(fu)
+                except (OSError, ValueError):
+                    pass
+            tr = sum(x["ex_net"] * x["used"] for x in xs) / days
+            hd = (fsum or 0.0) * size / days   # a short receives +rate: negative funding = cost
+            tot_tr, tot_h = tot_tr + tr, tot_h + hd
+            print(f"  {b:10s} size ${size:7,.0f} | trades ${tr:+8,.1f}/d | hedge funding "
+                  + (f"{fsum * 100:+6.2f}% over window ({nf} prints) ${hd:+8,.1f}/d" if fsum is not None else "no perp data -> 0")
+                  + f" | net ${tr + hd:+8,.1f}/d")
+        print(f"  TOTAL trades ${tot_tr:+,.0f}/d + hedge ${tot_h:+,.0f}/d = ${tot_tr + tot_h:+,.0f}/d "
+              f"(bases chosen with hindsight: only coins that spiked are listed)")
     print("\nDONE")
 
 

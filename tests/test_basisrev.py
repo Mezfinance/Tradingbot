@@ -193,3 +193,33 @@ def test_verify_reprices_on_tapes(monkeypatch, tmp_path, capsys):
     ln = [x for x in out.splitlines() if x.strip().startswith("EUL")][0]
     assert "binance_perp/binance_spot" in ln and "+4.88%" in ln           # ln(1.05) = 4.88% locked at entry
     assert "tape net  mean +4." in out
+
+
+def test_verify_pairs_and_hedge(monkeypatch, tmp_path, capsys):
+    import gzip as _gz
+    ve = _mod("verify")
+    d = str(tmp_path)
+    t0 = 1_800_000_000
+    mk = lambda m, fee: {"m": m, "s": "EULUSDT", "base": "EUL", "mult": 1, "fee": fee, "bid": 1, "ask": 1, "qv": 1e6}
+    uni = {"t0": t0, "t1": t0 + 10 * 86400, "min_qvol": 1, "borrow": {},
+           "markets": [mk("binance_perp", 0.0005), mk("binance_spot", 0.001), mk("bybit_perp", 0.00055)]}
+    json.dump(uni, open(os.path.join(d, "universe.json"), "w"))
+    os.makedirs(os.path.join(d, "bars", "bybit_perp"))
+    with _gz.open(os.path.join(d, "bars", "bybit_perp", "EULUSDT.json.gz"), "wt") as fh:   # -1%/d for 10 d
+        json.dump({"c": [1.0] * 14400, "fund": [[t0 + 3600 * 8 * k, -0.01 / 3] for k in range(1, 31)]}, fh)
+    rows = [["PS-same", 0, 0, 0.05, 0.06, 0.0, 2000, 30, 4.0, 1, 1e6, 0, "EUL binance_perp/binance_spot", 2, 100, 130],
+            ["PS-x", 0, 0, 0.04, 0.05, 0.0, 2000, 30, 4.0, 1, 1e6, 0, "EUL bybit_perp/binance_spot", 2, 102, 132]]
+    with _gz.open(os.path.join(d, "t.jsonl.gz"), "wt") as fh:
+        for r in rows:
+            fh.write(json.dumps(r) + "\n")
+
+    def fake(m, a, b):
+        lvl = 1.05 if (m["m"].endswith("spot") and a < t0 + 120 * 60) else 1.0
+        return [(a + 1, lvl, 1000.0, -1), (a + 2, lvl, 1000.0, 1)]
+    monkeypatch.setattr(ve, "TAPE", {"binance": fake})
+    monkeypatch.setattr(sys, "argv", ["verify.py", "--dir", d, "--trades", os.path.join(d, "t.jsonl.gz"),
+                                      "--pairs", "bybit_perp/binance_spot", "--hedge", "bybit_perp"])
+    ve.main()
+    out = capsys.readouterr().out
+    assert "raw 1 trades" in out and "cheap:bar" in out                   # only the Bybit pair; Bybit leg on bars
+    assert "-10.00% over window (30 prints) $   -20.0/d" in out           # $2k short pays 1%/d
