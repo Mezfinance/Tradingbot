@@ -2,6 +2,9 @@
 
 Full dated status history of this repo, moved verbatim out of CLAUDE.md on 2026-11-28 to keep CLAUDE.md small. Newest entries first. Add detailed entries here; keep only a short summary in CLAUDE.md "Current state".
 
+### 2026-12-08 23:46 UTC: strategy vault first cap $300k
+- Jerome: 'First cap is $300k.' ADR 0014 (mzf-protocol PR #5) section 4 updated: $300k keeps the full per-dollar backtest return (+134%/yr, ~$0.40M/yr, 6% OI-capped, max DD -13%); raised later by timelock (`setDepositCap`) toward the Bybit plateau.
+
 ### 2026-12-09 ~00:30 UTC: shortbook as an MZF Protocol strategy vault (design, Bybit-only capacity)
 - Jerome 12-08 23:36: set up the shortbook as an MZF vault; pull in the MZF Protocol repo; first deployment Bybit only, vault max capacity = the full Bybit-only edge. 23:39: withdrawals on demand, never affecting open trades, pulling idle capital from Bybit back to the vault. 23:40: price withdrawals at open (mark-to-market) NAV vs pre-trade NAV, leaning open NAV.
 - MZF Protocol (`Mezfinance/mzf-protocol`, HyperEVM, Foundry) has only lending vaults (master ERC-4626 T+1 + per-loan sub-vaults), nothing for an off-chain trading strategy. Proposed ADR 0014 there (PR https://github.com/Mezfinance/mzf-protocol/pull/5, docs only): new `MZFStrategyVault` (ERC-4626 on HyperEVM USDC, allowlist, `depositCap`, totalAssets = idle + reported Bybit NAV + in transit, `NAV_REPORTER` with 15-min staleness and 10% move guards), kept apart from the master vault; NAV marked to market at a conservative close (ask + taker fee + backtest sqrt impact) plus funding; forward-priced request/settle paid from on-chain buffer (10%) or free Bybit cash, never closing open shorts, queue only when free cash is short (max 7 days); Bybit sub-account with no-withdraw trading key and a whitelisted withdrawal address; Bybit may not offer native USDC on HyperEVM (it lists USDT0 there): fallback Arbitrum/Base + CCTP, unchecked.
