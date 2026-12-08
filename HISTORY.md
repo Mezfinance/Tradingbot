@@ -2,6 +2,10 @@
 
 Full dated status history of this repo, moved verbatim out of CLAUDE.md on 2026-11-28 to keep CLAUDE.md small. Newest entries first. Add detailed entries here; keep only a short summary in CLAUDE.md "Current state".
 
+### 2026-12-08 ~06:30 UTC: cexarb report memory fix
+- report_early2 (old 3.7 h file) sat > 1h45m after TICKER vs BOOK, alive, not OOM-killed: scan() kept every perp row of every pair that ever crossed (perp watch logs each once a minute for 24 h) and a ~1 KB dict per spot episode, on a 1 GB helper that also runs the arb2 capture -> page thrash.
+- report.py (md5 185a7109): perp-perp trades are built while the log streams (`_perp_step` per (pair, E): close on convergence / 24 h, else open at gross - 4 fees >= E; censored at the pair's last sighting; same rules as before), `Ep` episode class with __slots__ and dict-style access, one shared key tuple per pair, gc disabled in main(), '(scan done: N spot episodes, M perp trades, peak memory X MB)' line. Synthetic 611-round log (393k episodes, 40k perp trades): output identical, peak 567 -> 299 MB, ~11 s.
+
 ### 2026-12-08 ~06:10 UTC: cexarb ticker vs book read; coins.py
 - Jerome's report_early2 (old file arb.jsonl.gz, 611 rounds, 3.7 h, round 21.4 s) printed TICKER vs BOOK, then the rest was still running. Perp reads with a Gate leg: n 22, book net > 0 45%, ticker gap median +0.54% vs book +0.04% -> the perp-perp $/day was stale Gate tickers. Spot: 3,965 reads with a Gate leg and 3,333 without, book net > 0 ~100%, book gap medians 5-9% (gate->kucoin +8.1%, kucoin->gate +9.4%, htx->gate +9.3%, binance->upbit +6.8%, * ->bithumb ~5.0% = old-file Bithumb rate bias). Real, persistent book gaps of that size mean the arb can't be closed: transfers shut or different tokens under one ticker.
 - `research/cexarb/coins.py` (md5 8ecb52a2): coins behind spot book gaps >= 3% with venue pairs, depth $, pnl and transfer class per read. Test `test_coins_classifies_gaps`.

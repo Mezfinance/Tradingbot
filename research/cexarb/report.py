@@ -19,7 +19,8 @@ Sections
      long A at its ask, short B at its bid; exit at the first later sighting where B's mid is at or below A's mid
      (converged), else at the 24 h cap / end of log (censored, marked at the last quotes). Funding difference over
      the hold from the nearest funding snapshot (short receives B's rate, long pays A's). One position per pair.
-     Size = min(--size, first depth read's crossed size if any, else 5x top-of-book $).
+     Size = min(--size, first depth read's crossed size if any, else 5x top-of-book $). Trades are built while the log
+     streams (no per-row storage), so memory stays at ~0.5 KB per spot episode.
 """
 from __future__ import annotations
 
@@ -31,6 +32,7 @@ import sys
 from collections import defaultdict
 
 KRW = {"upbit_spot", "bithumb_spot"}
+PERP_E = (0.0, 0.001, 0.003, 0.01)
 BUCKETS = [(0, 0.001), (0.001, 0.003), (0.003, 0.01), (0.01, 0.03), (0.03, 0.1), (0.1, 0.3), (0.3, 9)]
 
 
@@ -90,6 +92,30 @@ def contract_mismatch(w, b, A, B):
     if not ca or not cb or len(ca) < 4 or not ca[3] or not cb[3]:
         return None
     return not (set(ca[3]) & set(cb[3]))
+
+
+class Ep:
+    """Episode record with dict-style access (e["net"], e.get("d"), dict(e, ...)); __slots__ keeps ~400k of them
+    small (a plain dict per episode took ~1 KB and pushed a 1 GB helper into page thrash)."""
+    __slots__ = ("key", "start", "end", "n", "net", "gross", "maxnet", "top", "dur", "d", "usd", "cm", "sus", "cens")
+
+    def __init__(self, **kw):
+        self.cens = None
+        for k, v in kw.items():
+            setattr(self, k, v)
+
+    def __getitem__(self, k):
+        return getattr(self, k)
+
+    def __setitem__(self, k, v):
+        setattr(self, k, v)
+
+    def get(self, k, default=None):
+        v = getattr(self, k, None)
+        return default if v is None else v
+
+    def keys(self):
+        return [k for k in self.__slots__ if getattr(self, k, None) is not None or k in ("d", "cm")]
 
 
 def med(xs):
@@ -167,7 +193,10 @@ class Rep:
         within 2.5 rounds continues the episode. Perp: observation lists for pairs from their first entry-grade row."""
         gap = 2.5 * self.every
         open_, last_closed, eps = {}, {}, []
-        self.perp_obs = defaultdict(list)
+        self.perp_trades = {E: [] for E in PERP_E}
+        keys = {}
+        pos = {}          # (key, E) -> (t, row) of the open perp position
+        plast = {}        # key -> (t, row) last perp sighting (for censored exits)
         for rec in stream(self.R["_paths"]):
             t = rec["t"]
             if rec["k"] == "e":
@@ -181,11 +210,11 @@ class Rep:
                 b, A, B, askA, bidB = row[:5]
                 if not askA or not bidB: continue
                 key = (b, A, B)
+                key = keys.setdefault(key, key)       # one shared tuple per pair
                 g = bidB / askA - 1
                 if kind(A) == "perp":
-                    if key in self.perp_obs or (g - 2 * (self.f(A) + self.f(B)) >= 0 and g < 0.3):
-                        if len(row) >= 9 and None not in row[7:9]:
-                            self.perp_obs[key].append((t, row))
+                    if len(row) >= 9 and None not in row[7:9]:
+                        self._perp_step(key, t, row, g, pos, plast)
                     continue
                 net = g - self.f(A) - self.f(B)
                 if net <= 0: continue
@@ -198,11 +227,15 @@ class Rep:
                     e["end"] = max(e["end"], t); e["n"] += 1; e["maxnet"] = max(e["maxnet"], net)
                     continue
                 tops = [v for v in (row[5], row[6]) if v]
-                e = {"key": key, "start": t, "end": t, "n": 1, "net": net, "gross": g, "maxnet": net,
-                     "top": min(tops) if len(tops) == 2 else None}
+                e = Ep(key=key, start=t, end=t, n=1, net=net, gross=g, maxnet=net,
+                       top=min(tops) if len(tops) == 2 else None)
                 open_[key] = e; eps.append(e)
         for e in open_.values():
             e["end"] = max(e["end"], self.t1); e["cens"] = True
+        for (key, E), (t0, row0) in pos.items():
+            tl, rl = plast[key]
+            if tl > t0:
+                self.perp_trades[E].append(self._perp_trade(key, t0, row0, tl, rl, True))
         ws = self.R.get("w", [])
         for e in eps:
             e["dur"] = e["end"] - e["start"] + self.every
@@ -397,61 +430,57 @@ class Rep:
             print(f"     {e['key'][0]:10s} {e['key'][1]:13s} -> {e['key'][2]:13s} net {pct(e['net'])} max {pct(e['maxnet'])} "
                   f"{e['dur'] / 60:6.0f} min  wd {sa:7s} dep {sb:7s} wd fee {fee}  ${e['usd']:,.0f}")
 
-    # ------------------------------------------------------------ 3
+    # ------------------------------------------------------------ 3 (streamed in scan)
+    def _perp_step(self, key, t, row, g, pos, plast):
+        """One perp sighting: per entry level E, close an open position on convergence (B mid <= A mid) or the 24 h
+        cap, else open one when gross - 4 fees >= E (and gross < 10%). A row that closes a position can't reopen it."""
+        plast[key] = (t, row)
+        cost = None
+        for E in PERP_E:
+            p = pos.get((key, E))
+            if p is not None:
+                t0, row0 = p
+                if t - t0 > 86400 or (row[4] + row[8]) / 2 <= (row[7] + row[3]) / 2:
+                    self.perp_trades[E].append(self._perp_trade(key, t0, row0, t, row, False))
+                    del pos[(key, E)]
+                continue
+            if cost is None:
+                cost = 2 * (self.f(key[1]) + self.f(key[2]))
+            if g - cost >= E and g < 0.1:
+                pos[(key, E)] = (t, row)
+
+    def frate(self, t, m, b):
+        fund = self.R.get("f", [])
+        fr = nearest(fund, t)
+        if not fr: return 0.0
+        rc = self.__dict__.setdefault("_rate_cache", {})
+        key = (fr["t"], m, b)
+        if key not in rc:
+            hit = 0.0
+            for s, v in (fr["f"].get(m) or {}).items():
+                if self.symmap.get((m, s), [None])[0] == b and v and v[0] is not None:
+                    hit = v[0] / (v[1] or 8.0); break
+            rc[key] = hit
+        return rc[key]       # per hour, paid by longs when positive
+
+    def _perp_trade(self, key, t, row, tj, rj, cens):
+        b, A, B = key
+        cost = 2 * (self.f(A) + self.f(B))
+        askA, bidB = row[3], row[4]
+        g = bidB / askA - 1
+        hold_h = (tj - t) / 3600
+        pnl = (rj[7] / askA - 1) - (rj[8] / bidB - 1) - cost
+        carry = (self.frate(t, B, b) - self.frate(t, A, b)) * hold_h
+        d = (self.depth.get(key) or [None])[0]
+        tops = [v for v in (row[5], row[6]) if v]
+        size = min(self.a.size, d["usd"] if d and d.get("usd") else (5 * min(tops) if len(tops) == 2 else 0))
+        return {"key": key, "t": t, "g": g, "pnl": pnl + carry, "carry": carry, "h": hold_h, "cens": cens, "usd": size * (pnl + carry),
+                "cost": cost, "dt": row[9] if len(row) > 9 and row[9] is not None else None, "exit_t": tj}
+
     def perp_perp(self):
         print("\n=== 3. PERP-PERP CONVERGENCE (long cheap / short dear, 4 taker fees, exit when mids converge, cap 24 h)")
-        obs = self.perp_obs
-        fund = self.R.get("f", [])
-        sm = self.symmap
-        rate_cache = {}
-
-        def frate(t, m, b):
-            fr = nearest(fund, t)
-            if not fr: return 0.0
-            key = (fr["t"], m, b)
-            if key not in rate_cache:
-                hit = 0.0
-                for s, v in (fr["f"].get(m) or {}).items():
-                    if sm.get((m, s), [None])[0] == b and v and v[0] is not None:
-                        hit = v[0] / (v[1] or 8.0); break
-                rate_cache[key] = hit
-            return rate_cache[key]       # per hour, paid by longs when positive
-
-        for E in (0.0, 0.001, 0.003, 0.01):
-            trades = []
-            for key, ob in obs.items():
-                b, A, B = key
-                cost = 2 * (self.f(A) + self.f(B))
-                i = 0
-                while i < len(ob):
-                    t, row = ob[i]
-                    askA, bidB = row[3], row[4]
-                    g = bidB / askA - 1
-                    if g - cost < E or g >= 0.1:
-                        i += 1; continue
-                    # open
-                    exit_j, cens = None, False
-                    for j in range(i + 1, len(ob)):
-                        tj, rj = ob[j]
-                        if tj - t > 86400: exit_j = j; break
-                        midA, midB = (rj[7] + rj[3]) / 2, (rj[4] + rj[8]) / 2
-                        if midB <= midA: exit_j = j; break
-                    if exit_j is None:
-                        exit_j, cens = len(ob) - 1, True
-                    if exit_j == i:
-                        break
-                    tj, rj = ob[exit_j]
-                    bidA1, askB1 = rj[7], rj[8]
-                    hold_h = (tj - t) / 3600
-                    pnl = (bidA1 / askA - 1) - (askB1 / bidB - 1) - cost
-                    carry = (frate(t, B, b) - frate(t, A, b)) * hold_h
-                    d = (self.depth.get(key) or [None])[0]
-                    tops = [v for v in (row[5], row[6]) if v]
-                    size = min(self.a.size, d["usd"] if d and d.get("usd") else (5 * min(tops) if len(tops) == 2 else 0))
-                    trades.append({"key": key, "t": t, "g": g, "pnl": pnl + carry, "carry": carry, "h": hold_h, "cens": cens, "usd": size * (pnl + carry),
-                                   "cost": cost, "dt": row[9] if len(row) > 9 and row[9] is not None else None, "exit_t": tj})
-                    nxt = [k for k in range(exit_j + 1, len(ob))]
-                    i = nxt[0] if nxt else len(ob)
+        for E in PERP_E:
+            trades = sorted(self.perp_trades.get(E, []), key=lambda x: x["t"])
             if not trades:
                 print(f"   E {pct(E)}: no trades"); continue
             ps = [x["pnl"] for x in trades]
@@ -547,6 +576,12 @@ class Rep:
         self.coverage()
         self.ticker_vs_book()
         eps = self.scan()
+        try:
+            import resource
+            rss = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1024
+        except Exception:  # noqa: BLE001
+            rss = float("nan")
+        print(f"\n   (scan done: {len(eps):,} spot episodes, {sum(len(v) for v in self.perp_trades.values()):,} perp trades, peak memory {rss:,.0f} MB)")
         self.spot_prefunded(eps)
         self.transfer_based(eps)
         self.perp_perp()
@@ -562,6 +597,8 @@ def main():
     ap.add_argument("--inv", type=float, default=10000.0, help="inventory $ per coin per venue (pre-funded)")
     ap.add_argument("--turns", type=float, default=2.0, help="rebalance transfers per day per coin and direction")
     a = ap.parse_args()
+    import gc
+    gc.disable()        # millions of small records, no reference cycles: the cyclic GC only costs time here
     R = load(a.paths)
     if not R.get("r"):
         sys.exit("no round records in " + ", ".join(a.paths))
