@@ -448,7 +448,8 @@ class Rep:
                     d = (self.depth.get(key) or [None])[0]
                     tops = [v for v in (row[5], row[6]) if v]
                     size = min(self.a.size, d["usd"] if d and d.get("usd") else (5 * min(tops) if len(tops) == 2 else 0))
-                    trades.append({"key": key, "t": t, "g": g, "pnl": pnl + carry, "carry": carry, "h": hold_h, "cens": cens, "usd": size * (pnl + carry)})
+                    trades.append({"key": key, "t": t, "g": g, "pnl": pnl + carry, "carry": carry, "h": hold_h, "cens": cens, "usd": size * (pnl + carry),
+                                   "cost": cost, "dt": row[9] if len(row) > 9 and row[9] is not None else None, "exit_t": tj})
                     nxt = [k for k in range(exit_j + 1, len(ob))]
                     i = nxt[0] if nxt else len(ob)
             if not trades:
@@ -456,12 +457,15 @@ class Rep:
             ps = [x["pnl"] for x in trades]
             half = self.t0 + (self.t1 - self.t0) / 2
             h1 = [x["usd"] for x in trades if x["t"] < half]; h2 = [x["usd"] for x in trades if x["t"] >= half]
+            hd = self.days / 2
             acc = [x for x in trades if venue(x["key"][1]) in self.acc and venue(x["key"][2]) in self.acc] if self.acc else []
             print(f"   E {pct(E)}: n {len(trades)} ({len(trades) / self.days:.0f}/day) win {sum(1 for p in ps if p > 0) / len(ps):.0%} "
                   f"mean {pct(sum(ps) / len(ps))} med {pct(med(ps))} hold med {med([x['h'] for x in trades]):.2f} h "
                   f"censored {sum(1 for x in trades if x['cens'])} carry mean {pct(sum(x['carry'] for x in trades) / len(trades))} | "
-                  f"$/day {sum(x['usd'] for x in trades) / self.days:,.0f} (halves ${sum(h1):,.0f} / ${sum(h2):,.0f})"
+                  f"$/day {sum(x['usd'] for x in trades) / self.days:,.0f} (halves ${sum(h1) / hd:,.0f} / ${sum(h2) / hd:,.0f} per day)"
                   + (f" | accounts n {len(acc)} $/day {sum(x['usd'] for x in acc) / self.days:,.0f}" if self.acc else ""))
+            self.perp_split(trades)
+            self.perp_realistic(trades, E)
             if E == 0.001:
                 agg = defaultdict(lambda: [0, 0.0])
                 for x in trades:
@@ -471,8 +475,77 @@ class Rep:
                 for x in sorted(trades, key=lambda x: -x["usd"])[:8]:
                     print(f"      top {x['key'][0]:10s} {x['key'][1]} -> {x['key'][2]} gap {pct(x['g'])} pnl {pct(x['pnl'])} hold {x['h']:.2f} h ${x['usd']:,.0f}{' (censored)' if x['cens'] else ''}")
 
+    def perp_split(self, trades):
+        """Raw trades split by whether a leg is Gate (slow bulk ticker) and by the quote-time gap at entry."""
+        groups = defaultdict(list)
+        for x in trades:
+            groups["gate leg" if "gate" in (venue(x["key"][1]), venue(x["key"][2])) else "no gate"].append(x)
+            if x["dt"] is not None:
+                groups["quote dt < 1 s" if x["dt"] < 1 else "quote dt >= 1 s"].append(x)
+        print("      raw split: " + " | ".join(
+            f"{k} n {len(v)} win {sum(1 for x in v if x['pnl'] > 0) / len(v):.0%} $/day {sum(x['usd'] for x in v) / self.days:,.0f}"
+            for k, v in sorted(groups.items())))
+
+    def perp_realistic(self, trades, E):
+        """Book-confirmed trades only: a depth read of the same pair within [t-5 s, t+30 s] must still show book
+        gross - 4 fees >= E. Entry P&L is cut by (ticker gap - book gap), size = min(--size, depth $ that still nets > 0).
+        One position per coin at a time (first come). Exit stays on tickers (can be optimistic too)."""
+        kept, unconf, rejected, busy = [], 0, 0, {}
+        for x in sorted(trades, key=lambda x: x["t"]):
+            ds = [d for d in self.depth.get(x["key"], []) if x["t"] - 5 <= d["t"] <= x["t"] + 30]
+            if not ds:
+                unconf += 1; continue
+            d = min(ds, key=lambda d: abs(d["t"] - x["t"]))
+            if d["gross"] - x["cost"] < E or not d.get("usd"):
+                rejected += 1; continue
+            b = x["key"][0]
+            if busy.get(b, 0) > x["t"]:
+                continue
+            busy[b] = x["exit_t"]
+            pnl = x["pnl"] - max(0.0, x["g"] - d["gross"])
+            kept.append(dict(x, pnl=pnl, usd=min(self.a.size, d["usd"]) * pnl))
+        n = len(trades)
+        line = (f"      REALISTIC (book-confirmed, 1 position per coin): entries with a depth read {n - unconf} of {n}, "
+                f"book kills {rejected}")
+        if kept:
+            ps = [x["pnl"] for x in kept]
+            half = self.t0 + (self.t1 - self.t0) / 2; hd = self.days / 2
+            acc = [x for x in kept if venue(x["key"][1]) in self.acc and venue(x["key"][2]) in self.acc]
+            g = [x for x in kept if "gate" in (venue(x["key"][1]), venue(x["key"][2]))]
+            line += (f", kept {len(kept)} win {sum(1 for p in ps if p > 0) / len(ps):.0%} mean {pct(sum(ps) / len(ps))} "
+                     f"$/day {sum(x['usd'] for x in kept) / self.days:,.0f} (halves {sum(x['usd'] for x in kept if x['t'] < half) / hd:,.0f} / "
+                     f"{sum(x['usd'] for x in kept if x['t'] >= half) / hd:,.0f}) gate legs {len(g)} ${sum(x['usd'] for x in g) / self.days:,.0f}/day"
+                     + (f" | accounts n {len(acc)} $/day {sum(x['usd'] for x in acc) / self.days:,.0f}" if self.acc else ""))
+        print(line)
+
+    def ticker_vs_book(self):
+        """Every depth read: the gap the bulk tickers showed vs the gap the order books showed at once.
+        A venue whose ticker lags shows big ticker gaps that the book doesn't confirm."""
+        print("\n=== TICKER vs BOOK (depth reads: ticker gap vs book gap read seconds later; stale tickers = book net <= 0)")
+        agg = defaultdict(list)
+        for ds in self.depth.values():
+            for d in ds:
+                k = kind(d["A"]) + " " + venue(d["A"]) + " -> " + venue(d["B"])
+                agg[k].append(d)
+        if not agg:
+            print("   no depth reads"); return
+        rows = sorted(agg.items(), key=lambda kv: -len(kv[1]))
+        for k, ds in rows[:30]:
+            print(f"   {k:32s} n {len(ds):6d} ticker gap med {pct(med([d['gross_tk'] for d in ds]))} "
+                  f"book gap med {pct(med([d['gross'] for d in ds]))} book net > 0 {sum(1 for d in ds if d['net'] > 0) / len(ds):.0%} "
+                  f"quote dt med {med([d.get('dt') or 0 for d in ds]):.1f} s")
+        for kd in ("perp", "spot"):
+            for gl in (True, False):
+                ds = [d for k, v in agg.items() if k.startswith(kd) for d in v
+                      if ("gate" in (venue(d["A"]), venue(d["B"]))) == gl]
+                if ds:
+                    print(f"   ALL {kd} {'with gate leg' if gl else 'no gate leg ':14s} n {len(ds):6d} book net > 0 "
+                          f"{sum(1 for d in ds if d['net'] > 0) / len(ds):.0%} ticker med {pct(med([d['gross_tk'] for d in ds]))} "
+                          f"book med {pct(med([d['gross'] for d in ds]))}")
+
     def run(self):
         self.coverage()
+        self.ticker_vs_book()
         eps = self.scan()
         self.spot_prefunded(eps)
         self.transfer_based(eps)

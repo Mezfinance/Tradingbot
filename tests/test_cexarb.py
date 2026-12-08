@@ -183,3 +183,27 @@ def test_realistic_dedups_pairs_and_recounts(tmp_path, capsys):
     # kept: 50 (first) + 30 * (0.009/0.01) = 77 over rep.days
     exp = (50 + 27) / rep.days
     assert f"$/day {exp:9,.0f}" in line
+
+
+def test_perp_realistic_book_check(tmp_path, capsys):
+    p = str(tmp_path / "arb.jsonl.gz")
+    _synthetic_log(p)
+    with gzip.open(p, "at") as fh:   # book read 2 s after the perp entry: ticker gap 1%, book gap only 0.4%
+        fh.write(json.dumps({"k": "d", "t": 502.0, "b": "FOO", "A": "bybit_perp", "B": "gate_perp", "gross_tk": 0.01, "gross": 0.004,
+                             "net": 0.0029, "usd": 3000.0, "pnl": 8.7, "pnl_at": {}, "dt": 2.0}) + "\n")
+    R = RP.load([p])
+    a = types.SimpleNamespace(accounts="bybit,gate,mexc", size=10000.0, krw_conv=0.001, recount_min=30.0, inv=10000.0, turns=2.0)
+    rep = RP.Rep(R, a)
+    rep.scan()
+    rep.perp_perp()
+    rep.ticker_vs_book()
+    out = capsys.readouterr().out
+    lines = out.splitlines()
+    i0 = next(i for i, ln in enumerate(lines) if ln.strip().startswith("E +0.00%"))
+    real0 = next(ln for ln in lines[i0:] if "REALISTIC (book-confirmed" in ln)
+    exp = (1.003 / 1.00 - 1) - (1.004 / 1.01 - 1) - 0.0021 - 0.006
+    assert "kept 1" in real0 and f"{exp * 100:+.2f}%" in real0
+    i3 = next(i for i, ln in enumerate(lines) if ln.strip().startswith("E +0.30%"))
+    real3 = next(ln for ln in lines[i3:] if "REALISTIC (book-confirmed" in ln)
+    assert "book kills 1" in real3 and "kept" not in real3
+    assert "perp bybit -> gate" in out and "per day" in out
