@@ -382,3 +382,59 @@ def test_gatefill_spot_from_deals(tmp_path, monkeypatch):
     gf.cmd_fill(type("A", (), {"dir": d, "only": ""})())
     sp = json.load(gzip.open(os.path.join(d, "bars", "gate_spot", "X_USDT.json.gz"), "rt"))
     assert sp["c"] == [2.2, 3.0, 3.0] and sp["q"][:2] == [33.1, 3.0]
+
+
+def test_verify_borrow_file_and_perp_leg_split(monkeypatch, tmp_path, capsys):
+    import gzip as _gz
+    ve = _mod("verify")
+    d = str(tmp_path)
+    t0 = 1_800_000_000
+    mk = lambda m, fee: {"m": m, "s": "EULUSDT", "base": "EUL", "mult": 1, "fee": fee, "bid": 1, "ask": 1, "qv": 1e6}
+    uni = {"t0": t0, "t1": t0 + 14 * 86400, "min_qvol": 1, "borrow": {},
+           "markets": [mk("binance_spot", 0.001), mk("bitget_perp", 0.0006)]}
+    json.dump(uni, open(os.path.join(d, "universe.json"), "w"))
+    with _gz.open(os.path.join(d, "t.jsonl.gz"), "wt") as fh:
+        fh.write(json.dumps(["PS-x", 0, 0, 0.04, 0.05, 0.0, 2000, 30, 4.0, 1, 1e6, 0, "EUL bitget_perp/binance_spot", 2, 100, 130]) + "\n")
+    # 48%/day from the history row before entry (30 min hold = 1.00% borrow); the later row must not be used
+    json.dump({"assets": {"EUL": {"hist": [[(t0 - 86400) * 1000, 0.48], [(t0 + 9 * 86400) * 1000, 9.0]],
+                                  "borrowable": True, "pool": 1000.0, "price": 2.0}}}, open(os.path.join(d, "b.json"), "w"))
+
+    def fake(m, a, b):
+        lvl = 1.05 if (m["m"].endswith("spot") and a < t0 + 120 * 60) else 1.0
+        return [(a + 1, lvl, 1000.0, -1), (a + 2, lvl, 1000.0, 1)]
+    monkeypatch.setattr(ve, "TAPE", {"binance": fake, "bitget": fake})
+    monkeypatch.setattr(sys, "argv", ["verify.py", "--dir", d, "--trades", os.path.join(d, "t.jsonl.gz"),
+                                      "--borrow-file", os.path.join(d, "b.json")])
+    ve.main()
+    out = capsys.readouterr().out
+    ln = [x for x in out.splitlines() if x.strip().startswith("EUL") and "bitget_perp" in x][0]
+    assert "+3.56%" in ln                                   # 4.88 - 0.32 fees - 1.00 borrow
+    assert "by long/perp leg" in out and "bitget_perp n1" in out
+    assert "rate used 48.000%/d, borrowable True, platform pool $2,000" in out
+
+
+def test_binborrow_writes_rates(monkeypatch, tmp_path, capsys):
+    bb = _mod("binborrow")
+
+    def fake(path, params=None, signed=True, key="", secret=""):
+        if signed:
+            assert key == "k" and secret == "s"
+        return {
+            "/api/v3/time": {"serverTime": 0},
+            "/sapi/v1/margin/allAssets": [{"assetName": "EUL", "isBorrowable": True}],
+            "/sapi/v1/margin/available-inventory": {"assets": {"EUL": "5000"}},
+            "/sapi/v1/margin/next-hourly-interest-rate": [{"asset": "EUL", "nextHourlyInterestRate": "0.0001"}],
+            "/api/v3/ticker/price": [{"symbol": "EULUSDT", "price": "2"}],
+            "/sapi/v1/margin/crossMarginData": [{"vipLevel": 0, "coin": "EUL", "borrowable": True, "dailyInterest": "0.002", "borrowLimit": "900"}],
+            "/sapi/v1/margin/maxBorrowable": {"amount": "0", "borrowLimit": "900"},
+            "/sapi/v1/margin/interestRateHistory": [{"asset": "EUL", "dailyInterestRate": "0.003", "timestamp": 1}],
+        }.get(path), ""
+    monkeypatch.setattr(bb, "call", fake)
+    monkeypatch.setenv("BINANCE_KEY", "k")
+    monkeypatch.setenv("BINANCE_SECRET", "s")
+    out = os.path.join(str(tmp_path), "b.json")
+    monkeypatch.setattr(sys, "argv", ["binborrow.py", "--assets", "EUL", "--out", out])
+    bb.main()
+    rec = json.load(open(out))["assets"]["EUL"]
+    assert rec["hist"] == [[1, 0.003]] and rec["daily_now"] == 0.002 and abs(rec["next_daily"] - 0.0024) < 1e-12
+    assert rec["pool"] == 5000 and rec["acct_limit"] == 900 and "10,000" in capsys.readouterr().out

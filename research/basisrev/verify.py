@@ -238,6 +238,8 @@ def main():
     ap.add_argument("--drop", default="", help="comma bases to leave out (e.g. ONDO, one print)")
     ap.add_argument("--cluster-min", type=int, default=10)
     ap.add_argument("--borrow-pd", type=float, default=0.44)
+    ap.add_argument("--borrow-file", default="", help="binborrow.py JSON: Binance daily borrow rate at each entry day "
+                    "(binance spot legs only; else --borrow-pd)")
     ap.add_argument("--vol-frac", type=float, default=0.25, help="fill at most this share of the side's $ in the minute")
     ap.add_argument("--max-events", type=int, default=400)
     ap.add_argument("--pairs", default="", help="keep only these perp/spot market pairs, e.g. bybit_perp/binance_spot")
@@ -246,6 +248,26 @@ def main():
     a = ap.parse_args()
     global ARCHIVE_DIR
     ARCHIVE_DIR = os.path.join(a.dir, "aggt")
+
+    bfile = {}
+    if a.borrow_file:
+        try:
+            bfile = json.load(open(a.borrow_file)).get("assets") or {}
+            print(f"borrow file {a.borrow_file}: {len(bfile)} assets", flush=True)
+        except (OSError, ValueError) as e:
+            print(f"borrow file {a.borrow_file} unreadable ({e}); using --borrow-pd {a.borrow_pd}%/d", flush=True)
+    brw_used = {}
+
+    def borrow_rate(base, spot_m, ts):
+        """daily fraction: Binance history rate on/before the entry day, else its rate now, else --borrow-pd."""
+        b = bfile.get(base) if spot_m.startswith("binance") else None
+        if b:
+            h = [r for t, r in b.get("hist") or [] if t / 1000 <= ts + 86400]
+            r = h[-1] if h else (b.get("daily_now") or b.get("next_daily"))
+            if r is not None:
+                brw_used.setdefault(base, (r, b.get("borrowable"), b.get("pool"), b.get("price")))
+                return r
+        return a.borrow_pd / 100
 
     uni = json.load(open(os.path.join(a.dir, "universe.json")))
     t0u, days = uni["t0"], (uni["t1"] - uni["t0"]) / 86400
@@ -362,7 +384,7 @@ def main():
                   f"{' '.join(legs)} {mode}")
             continue
         fee = 2 * (ma["fee"] + mb["fee"])
-        borrow = a.borrow_pd / 100 * (r["xi"] - r["e"]) / 1440 if r["needs"] else 0.0
+        borrow = borrow_rate(r["base"], r["mb"], ta) * (r["xi"] - r["e"]) / 1440 if r["needs"] else 0.0
         ex_gross = ent - ext
         ex_net = ex_gross - fee + r["fund"] - borrow
         used = min(r["cap"], a.vol_frac * side_usd)
@@ -418,6 +440,22 @@ def main():
             byb.setdefault(x["base"], []).append(x)
         print("  by base (tape $/d): " + ", ".join(f"{b} {sum(x['ex_net'] * x['used'] for x in v) / days:+,.0f} (n{len(v)})"
                                                   for b, v in sorted(byb.items(), key=lambda kv: -sum(x['ex_net'] * x['used'] for x in kv[1]))[:20]))
+        byv = {}
+        for x in tp:
+            byv.setdefault(x["ma"], []).append(x)
+        print("  by long/perp leg (one leg per spot spike, biggest cap kept): " + ", ".join(
+            f"{v} n{len(xs)} {st.mean(x['ex_net'] for x in xs) * 100:+.2f}% ${sum(x['ex_net'] * x['used'] for x in xs) / days:+,.0f}/d"
+            for v, xs in sorted(byv.items(), key=lambda kv: -len(kv[1]))))
+        if bfile:
+            print("\n== BINANCE BORROW (from --borrow-file; short-spot events on Binance spot) ==")
+            for b in sorted({x["base"] for x in tp if x["needs"] and x["mb"].startswith("binance")}):
+                xs = [x for x in tp if x["base"] == b and x["needs"] and x["mb"].startswith("binance")]
+                r, ok, pool, prc = brw_used.get(b, (None, None, None, None))
+                print(f"  {b:10s} n{len(xs):3d} tape ${sum(x['ex_net'] * x['used'] for x in xs) / days:+8,.1f}/d | "
+                      + (f"rate used {r * 100:.3f}%/d, borrowable {ok}, platform pool "
+                         + (f"${pool * prc:,.0f}" if pool and prc else "-") if r is not None
+                         else f"NOT IN FILE (charged {a.borrow_pd}%/d)")
+                      + f" | max size used ${max(x['used'] for x in xs):,.0f}")
     if a.hedge and tp:
         # standing short perp hedge on spot inventory held for the whole window, sized at the base's biggest cap
         print(f"\n== STANDING HEDGE ({a.hedge} short held all {days:.1f} d on each traded base, size = its max cap) ==")
