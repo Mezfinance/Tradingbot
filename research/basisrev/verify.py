@@ -126,9 +126,8 @@ def side_vwap(m, a, widen=3):
 _BARS = {}
 
 
-def bar_side(d, t0u, m, ts):
-    """No trade history (Bybit): the 1m bar close of that minute (or the last one before it, up to 3 min),
-    +- the ticker half-spread as the ask/bid; volume unknown (inf)."""
+def bar_close(d, t0u, m, ts):
+    """1m bar close of the minute holding ts (or the last one before it, up to 3 min); None if missing."""
     key = (m["m"], m["s"])
     if key not in _BARS:
         try:
@@ -137,7 +136,28 @@ def bar_side(d, t0u, m, ts):
         except (OSError, ValueError, KeyError):
             _BARS[key] = []
     c, i = _BARS[key], int((ts - t0u) // 60)
-    px = next((c[j] for j in range(i, max(i - 4, -1), -1) if 0 <= j < len(c) and c[j]), None)
+    return next((c[j] for j in range(i, max(i - 4, -1), -1) if 0 <= j < len(c) and c[j]), None)
+
+
+LEVEL_MAX = 0.05     # |median ln(A/B)| over the 24 h before entry above this = not the same coin (or units)
+FAR_PTS = 0.03       # tape net vs bar net differ by more than this: flagged in the table and summary
+
+
+def base_level(d, t0u, ma, mb, ts):
+    """Median ln(A/B) on bar closes, hourly over the 24 h before ts (the spike itself is left out)."""
+    v = []
+    for h in range(2, 26):
+        ca, cb = bar_close(d, t0u, ma, ts - h * 3600), bar_close(d, t0u, mb, ts - h * 3600)
+        if ca and cb:
+            v.append(math.log(ca / cb))
+    return st.median(v) if v else None
+PX_MAX = 0.06        # tape VWAP vs that market's own bar close: off by more = bad print / wrong units
+
+
+def bar_side(d, t0u, m, ts):
+    """No trade history (Bybit): the 1m bar close of that minute (or the last one before it, up to 3 min),
+    +- the ticker half-spread as the ask/bid; volume unknown (inf)."""
+    px = bar_close(d, t0u, m, ts)
     if not px:
         return {}
     hs = ((m["ask"] / m["bid"] - 1) / 2) if m.get("bid") and m.get("ask") else 0.0005
@@ -203,7 +223,7 @@ def main():
     keep.sort(key=lambda r: -abs(r["net"] * r["cap"]))
     keep = keep[:a.max_events]
     print(f"\n== RE-PRICED on trade tapes ({len(keep)} events; fill minute = the minute after the signal close) ==")
-    print("  base     pair                         entry UTC      bar_grs ex_gap | bar_net  ex_net | sell$/min  cap   used | legs")
+    print("  base     pair                         entry UTC      bar_grs tp_lvl | bar_net  ex_net | sell$/min  cap   used | legs")
     res = []
     for k, r in enumerate(keep):
         ma, mb = mk.get((r["ma"], r["base"])), mk.get((r["mb"], r["base"]))
@@ -212,6 +232,15 @@ def main():
         ta, tx = t0u + (r["e"] + 1) * 60, t0u + (r["xi"] + 1) * 60
         # needs > 0: spot (B) short -> B rich: sell B / buy A at entry, reverse at exit; else A rich
         rich, cheap = (mb, ma) if r["needs"] else (ma, mb)
+        lvl = base_level(a.dir, t0u, ma, mb, ta)
+        if lvl is not None and abs(lvl) > LEVEL_MAX:
+            # same ticker, prices apart all day: different coins or a unit/contract bug; the study's trailing-mean
+            # deviation hides a constant level, so these pairs can show 'gaps' that are just two coins moving
+            res.append(dict(r, mode="level", ex_net=None, used=0, lvl=lvl))
+            print(f"  {r['base']:8s} {r['ma'] + '/' + r['mb']:28s} {time.strftime('%m-%d %H:%M', time.gmtime(ta))}  "
+                  f"LEVEL {r['ma']}/{r['mb']} sat {lvl * 100:+.1f}% apart over the prior 24 h "
+                  f"(x{math.exp(lvl):.3g}): not the same coin, left out", flush=True)
+            continue
         try:
             re_, ce_ = side_vwap(rich, ta), side_vwap(cheap, ta)
             rx_, cx_ = side_vwap(rich, tx), side_vwap(cheap, tx)
@@ -231,6 +260,18 @@ def main():
                 cx_ = bar_side(a.dir, t0u, cheap, tx)
         try:
             if mode == "tape":
+                bad = []
+                for lab, mm, v, tt in (("rich", rich, re_, ta), ("cheap", cheap, ce_, ta),
+                                       ("rich", rich, rx_, tx), ("cheap", cheap, cx_, tx)):
+                    bc = bar_close(a.dir, t0u, mm, tt)
+                    for sd in (1, -1):
+                        if bc and sd in v and abs(math.log(v[sd][0] / bc)) > PX_MAX:
+                            bad.append(f"{lab} {mm['m']} tape {v[sd][0]:.6g} vs bar {bc:.6g}")
+                if bad:
+                    res.append(dict(r, mode="bad-px", ex_net=None, used=0))
+                    print(f"  {r['base']:8s} {r['ma'] + '/' + r['mb']:28s} {time.strftime('%m-%d %H:%M', time.gmtime(ta))}  "
+                          f"BAD-PX {'; '.join(sorted(set(bad)))}: left out", flush=True)
+                    continue
                 ent = math.log(re_[-1][0] / ce_[1][0])       # sell rich at bid prints, buy cheap at ask prints
                 ext = math.log(rx_[1][0] / cx_[-1][0])       # buy rich back at ask prints, sell cheap at bid prints
                 side_usd = re_[-1][1]
@@ -257,8 +298,11 @@ def main():
         ex_gross = ent - ext
         ex_net = ex_gross - fee + r["fund"] - borrow
         used = min(r["cap"], a.vol_frac * side_usd)
+        far = abs(ex_net - r["net"]) > FAR_PTS
+        if far:
+            legs.append(f"FAR(tape-bar {(ex_net - r['net']) * 100:+.1f} pts)")
         res.append(dict(r, mode="tape", ex_net=ex_net, ex_gross=ex_gross, ent=ent, used=used, side_usd=side_usd,
-                        legs=" ".join(legs)))
+                        legs=" ".join(legs), far=far))
         print(f"  {r['base']:8s} {r['ma'] + '/' + r['mb']:28s} {time.strftime('%m-%d %H:%M', time.gmtime(ta))}  "
               f"{r['gain'] * 100:+6.2f}% {ent * 100:+5.2f}% | {r['net'] * 100:+6.2f}% {ex_net * 100:+6.2f}% | "
               f"{side_usd:9,.0f} {r['cap']:5.0f} {used:6.0f} | {' '.join(legs)}", flush=True)
@@ -276,6 +320,14 @@ def main():
     print(f"\n== SUMMARY == events re-priced {len(tp)} | no fill on a side {sum(x['mode'] == 'no-fill' for x in res)} | "
           f"rich (spiking) leg without history API, not verifiable {sum(x['mode'] == 'bar-leg' for x in res)} | "
           f"cheap leg priced on bar close +- ticker half-spread (Bybit) {sum(1 for x in tp if 'cheap:bar' in x.get('legs', ''))}")
+    lv, bp = [x for x in res if x["mode"] == "level"], [x for x in res if x["mode"] == "bad-px"]
+    fr = [x for x in res if x.get("far")]
+    print(f"  FAR (tape net vs bar net > {FAR_PTS * 100:.0f} pts, kept in totals, check by hand): {len(fr)} events, "
+          f"tape ${sum(x['ex_net'] * x['used'] for x in fr) / days:,.0f}/d [{', '.join(sorted({x['base'] for x in fr})) or '-'}]")
+    print(f"  left out: LEVEL (pair > {LEVEL_MAX:.0%} apart over the prior 24 h = different coins) {len(lv)} events, "
+          f"bar ${sum(x['net'] * x['cap'] for x in lv) / days:,.0f}/d [{', '.join(sorted({x['base'] for x in lv})) or '-'}] | "
+          f"BAD-PX (tape VWAP > {PX_MAX:.0%} off its own bar close) {len(bp)} events, "
+          f"bar ${sum(x['net'] * x['cap'] for x in bp) / days:,.0f}/d [{', '.join(sorted({x['base'] for x in bp})) or '-'}]")
     if tp:
         bn, en = [x["net"] * 100 for x in tp], [x["ex_net"] * 100 for x in tp]
         print(f"  bar net   mean {st.mean(bn):+.2f}% med {st.median(bn):+.2f}% win {sum(v > 0 for v in bn) / len(bn) * 100:.0f}%")

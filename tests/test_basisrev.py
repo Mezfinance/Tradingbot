@@ -223,3 +223,39 @@ def test_verify_pairs_and_hedge(monkeypatch, tmp_path, capsys):
     out = capsys.readouterr().out
     assert "raw 1 trades" in out and "cheap:bar" in out                   # only the Bybit pair; Bybit leg on bars
     assert "-10.00% over window (30 prints) $   -20.0/d" in out           # $2k short pays 1%/d
+
+
+def test_verify_drops_level_mismatch_and_bad_prints(monkeypatch, tmp_path, capsys):
+    import gzip as _gz
+    ve = _mod("verify")
+    ve._BARS.clear()
+    d = str(tmp_path)
+    t0 = 1_800_000_000
+    mk = lambda m, s, b: {"m": m, "s": s, "base": b, "mult": 1, "fee": 0.0005, "bid": 1, "ask": 1, "qv": 1e6}
+    uni = {"t0": t0, "t1": t0 + 14 * 86400, "min_qvol": 1, "borrow": {},
+           "markets": [mk("okx_perp", "QNT-USDT-SWAP", "QNT"), mk("binance_spot", "QNTUSDT", "QNT"),
+                       mk("okx_perp", "EUL-USDT-SWAP", "EUL"), mk("binance_spot", "EULUSDT", "EUL")]}
+    json.dump(uni, open(os.path.join(d, "universe.json"), "w"))
+    n = 14 * 1440
+    for m, s, px in (("okx_perp", "QNT-USDT-SWAP", 28.0), ("binance_spot", "QNTUSDT", 100.0),
+                     ("okx_perp", "EUL-USDT-SWAP", 1.0), ("binance_spot", "EULUSDT", 1.0)):
+        os.makedirs(os.path.join(d, "bars", m), exist_ok=True)
+        with _gz.open(os.path.join(d, "bars", m, s + ".json.gz"), "wt") as fh:
+            json.dump({"c": [px] * n}, fh)
+    rows = [["PS-same", 0, 0, 0.05, 0.055, 0.0, 500, 30, 4.0, 1, 1e6, 0, "QNT okx_perp/binance_spot", 2, 3000, 3030],
+            ["PS-same", 0, 0, 0.05, 0.055, 0.0, 500, 30, 4.0, 1, 1e6, 0, "EUL okx_perp/binance_spot", 2, 4000, 4030]]
+    with _gz.open(os.path.join(d, "t.jsonl.gz"), "wt") as fh:
+        for r in rows:
+            fh.write(json.dumps(r) + "\n")
+
+    def fake(m, a, b):   # EUL okx prints at 3.6 vs its own bar close 1.0 = bad print / units
+        px = 3.6 if m["s"].startswith("EUL-") else (28.0 if m["m"] == "okx_perp" else 100.0)
+        return [(a + 1, px, 10.0, -1), (a + 2, px, 10.0, 1)]
+    monkeypatch.setattr(ve, "TAPE", {"binance": fake, "okx": fake})
+    monkeypatch.setattr(sys, "argv", ["verify.py", "--dir", d, "--trades", os.path.join(d, "t.jsonl.gz")])
+    ve.main()
+    out = capsys.readouterr().out
+    assert "LEVEL okx_perp/binance_spot sat -127.3% apart" in out
+    assert "BAD-PX" in out and "tape 3.6 vs bar 1" in out
+    assert "LEVEL (pair > 5% apart over the prior 24 h = different coins) 1 events" in out and "[QNT]" in out
+    assert "events re-priced 0" in out

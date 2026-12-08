@@ -2,6 +2,10 @@
 
 Full dated status history of this repo, moved verbatim out of CLAUDE.md on 2026-11-28 to keep CLAUDE.md small. Newest entries first. Add detailed entries here; keep only a short summary in CLAUDE.md "Current state".
 
+### 2026-12-08 ~07:50 UTC: basisrev verify sanity guards (QNT -127.79%, ACE -11.12%)
+- Jerome flagged verify rows QNT okx_perp/binance_spot (+5.50% / -127.79% | +5.04% / +4.80%) and ACE bitget_perp/binance_spot (+1.86% / -11.12% | +0.82% / +1.04%). The second number is the raw tape entry level gap ln(rich/cheap), not P&L; P&L (ex_net, +4.80% / +1.04%) is entry minus exit gap, so a constant level cancels. A -128% level means the two 'QNT' markets trade ~3.6x apart (ACE ~11%): not the same coin or a unit issue. The study's deviation from the trailing mean hides a constant level too, so such pairs enter the bar screen as two unrelated coins moving.
+- verify.py (md5 0586c9fb): LEVEL guard (median ln(A/B) on hourly bar closes over the 24 h before entry > 5% -> left out, listed with bar $/d), BAD-PX (any leg's tape VWAP > 6% off its own bar close -> left out), FAR flag (tape net vs bar net > 3 pts, kept, summed); header column renamed tp_lvl. Test `test_verify_drops_level_mismatch_and_bad_prints`.
+
 ### 2026-12-08 ~06:35 UTC: cexarb helper jobs not progressing; procdiag.py
 - After the stuck report was killed (612 MB free), coins.py on arb.jsonl.gz still printed nothing for 3+ min although it takes ~1 s on a same-length synthetic log (load() reads only non-row lines; prints only at the end). Suspect: the arb2 capture runs at normal priority and is CPU-bound (rounds were already 21 s CPU-heavy), so `nice -n 19` jobs get ~1-2% of the helper's single shared CPU. `research/cexarb/procdiag.py [NAME]`: nice, CPU % over 3 s, total CPU, RSS, read/write position in each .jsonl.gz per python process; with NAME it renices those processes to 0.
 
