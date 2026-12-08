@@ -459,3 +459,56 @@ def test_binborrow_strips_key_and_hides_errors(monkeypatch):
     with pytest.raises(SystemExit):
         bb.main()
     assert "AbC123" in calls and all(" " not in c for c in calls)
+
+
+def test_poollog_round_and_summary(monkeypatch, tmp_path):
+    pl = _mod("poollog")
+    urls = {
+        "https://api.binance.com/api/v3/ticker/bookTicker": [
+            {"symbol": "EULUSDT", "bidPrice": "10.5", "askPrice": "10.6"},
+            {"symbol": "PEPEUSDT", "bidPrice": "0.0000105", "askPrice": "0.0000106"},
+            {"symbol": "QNTUSDT", "bidPrice": "100", "askPrice": "101"},
+            {"symbol": "BTCUSDT", "bidPrice": "100000", "askPrice": "100001"}],
+        "https://api.bybit.com/v5/market/tickers?category=linear": {"result": {"list": [
+            {"symbol": "EULUSDT", "bid1Price": "9.9", "ask1Price": "10.0", "lastPrice": "9.95"},
+            {"symbol": "1000PEPEUSDT", "bid1Price": "0.0099", "ask1Price": "0.01", "lastPrice": "0.01"},
+            {"symbol": "BTCUSDT", "bid1Price": "100000", "ask1Price": "100001", "lastPrice": "100000"}]}},
+        "https://api.gateio.ws/api/v4/futures/usdt/tickers": [
+            {"contract": "QNT_USDT", "highest_bid": "30", "lowest_ask": "30.1", "last": "30"}],
+        "https://contract.mexc.com/api/v1/contract/ticker": {"data": [
+            {"symbol": "EUL_USDT", "bid1": 10.1, "ask1": 10.2, "lastPrice": 10.15}]},
+    }
+    monkeypatch.setattr(pl, "get", lambda url: urls.get(url))
+    pool = {"EUL": "1000", "PEPE": "0", "QNT": "50"}
+
+    def fake(path, params=None, signed=True, key="", secret=""):
+        return {
+            "/sapi/v1/margin/allAssets": [{"assetName": c, "isBorrowable": True} for c in ("EUL", "PEPE", "QNT", "BTC")],
+            "/sapi/v1/margin/available-inventory": {"assets": dict(pool)},
+            "/sapi/v1/margin/next-hourly-interest-rate": [{"asset": "EUL", "nextHourlyInterestRate": "0.0001"},
+                                                          {"asset": "PEPE", "nextHourlyInterestRate": "0.0002"}],
+        }.get(path), ""
+    monkeypatch.setattr(pl, "call", fake)
+
+    class A:
+        log_min, rate_min, level = 0.01, 0.02, 0.25
+    h, rows = pl.one_round("k", "s", {}, A)
+    by = {r["c"]: r for r in rows}
+    assert h["perps"] == {"bybit": 3, "gate": 1, "mexc": 1} and h["pool_ok"]
+    assert by["EUL"]["bv"] == "bybit" and abs(by["EUL"]["best"] - 0.05) < 1e-6
+    assert abs(by["EUL"]["prem"]["mexc"] - (10.5 / 10.2 - 1)) < 1e-5 and by["EUL"]["pool_usd"] == 10500
+    assert abs(by["PEPE"]["best"] - 0.05) < 1e-6 and by["PEPE"]["pool_usd"] == 0  # 1000PEPE divided back
+    assert by["QNT"]["best"] > 2 and "rate_d" not in by["QNT"] and "BTC" not in by  # LEVEL: no rate fetched
+    assert abs(by["EUL"]["rate_d"] - 0.0024) < 1e-12
+    log = os.path.join(str(tmp_path), "p.jsonl")
+    with open(log, "w") as fh:
+        for k in range(3):
+            fh.write(json.dumps(dict(h, t=1000 + 300 * k)) + "\n")
+            for r in rows:
+                if k == 2 and r["c"] == "EUL":
+                    continue
+                fh.write(json.dumps(dict(r, t=1000 + 300 * k)) + "\n")
+    out = pl.summarise(log, trade=2000)
+    line3 = [ln for ln in out.splitlines() if ln.startswith(">= 3%")][0]
+    # EUL (pool $10.5k) + PEPE (pool 0): 2 episodes on 2 coins, 1 with pool >= $2k
+    assert " 2 " in line3 and "1/2 50%" in line3 and "QNT" in out and "SUMMARY DONE" in out

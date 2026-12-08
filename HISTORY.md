@@ -2,6 +2,10 @@
 
 Full dated status history of this repo, moved verbatim out of CLAUDE.md on 2026-11-28 to keep CLAUDE.md small. Newest entries first. Add detailed entries here; keep only a short summary in CLAUDE.md "Current state".
 
+### 2026-12-08 ~10:10 UTC: basisrev Binance borrow pools empty; poollog.py
+
+Jerome's binborrow table (09:53 UTC, read-only key): every past winner (EUL, VANA, MEME, BIGTIME, MOVE, ERA, BERA, ACE, BLUR) is borrowable with rates 0.17-0.52%/d (30 d max 0.22-0.54%) but Binance's platform lend pool is 0 and maxBorrowable answers -3045 "not enough asset"; THE and EVAA aren't borrowable; only QNT ($37k pool) and ONDO ($99k) have supply, and neither was a real winner (QNT = different coin, ONDO = one print). Verdict: borrow-at-spike is dead on these coins, since the spot premium and the negative funding come from exhausted borrow. Remaining route: pre-borrow in quiet windows and park the coin unsold (no price exposure, ~0.2-0.5%/d, ~$30-60/d for 6-8 coins at $2k vs $218/d on the Bybit-perp set), only if pools refill. Jerome: future spikes on other coins might have supply, so the coordinator asked for a logger over ALL margin coins. `poollog.py` (md5 d0603ba4): every 5 min, spot bid vs Bybit/Gate/MEXC perp ask, lend pool, borrowable flag, rate; `summary` = share of >= 3-5% premium episodes with pool >= $2k. Test `test_poollog_round_and_summary` (16 in test_basisrev).
+
 ### 2026-12-08 ~10:20 UTC: basisrev binborrow.py key cleanup
 
 Jerome's first binborrow run failed on every call with UnicodeEncodeError (latin-1): the pasted key held a U+2028 line separator, and the exception text echoed part of the API key into chat (that key should be deleted and replaced with a new read-only one). binborrow.py (md5 9472ff84) now strips everything but letters and digits from BINANCE_KEY/BINANCE_SECRET, hides exception details (type name only), and checks the key on /sapi/v1/margin/allAssets before anything else, exiting with "key check failed" if it fails. Test `test_binborrow_strips_key_and_hides_errors` (15 in test_basisrev).
