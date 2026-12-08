@@ -2,6 +2,10 @@
 
 Full dated status history of this repo, moved verbatim out of CLAUDE.md on 2026-11-28 to keep CLAUDE.md small. Newest entries first. Add detailed entries here; keep only a short summary in CLAUDE.md "Current state".
 
+### 2026-12-08 19:36 UTC: token unlock shorts CLOSED (Jerome)
+- report.txt (helper `unlocks`): 1,037 merged cliff unlocks >= 0.5% of max supply, 121 coins, 2024-12-08..2026-11-23; DIFFCOIN out AEON, RAM, VELO. Reference E-14/X+1: n 853, +1.39% mean / +3.54% med, 58% win, t 1.7, $829/d at capped size (median $50k); hedged +0.58% (t 0.7). Halves: first +3.16% ($873/d), second +0.04% (-$14/d). OI >= $10M -1.28%, OI < $1M +2.97%. Insiders/private sale +1.62% vs other +0.50%. Size 1-2% bucket negative. Entries near the unlock (E-3/-1) lose; long holds win (E-30/X+14 +4.45%, hedged +3.91%, t 2.1) = likely general alt-short beta in a falling alt market (no same-day other-coin control was run). Tails: RIVER -327% (funding -72%), H -213%, -121%, CETUS -115% (1x isolated would cap near -100%).
+- Jerome: "no, I don't like this" -> closed; no halves/stop follow-ups. Destroy helper `unlocks`. Next plan step (delisting / warning-tag shorts) waits on Jerome.
+
 ### 2026-12-08 ~13:45 UTC: unlocks backtest.py Gate funding fix
 - First bars run on helper `unlocks`: Gate funding_rate answered HTTP 400 for AGT_USDT with from/to (cause unverified) and was retried 3x. backtest.py (md5 d1b5dff3): 4xx other than 429 return at once; Gate funding in 30-day windows, after 2 refused windows with nothing fetched falls back to `funding_rate?contract=X&limit=1000`. The running 12-08 bars job is on the old file, so some Gate-only coins may lack funding (funding to the short then counts 0). Test added.
 
