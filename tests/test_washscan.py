@@ -179,3 +179,11 @@ def test_report_dump_and_clip(tmp_path):
     ws.report(str(_write(tmp_path, _fire_plan())), 100.0, 0.0025, out=out, min_pool_usd=0, dump="PumpSwap-grad")
     txt = out.getvalue()
     assert "clip100" in txt and "(B2)" in txt and "(D) dump: PumpSwap-grad" in txt and "end of N 107" in txt
+
+
+def test_exec_vs_vault_flags_fixed_price_sales():
+    class P:
+        swaps = [(1, 0, 1, 10, 1, 1000, 100, 1010, 99)]      # exec 10/1 = 10 vs vault 1000/100 = 10: match
+    assert abs(ws.exec_vs_vault(P) - 1.0) < 1e-9
+    P.swaps = [(1, 0, 1, 1, 1000, 1000, 100, 1001, 99)]      # fixed-price sale: exec 0.001 vs vault 10
+    assert ws.exec_vs_vault(P) < 0.01

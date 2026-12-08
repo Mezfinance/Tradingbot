@@ -607,6 +607,14 @@ def trade(ser, n, h, frac, fee, fixed_q, wend):
     return (net / dq, net, nxt)
 
 
+def exec_vs_vault(pl):
+    """Median of (swap execution price) / (vault price before the swap) over the pool's swaps. ~1 for a real
+    constant-product pool (fee + impact move it a few %); far from 1 = the two accounts are not that pool's
+    reserves (e.g. a shared program account paired with a token account, or a fixed-price sale)."""
+    xs = [(sw[3] / sw[4]) / (sw[5] / sw[6]) for sw in pl.swaps if sw[4] > 0 and sw[5] > 0 and sw[6] > 0]
+    return statistics.median(xs) if xs else None
+
+
 def cp_consistency(pl):
     """Share of the pool's swaps whose vault changes fit constant-product maths on the vault balances (implied LP
     fee -0.5..3%, buys and sells). Low = vault balances aren't the AMM reserves (e.g. RayV4 pnl / OpenBook
@@ -692,6 +700,7 @@ def report(path, sol_usd, fixed_sol, out=sys.stdout, min_pool_usd=1000.0, min_fi
     # ---- (B)+(C) clock fires and trades
     rows = []      # dict per fire
     excl = defaultdict(Counter)    # venue -> reason -> fires (4%+ predicted leg), pool-level and trade-level
+    qshare = Counter((k[0], k[1]) for k in pools)    # (window, quote vault) -> base vaults paired with it
     for k, pl in pools.items():
         if k not in info or len(pl.swaps) < 5:
             continue
@@ -705,8 +714,12 @@ def report(path, sol_usd, fixed_sol, out=sys.stdout, min_pool_usd=1000.0, min_fi
         why = None
         if size < min_pool_usd:
             why = "pool < $%.0f" % min_pool_usd
+        elif qshare[(k[0], k[1])] > 1:
+            why = "shared quote acct"
         elif cp and fit is not None and fit < min_fit:
             why = "vaults not CP (fit < %.0f%%)" % (100 * min_fit)
+        elif cp and (fit is None or not 0.5 <= (exec_vs_vault(pl) or 0) <= 2.0):
+            why = "exec != vault px"
         pf = pool_fee(pl) if cp else None
         fee = max(FEE_SIDE.get(ven, FEE_DEFAULT), pf or 0.0)
         fixed_q = fixed_sol * 10 ** pl.qdec if pl.qmint == SOL else fixed_sol * sol_usd * 10 ** pl.qdec
@@ -779,7 +792,11 @@ def report(path, sol_usd, fixed_sol, out=sys.stdout, min_pool_usd=1000.0, min_fi
       "recorded vault change starts from balances we never saw (an unrecorded tx in between, so the reserves we "
       "would trade on were wrong); 'non-swap jump' = a non-swap vault change moved the vault ratio > 1%% in the "
       "hold; 'vaults not CP' = under %.0f%% of the pool's swaps fit constant-product maths on the vault balances "
-      "(the vaults hold more than the AMM reserves, e.g. RayV4 pnl/OpenBook amounts)" % (100 * min_fit))
+      "(the vaults hold more than the AMM reserves, e.g. RayV4 pnl/OpenBook amounts); 'shared quote acct' = the "
+      "quote account is paired with more than one token account in the window, so it is not one pool's vault (12-08: "
+      "every top RayV4 trade was one SOL account, EvZUi5z..., paired with many tokens at fixed exec prices); "
+      "'exec != vault px' = a CP pool whose swaps' median exec price is not within 0.5-2x the vault price, or too "
+      "few swaps to check" % (100 * min_fit))
     reasons = sorted({r for c in excl.values() for r in c}, key=lambda r: (r != "kept", r))
     p("%-28s %s" % ("venue", " ".join("%14s" % r[:14] for r in reasons)))
     for ven, c in sorted(excl.items(), key=lambda kv: -sum(kv[1].values()))[:15]:
