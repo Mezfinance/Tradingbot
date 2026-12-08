@@ -197,8 +197,11 @@ class Rep:
         keys = {}
         pos = {}          # (key, E) -> (t, row) of the open perp position
         plast = {}        # key -> (t, row) last perp sighting (for censored exits)
+        lo, hi = self.R.get("_win", (None, None))
         for rec in stream(self.R["_paths"]):
             t = rec["t"]
+            if lo is not None and not (lo <= t <= hi):
+                continue
             if rec["k"] == "e":
                 for k in rec["e"]:
                     key = tuple(k)
@@ -596,13 +599,33 @@ def main():
     ap.add_argument("--recount-min", type=float, default=30.0, help="count the same (coin, buy, sell) at most once per this many minutes")
     ap.add_argument("--inv", type=float, default=10000.0, help="inventory $ per coin per venue (pre-funded)")
     ap.add_argument("--turns", type=float, default=2.0, help="rebalance transfers per day per coin and direction")
+    ap.add_argument("--from-h", type=float, default=None, help="only rounds from this many hours after the first round")
+    ap.add_argument("--to-h", type=float, default=None, help="only rounds up to this many hours after the first round")
+    ap.add_argument("--max-mb", type=int, default=0, help="hard memory cap (address space, MB): the report stops with MemoryError "
+                    "instead of pushing a small helper into swap-less thrash next to the capture; 0 = no cap")
     a = ap.parse_args()
+    if a.max_mb:
+        import resource
+        resource.setrlimit(resource.RLIMIT_AS, (a.max_mb * 1024 * 1024, a.max_mb * 1024 * 1024))
     import gc
     gc.disable()        # millions of small records, no reference cycles: the cyclic GC only costs time here
     R = load(a.paths)
     if not R.get("r"):
         sys.exit("no round records in " + ", ".join(a.paths))
-    Rep(R, a).run()
+    if a.from_h is not None or a.to_h is not None:
+        t00 = R["r"][0]["t"]
+        lo = t00 + 3600 * (a.from_h or 0.0)
+        hi = t00 + 3600 * a.to_h if a.to_h is not None else float("inf")
+        R["_win"] = (lo, hi)
+        for k in ("r", "d"):
+            R[k] = [x for x in R[k] if lo <= x["t"] <= hi]
+        if not R["r"]:
+            sys.exit("no rounds in the --from-h/--to-h window")
+        print(f"window: hours {a.from_h or 0:g} to {a.to_h if a.to_h is not None else 'end'} after the first round")
+    try:
+        Rep(R, a).run()
+    except MemoryError:
+        sys.exit(f"\n!! stopped at the --max-mb {a.max_mb} memory cap: rerun on a shorter window (--from-h/--to-h)")
 
 
 if __name__ == "__main__":
