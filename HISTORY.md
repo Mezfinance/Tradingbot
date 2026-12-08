@@ -2,6 +2,9 @@
 
 Full dated status history of this repo, moved verbatim out of CLAUDE.md on 2026-11-28 to keep CLAUDE.md small. Newest entries first. Add detailed entries here; keep only a short summary in CLAUDE.md "Current state".
 
+### 2026-12-08 ~19:50 UTC: unlock E-30/X+14 last check (Jerome)
+- Jerome: "ok, check that one" (the long-hold row: short 30 d before, cover 14 d after; +4.45% raw / +3.91% hedged, t 2.1, halves unchecked). `backtest.py check` (md5 56be7666): that cell by year, half, OI now, unlock size, recipient, venue; raw, BTC-hedged and excess vs the same-day mean of every other coin (no unlock within 30 d) shorted on the same days, so plain alt-short beta in 2025-26 shows as excess ~0; 90% range of the mean by month-block bootstrap (his bar: low end must be > 0); variants no stop / 1x isolated floor -100% / stop when a daily close >= +25% or +50% (cover next open); worst 10 with their control. Runs on helper `unlocks` -> /tmp/ul/check.txt. Results pending.
+
 ### 2026-12-08 19:36 UTC: token unlock shorts CLOSED (Jerome)
 - report.txt (helper `unlocks`): 1,037 merged cliff unlocks >= 0.5% of max supply, 121 coins, 2024-12-08..2026-11-23; DIFFCOIN out AEON, RAM, VELO. Reference E-14/X+1: n 853, +1.39% mean / +3.54% med, 58% win, t 1.7, $829/d at capped size (median $50k); hedged +0.58% (t 0.7). Halves: first +3.16% ($873/d), second +0.04% (-$14/d). OI >= $10M -1.28%, OI < $1M +2.97%. Insiders/private sale +1.62% vs other +0.50%. Size 1-2% bucket negative. Entries near the unlock (E-3/-1) lose; long holds win (E-30/X+14 +4.45%, hedged +3.91%, t 2.1) = likely general alt-short beta in a falling alt market (no same-day other-coin control was run). Tails: RIVER -327% (funding -72%), H -213%, -121%, CETUS -115% (1x isolated would cap near -100%).
 - Jerome: "no, I don't like this" -> closed; no halves/stop follow-ups. Destroy helper `unlocks`. Next plan step (delisting / warning-tag shorts) waits on Jerome.

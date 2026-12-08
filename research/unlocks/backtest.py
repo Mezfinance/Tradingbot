@@ -48,6 +48,7 @@ INSIDER = {"insiders", "privateSale"}
 
 
 LAST = {"code": 0}
+_FIRST = {}  # id(daily dict) -> first bar time (bars are loaded once per run)
 
 
 def fetch(url, timeout=30):
@@ -308,19 +309,31 @@ def cmd_bars(a):
 
 
 # ---------------- report ----------------
-def trade(e, coin, btc, E, X, size, oi_cap, vol_cap, min_age):
-    """One short. Returns dict or (None, reason)."""
+def trade(e, coin, btc, E, X, size, oi_cap, vol_cap, min_age, stop=0.0, floor=None):
+    """One short. Returns dict or (None, reason). stop > 0: if a daily CLOSE is >= entry x (1 + stop), cover at
+    the next day's open (can gap past the stop). floor: net never below it (1x isolated: margin lost, -1.0)."""
     daily = coin["daily"]
     t_in, t_out = e["day"] + E * D, e["day"] + X * D
     bin_, bout = daily.get(str(t_in)), daily.get(str(t_out))
     if not bin_ or not bout:
         return None, "no bar"
-    first = min(int(k) for k in daily)
+    first = _FIRST.get(id(daily))
+    if first is None:
+        first = _FIRST[id(daily)] = min(int(k) for k in daily)
     if t_in - first < min_age * D:
         return None, "young perp"
     p_in, p_out, turn = bin_[0], bout[0], bin_[2]
     if p_in <= 0 or p_out <= 0:
         return None, "no bar"
+    stopped = False
+    if stop > 0:
+        t = t_in
+        while t < t_out - D:
+            b, nb = daily.get(str(t)), daily.get(str(t + D))
+            if b and nb and b[1] >= p_in * (1 + stop):
+                t_out, p_out, stopped = t + D, nb[0], True
+                break
+            t += D
     fund = sum(r for k, r in coin.get("funding", {}).items() if t_in < int(k) <= t_out)
     cap = size
     oi = coin.get("oi", {}).get(str(t_in))
@@ -332,16 +345,18 @@ def trade(e, coin, btc, E, X, size, oi_cap, vol_cap, min_age):
     imp = 0.10 * math.sqrt(cap / turn) if turn > 0 and cap > 0 else 0.05
     imp = min(imp, 0.05)
     net = (p_in - p_out) / p_in + fund - 2 * (FEE + imp)
+    if floor is not None:
+        net = max(net, floor)
     hedged = None
     b_in, b_out = btc.get(str(t_in)), btc.get(str(t_out))
     if b_in and b_out:
         hedged = net + (b_out[0] - b_in[0]) / b_in[0] - 2 * FEE
     return {"base": e["base"], "day": e["day"], "pct": e["pct"], "cats": e["cats"], "venue": coin["venue"],
             "oi_now": e.get("oi_now", 0), "net": net, "hedged": hedged, "fund": fund, "size": cap,
-            "usd": net * cap, "t_in": t_in, "t_out": t_out}, None
+            "usd": net * cap, "t_in": t_in, "t_out": t_out, "stopped": stopped}, None
 
 
-def run_cell(events, bars, E, X, a, filt=None):
+def run_cell(events, bars, E, X, a, filt=None, stop=0.0, floor=None):
     btc = bars.get("BTC", {}).get("daily", {})
     busy, out, why = {}, [], {}
     for e in events:
@@ -355,11 +370,11 @@ def run_cell(events, bars, E, X, a, filt=None):
         if busy.get(e["base"], -1) >= t_in:
             why["overlap"] = why.get("overlap", 0) + 1
             continue
-        r, w = trade(e, coin, btc, E, X, a.size, a.oi_cap, a.vol_cap, a.min_age)
+        r, w = trade(e, coin, btc, E, X, a.size, a.oi_cap, a.vol_cap, a.min_age, stop, floor)
         if r is None:
             why[w] = why.get(w, 0) + 1
             continue
-        busy[e["base"]] = r["t_out"]
+        busy[e["base"]] = e["day"] + X * D
         out.append(r)
     return out, why
 
@@ -433,6 +448,118 @@ def cmd_report(a):
     return 0
 
 
+# ---------------- check (one cell in depth) ----------------
+def boot_ci(rs, key, reps=2000, seed=0):
+    """90% range of the mean, resampling whole entry MONTHS (trades in one month move together)."""
+    import random
+    by = {}
+    for r in rs:
+        if r.get(key) is not None:
+            by.setdefault(utc(r["t_in"]).strftime("%Y-%m"), []).append(r[key])
+    ms = list(by.values())
+    if len(ms) < 2:
+        return None, None
+    rnd, out = random.Random(seed), []
+    for _ in range(reps):
+        tot = n = 0
+        for _ in ms:
+            g = ms[rnd.randrange(len(ms))]
+            tot += sum(g)
+            n += len(g)
+        out.append(tot / n)
+    out.sort()
+    return out[int(0.05 * reps)], out[int(0.95 * reps) - 1]
+
+
+def add_excess(rs, events, bars, a, E, X, stop, floor):
+    """excess = trade net minus the mean net of every OTHER coin shorted on the same entry/exit days, same rules,
+    coins with an unlock inside [entry - 30 d, exit + 30 d] left out (same-day alt-short control)."""
+    btc = bars.get("BTC", {}).get("daily", {})
+    ev_days = {}
+    for e in events:
+        ev_days.setdefault(e["base"], []).append(e["day"])
+    cache = {}
+    for r in rs:
+        key = r["t_in"]
+        if key not in cache:
+            vals = []
+            for b, coin in bars.items():
+                if b == "BTC" or b == r["base"]:
+                    continue
+                if any(key - 30 * D <= d <= key + (X - E + 30) * D for d in ev_days.get(b, [])):
+                    continue
+                fake = {"base": b, "day": key - E * D, "pct": 0, "cats": [], "oi_now": 0}
+                c, _ = trade(fake, coin, btc, E, X, a.size, a.oi_cap, a.vol_cap, a.min_age, stop, floor)
+                if c:
+                    vals.append(c["net"])
+            cache[key] = (stt.mean(vals), len(vals)) if vals else (None, 0)
+        m, n = cache[key]
+        r["ctrl"] = m
+        r["ctrl_n"] = n
+        r["excess"] = r["net"] - m if m is not None else None
+
+
+def line(rs, key):
+    v = [r[key] for r in rs if r.get(key) is not None]
+    if not v:
+        return "n    0"
+    lo, hi = boot_ci(rs, key)
+    srt = sorted(v)
+    ci = f"90% [{lo*100:+6.2f}, {hi*100:+6.2f}]" if lo is not None else "90% [   n/a   ]"
+    flag = "  <- low end < 0" if lo is not None and lo < 0 else ""
+    return (f"n {len(v):4d} mean {stt.mean(v)*100:+6.2f}% med {srt[len(v)//2]*100:+6.2f}% "
+            f"win {sum(1 for x in v if x > 0)/len(v)*100:3.0f}% {ci}{flag}")
+
+
+def cmd_check(a):
+    ev = json.load(open(a.events))
+    bars = json.load(open(a.bars))
+    now = time.time()
+    lo = now - a.days * D
+    all_ev = ev["events"]
+    events = [e for e in all_ev if lo <= e["day"] <= now - 15 * D and e["pct"] >= a.min_pct]
+    span = max(1.0, (now - 15 * D - lo) / D)
+    E, X = a.e, a.x
+    print(f"CHECK E {E:+d} X {X:+d}: short at the daily open {-E} d before the unlock day, cover at the open {X} d "
+          f"after; {len(events)} events >= {a.min_pct}% of supply, {span:.0f} d; size ${a.size:,.0f} capped "
+          f"{a.oi_cap*100:g}% OI / {a.vol_cap*100:g}% turnover; 90% = month-block bootstrap of the mean")
+    print("excess = net minus the same-day mean of every other coin (no unlock within 30 d) shorted on the same "
+          "days = is it the unlock, or just shorting alts in that window?\n")
+    variants = [("as backtested (no stop)", 0.0, None), ("1x isolated cap (loss <= -100%)", 0.0, -1.0)]
+    variants += [(f"stop: close >= +{s*100:g}%, cover next open", s, None) for s in a.stops]
+    for label, stop, floor in variants:
+        rs, why = run_cell(events, bars, E, X, a, stop=stop, floor=floor)
+        add_excess(rs, all_ev, bars, a, E, X, stop, floor)
+        nst = sum(1 for r in rs if r["stopped"])
+        print(f"=== {label}   (skipped {why}; stopped {nst})")
+        print(f"  ALL   raw     {line(rs, 'net')}   ${sum(r['usd'] for r in rs)/span:,.0f}/d")
+        print(f"        hedged  {line(rs, 'hedged')}")
+        print(f"        excess  {line(rs, 'excess')}")
+        years = sorted({utc(r["t_in"]).year for r in rs})
+        mid = lo + (now - 15 * D - lo) / 2
+        groups = [(str(y), lambda r, y=y: utc(r["t_in"]).year == y) for y in years]
+        groups += [(f"half 1 (< {utc(mid).date()})", lambda r: r["day"] < mid), ("half 2", lambda r: r["day"] >= mid)]
+        groups += [("OI now >= $10M", lambda r: r["oi_now"] >= 10e6), ("OI now $1-10M", lambda r: 1e6 <= r["oi_now"] < 10e6),
+                   ("OI now < $1M", lambda r: r["oi_now"] < 1e6)]
+        groups += [(f"unlock {l}-{h if h < 1e9 else 'inf'}%", lambda r, l=l, h=h: l <= r["pct"] < h)
+                   for l, h in ((0.5, 1), (1, 2), (2, 5), (5, 1e9))]
+        groups += [("insiders / private sale", lambda r: bool(INSIDER & set(r["cats"]))),
+                   ("other only", lambda r: not (INSIDER & set(r["cats"]))),
+                   ("bybit", lambda r: r["venue"] == "bybit"), ("gate only", lambda r: r["venue"] == "gate")]
+        for g, f in groups:
+            sub = [r for r in rs if f(r)]
+            print(f"  {g:<24} raw    {line(sub, 'net')}   ${sum(r['usd'] for r in sub)/span:,.0f}/d")
+            print(f"  {'':<24} hedged {line(sub, 'hedged')}")
+            print(f"  {'':<24} excess {line(sub, 'excess')}")
+        print("  worst 10:")
+        for r in sorted(rs, key=lambda r: r["net"])[:10]:
+            c = r["ctrl"] * 100 if r.get("ctrl") is not None else float("nan")
+            print(f"    {utc(r['day']).date()} {r['base']:<10} {r['pct']:5.2f}% net {r['net']*100:+8.2f}% "
+                  f"fund {r['fund']*100:+6.2f}% ctrl {c:+6.2f}% size ${r['size']:,.0f}{' STOPPED' if r['stopped'] else ''}")
+        print()
+    return 0
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     sp = ap.add_subparsers(dest="cmd", required=True)
@@ -457,8 +584,20 @@ def main(argv=None):
     p.add_argument("--oi-cap", type=float, default=0.02)
     p.add_argument("--vol-cap", type=float, default=0.02)
     p.add_argument("--min-age", type=int, default=30)
+    p = sp.add_parser("check")
+    p.add_argument("--events", default="/tmp/ul/ev.json")
+    p.add_argument("--bars", default="/tmp/ul/bars.json")
+    p.add_argument("--days", type=float, default=730)
+    p.add_argument("--min-pct", type=float, default=0.5)
+    p.add_argument("--e", type=int, default=-30)
+    p.add_argument("--x", type=int, default=14)
+    p.add_argument("--stops", type=lambda v: [float(x) for x in v.split(",") if x], default=[0.25, 0.5])
+    p.add_argument("--size", type=float, default=50000)
+    p.add_argument("--oi-cap", type=float, default=0.02)
+    p.add_argument("--vol-cap", type=float, default=0.02)
+    p.add_argument("--min-age", type=int, default=30)
     a = ap.parse_args(argv)
-    return {"events": cmd_events, "bars": cmd_bars, "report": cmd_report}[a.cmd](a)
+    return {"events": cmd_events, "bars": cmd_bars, "report": cmd_report, "check": cmd_check}[a.cmd](a)
 
 
 if __name__ == "__main__":

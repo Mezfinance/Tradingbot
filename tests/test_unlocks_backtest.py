@@ -88,3 +88,31 @@ def test_gate_funding_falls_back_on_400(monkeypatch):
     out = B.gate_funding("AGT_USDT", T0 - 300 * D, T0)
     assert out == {T0: 0.0001}
     assert sum(1 for c in calls if "from=" in c) == 2  # no retries on 4xx, stops after two refused windows
+
+
+def test_stop_floor_and_check(monkeypatch, tmp_path, capsys):
+    # price doubles 10 d after entry: stop 25% covers next open, floor caps at -100%
+    daily = {}
+    for i in range(200):
+        t = T0 + i * D
+        px = 10.0 if i < 40 else 25.0
+        daily[str(t)] = (px, px, 1e7)
+    coin = {"venue": "bybit", "daily": daily, "funding": {}, "oi": {}}
+    btc = {str(T0 + i * D): (100.0, 100.0, 1e9) for i in range(200)}
+    e = {"base": "FOO", "day": T0 + 60 * D, "pct": 2.0, "cats": ["insiders"], "oi_now": 1e7}
+    r, _ = B.trade(e, coin, btc, -30, 14, 50000, 0.02, 0.02, 0)
+    assert r["net"] < -1.4 and not r["stopped"]
+    r2, _ = B.trade(e, coin, btc, -30, 14, 50000, 0.02, 0.02, 0, floor=-1.0)
+    assert r2["net"] == -1.0
+    r3, _ = B.trade(e, coin, btc, -30, 14, 50000, 0.02, 0.02, 0, stop=0.25)
+    assert r3["stopped"] and r3["t_out"] == T0 + 41 * D
+    other = {"venue": "bybit", "daily": {str(T0 + i * D): (10.0, 10.0, 1e7) for i in range(200)}, "funding": {}, "oi": {}}
+    bars = {"FOO": coin, "BAR": other, "BTC": {"daily": btc}}
+    evs = [dict(e, venue="bybit")]
+    ev_p, bars_p = tmp_path / "ev.json", tmp_path / "bars.json"
+    json.dump({"events": evs, "diffcoin": []}, open(ev_p, "w"))
+    json.dump(bars, open(bars_p, "w"))
+    monkeypatch.setattr(B.time, "time", lambda: T0 + 200 * D)
+    assert B.main(["check", "--events", str(ev_p), "--bars", str(bars_p), "--days", "300", "--min-age", "0"]) == 0
+    out = capsys.readouterr().out
+    assert "CHECK E -30 X +14" in out and "stopped 1" in out and "excess" in out and "worst 10" in out
