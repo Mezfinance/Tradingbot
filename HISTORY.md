@@ -2,6 +2,9 @@
 
 Full dated status history of this repo, moved verbatim out of CLAUDE.md on 2026-11-28 to keep CLAUDE.md small. Newest entries first. Add detailed entries here; keep only a short summary in CLAUDE.md "Current state".
 
+### 2026-12-08 ~13:45 UTC: unlocks backtest.py Gate funding fix
+- First bars run on helper `unlocks`: Gate funding_rate answered HTTP 400 for AGT_USDT with from/to (cause unverified) and was retried 3x. backtest.py (md5 d1b5dff3): 4xx other than 429 return at once; Gate funding in 30-day windows, after 2 refused windows with nothing fetched falls back to `funding_rate?contract=X&limit=1000`. The running 12-08 bars job is on the old file, so some Gate-only coins may lack funding (funding to the short then counts 0). Test added.
+
 ### 2026-12-08 ~13:30 UTC: unlock probe2 result; backtest.py built
 
 probe2 (part F, helper `unlocks`): index 374 protocols; CoinGecko coins/list 20,951 ids; 31,243 events on 191 perp coins (dates 2011..2102). Events >= 0.5% of max supply, past 2 y: 1,446 = 60.2/month on 120 coins, 10.4/month on coins with OI >= $10M now; categories insiders 354, privateSale 281, noncirculating 222, farming 190, ecosystem 132, airdrop 112; size 0.5-1% 736, 1-2% 330, 2-5% 194, 5%+ 186. Next 6 months 325 (59 on OI >= $10M; STRK insiders 12-14, ARB insiders 12-15). Caveats seen: the same unlock listed per category (VVV 3 rows on 2025-01-27), launch-day 'unlocks' (S, PENGU, MELANIA, MON) that are really new listings, suspected ticker clashes (AEON 100%, RAM). Built step 2 `research/unlocks/backtest.py` (md5 c7221a71) with those three fixes (coin-day merge, perp >= 30 d old at entry, price sanity vs the perp) plus funding, impact, OI/turnover cap, BTC-hedged column, one position per coin. Tests `tests/test_unlocks_backtest.py`.

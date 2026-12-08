@@ -47,7 +47,11 @@ FEE = 0.00055
 INSIDER = {"insiders", "privateSale"}
 
 
+LAST = {"code": 0}
+
+
 def fetch(url, timeout=30):
+    LAST["code"] = 0
     try:
         with urllib.request.urlopen(urllib.request.Request(url, headers=UA), timeout=timeout) as r:
             b = r.read()
@@ -55,6 +59,7 @@ def fetch(url, timeout=30):
                 b = gzip.decompress(b)
             return json.loads(b)
     except urllib.error.HTTPError as e:
+        LAST["code"] = e.code
         print(f"  ! HTTP {e.code} {url[:110]}", flush=True)
     except Exception as e:  # noqa: BLE001
         print(f"  ! {type(e).__name__} {url[:110]}", flush=True)
@@ -69,6 +74,8 @@ def get(url, params=None, tries=3, pause=0.2):
         time.sleep(pause)
         if j is not None:
             return j
+        if 400 <= LAST["code"] < 500 and LAST["code"] != 429:
+            return None  # a bad request won't succeed on retry
         time.sleep(2 * (a + 1))
     return None
 
@@ -251,13 +258,22 @@ def gate_daily(sym, start, end):
 
 
 def gate_funding(sym, start, end):
-    out, s = {}, start
+    """30-day windows (1 h funding coins stay under the 1000-row limit); if Gate refuses the window form,
+    fall back to the latest 1000 settlements without from/to."""
+    out, s, bad = {}, start, 0
     while s < end:
-        e = min(end, s + 300 * D)
+        e = min(end, s + 30 * D)
         j = get(f"{GATE}/funding_rate", {"contract": sym, "limit": 1000, "from": s, "to": e})
+        if j is None:
+            bad += 1
+            if bad >= 2 and not out:
+                break
         for r in j or []:
             out[int(r["t"])] = float(r["r"])
         s = e
+    if not out:
+        for r in get(f"{GATE}/funding_rate", {"contract": sym, "limit": 1000}) or []:
+            out[int(r["t"])] = float(r["r"])
     return out
 
 

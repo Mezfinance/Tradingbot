@@ -71,3 +71,20 @@ def test_overlap_and_report(monkeypatch, tmp_path, capsys):
     assert B.main(["report", "--events", str(ev_p), "--bars", str(bars_p), "--days", "300"]) == 0
     out = capsys.readouterr().out
     assert "REFERENCE CELL E -14 X +1: n    1" in out and "insiders / private sale" in out
+
+
+def test_gate_funding_falls_back_on_400(monkeypatch):
+    calls = []
+
+    def fake_fetch(url, timeout=30):
+        calls.append(url)
+        if "from=" in url:
+            B.LAST["code"] = 400
+            return None
+        return [{"t": T0, "r": "0.0001"}]
+
+    monkeypatch.setattr(B, "fetch", fake_fetch)
+    monkeypatch.setattr(B.time, "sleep", lambda s: None)
+    out = B.gate_funding("AGT_USDT", T0 - 300 * D, T0)
+    assert out == {T0: 0.0001}
+    assert sum(1 for c in calls if "from=" in c) == 2  # no retries on 4xx, stops after two refused windows
