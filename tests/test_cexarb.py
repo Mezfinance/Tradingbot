@@ -207,3 +207,18 @@ def test_perp_realistic_book_check(tmp_path, capsys):
     real3 = next(ln for ln in lines[i3:] if "REALISTIC (book-confirmed" in ln)
     assert "book kills 1" in real3 and "kept" not in real3
     assert "perp bybit -> gate" in out and "per day" in out
+
+
+def test_coins_classifies_gaps(tmp_path, capsys, monkeypatch):
+    import importlib, sys as _s
+    _s.path.insert(0, str(RP.__file__).rsplit("/", 1)[0])
+    coins = importlib.import_module("coins")
+    p = str(tmp_path / "arb.jsonl.gz")
+    _synthetic_log(p)
+    with gzip.open(p, "at") as fh:
+        fh.write(json.dumps({"k": "d", "t": 405.0, "b": "BAZ", "A": "gate_spot", "B": "kucoin_spot", "gross_tk": 0.08, "gross": 0.08,
+                             "net": 0.078, "usd": 900.0, "pnl": 70.0, "pnl_at": {}, "dt": 0.3}) + "\n")
+    monkeypatch.setattr(_s, "argv", ["coins.py", p, "--min", "0.005"])
+    coins.main()
+    out = capsys.readouterr().out
+    assert "different contract" in out and "BAZ" in out and "FOO" in out

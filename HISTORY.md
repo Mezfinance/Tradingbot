@@ -2,6 +2,10 @@
 
 Full dated status history of this repo, moved verbatim out of CLAUDE.md on 2026-11-28 to keep CLAUDE.md small. Newest entries first. Add detailed entries here; keep only a short summary in CLAUDE.md "Current state".
 
+### 2026-12-08 ~06:10 UTC: cexarb ticker vs book read; coins.py
+- Jerome's report_early2 (old file arb.jsonl.gz, 611 rounds, 3.7 h, round 21.4 s) printed TICKER vs BOOK, then the rest was still running. Perp reads with a Gate leg: n 22, book net > 0 45%, ticker gap median +0.54% vs book +0.04% -> the perp-perp $/day was stale Gate tickers. Spot: 3,965 reads with a Gate leg and 3,333 without, book net > 0 ~100%, book gap medians 5-9% (gate->kucoin +8.1%, kucoin->gate +9.4%, htx->gate +9.3%, binance->upbit +6.8%, * ->bithumb ~5.0% = old-file Bithumb rate bias). Real, persistent book gaps of that size mean the arb can't be closed: transfers shut or different tokens under one ticker.
+- `research/cexarb/coins.py` (md5 8ecb52a2): coins behind spot book gaps >= 3% with venue pairs, depth $, pnl and transfer class per read. Test `test_coins_classifies_gaps`.
+
 ### 2026-12-08 ~05:00 UTC: cexarb perp-perp check (stale Gate tickers?)
 - Jerome's 3.3 h report, section 3 perp-perp convergence: E 0 n 11,464 $32.0k/day (accounts $8.4k); E 0.1% n 5,495 win 68% $42.6k/day (accounts $9.4k); E 0.3% $37.6k; E 1% n 204 $15.6k ($3.1k). Gate is in nearly every top pair; top trades are 4-10% gaps (HEI kucoin->gate 9.76%, POWER 6.07%, MOVR 4.44%).
 - The halves ($1,677 / $2,668) were absolute $ per half, not $/day (32,013 x 0.138 d = $4.4k = their sum): label bug, now per day.
