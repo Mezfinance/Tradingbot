@@ -23,6 +23,7 @@ import hashlib
 import hmac
 import json
 import os
+import re
 import sys
 import time
 import urllib.error
@@ -54,7 +55,7 @@ def call(path, params=None, signed=True, key="", secret=""):
             body = ""
         return None, f"HTTP {e.code} {body}"
     except Exception as e:  # noqa: BLE001
-        return None, repr(e)[:150]
+        return None, f"{type(e).__name__} (details hidden: they can echo the key)"
 
 
 def fnum(x):
@@ -70,10 +71,15 @@ def main():
     ap.add_argument("--days", type=int, default=30, help="daily rate history window (Binance serves up to ~30 d per call)")
     ap.add_argument("--out", default=os.path.expanduser("~/binborrow.json"))
     a = ap.parse_args()
-    key, secret = os.environ.get("BINANCE_KEY", ""), os.environ.get("BINANCE_SECRET", "")
+    # pasted keys can carry invisible characters (e.g. U+2028 line separator): Binance keys are alphanumeric only
+    key = re.sub(r"[^A-Za-z0-9]", "", os.environ.get("BINANCE_KEY", ""))
+    secret = re.sub(r"[^A-Za-z0-9]", "", os.environ.get("BINANCE_SECRET", ""))
     if not key or not secret:
         sys.exit("set BINANCE_KEY and BINANCE_SECRET in the environment first (read -rs ...), never on the command line")
     st, err = call("/api/v3/time", signed=False)
+    ok, err = call("/sapi/v1/margin/allAssets", signed=False, key=key)
+    if not ok:
+        sys.exit(f"key check failed: {err}. Nothing else was called.")
     if st:
         _OFF[0] = int(st["serverTime"]) - int(time.time() * 1000)
     assets = [x.strip().upper() for x in a.assets.split(",") if x.strip()]

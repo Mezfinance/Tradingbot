@@ -438,3 +438,24 @@ def test_binborrow_writes_rates(monkeypatch, tmp_path, capsys):
     rec = json.load(open(out))["assets"]["EUL"]
     assert rec["hist"] == [[1, 0.003]] and rec["daily_now"] == 0.002 and abs(rec["next_daily"] - 0.0024) < 1e-12
     assert rec["pool"] == 5000 and rec["acct_limit"] == 900 and "10,000" in capsys.readouterr().out
+
+
+def test_binborrow_strips_key_and_hides_errors(monkeypatch):
+    bb = _mod("binborrow")
+    seen = {}
+
+    def boom(req, timeout=0):
+        seen["key"] = req.headers.get("X-mbx-apikey")
+        raise UnicodeEncodeError("latin-1", "SECRETKEY ", 9, 10, "x")
+    monkeypatch.setattr(bb.urllib.request, "urlopen", boom)
+    data, err = bb.call("/x", signed=False, key="ABC")
+    assert data is None and "SECRETKEY" not in err and "UnicodeEncodeError" in err
+    calls = []
+    monkeypatch.setattr(bb, "call", lambda path, params=None, signed=True, key="", secret="": (calls.append(key), (None, "HTTP 401")))
+    monkeypatch.setenv("BINANCE_KEY", "AbC123  ")
+    monkeypatch.setenv("BINANCE_SECRET", "s3 ")
+    monkeypatch.setattr(sys, "argv", ["binborrow.py", "--assets", "EUL"])
+    import pytest
+    with pytest.raises(SystemExit):
+        bb.main()
+    assert "AbC123" in calls and all(" " not in c for c in calls)

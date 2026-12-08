@@ -2,6 +2,10 @@
 
 Full dated status history of this repo, moved verbatim out of CLAUDE.md on 2026-11-28 to keep CLAUDE.md small. Newest entries first. Add detailed entries here; keep only a short summary in CLAUDE.md "Current state".
 
+### 2026-12-08 ~10:20 UTC: basisrev binborrow.py key cleanup
+
+Jerome's first binborrow run failed on every call with UnicodeEncodeError (latin-1): the pasted key held a U+2028 line separator, and the exception text echoed part of the API key into chat (that key should be deleted and replaced with a new read-only one). binborrow.py (md5 9472ff84) now strips everything but letters and digits from BINANCE_KEY/BINANCE_SECRET, hides exception details (type name only), and checks the key on /sapi/v1/margin/allAssets before anything else, exiting with "key check failed" if it fails. Test `test_binborrow_strips_key_and_hides_errors` (15 in test_basisrev).
+
 ### 2026-12-08 ~08:30 UTC: basisrev verify final read; inventory.py
 - verify.out (all pairs, LEVEL cross-venue > 25%, Binance perp archive): 172 events re-priced, 0 no-fill, 23 Bybit rich legs unverifiable, FAR 27 events; LEVEL left out 36 events (ACE, EVAA, QNT; bar $43/d). Bar net +4.77% vs tape +4.50% (med +4.89 / +4.77), win 84%; halves +5.38% ($669/d) / +4.09% ($562/d); tape $615/d vs bar $763/d. Short spot borrow-unknown n98 +6.06% $637/d, borrowable n19 +5.62% $15/d, no short spot n55 +1.34% -$37/d. By base: EUL +140, VANA +80, MEME +77, THE +44, BIGTIME +35, ACE +26.
 - verify_bb.out (Bybit perp / Binance spot, standing Bybit hedge): 35 events, tape +6.60% (bar +6.70%), 100% win, halves +7.80% / +5.70%, $218/d; hedge funding -$333/d (ACE -55.6%, BIGTIME -32.9%, BLUR -18.2% over 14 d) -> TOTAL -$115/d. The spot premium and the deep negative funding come from the same crowding, so a standing perp short gives back what the trades earn.
