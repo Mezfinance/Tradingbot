@@ -237,7 +237,17 @@ def main():
             else:
                 raise KeyError
         except (KeyError, ZeroDivisionError, TypeError, ValueError):
-            res.append(dict(r, mode="no-fill" if mode == "tape" else "bar-leg", ex_net=None, used=0))
+            miss = []
+            if mode == "tape":
+                for lab, v, sd in (("entry-rich-sell", re_, -1), ("entry-cheap-buy", ce_, 1),
+                                   ("exit-rich-buy", rx_, 1), ("exit-cheap-sell", cx_, -1)):
+                    if not v or sd not in v:
+                        miss.append(lab + ("(no prints)" if not v else ""))
+                errs = {tapes.LAST_ERR.get(x["m"], "")[:90] for x in (rich, cheap)} - {""}
+                if errs:
+                    miss.append("err " + " | ".join(sorted(errs)))
+            legs.append("miss: " + ", ".join(miss))
+            res.append(dict(r, mode="no-fill" if mode == "tape" else "bar-leg", ex_net=None, used=0, miss=miss))
             print(f"  {r['base']:8s} {r['ma'] + '/' + r['mb']:28s} {time.strftime('%m-%d %H:%M', time.gmtime(ta))}  "
                   f"{'':>7s} {'':>6s} | {r['net'] * 100:+6.2f}%  {'-':>6s} | {'':>9s} {r['cap']:5.0f} {0:6.0f} | "
                   f"{' '.join(legs)} {mode}")
@@ -256,6 +266,13 @@ def main():
             print(f"  ... {k + 1}/{len(keep)}", flush=True)
 
     tp = [x for x in res if x["mode"] == "tape"]
+    why = {}
+    for x in res:
+        for w in x.get("miss") or []:
+            k = w.split("(")[0] if not w.startswith("err") else "http error"
+            why[k] = why.get(k, 0) + 1
+    if why:
+        print("  no-fill reasons: " + ", ".join(f"{k} {v}" for k, v in sorted(why.items(), key=lambda kv: -kv[1])))
     print(f"\n== SUMMARY == events re-priced {len(tp)} | no fill on a side {sum(x['mode'] == 'no-fill' for x in res)} | "
           f"rich (spiking) leg without history API, not verifiable {sum(x['mode'] == 'bar-leg' for x in res)} | "
           f"cheap leg priced on bar close +- ticker half-spread (Bybit) {sum(1 for x in tp if 'cheap:bar' in x.get('legs', ''))}")
