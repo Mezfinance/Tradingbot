@@ -2,6 +2,10 @@
 
 Full dated status history of this repo, moved verbatim out of CLAUDE.md on 2026-11-28 to keep CLAUDE.md small. Newest entries first. Add detailed entries here; keep only a short summary in CLAUDE.md "Current state".
 
+### 2026-12-08 ~01:20 UTC: basisrev universe built without Binance perps; add mode
+- Full pull started 12-08 ~01:10 UTC: universe 2,148 markets on 516 bases (bybit 154 spot / 436 perp, binance 234 spot / 0 perp, okx 147 / 350, gate 139 / 255, bitget 107 / 326), window 11-24 01:00 .. 12-08 01:00 UTC. binance_perp 0 = its market or 24 h ticker list came back empty at setup (probe bars were fine); diagnostic asked.
+- fetch.py (md5 a4b371be):  appends a market to the frozen universe.json (min volume, base already present or reaching 2 markets) and fetches only those, so it runs beside the main pull;  snapshots just those books. Bases dropped at setup for having one market are not revisited. Test .
+
 ### 2026-12-08 ~00:00 UTC: basisrev probe passed on 8 of 10 markets; Gate history + volume fix
 - Probe (helper basisrev, syd): Bybit, Binance, OKX, Bitget spot+perp return full 1m history 13 days back, funding and books. Gate serves only the last 10,000 1m points (~6.9 days): fetch.py (md5 96da0131) now asks Gate for that window only, so Gate's minutes before it stay empty and Gate pairs fall almost entirely in the second time half (their walk-forward is one-sided). Gate futures candles report 'sum' (quote volume) as 0: USD volume now = contracts x multiplier x close when sum is 0/missing.
 

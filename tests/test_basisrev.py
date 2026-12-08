@@ -104,3 +104,29 @@ def test_study_finds_reverting_gap(tmp_path):
     assert mean > 0.5, line
     hl = float(txt.split("PS-same")[1].split("half-life med ")[1].split(" m")[0])
     assert 1 < hl < 10
+
+
+def test_fetch_add_markets(monkeypatch, tmp_path):
+    fe = _mod("fetch")
+    d = str(tmp_path)
+    uni = {"t0": 1_800_000_000, "t1": 1_800_000_000 + 120, "min_qvol": 100,
+           "markets": [{"m": "bybit_perp", "s": "XUSDT", "base": "X", "mult": 1, "fee": 0.00055, "bid": 1, "ask": 1, "qv": 1e6}],
+           "borrow": {}}
+    json.dump(uni, open(os.path.join(d, "universe.json"), "w"))
+
+    class FakeBP:
+        fee = 0.0005
+        def markets(self):
+            return [{"s": "XUSDT", "base": "X", "quote": "USDT"}, {"s": "YUSDT", "base": "Y", "quote": "USDT"},
+                    {"s": "ZUSDT", "base": "Z", "quote": "USDT"}]
+        def tickers(self):
+            return {"XUSDT": (1, 1, 1e6), "YUSDT": (1, 1, 1e6), "ZUSDT": (1, 1, 1)}
+    monkeypatch.setitem(fe.tapes.REG, "binance_perp", FakeBP())
+    got = []
+    monkeypatch.setattr(fe, "fetch_market", lambda m, t0, t1, pace, out: got.append(m["s"]) or (1, 2, 0))
+    a = type("A", (), {"out": d, "add": "binance_perp", "only": "", "days": 14, "min_qvol": 100})()
+    fe.cmd_bars(a)
+    u = json.load(open(os.path.join(d, "universe.json")))
+    # X joins (base now on 2 markets); Y is alone on its base; Z is under min volume; only the new market is fetched
+    assert [(m["m"], m["s"]) for m in u["markets"]] == [("bybit_perp", "XUSDT"), ("binance_perp", "XUSDT")]
+    assert got == ["XUSDT"]

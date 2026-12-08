@@ -368,9 +368,34 @@ def cmd_bars(a):
               f"{time.strftime('%Y-%m-%d %H:%M', time.gmtime(uni['t0']))} .. {time.strftime('%Y-%m-%d %H:%M', time.gmtime(uni['t1']))} UTC", flush=True)
         for n in MARKETS:
             print(f"  {n}: {sum(1 for m in ms if m['m'] == n)}", flush=True)
+    todo = uni["markets"]
+    if a.add:
+        # add markets to an existing universe (e.g. one whose ticker list failed at setup) and fetch only those
+        have = {(m["m"], m["s"]) for m in uni["markets"]}
+        cnt = {}
+        for m in uni["markets"]:
+            cnt[m["base"]] = cnt.get(m["base"], 0) + 1
+        rows = []
+        for n in a.add.split(","):
+            mk = tapes.REG[n]
+            ms, tk = mk.markets(), mk.tickers()
+            print(f"  add {n}: {len(ms)} markets, {len(tk)} tickers {tapes.LAST_ERR.get(n, '')}", flush=True)
+            for m in ms:
+                bid, ask, qv = tk.get(m["s"], (None, None, None))
+                if m.get("quote") == "USDT" and m.get("base") and (qv or 0) >= uni["min_qvol"] and (n, m["s"]) not in have:
+                    rows.append({"m": n, "s": m["s"], "base": m["base"].upper(), "mult": m.get("mult", 1.0), "fee": mk.fee,
+                                 "bid": bid, "ask": ask, "qv": qv})
+        for r in rows:
+            cnt[r["base"]] = cnt.get(r["base"], 0) + 1
+        rows = [r for r in rows if cnt[r["base"]] >= 2]
+        uni["markets"] += rows
+        json.dump(uni, open(up + ".tmp", "w"))
+        os.replace(up + ".tmp", up)
+        print(f"added {len(rows)} markets ({', '.join(sorted({r['m'] for r in rows}))}); universe now {len(uni['markets'])}", flush=True)
+        todo = rows
     t0, t1 = uni["t0"], uni["t1"]
     by_v = {}
-    for m in uni["markets"]:
+    for m in todo:
         by_v.setdefault(m["m"].split("_")[0], []).append(m)
     stats, lock = {}, threading.Lock()
 
@@ -403,8 +428,11 @@ def cmd_bars(a):
 
 def cmd_books(a):
     uni = json.load(open(os.path.join(a.out, "universe.json")))
+    only = {x for x in a.only.split(",") if x}
     by_v = {}
     for m in uni["markets"]:
+        if only and m["m"] not in only:
+            continue
         by_v.setdefault(m["m"].split("_")[0], []).append(m)
     path, lock = os.path.join(a.out, "books.jsonl.gz"), threading.Lock()
     for rep in range(a.repeat):
@@ -449,6 +477,7 @@ def main():
     ap.add_argument("--only", default="", help="comma list of markets (default all ten)")
     ap.add_argument("--repeat", type=int, default=1)
     ap.add_argument("--every", type=float, default=600)
+    ap.add_argument("--add", default="", help="bars: add these markets to the existing universe.json and fetch only them")
     a = ap.parse_args()
     {"probe": cmd_probe, "bars": cmd_bars, "books": cmd_books}[a.cmd](a)
 
