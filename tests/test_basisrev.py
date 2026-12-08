@@ -162,3 +162,34 @@ def test_fetch_refetches_empty_and_rate_limited(monkeypatch, tmp_path):
     fe.cmd_bars(a)
     # only binance_perp, and only the empty / rate-limited files are fetched again
     assert sorted(got) == [("binance_perp", "AUSDT"), ("binance_perp", "BUSDT")]
+
+
+def test_verify_reprices_on_tapes(monkeypatch, tmp_path, capsys):
+    import gzip as _gz
+    ve = _mod("verify")
+    d = str(tmp_path)
+    t0 = 1_800_000_000
+    mk = lambda m, s, fee: {"m": m, "s": s, "base": "EUL", "mult": 1, "fee": fee, "bid": 1, "ask": 1, "qv": 1e6}
+    uni = {"t0": t0, "t1": t0 + 14 * 86400, "min_qvol": 1, "borrow": {},
+           "markets": [mk("binance_perp", "EULUSDT", 0.0005), mk("binance_spot", "EULUSDT", 0.001),
+                       mk("bitget_perp", "EULUSDT", 0.0006)]}
+    json.dump(uni, open(os.path.join(d, "universe.json"), "w"))
+    # one spot spike seen against two perps (PS-same + PS-x): spot rich -> short spot (needs 2)
+    rows = [["PS-same", 0, 0, 0.05, 0.06, 0.0, 2000, 30, 4.0, 1, 1e6, 0, "EUL binance_perp/binance_spot", 2, 100, 130],
+            ["PS-x", 0, 0, 0.04, 0.05, 0.0, 5000, 30, 4.0, 1, 1e6, 0, "EUL bitget_perp/binance_spot", 2, 102, 132],
+            ["PS-x", 0, 1, 0.03, 0.04, 0.0, 2000, 30, 4.0, 1, 1e6, 0, "ONDO bitget_perp/bitget_spot", 2, 9000, 9030]]
+    with _gz.open(os.path.join(d, "t.jsonl.gz"), "wt") as fh:
+        for r in rows:
+            fh.write(json.dumps(r) + "\n")
+
+    def fake(m, a, b):   # entry minute: spot bids at 1.05, perp asks at 1.00; exit: both at 1.00
+        lvl = 1.05 if (m["m"].endswith("spot") and a < t0 + 120 * 60) else 1.0
+        return [(a + 1, lvl, 1000.0, -1), (a + 2, lvl, 1000.0, 1)]
+    monkeypatch.setattr(ve, "TAPE", {"binance": fake, "bitget": fake})
+    monkeypatch.setattr(sys, "argv", ["verify.py", "--dir", d, "--trades", os.path.join(d, "t.jsonl.gz"), "--drop", "ONDO"])
+    ve.main()
+    out = capsys.readouterr().out
+    assert "raw 2 trades" in out and "-> 1 spot events" in out          # PS-x duplicate folded into the PS-same event
+    ln = [x for x in out.splitlines() if x.strip().startswith("EUL")][0]
+    assert "binance_perp/binance_spot" in ln and "+4.88%" in ln           # ln(1.05) = 4.88% locked at entry
+    assert "tape net  mean +4." in out
