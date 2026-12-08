@@ -259,3 +259,20 @@ def test_verify_drops_level_mismatch_and_bad_prints(monkeypatch, tmp_path, capsy
     assert "BAD-PX" in out and "tape 3.6 vs bar 1" in out
     assert "LEVEL (pair > 5% apart over the prior 24 h = different coins) 1 events" in out and "[QNT]" in out
     assert "events re-priced 0" in out
+
+
+def test_verify_binance_perp_uses_archive_past_48h(tmp_path):
+    import zipfile
+    ve = _mod("verify")
+    ve._DAY.clear()
+    ve.ARCHIVE_DIR = str(tmp_path)
+    t = 1_764_547_200          # 2025-12-01 00:00 UTC, far past 48 h
+    with zipfile.ZipFile(os.path.join(str(tmp_path), "EULUSDT-aggTrades-2025-12-01.zip"), "w") as z:
+        z.writestr("EULUSDT-aggTrades-2025-12-01.csv",
+                   "agg_trade_id,price,quantity,first_trade_id,last_trade_id,transact_time,is_buyer_maker\n"
+                   f"1,10.0,2,1,1,{(t + 5) * 1000},true\n2,10.2,3,2,2,{(t + 30) * 1000},false\n"
+                   f"3,11.0,1,3,3,{(t + 90) * 1000},false\n")
+    tr = ve.tape_binance({"m": "binance_perp", "s": "EULUSDT"}, t, t + 60)
+    assert tr == [(t + 5, 10.0, 2.0, -1), (t + 30, 10.2, 3.0, 1)]
+    v = ve.side_vwap({"m": "binance_perp", "s": "EULUSDT"}, t)
+    assert v[-1] == (10.0, 20.0) and abs(v[1][0] - 10.2) < 1e-9

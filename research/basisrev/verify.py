@@ -26,6 +26,7 @@ import os
 import statistics as st
 import sys
 import time
+import urllib.request
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "cexwash"))
 import tapes  # noqa: E402
@@ -35,7 +36,69 @@ COLS = ["kind", "ci", "half", "net", "gain", "fund", "cap", "hold", "z", "fal", 
 
 
 # ------------------------------------------------------------------ tapes: [(ts_s, price, base_qty, taker_side +1 buy / -1 sell)]
+ARCHIVE_DIR = "/tmp/br/aggt"      # set from --dir in main()
+_DAY = {}                          # (symbol, day) -> (ts list, price, qty, side) sorted; small LRU
+
+
+def _fapi_day(sym, day):
+    """One UTC day of Binance USD-M aggTrades from the public archive (data.binance.vision), cached on disk and
+    the last 3 days in memory. fapi /aggTrades only serves startTime queries for the past 48 h (HTTP 400 beyond)."""
+    import bisect  # noqa: F401
+    import io
+    import zipfile
+    from array import array
+    key = (sym, day)
+    if key in _DAY:
+        return _DAY[key]
+    os.makedirs(ARCHIVE_DIR, exist_ok=True)
+    fn = os.path.join(ARCHIVE_DIR, f"{sym}-aggTrades-{day}.zip")
+    if not os.path.exists(fn) or os.path.getsize(fn) == 0:
+        url = f"https://data.binance.vision/data/futures/um/daily/aggTrades/{sym}/{sym}-aggTrades-{day}.zip"
+        try:
+            req = urllib.request.Request(url, headers={"User-Agent": tapes.UA["User-Agent"]})
+            with urllib.request.urlopen(req, timeout=120, context=tapes._CTX) as r:
+                blob = r.read()
+        except Exception as e:  # noqa: BLE001
+            tapes.LAST_ERR["binance_perp"] = f"archive {type(e).__name__}: {str(e)[:60]} {url[:90]}"
+            return None
+        with open(fn + ".part", "wb") as fh:
+            fh.write(blob)
+        os.replace(fn + ".part", fn)
+    ts, px, qt, sd = array("d"), array("d"), array("d"), array("b")
+    try:
+        with zipfile.ZipFile(fn) as z:
+            with z.open(z.namelist()[0]) as fh:
+                for line in io.TextIOWrapper(fh):
+                    c = line.rstrip().split(",")
+                    if len(c) < 7 or not c[0][:1].isdigit():
+                        continue          # header row (newer files)
+                    ts.append(int(c[5]) / 1000); px.append(float(c[1])); qt.append(float(c[2]))
+                    sd.append(-1 if c[6].strip().lower() in ("true", "1") else 1)
+    except (OSError, zipfile.BadZipFile, ValueError) as e:
+        tapes.LAST_ERR["binance_perp"] = f"archive read {type(e).__name__}: {str(e)[:60]} {fn}"
+        return None
+    if len(_DAY) >= 3:
+        _DAY.pop(next(iter(_DAY)))
+    _DAY[key] = (ts, px, qt, sd)
+    return _DAY[key]
+
+
+def tape_binance_archive(m, a, b):
+    import bisect
+    out = []
+    for day in sorted({time.strftime("%Y-%m-%d", time.gmtime(t)) for t in (a, b - 0.001)}):
+        d = _fapi_day(m["s"], day)
+        if not d:
+            continue
+        ts, px, qt, sd = d
+        i, j = bisect.bisect_left(ts, a), bisect.bisect_left(ts, b)
+        out += [(ts[k], px[k], qt[k], sd[k]) for k in range(i, j)]
+    return out
+
+
 def tape_binance(m, a, b):
+    if not m["m"].endswith("spot") and time.time() - a > 46 * 3600:
+        return tape_binance_archive(m, a, b)
     host, path = (("https://api.binance.com", "/api/v3/aggTrades") if m["m"].endswith("spot")
                   else ("https://fapi.binance.com", "/fapi/v1/aggTrades"))
     out, start = [], int(a * 1000)
@@ -110,6 +173,7 @@ def side_vwap(m, a, widen=3):
     if fn is None:
         return None
     res = {}
+    tapes.LAST_ERR.pop(m["m"], None)
     for w in (1, widen):
         tr = fn(m, a, a + 60 * w)
         res = {}
@@ -179,6 +243,8 @@ def main():
     ap.add_argument("--hedge", default="", help="perp market of a standing short hedge on the spot inventory "
                     "(e.g. bybit_perp): its funding over the whole window is charged per base at the base's max cap")
     a = ap.parse_args()
+    global ARCHIVE_DIR
+    ARCHIVE_DIR = os.path.join(a.dir, "aggt")
 
     uni = json.load(open(os.path.join(a.dir, "universe.json")))
     t0u, days = uni["t0"], (uni["t1"] - uni["t0"]) / 86400
