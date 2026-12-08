@@ -142,14 +142,17 @@ def q_mexc_perp(v):
 
 
 def q_krw(v, syms):
-    """Upbit / Bithumb: /v1/orderbook takes many markets per call; top level of each."""
+    """Upbit / Bithumb: /v1/orderbook takes many markets per call; top level of each. A full sweep takes several
+    seconds, so every chunk carries its own fetch time (5-tuples; the caller does not stamp these)."""
     out = {}
-    for i in range(0, len(syms), 50):
-        d = get(v.host + "/v1/orderbook", {"markets": ",".join(syms[i:i + 50])}, tag=v.name) or []
+    for i in range(0, len(syms), 100):
+        t0 = time.time()
+        d = get(v.host + "/v1/orderbook", {"markets": ",".join(syms[i:i + 100])}, tag=v.name, tries=1) or []
+        t = (t0 + time.time()) / 2
         for x in d if isinstance(d, list) else []:
             u = (x.get("orderbook_units") or [{}])[0]
-            out[x.get("market")] = (f(u.get("bid_price")), f(u.get("ask_price")), f(u.get("bid_size")), f(u.get("ask_size")))
-        time.sleep(0.12)
+            out[x.get("market")] = (f(u.get("bid_price")), f(u.get("ask_price")), f(u.get("bid_size")), f(u.get("ask_size")), t)
+        time.sleep(0.11)
     return out
 
 
@@ -274,11 +277,15 @@ def walk(asks_usd, bids_usd, fee_a, fee_b, sizes=SIZES):
 def transfer_status():
     out = {}
 
-    def put(v, coin, dep, wd, fee):
+    def put(v, coin, dep, wd, fee, contracts=()):
         if not coin: return
         b, _ = norm_base(coin)
         if not b: return
-        out.setdefault(v, {})[b] = [bool(dep), bool(wd), fee]
+        cs = sorted({str(c).strip().lower() for c in contracts if c and len(str(c).strip()) >= 20})
+        out.setdefault(v, {})[b] = [bool(dep), bool(wd), fee, cs]
+
+    def addrs(ch, *keys):
+        return [c.get(k) for c in ch for k in keys if isinstance(c, dict) and c.get(k)]
 
     d = get("https://api.gateio.ws/api/v4/spot/currencies", tag="w_gate") or []
     for x in d if isinstance(d, list) else []:
@@ -286,24 +293,26 @@ def transfer_status():
         dep = any(not c.get("deposit_disabled") for c in ch) if ch else not x.get("deposit_disabled")
         wd = any(not c.get("withdraw_disabled") for c in ch) if ch else not x.get("withdraw_disabled")
         if x.get("delisted"): dep = wd = False
-        put("gate", x.get("currency"), dep, wd, None)
+        put("gate", x.get("currency"), dep, wd, None, addrs(ch, "addr", "contract_address"))
     d = (get("https://api.kucoin.com/api/v3/currencies", tag="w_kucoin") or {}).get("data") or []
     for x in d:
         ch = x.get("chains") or []
         fees = [f(c.get("withdrawalMinFee")) for c in ch if c.get("isWithdrawEnabled") and f(c.get("withdrawalMinFee")) is not None]
-        put("kucoin", x.get("currency"), any(c.get("isDepositEnabled") for c in ch), any(c.get("isWithdrawEnabled") for c in ch), min(fees) if fees else None)
+        put("kucoin", x.get("currency"), any(c.get("isDepositEnabled") for c in ch), any(c.get("isWithdrawEnabled") for c in ch), min(fees) if fees else None,
+            addrs(ch, "contractAddress"))
     d = (get("https://api.bitget.com/api/v2/spot/public/coins", tag="w_bitget") or {}).get("data") or []
     for x in d:
         ch = x.get("chains") or []
         ok = lambda c, k: str(c.get(k)).lower() == "true"  # noqa: E731
         fees = [f(c.get("withdrawFee")) for c in ch if ok(c, "withdrawable") and f(c.get("withdrawFee")) is not None]
-        put("bitget", x.get("coin"), any(ok(c, "rechargeable") for c in ch), any(ok(c, "withdrawable") for c in ch), min(fees) if fees else None)
+        put("bitget", x.get("coin"), any(ok(c, "rechargeable") for c in ch), any(ok(c, "withdrawable") for c in ch), min(fees) if fees else None,
+            addrs(ch, "contractAddress"))
     d = (get("https://api.huobi.pro/v2/reference/currencies", tag="w_htx") or {}).get("data") or []
     for x in d:
         ch = x.get("chains") or []
         fees = [f(c.get("transactFeeWithdraw")) for c in ch if c.get("withdrawStatus") == "allowed" and f(c.get("transactFeeWithdraw")) is not None]
         put("htx", str(x.get("currency", "")).upper(), any(c.get("depositStatus") == "allowed" for c in ch),
-            any(c.get("withdrawStatus") == "allowed" for c in ch), min(fees) if fees else None)
+            any(c.get("withdrawStatus") == "allowed" for c in ch), min(fees) if fees else None, addrs(ch, "contractAddress", "addr"))
     d = (get("https://api.bithumb.com/public/assetsstatus/ALL", tag="w_bithumb") or {}).get("data") or {}
     for k, x in d.items() if isinstance(d, dict) else []:
         if isinstance(x, dict):
@@ -311,7 +320,8 @@ def transfer_status():
     d = get("https://api.exchange.coinbase.com/currencies", tag="w_coinbase") or []
     for x in d if isinstance(d, list) else []:
         on = x.get("status") == "online"
-        put("coinbase", x.get("id"), on, on, None)
+        nets = x.get("supported_networks") or []
+        put("coinbase", x.get("id"), on, on, None, addrs(nets, "contract_address") + [((x.get("details") or {}).get("network_contract_address"))])
     return out
 
 
@@ -362,6 +372,16 @@ def okx_funding(insts):
     return out
 
 
+def contract_mismatch(w, b, A, B):
+    """True when both venues publish contract addresses for coin b and none is shared (same ticker, different
+    token). None when either side is unknown (binance/bybit/okx/mexc/upbit/kraken publish none without keys)."""
+    ca = ((w or {}).get(venue_of(A)) or {}).get(b)
+    cb = ((w or {}).get(venue_of(B)) or {}).get(b)
+    if not ca or not cb or len(ca) < 4 or not ca[3] or not cb[3]:
+        return None
+    return not (set(ca[3]) & set(cb[3]))
+
+
 # ------------------------------------------------------------------ capture
 class Capture:
     def __init__(self, a):
@@ -377,6 +397,9 @@ class Capture:
         self.depth_last = {}
         self.vol = {}
         self.out = None
+        self.logged = {}     # (base, A, B) -> (askA, bidB, t) last row written (rows repeat only on change or each 60 s)
+        self.prev_keys = set()
+        self.w = {}
 
     def write(self, rec):
         if self.out is None: return
@@ -419,7 +442,7 @@ class Capture:
         v = T.REG[n]
         try:
             if n in ("upbit_spot", "bithumb_spot"):
-                qs = q_krw(v, list(self.mk.get(n, {})))
+                qs = q_krw(v, self.krw_syms(n))
             elif n == "coinbase_spot":
                 with self.lock:
                     qs = dict(self.cb_quotes)
@@ -428,10 +451,15 @@ class Capture:
         except Exception as e:  # noqa: BLE001
             T.LAST_ERR[n] = f"quote {type(e).__name__}: {e}"; qs = {}
         t1 = time.time()
-        if n != "coinbase_spot":
+        if n not in ("coinbase_spot", "upbit_spot", "bithumb_spot"):    # those carry their own times
             qs = {s: (*x, (t0 + t1) / 2) for s, x in qs.items()}
         res[n] = qs
         self.lag[n] = round(t1 - t0, 2)
+
+    def krw_syms(self, n):
+        """KRW-venue markets whose coin trades on another venue (the rest can't make a pair)."""
+        others = {b for m, mk in self.mk.items() if venue_of(m) != venue_of(n) for (b, *_r) in mk.values()}
+        return [s for s, x in self.mk.get(n, {}).items() if x[0] in others]
 
     def coinbase_loop(self, stop):
         """Coinbase has no bulk book ticker: poll /ticker per product (~4/s) for coins on another venue."""
@@ -495,7 +523,7 @@ class Capture:
                            round(abs(A[6] - B[6]), 2)]
                     if gross > 0:
                         crossed.append((gross, gross - A[7] - B[7], row, A, B))
-                        if A[1] == "perp": self.watch[key] = now
+                        if A[1] == "perp" and gross - A[7] - B[7] > 0 and gross < self.a.max_gross: self.watch[key] = now
                     elif A[1] == "perp" and key in self.watch:
                         if now - self.watch[key] > self.a.watch_h * 3600: del self.watch[key]
                         else: watch_rows.append(row)
@@ -503,6 +531,7 @@ class Capture:
 
     def confirm(self, cands):
         """Depth walk for the best crossed pairs (net >= depth_min), at most --depth-max per round."""
+        cands = [c for c in cands if not contract_mismatch(self.w, c[2][0], c[3][0], c[4][0])]
         cands = sorted(cands, key=lambda c: -c[1] * min(c[2][5] or 1e3, c[2][6] or 1e3))[: self.a.depth_max]
         for gross, net, row, A, B in cands:
             res = {}
@@ -550,7 +579,9 @@ class Capture:
                     self.write({"k": "f", "t": round(time.time(), 1), "f": fu})
                     last_v = now
                 if now - last_w > 1800:
-                    self.write({"k": "w", "t": round(time.time(), 1), "w": transfer_status()})
+                    w = transfer_status()
+                    if w: self.w = w
+                    self.write({"k": "w", "t": round(time.time(), 1), "w": w})
                     last_w = now
             except Exception as e:  # noqa: BLE001
                 print(f"side loop error {type(e).__name__}: {e}", flush=True)
@@ -576,9 +607,21 @@ class Capture:
             res = self.round()
             now = time.time()
             by, crossed, watch_rows, nchk, drop = self.pairs(now)
-            rows = [c[2] for c in crossed]
+            rows, cur = [], set()
+            for g, net, row, A, B in crossed:
+                if net <= 0: continue           # crossed by less than the two taker fees: never tradable, not logged
+                key = (row[0], row[1], row[2])
+                cur.add(key)
+                last = self.logged.get(key)
+                if last is None or last[0] != row[3] or last[1] != row[4] or now - last[2] >= 60:
+                    rows.append(row); self.logged[key] = (row[3], row[4], now)
+            ended = [list(k) for k in self.prev_keys - cur]
+            for k in ended: self.logged.pop(tuple(k), None)
+            self.prev_keys = cur
             if i % max(1, int(60 / a.every)) == 0:
-                rows += watch_rows
+                rows += [r for r in watch_rows if (r[0], r[1], r[2]) not in cur]
+            if ended:
+                self.write({"k": "e", "t": round(now, 1), "e": ended})
             self.write({"k": "r", "t": round(now, 1), "n": nchk, "nb": len(by), "drop": drop, "nx": len(crossed),
                         "nnet": sum(1 for c in crossed if c[1] > 0), "lag": self.lag, "ok": sorted(n for n, q in res.items() if q)})
             if rows:
@@ -619,13 +662,22 @@ def probe(a):
         qs = res.get(n) or {}
         mk = c.mk.get(n, {})
         hit = [s for s in qs if s in mk]
-        btc = next((s for s in hit if mk[s][0] == "BTC" and mk[s][1] in ("USDT", "KRW", "USD")), None)
+        btc = next((s for s in hit if mk[s][0] == "BTC" and mk[s][1] == "USDT"), None) or next((s for s in hit if mk[s][0] == "BTC" and mk[s][1] in ("KRW", "USD")), None)
         print(f"quotes {n:14s} {len(qs):5d} matched {len(hit):5d} lag {c.lag.get(n)}s BTC {btc} {qs.get(btc)}"
               + ("" if qs else f"  !! {T.LAST_ERR.get(n)}"), flush=True)
+    for n in ("upbit_spot", "bithumb_spot"):
+        ts = [x[4] for x in (res.get(n) or {}).values()]
+        if ts: print(f"   {n} chunk times span {max(ts) - min(ts):.1f}s over {len(ts)} quotes ({len(c.krw_syms(n))} pairable)")
+    c.w = transfer_status()
     by, crossed, _w, nchk, drop = c.pairs(time.time())
-    print(f"coins {len(by)} pairs {nchk} crossed {len(crossed)} net>0 {sum(1 for x in crossed if x[1] > 0)} drop {drop}")
-    for g, n, row, A, B in sorted(crossed, key=lambda x: -x[1])[:15]:
-        print(f"   {row[0]:10s} buy {row[1]:13s} {row[3]:.6g} sell {row[2]:13s} {row[4]:.6g} gross {g:+.3%} net {n:+.3%} top$ {row[5]}/{row[6]}")
+    pos = [x for x in crossed if x[1] > 0]
+    mm = [x for x in pos if contract_mismatch(c.w, x[2][0], x[2][1], x[2][2])]
+    print(f"coins {len(by)} pairs {nchk} crossed {len(crossed)} net>0 {len(pos)} (gross < 1% {sum(1 for x in pos if x[0] < 0.01)}, "
+          f"1-10% {sum(1 for x in pos if 0.01 <= x[0] < 0.1)}, >= 10% {sum(1 for x in pos if x[0] >= 0.1)}; contract mismatch {len(mm)}) drop {drop}")
+    for g, n, row, A, B in sorted(pos, key=lambda x: -x[1])[:10] + sorted([x for x in pos if x[0] < 0.1], key=lambda x: -x[1])[:15]:
+        cm = contract_mismatch(c.w, row[0], row[1], row[2])
+        print(f"   {row[0]:10s} buy {row[1]:13s} {row[3]:.6g} sell {row[2]:13s} {row[4]:.6g} gross {g:+.3%} net {n:+.3%} top$ {row[5]}/{row[6]} "
+              f"contracts {'DIFFERENT' if cm else ('same' if cm is False else 'unknown')}")
     print("depth test (BTC):")
     for n in c.names:
         s = next((s for s, x in c.mk.get(n, {}).items() if x[0] == "BTC" and x[1] in ("USDT", "KRW", "USD")), None)
@@ -634,16 +686,19 @@ def probe(a):
         cm = c.mk[n][s][2] if n in ("okx_perp", "gate_perp", "kucoin_perp", "mexc_perp") else 1.0
         d = depth(n, s, cm)
         print(f"   {n:14s} {s:12s} " + (f"bids {len(d[0])} asks {len(d[1])} best {d[0][0]} / {d[1][0]}" if d else f"!! {T.LAST_ERR.get(n)}"), flush=True)
-    t0 = time.time(); w = transfer_status()
-    print(f"transfer status ({time.time() - t0:.1f}s): " + " ".join(f"{k}={len(v)}" for k, v in w.items()))
+    w = c.w
+    print(f"transfer status: " + " ".join(f"{k}={len(v)}" for k, v in w.items()))
     for k, v in w.items():
-        print(f"   {k:9s} BTC {v.get('BTC')} SOL {v.get('SOL')}")
+        print(f"   {k:9s} coins with contracts {sum(1 for x in v.values() if x[3]):5d}  BTC {v.get('BTC')[:3] if v.get('BTC') else None} USDC {v.get('USDC', [0, 0, 0, []])[3][:2]}")
     t0 = time.time(); fu = funding()
     fu["okx_perp"] = okx_funding(["BTC-USDT-SWAP", "ETH-USDT-SWAP"])
     print(f"funding ({time.time() - t0:.1f}s): " + " ".join(f"{k}={len(v)}" for k, v in fu.items()))
     for k, v in fu.items():
-        s = next((s for s in v if s.startswith(("BTC", "XBT"))), None)
-        print(f"   {k:13s} {s} {v.get(s)}")
+        s = next((s for s in v if s in ("BTCUSDT", "BTC_USDT", "XBTUSDTM", "BTC-USDT-SWAP")), None)
+        ivs = defaultdict(int)
+        for x in v.values():
+            ivs[x[1]] += 1
+        print(f"   {k:13s} {s} {v.get(s)}  intervals h: " + " ".join(f"{h:g}={n}" for h, n in sorted(ivs.items(), key=lambda kv: -kv[1])[:5]))
     print("PROBE DONE")
 
 
@@ -657,7 +712,7 @@ def main():
     ap.add_argument("--max-dt", type=float, default=3.0, help="compare quotes fetched within this many seconds")
     ap.add_argument("--stale", type=float, default=30.0, help="drop quotes older than this (Coinbase loop)")
     ap.add_argument("--max-dev", type=float, default=0.3, help="drop a quote this far from the coin's cross-venue median")
-    ap.add_argument("--max-gross", type=float, default=0.3, help="no depth read above this gross gap (likely a different coin)")
+    ap.add_argument("--max-gross", type=float, default=0.1, help="no depth read / perp watch above this gross gap (mostly different coins)")
     ap.add_argument("--depth-min", type=float, default=0.001, help="depth read for crossed pairs netting at least this")
     ap.add_argument("--depth-max", type=int, default=12, help="depth reads per round")
     ap.add_argument("--watch-h", type=float, default=24.0, help="keep logging a perp-perp pair this long after its last cross")

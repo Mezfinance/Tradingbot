@@ -42,23 +42,54 @@ def kind(m):
     return "perp" if m.endswith("_perp") else "spot"
 
 
-def load(paths):
-    R = defaultdict(list)
+def lines(paths):
     for p in paths:
         op = gzip.open if p.endswith(".gz") else open
         try:
             with op(p, "rt") as fh:
                 for ln in fh:
-                    try:
-                        r = json.loads(ln)
-                    except Exception:  # noqa: BLE001
-                        continue
-                    R[r.get("k")].append(r)
+                    yield ln
         except (EOFError, OSError):
             pass    # cut-off last gzip member while the capture still runs
+
+
+def _is_row(ln):
+    h = ln[:16].replace(" ", "")
+    return h.startswith('{"k":"x"') or h.startswith('{"k":"e"')
+
+
+def load(paths):
+    """Everything except the crossing rows ('x') and end markers ('e'), which are streamed by stream()."""
+    R = defaultdict(list)
+    for ln in lines(paths):
+        if _is_row(ln):
+            continue
+        try:
+            r = json.loads(ln)
+        except Exception:  # noqa: BLE001
+            continue
+        R[r.get("k")].append(r)
     for k in R:
         R[k].sort(key=lambda r: r["t"])
+    R["_paths"] = paths
     return R
+
+
+def stream(paths):
+    for ln in lines(paths):
+        if _is_row(ln):
+            try:
+                yield json.loads(ln)
+            except Exception:  # noqa: BLE001
+                continue
+
+
+def contract_mismatch(w, b, A, B):
+    ca = ((w or {}).get(venue(A)) or {}).get(b)
+    cb = ((w or {}).get(venue(B)) or {}).get(b)
+    if not ca or not cb or len(ca) < 4 or not ca[3] or not cb[3]:
+        return None
+    return not (set(ca[3]) & set(cb[3]))
 
 
 def med(xs):
@@ -122,37 +153,62 @@ class Rep:
             print("   transfer status coins known: " + " ".join(f"{k}={len(v)}" for k, v in w[-1]["w"].items()))
 
     # ------------------------------------------------------------ episodes
-    def episodes(self, want_kind):
+    def scan(self):
+        """One pass over the crossing rows. Spot: episodes per (coin, buy venue, sell venue), opened by a row netting
+        > 0 after both taker fees, closed by the capture's end marker (the first round the pair no longer nets > 0;
+        rows repeat only on a quote change or every 60 s, so the marker, not the last row, dates the end). A reopen
+        within 2.5 rounds continues the episode. Perp: observation lists for pairs from their first entry-grade row."""
         gap = 2.5 * self.every
-        seen = defaultdict(list)       # key -> [(t, row, net)]
-        for x in self.R.get("x", []):
-            for row in x["x"]:
+        open_, last_closed, eps = {}, {}, []
+        self.perp_obs = defaultdict(list)
+        for rec in stream(self.R["_paths"]):
+            t = rec["t"]
+            if rec["k"] == "e":
+                for k in rec["e"]:
+                    key = tuple(k)
+                    e = open_.pop(key, None)
+                    if e:
+                        e["end"] = max(e["end"], t - self.every); last_closed[key] = e
+                continue
+            for row in rec["x"]:
                 b, A, B, askA, bidB = row[:5]
-                if kind(A) != want_kind or not askA or not bidB: continue
+                if not askA or not bidB: continue
+                key = (b, A, B)
                 g = bidB / askA - 1
-                if g <= 0: continue
-                seen[(b, A, B)].append((x["t"], row, g))
-        eps = []
-        for key, obs in seen.items():
-            cur = None
-            for t, row, g in obs:
-                net = g - self.f(key[1]) - self.f(key[2])
-                if net <= 0:
+                if kind(A) == "perp":
+                    if key in self.perp_obs or (g - 2 * (self.f(A) + self.f(B)) >= 0 and g < 0.3):
+                        if len(row) >= 9 and None not in row[7:9]:
+                            self.perp_obs[key].append((t, row))
                     continue
-                if cur and t - cur["end"] <= gap:
-                    cur["end"] = t; cur["n"] += 1; cur["maxnet"] = max(cur["maxnet"], net); cur["last"] = row
-                else:
-                    if cur: eps.append(cur)
-                    tops = [v for v in (row[5], row[6]) if v]
-                    cur = {"key": key, "start": t, "end": t, "n": 1, "net": net, "gross": g, "maxnet": net, "row": row,
-                           "last": row, "top": min(tops) if len(tops) == 2 else None}
-            if cur: eps.append(cur)
+                net = g - self.f(A) - self.f(B)
+                if net <= 0: continue
+                e = open_.get(key)
+                if e is None:
+                    lc = last_closed.get(key)
+                    if lc and t - lc["end"] <= gap:
+                        e = lc; open_[key] = e
+                if e:
+                    e["end"] = max(e["end"], t); e["n"] += 1; e["maxnet"] = max(e["maxnet"], net)
+                    continue
+                tops = [v for v in (row[5], row[6]) if v]
+                e = {"key": key, "start": t, "end": t, "n": 1, "net": net, "gross": g, "maxnet": net,
+                     "top": min(tops) if len(tops) == 2 else None}
+                open_[key] = e; eps.append(e)
+        for e in open_.values():
+            e["end"] = max(e["end"], self.t1); e["cens"] = True
+        ws = self.R.get("w", [])
         for e in eps:
             e["dur"] = e["end"] - e["start"] + self.every
             ds = [d for d in self.depth.get(e["key"], []) if e["start"] - 5 <= d["t"] <= e["end"] + 60]
             e["d"] = ds[0] if ds else None
             e["usd"] = self.ep_usd(e)
+            w = nearest(ws, e["start"])
+            e["cm"] = contract_mismatch(w["w"] if w else None, *e["key"])
+            e["sus"] = "contract" if e["cm"] else ("gap>=10%" if e["net"] >= 0.1 else "")
         return eps
+
+    def two(self, e):
+        return e["dur"] >= 2 * self.every - 0.5
 
     def ep_usd(self, e):
         S = self.a.size
@@ -169,6 +225,14 @@ class Rep:
     # ------------------------------------------------------------ 1
     def spot_prefunded(self, eps):
         print(f"\n=== 1. SPOT-SPOT PRE-FUNDED (inventory on both venues; taker both legs; size cap ${self.a.size:,.0f})")
+        sus = [e for e in eps if e["sus"]]
+        print(f"   left out as likely different coins: {len(sus)} episodes ({sum(1 for e in sus if e['sus'] == 'contract')} with different contract "
+              f"addresses on the two venues, {sum(1 for e in sus if e['sus'] != 'contract')} netting >= 10% with no contract data)")
+        cm = defaultdict(int)
+        for e in eps:
+            cm["same contract" if e["cm"] is False else ("different" if e["cm"] else "unknown")] += 1
+        print("   contract check of all episodes: " + ", ".join(f"{k} {v}" for k, v in sorted(cm.items())))
+        eps = [e for e in eps if not e["sus"]]
         groups = [("all venues", lambda e: True),
                   ("no KRW leg", lambda e: not ({e['key'][1], e['key'][2]} & KRW)),
                   ("KRW leg (Upbit/Bithumb)", lambda e: bool({e['key'][1], e['key'][2]} & KRW))]
@@ -181,14 +245,14 @@ class Rep:
             for lo, hi in BUCKETS:
                 bs = [e for e in sub if lo <= e["net"] < hi]
                 if not bs: continue
-                two = [e for e in bs if e["n"] >= 2]
+                two = [e for e in bs if self.two(e)]
                 dn = [e for e in bs if e["d"]]
                 print(f"   {pct(lo):>8s} .. {pct(hi) if hi < 9 else '   up':>8s} {len(bs) / self.days:8.1f} {len(two) / max(len(bs), 1):6.0%} "
                       f"{med([e['dur'] for e in bs]):7.0f}s {len(dn):8d} {med([e['usd'] for e in bs]):9.2f} "
                       f"{sum(e['usd'] for e in two) / self.days:10.0f} {sum(e['usd'] for e in bs) / self.days:10.0f}")
-            two = [e for e in sub if e["n"] >= 2]
-            ex = [e for e in two if e["net"] < 0.1]
-            print(f"   TOTAL $/day: 2+ rounds {sum(e['usd'] for e in two) / self.days:,.0f} (net < 10% only: {sum(e['usd'] for e in ex) / self.days:,.0f}); "
+            two = [e for e in sub if self.two(e)]
+            same = [e for e in two if e["cm"] is False]
+            print(f"   TOTAL $/day: 2+ rounds {sum(e['usd'] for e in two) / self.days:,.0f} (contracts confirmed same: {sum(e['usd'] for e in same) / self.days:,.0f}); "
                   f"all {sum(e['usd'] for e in sub) / self.days:,.0f}")
         self.by_table(eps, "venue pair", lambda e: f"{e['key'][1]} -> {e['key'][2]}")
         self.by_table(eps, "coin", lambda e: e["key"][0])
@@ -245,6 +309,7 @@ class Rep:
 
     # ------------------------------------------------------------ 2
     def transfer_based(self, eps):
+        eps = [e for e in eps if not e["sus"] or (e["sus"] == "gap>=10%" and e["cm"] is False)]
         print("\n=== 2. SPOT-SPOT VIA TRANSFER (gap must outlast the withdrawal; net >= 0.5% at first sight, < 30%)")
         for mins in (10, 30, 60):
             sub = [e for e in eps if e["dur"] >= mins * 60 and 0.005 <= e["net"] < 0.3]
@@ -264,11 +329,7 @@ class Rep:
     # ------------------------------------------------------------ 3
     def perp_perp(self):
         print("\n=== 3. PERP-PERP CONVERGENCE (long cheap / short dear, 4 taker fees, exit when mids converge, cap 24 h)")
-        obs = defaultdict(list)
-        for x in self.R.get("x", []):
-            for row in x["x"]:
-                if kind(row[1]) != "perp" or None in row[3:5] or len(row) < 9 or None in row[7:9]: continue
-                obs[(row[0], row[1], row[2])].append((x["t"], row))
+        obs = self.perp_obs
         fund = self.R.get("f", [])
         sm = self.symmap
         rate_cache = {}
@@ -295,7 +356,7 @@ class Rep:
                     t, row = ob[i]
                     askA, bidB = row[3], row[4]
                     g = bidB / askA - 1
-                    if g - cost < E or g >= 0.3:
+                    if g - cost < E or g >= 0.1:
                         i += 1; continue
                     # open
                     exit_j, cens = None, False
@@ -341,12 +402,10 @@ class Rep:
 
     def run(self):
         self.coverage()
-        eps = self.episodes("spot")
+        eps = self.scan()
         self.spot_prefunded(eps)
         self.transfer_based(eps)
         self.perp_perp()
-        big = [e for e in eps if e["net"] >= 0.1]
-        print(f"\nnote: {len(big)} spot episodes netted >= 10% (mostly different coins under one ticker, or closed wallets); kept out of the 'net < 10%' totals.")
 
 
 def main():
