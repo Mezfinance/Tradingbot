@@ -104,6 +104,55 @@ def test_study_finds_reverting_gap(tmp_path):
     assert mean > 0.5, line
     hl = float(txt.split("PS-same")[1].split("half-life med ")[1].split(" m")[0])
     assert 1 < hl < 10
+    # per-venue view: only bybit legs, PS-same labelled by venue
+    out = subprocess.run([sys.executable, os.path.join(ROOT, "study.py"), "--dir", d, "--procs", "1", "--min-n", "3",
+                          "--venues", "bybit", "--by-venue"], capture_output=True, text=True, timeout=300)
+    assert out.returncode == 0, out.stderr
+    assert "-- PS-same:bybit --" in out.stdout and "SS-x" not in out.stdout and "venues bybit" in out.stdout
+
+
+def test_fetch_mexc(monkeypatch):
+    fe = _mod("fetch")
+    t0 = 1_800_000_000 // 60 * 60
+
+    def fake(url, params=None, **k):
+        if "api.mexc.com/api/v3/klines" in url:
+            return [[t0 * 1000, "1", "1", "1", "8.0", "2", t0 * 1000 + 59999, "16"]]
+        if "contract/kline/" in url:
+            return {"data": {"time": [t0, t0 + 60], "close": [9.0, 9.5], "amount": [18.0, 0], "vol": [2, 3]}}
+        if "funding_rate/history" in url:
+            return {"data": {"resultList": [{"settleTime": (t0 + 3600) * 1000, "fundingRate": -0.001}], "totalPage": 1}}
+        if "contract/depth/" in url:
+            return {"data": {"bids": [[1.0, 10, 1]], "asks": [[1.1, 5, 1]]}}
+        return None
+    monkeypatch.setattr(fe, "get", fake)
+    m = {"m": "mexc_spot", "s": "XUSDT", "base": "X"}
+    assert fe.bars_mexc(m, t0, t0 + 60, NoPace()) == {t0: (8.0, 16.0)}
+    pp = fe.bars_mexc(dict(m, m="mexc_perp", s="X_USDT", mult=10), t0, t0 + 120, NoPace())
+    assert pp == {t0: (9.0, 18.0), t0 + 60: (9.5, 285.0)}            # amount 0 -> contracts x mult x close
+    assert fe.fund_mexc(dict(m, m="mexc_perp"), t0, t0 + 7200, NoPace()) == [(t0 + 3600, -0.001)]
+    b, a = fe.book({"m": "mexc_perp", "s": "X_USDT", "mult": 10}, NoPace())
+    assert b == [(1.0, 100.0)] and a == [(1.1, 50.0)]
+
+
+def test_gatefill_fills_only_empty_minutes(tmp_path, monkeypatch, capsys):
+    gf = _mod("gatefill")
+    t0 = 1_800_000_000 // 3600 * 3600
+    d = str(tmp_path)
+    _write(d, "gate_spot", "X_USDT", "X", t0, np.array([np.nan, np.nan, 3.0]), [0, 0, 30])
+    _write(d, "gate_perp", "X_USDT", "X", t0, np.array([np.nan, 2.0, np.nan]), [0, 20, 0])
+    uni = {"t0": t0, "t1": t0 + 180, "markets": [{"m": "gate_spot", "s": "X_USDT", "base": "X", "qv": 1},
+                                                   {"m": "gate_perp", "s": "X_USDT", "base": "X", "mult": 10, "qv": 1}]}
+    json.dump(uni, open(os.path.join(d, "universe.json"), "w"))
+    monkeypatch.setattr(gf, "calibrate", lambda spot, **k: (0, "base" if spot else "contracts"))
+    arch = [(t0, 4.0, 1.5), (t0 + 60, 5.0, 1.6), (t0 + 120, 6.0, 9.9)]
+    monkeypatch.setattr(gf, "download", lambda biz, typ, ym, mk, cache=None: ("ok", arch))
+    gf.cmd_fill(type("A", (), {"dir": d, "only": ""})())
+    sp = json.load(gzip.open(os.path.join(d, "bars", "gate_spot", "X_USDT.json.gz"), "rt"))
+    pp = json.load(gzip.open(os.path.join(d, "bars", "gate_perp", "X_USDT.json.gz"), "rt"))
+    assert sp["c"] == [1.5, 1.6, 3.0] and sp["q"][:2] == [6.0, 8.0]          # base vol x close; API minute kept
+    assert pp["c"] == [1.5, 2.0, 9.9] and pp["q"][0] == 60.0 and pp["q"][1] == 20  # contracts x mult x close
+    assert "FILL DONE" in capsys.readouterr().out
 
 
 def test_fetch_add_markets(monkeypatch, tmp_path):

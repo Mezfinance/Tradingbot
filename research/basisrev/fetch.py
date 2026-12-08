@@ -4,7 +4,7 @@ Question (Jerome, 12-07): much of the carry paper book's P&L came from the perp-
 Can wide gaps between a perp and its spot (same venue), or between venues (perp/perp, spot/spot, perp/spot), be
 predicted to close and traded at real cost? This script only collects; study.py does the backtest.
 
-Venues: Bybit, Binance, OKX, Gate, Bitget, spot + USDT perps (KuCoin / MEXC keep too little 1m history).
+Venues: Bybit, Binance, OKX, Gate, Bitget, spot + USDT perps + MEXC spot + perps (12-08, Jerome has an account; KuCoin keeps too little 1m history).
 Universe: USDT markets with 24 h volume >= --min-qvol whose base has >= 2 such markets across the venues.
 
     python fetch.py probe                                    # one symbol per market: bars, funding, book parsed
@@ -34,8 +34,8 @@ from tapes import f, get  # noqa: E402
 MIN = 60
 GATE_MAX_PTS = 9900   # Gate: "Maximum 10000 points ago are allowed" for 1m candles (margin for clock drift)
 MARKETS = ["bybit_spot", "bybit_perp", "binance_spot", "binance_perp", "okx_spot", "okx_perp",
-           "gate_spot", "gate_perp", "bitget_spot", "bitget_perp"]
-RPS = {"bybit": 8.0, "binance": 6.0, "okx": 8.0, "gate": 7.0, "bitget": 8.0}
+           "gate_spot", "gate_perp", "bitget_spot", "bitget_perp", "mexc_spot", "mexc_perp"]
+RPS = {"bybit": 8.0, "binance": 6.0, "okx": 8.0, "gate": 7.0, "bitget": 8.0, "mexc": 5.0}
 
 
 class Pacer:
@@ -127,6 +127,37 @@ def bars_gate(m, t0, t1, pace):
     return out
 
 
+def bars_mexc(m, t0, t1, pace):
+    """MEXC spot /api/v3/klines (1000/call) or contract kline Min1 (2000/call, 'amount' = USDT turnover)."""
+    out = {}
+    if m["m"].endswith("spot"):
+        a = int(t0)
+        while a < t1:
+            b = min(int(t1), a + 999 * MIN)
+            pace.wait()
+            rows = get("https://api.mexc.com/api/v3/klines", {"symbol": m["s"], "interval": "1m", "startTime": a * 1000,
+                                                              "endTime": b * 1000 + 59_999, "limit": 1000}, tag=m["m"]) or []
+            for r in rows if isinstance(rows, list) else []:
+                out[int(r[0]) // 1000] = (f(r[4]), f(r[7]))   # [open_t, o, h, l, c, base_vol, close_t, quote_vol]
+            a = b + MIN
+    else:
+        a = int(t0)
+        while a < t1:
+            b = min(int(t1), a + 1999 * MIN)
+            pace.wait()
+            d = (get(f"https://contract.mexc.com/api/v1/contract/kline/{m['s']}", {"interval": "Min1", "start": a, "end": b},
+                     tag=m["m"]) or {}).get("data") or {}
+            ts, cl, am, vo = d.get("time") or [], d.get("close") or [], d.get("amount") or [], d.get("vol") or []
+            for i, t in enumerate(ts):
+                c = f(cl[i]) if i < len(cl) else None
+                q = f(am[i]) if i < len(am) else None
+                if not q and c and i < len(vo):
+                    q = abs(f(vo[i]) or 0) * m.get("mult", 1.0) * c
+                out[int(t)] = (c, q)
+            a = b + MIN
+    return {k: v for k, v in out.items() if t0 <= k < t1}
+
+
 def bars_bitget(m, t0, t1, pace):
     spot = m["m"].endswith("spot")
     url = ("https://api.bitget.com/api/v2/spot/market/history-candles" if spot
@@ -204,6 +235,19 @@ def fund_bitget(m, t0, t1, pace):
     return out
 
 
+def fund_mexc(m, t0, t1, pace):
+    out = []
+    for page in range(1, 30):
+        pace.wait()
+        d = (get("https://contract.mexc.com/api/v1/contract/funding_rate/history", {"symbol": m["s"], "page_num": page,
+                                                                                    "page_size": 100}, tag=m["m"]) or {}).get("data") or {}
+        rows = d.get("resultList") or []
+        out += [(int(r["settleTime"]) // 1000, f(r.get("fundingRate"))) for r in rows if isinstance(r, dict) and r.get("settleTime")]
+        if len(rows) < 100 or min(int(r["settleTime"]) for r in rows) < t0 * 1000 or page >= (d.get("totalPage") or 1):
+            break
+    return out
+
+
 # ------------------------------------------------------------------ order books: (bids, asks) as [(price, qty_base)]
 def _pairs(rows, mult=1.0):
     out = []
@@ -238,6 +282,13 @@ def book(m, pace):
             d = get("https://api.gateio.ws/api/v4/futures/usdt/order_book", {"contract": m["s"], "limit": 200}, tag=m["m"]) or {}
         mult = 1.0 if spot else m.get("mult", 1.0)
         return _pairs(d.get("bids"), mult), _pairs(d.get("asks"), mult)
+    if v == "mexc":
+        if spot:
+            d = get("https://api.mexc.com/api/v3/depth", {"symbol": m["s"], "limit": 1000}, tag=m["m"]) or {}
+        else:
+            d = (get(f"https://contract.mexc.com/api/v1/contract/depth/{m['s']}", {"limit": 500}, tag=m["m"]) or {}).get("data") or {}
+        mult = 1.0 if spot else m.get("mult", 1.0)
+        return _pairs(d.get("bids"), mult), _pairs(d.get("asks"), mult)
     if v == "bitget":
         if spot:
             d = (get("https://api.bitget.com/api/v2/spot/market/orderbook", {"symbol": m["s"], "limit": 150}, tag=m["m"]) or {}).get("data") or {}
@@ -248,8 +299,10 @@ def book(m, pace):
     return [], []
 
 
-BARS = {"bybit": bars_bybit, "binance": bars_binance, "okx": bars_okx, "gate": bars_gate, "bitget": bars_bitget}
-FUND = {"bybit": fund_bybit, "binance": fund_binance, "okx": fund_okx, "gate": fund_gate, "bitget": fund_bitget}
+BARS = {"bybit": bars_bybit, "binance": bars_binance, "okx": bars_okx, "gate": bars_gate, "bitget": bars_bitget,
+        "mexc": bars_mexc}
+FUND = {"bybit": fund_bybit, "binance": fund_binance, "okx": fund_okx, "gate": fund_gate, "bitget": fund_bitget,
+        "mexc": fund_mexc}
 
 
 def borrowable():
@@ -365,12 +418,14 @@ def cmd_probe(a):
     print("borrowable:", {k: len(v) for k, v in borrowable().items()})
     test = {"bybit_spot": "BTCUSDT", "bybit_perp": "BTCUSDT", "binance_spot": "BTCUSDT", "binance_perp": "BTCUSDT",
             "okx_spot": "BTC-USDT", "okx_perp": "BTC-USDT-SWAP", "gate_spot": "BTC_USDT", "gate_perp": "BTC_USDT",
-            "bitget_spot": "BTCUSDT", "bitget_perp": "BTCUSDT"}
+            "bitget_spot": "BTCUSDT", "bitget_perp": "BTCUSDT", "mexc_spot": "BTCUSDT", "mexc_perp": "BTC_USDT"}
     for n in MARKETS:
         v = n.split("_")[0]
         pace = Pacer(RPS[v])
         mult = 1.0
-        if n in ("okx_perp", "gate_perp"):
+        if a.only and n not in a.only.split(","):
+            continue
+        if n in ("okx_perp", "gate_perp", "mexc_perp"):
             mult = next((x["mult"] for x in tapes.REG[n].markets() if x["s"] == test[n]), 1.0)
         m = {"m": n, "s": test[n], "base": "BTC", "mult": mult}
         try:

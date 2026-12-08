@@ -189,6 +189,11 @@ def do_base(job):
             k = kind_of(ma["m"], mb["m"])
             if k is None or k not in a.kinds or ra["t0"] != rb["t0"] or len(ca) != len(cb):
                 continue
+            va = ma["m"].split("_")[0]
+            if a.venues and (va not in a.venues or mb["m"].split("_")[0] not in a.venues):
+                continue
+            if a.by_venue and k == "PS-same":
+                k = f"PS-same:{va}"
             if cells is not None and k not in cells:
                 continue
             res = do_pair(base, k, ma, ra, ca, qa, mb, rb, cb, qb, None if cells is None else [cells[k]])
@@ -357,8 +362,11 @@ def main():
     ap.add_argument("--min-n", type=int, default=30)
     ap.add_argument("--top", type=int, default=25)
     ap.add_argument("--save-trades", default="")
+    ap.add_argument("--venues", default="", help="keep only pairs whose legs are both on these venues (e.g. bybit,gate)")
+    ap.add_argument("--by-venue", action="store_true", help="report PS-same per venue (PS-same:bybit, ...) with its own grid, walk-forward and splits")
     a = ap.parse_args()
     a.kinds = set(a.kinds.split(","))
+    a.venues = set(v for v in a.venues.split(",") if v)
     uni = json.load(open(os.path.join(a.dir, "universe.json")))
     a.borrow = {k: set(v) for k, v in (uni.get("borrow") or {}).items()}
     bks = book_stats(os.path.join(a.dir, "books.jsonl.gz"))
@@ -375,7 +383,7 @@ def main():
     print(f"basisrev study {time.strftime('%Y-%m-%d %H:%M', time.gmtime())} UTC | {len(jobs)} bases, "
           f"{sum(len(ms) for _, ms in jobs)} markets, window {days:.1f} d | books for {len(bks)} markets | "
           f"min bar ${a.min_bar_usd:.0f}, base {a.base_min} m, lag {a.lag} m, persist {a.persist}, fee x{a.fee_mult}, "
-          f"borrow {a.borrow_pd}%/d, size cap: 4-side walk <= {a.slip_cap}% (max ${a.max_usd:,.0f})", flush=True)
+          f"borrow {a.borrow_pd}%/d, venues {','.join(sorted(a.venues)) or 'all'}{' (PS-same split by venue)' if a.by_venue else ''}, size cap: 4-side walk <= {a.slip_cap}% (max ${a.max_usd:,.0f})", flush=True)
     A = a
     acc, pst = {}, []
     for k, (ag, p) in enumerate(run_jobs(a, [(b, ms, None) for b, ms in jobs])):
