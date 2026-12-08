@@ -2,6 +2,9 @@
 
 Full dated status history of this repo, moved verbatim out of CLAUDE.md on 2026-11-28 to keep CLAUDE.md small. Newest entries first. Add detailed entries here; keep only a short summary in CLAUDE.md "Current state".
 
+### 2026-12-08 20:32 UTC: new $6k/day criteria; unlocks fully closed
+- Jerome: "for $6000 a day we're not looking to deploy hundreds of thousands of capital, we're looking for low capital outlay, high frequency and high win%/mean". Unlock shorts tie up ~$0.8M (44-day holds) for ~$829/d, so closed without running `check`; helper `unlocks` to destroy. Delisting / warning shorts are probably low-frequency (multi-day holds, few events). Families that fit (fast capital turnover, public data, simple): funding-settlement minute drift on extreme-funding perps, alt wick / liquidation-cascade fades held minutes, Polymarket 15-min crypto markets (AU legality unchecked). Awaiting Jerome's pick.
+
 ### 2026-12-08 ~19:50 UTC: unlock E-30/X+14 last check (Jerome)
 - Jerome: "ok, check that one" (the long-hold row: short 30 d before, cover 14 d after; +4.45% raw / +3.91% hedged, t 2.1, halves unchecked). `backtest.py check` (md5 56be7666): that cell by year, half, OI now, unlock size, recipient, venue; raw, BTC-hedged and excess vs the same-day mean of every other coin (no unlock within 30 d) shorted on the same days, so plain alt-short beta in 2025-26 shows as excess ~0; 90% range of the mean by month-block bootstrap (his bar: low end must be > 0); variants no stop / 1x isolated floor -100% / stop when a daily close >= +25% or +50% (cover next open); worst 10 with their control. Runs on helper `unlocks` -> /tmp/ul/check.txt. Results pending.
 
