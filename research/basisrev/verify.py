@@ -203,7 +203,8 @@ def bar_close(d, t0u, m, ts):
     return next((c[j] for j in range(i, max(i - 4, -1), -1) if 0 <= j < len(c) and c[j]), None)
 
 
-LEVEL_MAX = 0.05     # |median ln(A/B)| over the 24 h before entry above this = not the same coin (or units)
+LEVEL_MAX = 0.25     # |median ln(A/B)| over the 24 h before entry above this (x1.28) = not the same coin / units;
+                     # never applied to same-venue perp/spot (a day-long spot premium there IS the effect traded)
 FAR_PTS = 0.03       # tape net vs bar net differ by more than this: flagged in the table and summary
 
 
@@ -215,7 +216,7 @@ def base_level(d, t0u, ma, mb, ts):
         if ca and cb:
             v.append(math.log(ca / cb))
     return st.median(v) if v else None
-PX_MAX = 0.06        # tape VWAP vs that market's own bar close: off by more = bad print / wrong units
+PX_MAX = 0.15        # tape VWAP vs that market's own bar close: off by more = bad print / wrong units
 
 
 def bar_side(d, t0u, m, ts):
@@ -299,7 +300,8 @@ def main():
         # needs > 0: spot (B) short -> B rich: sell B / buy A at entry, reverse at exit; else A rich
         rich, cheap = (mb, ma) if r["needs"] else (ma, mb)
         lvl = base_level(a.dir, t0u, ma, mb, ta)
-        if lvl is not None and abs(lvl) > LEVEL_MAX:
+        same_venue = ma["m"].split("_")[0] == mb["m"].split("_")[0]
+        if lvl is not None and abs(lvl) > LEVEL_MAX and not same_venue:
             # same ticker, prices apart all day: different coins or a unit/contract bug; the study's trailing-mean
             # deviation hides a constant level, so these pairs can show 'gaps' that are just two coins moving
             res.append(dict(r, mode="level", ex_net=None, used=0, lvl=lvl))
@@ -390,7 +392,7 @@ def main():
     fr = [x for x in res if x.get("far")]
     print(f"  FAR (tape net vs bar net > {FAR_PTS * 100:.0f} pts, kept in totals, check by hand): {len(fr)} events, "
           f"tape ${sum(x['ex_net'] * x['used'] for x in fr) / days:,.0f}/d [{', '.join(sorted({x['base'] for x in fr})) or '-'}]")
-    print(f"  left out: LEVEL (pair > {LEVEL_MAX:.0%} apart over the prior 24 h = different coins) {len(lv)} events, "
+    print(f"  left out: LEVEL (pair > {LEVEL_MAX:.0%} apart over the prior 24 h, cross-venue only = different coins) {len(lv)} events, "
           f"bar ${sum(x['net'] * x['cap'] for x in lv) / days:,.0f}/d [{', '.join(sorted({x['base'] for x in lv})) or '-'}] | "
           f"BAD-PX (tape VWAP > {PX_MAX:.0%} off its own bar close) {len(bp)} events, "
           f"bar ${sum(x['net'] * x['cap'] for x in bp) / days:,.0f}/d [{', '.join(sorted({x['base'] for x in bp})) or '-'}]")

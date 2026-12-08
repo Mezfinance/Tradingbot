@@ -2,6 +2,9 @@
 
 Full dated status history of this repo, moved verbatim out of CLAUDE.md on 2026-11-28 to keep CLAUDE.md small. Newest entries first. Add detailed entries here; keep only a short summary in CLAUDE.md "Current state".
 
+### 2026-12-08 ~08:10 UTC: basisrev LEVEL guard loosened
+- The 5% LEVEL guard dropped EUL binance_perp/binance_spot (-7.1% over the prior 24 h): same coin, and a day-long Binance spot premium on these negative-funding coins is the effect being traded. verify.py (md5 5f50704a): LEVEL only cross-venue and only > 25% apart (QNT x3.6 still caught; ACE bitget/binance -11% now kept), BAD-PX at 15%. The Binance perp archive cache (DIR/aggt) is reused on rerun.
+
 ### 2026-12-08 ~08:00 UTC: basisrev verify full-data read; Binance perp tape fix
 - Full-data verify (before the guards): 110 events re-priced, 77 no fill, 44 Bybit rich leg; bar net +3.17% vs tape +2.95% (med +4.23 / +3.98), halves +2.68% ($81/d) / +3.03% ($140/d), tape $110/d vs bar $165/d; short-spot borrow-unknown n40 +4.44% $127/d, borrowable n18 +6.27% $24/d, no short spot n52 +0.66% -$41/d. Bybit-perp/Binance-spot rows priced and positive (EUL +15.2/+10.4%, VANA +7.6%, MOVE +8.9%).
 - The no-fills on EUL/VANA/MEME/BIGTIME/MOVE were all HTTP 400 from fapi /aggTrades on the binance_perp cheap leg: Binance serves startTime queries there only for the past 48 h. verify.py (md5 421e552b): older USD-M legs read the public daily archive (data.binance.vision/data/futures/um/daily/aggTrades), cached in DIR/aggt, last 3 days in memory; LAST_ERR cleared per tape call (old errors no longer stick to later rows). Test `test_verify_binance_perp_uses_archive_past_48h`.

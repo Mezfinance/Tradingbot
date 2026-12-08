@@ -257,7 +257,7 @@ def test_verify_drops_level_mismatch_and_bad_prints(monkeypatch, tmp_path, capsy
     out = capsys.readouterr().out
     assert "LEVEL okx_perp/binance_spot sat -127.3% apart" in out
     assert "BAD-PX" in out and "tape 3.6 vs bar 1" in out
-    assert "LEVEL (pair > 5% apart over the prior 24 h = different coins) 1 events" in out and "[QNT]" in out
+    assert "LEVEL (pair > 25% apart over the prior 24 h, cross-venue only = different coins) 1 events" in out and "[QNT]" in out
     assert "events re-priced 0" in out
 
 
