@@ -123,3 +123,18 @@ def test_rhythm_skips_second_stamps(tmp_path, capsys):
     rhythm.main()
     out = capsys.readouterr().out
     assert "skipped 1 records" in out and "analysed 1" in out and "gate_perp" in out
+
+
+def test_recheck_reprices_with_live_spread(tmp_path, monkeypatch, capsys):
+    import recheck
+    r = rhythm.analyse(_rec(_clock_tape(), bid=0.99995, ask=1.00005), [1, 5], 0.2, random.Random(0))
+    r["v"], r["s"] = "gate_spot", "X_USDT"
+    p = tmp_path / "rows.jsonl"
+    p.write_text(json.dumps(r, default=str) + "\n")
+    # live book: 100 bps wide -> the 5 s rule (mv ~40 bps) must stop passing
+    monkeypatch.setattr(recheck, "get", lambda *a, **k: {"bids": [["0.995", "100"]], "asks": [["1.005", "100"]]})
+    monkeypatch.setattr(recheck.time, "sleep", lambda s: None)
+    sys.argv = ["recheck", str(p), "--samples", "2", "--gap", "0"]
+    recheck.main()
+    out = capsys.readouterr().out
+    assert "1 pass the screen" in out and "(0 still pass)" in out
