@@ -2,6 +2,12 @@
 
 Full dated status history of this repo, moved verbatim out of CLAUDE.md on 2026-11-28 to keep CLAUDE.md small. Newest entries first. Add detailed entries here; keep only a short summary in CLAUDE.md "Current state".
 
+### 2026-12-08 ~00:10 UTC: cross-venue CEX arbitrage, steps 1-2 built (research/cexarb)
+- Jerome: after the carry book's leg P&L, look at gaps between venues too: is there money in cross-venue CEX arbitrage? Coordinator scope: spot-spot and perp-perp across Binance, Bybit, OKX, Gate, Bitget, KuCoin, MEXC, Upbit/Bithumb (KRW), Coinbase, Kraken (+ HTX); pre-funded vs transfer-based vs perp-perp kept apart; Solana CEX-DEX (gaplog) not redone; same-venue basis left to the basisrev thread.
+- `capture.py` (md5 e35d6df7): reuses the tapes.py adapters for market lists, 10 s rounds of bulk book tickers in parallel, USDT normalisation (KRW via Upbit KRW-USDT, so the kimchi premium shows up as KRW-leg gaps), 1000X perp scaling, median mismatch drop, quotes compared only when fetched within 3 s. Logs crossed pairs, perp-perp watch rows, depth walks, transfer status (6 venues public), funding (7 perp venues), volumes. Episode $ counts the first depth read once (no refill assumption).
+- `report.py` (md5 50f70cdc): sections 0-3 as in LAYOUT. Synthetic tests in `tests/test_cexarb.py` (walk maths, fx/1000X/contract sizes, mismatch drop, episodes, perp convergence P&L). Sandbox can't reach exchanges: `--probe` checks every endpoint live on the helper first (new ones: KuCoin futures allTickers, Upbit/Bithumb multi-market orderbook, the six transfer-status endpoints, MEXC/Bitget/KuCoin funding).
+- Known limits: REST snapshots every 10 s, not websockets (a sub-second gap is invisible, a stale ticker can fake one; 2+ round episodes and depth reads are the trustworthy part); VIP 0 taker fees; no latency or queue; withdrawal times not measured.
+
 ### 2026-12-07 ~23:30 UTC: CEX wash-bot probe passed on all 19 markets; Gate perp timestamp fix
 - Probe (helper `cexwash`, syd): every market returns markets, tickers and trades. Tape depth as expected (Bybit spot 60, Bitget/KuCoin/MEXC perp 100, MEXC spot ~200, HTX ~2,900).
 - Bug: Gate futures `create_time_ms` is seconds with 3 decimals, so gate_perp tapes had second stamps (span 0 s). Fixed in tapes.py (md5 077962fe; any second stamp is also lifted to ms). rhythm.py (md5 eb1d1865) skips second-stamp records and takes several tape files (a later file replaces a market+symbol), so gate_perp is rerun into its own file with `--only gate_perp`.
