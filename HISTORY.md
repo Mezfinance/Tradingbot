@@ -2,6 +2,20 @@
 
 Full dated status history of this repo, moved verbatim out of CLAUDE.md on 2026-11-28 to keep CLAUDE.md small. Newest entries first. Add detailed entries here; keep only a short summary in CLAUDE.md "Current state".
 
+### 2026-12-08 ~00:00 UTC: basisrev probe passed on 8 of 10 markets; Gate history + volume fix
+- Probe (helper basisrev, syd): Bybit, Binance, OKX, Bitget spot+perp return full 1m history 13 days back, funding and books. Gate serves only the last 10,000 1m points (~6.9 days): fetch.py (md5 96da0131) now asks Gate for that window only, so Gate's minutes before it stay empty and Gate pairs fall almost entirely in the second time half (their walk-forward is one-sided). Gate futures candles report 'sum' (quote volume) as 0: USD volume now = contracts x multiplier x close when sum is 0/missing.
+
+### 2026-12-08 ~00:15 UTC: perp-spot gap reversion + cross-venue gap study, steps 1-2 built (research/basisrev)
+- Jerome: much of the carry paper book's money was made or lost on the perp-spot gap, not funding, so study predicting and trading gap reversion on CEXs, and also arbitrage across CEX venues.
+- `fetch.py` (md5 54b33b7a, stdlib, reuses `research/cexwash/tapes.py` venue lists): 1m bars (close + USD volume) for 14 days on Bybit/Binance/OKX/Gate/Bitget spot + USDT perps (markets >= $200k 24 h volume on bases listed on >= 2 markets), funding settlements per perp, Bybit + Gate borrowable lists, and order-book snapshots (levels within 3%) for sizing. Sandbox can't reach exchanges: parsers tested on fixture payloads; `probe` checks them live and shows each venue's history depth (Gate's 1m history may stop short of 14 days).
+- `study.py` (md5 0747ca44, numpy): four pair kinds (PS-same, PP-x, SS-x, PS-x); deviation of the log gap from its trailing 24 h mean; grid entry 0.25-5% x max hold 10 m-24 h x exit at 0 / half; signal at a minute close where both legs traded >= $500 (previous traded minute agrees), fill at the next minute's close; net of taker fees on 4 fills, book half spreads on 4 fills, perp funding in the hold, 0.44%/d borrow on a short spot leg; size = book depth cap (4-side walk <= 0.5%, max $100k); walk-forward on time halves; splits by z, funding agreement, volume, new listing, borrow need, size; top pairs by $/day. Synthetic AR(1) gap with 2% shocks: half-life 3.5 m recovered, 0.5-1% cells +1% net.
+- Caveat: closes are last prints (up to ~59 s apart), so illiquid pairs show fake gaps; the 1-minute fill lag and $500 minute filter cut but don't remove that. A positive screen needs step 3 (live bid/ask capture on the flagged pairs) before any money.
+
+### 2026-12-07 ~23:30 UTC: CEX wash-bot probe passed on all 19 markets; Gate perp timestamp fix
+- Probe (helper `cexwash`, syd): every market returns markets, tickers and trades. Tape depth as expected (Bybit spot 60, Bitget/KuCoin/MEXC perp 100, MEXC spot ~200, HTX ~2,900).
+- Bug: Gate futures `create_time_ms` is seconds with 3 decimals, so gate_perp tapes had second stamps (span 0 s). Fixed in tapes.py (md5 077962fe; any second stamp is also lifted to ms). rhythm.py (md5 eb1d1865) skips second-stamp records and takes several tape files (a later file replaces a market+symbol), so gate_perp is rerun into its own file with `--only gate_perp`.
+- No ticker bid/ask for kucoin_perp, Upbit, Bithumb, Coinbase: rhythm.py already falls back to the tape spread (median buy/sell print gap within 2 s) there; no change.
+
 ### 2026-12-07 ~23:40 UTC: CEX wash-bot rhythm study, steps 1-2 built (research/cexwash)
 - Jerome: CEX tapes have no addresses, but wash bots still show as rhythm (evenly spaced buys/sells, fixed sizes); run it on every venue the shortbook used and every listed coin, spot and perps.
 - `tapes.py` (md5 2d98abab): 19 markets, every USD-stable/KRW symbol, one REST call of the latest trades at the venue's max depth + bulk ticker. Tape depth is uneven: Bybit spot 60, KuCoin / MEXC perp / Bitget perp 100, the rest 500-2000, so the thin venues need the websocket capture before any call. Sandbox can't reach exchanges; parsing is tested on fixture payloads and `--probe` checks it live on the helper.

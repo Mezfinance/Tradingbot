@@ -240,8 +240,9 @@ class GatePerp(Market):
         for x in d:
             if not isinstance(x, dict): continue
             sz = f(x.get("size")) or 0
-            ts = x.get("create_time_ms") or (f(x.get("create_time")) or 0) * 1000
-            out.append((int(float(ts)), 1 if sz > 0 else -1, f(x["price"]), abs(sz) * m["mult"]))
+            # futures create_time_ms is SECONDS with 3 decimals (e.g. 1796685189.123), unlike spot's ms string
+            ts = f(x.get("create_time_ms")) or f(x.get("create_time")) or 0
+            out.append((int(round(ts * 1000)) if ts < 1e11 else int(ts), 1 if sz > 0 else -1, f(x["price"]), abs(sz) * m["mult"]))
         return out
 
 
@@ -508,7 +509,7 @@ def run_market(v, out_path, done, lock, krw, min_qvol, max_per, stats):
             tr = v.trades(m)
         except Exception as e:  # noqa: BLE001
             LAST_ERR[v.name] = f"parse {type(e).__name__}: {e}"; tr = []
-        tr = sorted(x for x in tr if x[2] and x[3] is not None)
+        tr = sorted((x[0] * 1000 if 1e9 <= x[0] < 1e11 else x[0], x[1], x[2], x[3]) for x in tr if x[2] and x[3] is not None)  # any s-stamp -> ms
         if not tr:
             n_empty += 1
         else:

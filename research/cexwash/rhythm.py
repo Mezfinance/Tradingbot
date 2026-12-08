@@ -150,6 +150,8 @@ def series(ev, by_size):
 
 
 def analyse(rec, holds, lat, rng):
+    if rec.get("t") and 1e9 <= rec["t"][0] < 1e11:   # second-resolution stamps (gate_perp before the 12-07 fix): no timing
+        return None
     ev = events(rec)
     if len(ev) < 30: return None
     span_s = (ev[-1][0] - ev[0][0]) / 1000
@@ -291,7 +293,7 @@ def report(rows, holds, top):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("tapes")
+    ap.add_argument("tapes", nargs="+", help="one or more tape files; a later file's record replaces an earlier one for the same market+symbol")
     ap.add_argument("--lat", type=float, default=0.2, help="seconds from the fire print to our order")
     ap.add_argument("--holds", default="1,5,30")
     ap.add_argument("--top", type=int, default=40)
@@ -300,19 +302,26 @@ def main():
     a = ap.parse_args()
     holds = [float(x) if "." in x else int(x) for x in a.holds.split(",")]
     rng = random.Random(a.seed)
-    rows, n = [], 0
-    try:
-        with gzip.open(a.tapes, "rt") as fh:
-            for ln in fh:
-                try:
-                    rec = json.loads(ln)
-                except Exception:  # noqa: BLE001
-                    continue
-                n += 1
-                r = analyse(rec, holds, a.lat, rng)
-                if r: rows.append(r)
-    except (EOFError, OSError) as e:
-        print(f"(tape file cut short: {e}; using {n} records)")
+    rows, n, skipped_s = {}, 0, 0
+    for path in a.tapes:
+        try:
+            with gzip.open(path, "rt") as fh:
+                for ln in fh:
+                    try:
+                        rec = json.loads(ln)
+                    except Exception:  # noqa: BLE001
+                        continue
+                    if not rec.get("t"): continue
+                    n += 1
+                    if 1e9 <= rec["t"][0] < 1e11: skipped_s += 1
+                    r = analyse(rec, holds, a.lat, rng)
+                    if r:
+                        rows[(r["v"], r["s"])] = r
+        except (EOFError, OSError) as e:
+            print(f"({path} cut short: {e}; records so far kept)")
+    rows = list(rows.values())
+    if skipped_s:
+        print(f"skipped {skipped_s} records with second-resolution timestamps (rerun those markets with the fixed tapes.py)")
     print(f"records {n}, analysed {len(rows)} (>= 30 events); lat {a.lat}s holds {holds}; tol +-max({REL_TOL:.0%}, {ABS_TOL}s), min gap {MIN_GAP}s")
     if not rows:
         return
