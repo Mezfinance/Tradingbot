@@ -2,6 +2,10 @@
 
 Full dated status history of this repo, moved verbatim out of CLAUDE.md on 2026-11-28 to keep CLAUDE.md small. Newest entries first. Add detailed entries here; keep only a short summary in CLAUDE.md "Current state".
 
+### 2026-12-08 ~13:30 UTC: unlock probe2 result; backtest.py built
+
+probe2 (part F, helper `unlocks`): index 374 protocols; CoinGecko coins/list 20,951 ids; 31,243 events on 191 perp coins (dates 2011..2102). Events >= 0.5% of max supply, past 2 y: 1,446 = 60.2/month on 120 coins, 10.4/month on coins with OI >= $10M now; categories insiders 354, privateSale 281, noncirculating 222, farming 190, ecosystem 132, airdrop 112; size 0.5-1% 736, 1-2% 330, 2-5% 194, 5%+ 186. Next 6 months 325 (59 on OI >= $10M; STRK insiders 12-14, ARB insiders 12-15). Caveats seen: the same unlock listed per category (VVV 3 rows on 2025-01-27), launch-day 'unlocks' (S, PENGU, MELANIA, MON) that are really new listings, suspected ticker clashes (AEON 100%, RAM). Built step 2 `research/unlocks/backtest.py` (md5 c7221a71) with those three fixes (coin-day merge, perp >= 30 d old at entry, price sanity vs the perp) plus funding, impact, OI/turnover cap, BTC-hedged column, one position per coin. Tests `tests/test_unlocks_backtest.py`.
+
 ### 2026-12-08 ~13:05 UTC: unlock probe result; part F from the free DefiLlama index
 
 Probe on new helper `unlocks` (syd; `cexdex` busy with listgap): Bybit 854 + Gate 1,044 USDT perps, 1,137 bases, 71 with OI >= $10M. api.llama.fi/emissions HTTP 402 (paid). Free and working: defillama-datasets.llama.fi/emissionsProtocolsList (377 slugs as plain strings), emissionsIndex (23.8 MB, 374 protocols: protocolSlug, gecko_id, maxSupply, circSupply, totalLocked, events, unlockEvents, nextEvent ...; no symbol field), defillama.com/unlocks Next.js data (572 KB, same rows). Part C matched 0 because the slug list has no symbols. GitHub DefiLlama/emissions-adapters 404. probe.py (md5 51aae1d5) adds part F: events from the index, gecko_id -> symbol via CoinGecko coins/list, % of max supply, counts per month/category/size on perp coins, events.json. Test `test_index_events`.
