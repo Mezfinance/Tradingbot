@@ -2,6 +2,11 @@
 
 Full dated status history of this repo, moved verbatim out of CLAUDE.md on 2026-11-28 to keep CLAUDE.md small. Newest entries first. Add detailed entries here; keep only a short summary in CLAUDE.md "Current state".
 
+### 2026-12-08 ~22:55 UTC: flush fades first run + truncation fix
+- study.txt (156 perps, 90 d, 70,546 raw signals >= 2%, cap $10k): starred cells (CI low > 0, both halves +) are all k3 down 8%: vol>=3x hold 60 n212 +1.86% $335/d; vol>=0 hold 15 n346 +1.21% $316/d; vol>=3x hold 15 n235 +1.47% 65% win $219/d; vol>=3x hold 5 n249 +1.13% $190/d. 32 of 192 cells mean > 0. Up-spike fades all lose; 2-3% moves lose (k5 down 2% hold 5: n11,321 -0.63%).
+- Walk-forward broken: H1 n 3-19 vs H2 n 99-327 per cell (k1 up 8% H1 +12% on n 3 then H2 -1.7%). Suspect: klines() broke out of the page loop when get() returned None after retries (rate limit at 4 threads / 8 rps), keeping only the recent part of a coin's history; not yet confirmed (bars.log per-coin counts asked).
+- flush.py md5 46397f23: page retried 6x (5-30 s waits), WARN line when still failing; `bars --resume` keeps a file only if it has >= 95% of the minutes since max(start, launch); study prints COVERAGE (coins starting after mid, median bars/coin).
+
 ### 2026-12-08 ~20:50 UTC: alt flush fades backtest built (Jerome picked it)
 - Jerome 20:34: "as long as it's a scalable strategy that can start with making $100-$300 per day with 10k and 6k per day with 300k, I'm in"; 20:35 picked "Alt wick / liquidation fades" on the card. Rough screen given before building: ~30-80 flushes/day on ~400 perps x $10-30k depth-capped size x ~0.5% net = ~$1.5-12k/day if an edge exists, capital reused every few minutes (depth binds, not capital); funding-settlement ~$0.5-1k/d cap, Polymarket 15-min ~$1-3k/d + AU legality, delisting shorts too infrequent.
 - `research/flushfade/flush.py` (md5 39ae999e): probe / bars (1m, 90 d, perps >= $2M/day) / books (snapshot) / study (fade at next-minute open, holds 5-60 min, fee + half spread + book-walk cost with depth halved, size min(cap, 2% hour turnover, depth), all cells with day-block bootstrap and halves, walk-forward pick, winner at $2k/$10k/$30k caps with $/day and open positions, market-wide vs idiosyncratic, worst 10). Synthetic 30 coins x 90 d study ran in ~19 s. New helper `flush` (syd, 1 GB). Results pending.

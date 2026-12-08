@@ -116,9 +116,18 @@ def klines(sym, start, end):
     """1m bars [start, end) in seconds -> list of (t, o, h, l, c, turnover) ascending."""
     rows, e = {}, end
     while e > start:
-        res = get("kline", {"category": "linear", "symbol": sym, "interval": "1", "start": start * 1000,
-                            "end": (e - 1) * 1000, "limit": 1000})
-        lst = (res or {}).get("list") or []
+        res = None
+        for i in range(6):  # a failed page used to end the coin's history early (silent truncation)
+            res = get("kline", {"category": "linear", "symbol": sym, "interval": "1", "start": start * 1000,
+                                "end": (e - 1) * 1000, "limit": 1000})
+            if res is not None:
+                break
+            time.sleep(5 + 5 * i)
+        if res is None:
+            print(f"  WARN {sym}: kline page failed 6x at {time.strftime('%Y-%m-%d %H:%M', time.gmtime(e))}, history cut",
+                  flush=True)
+            break
+        lst = res.get("list") or []
         if not lst:
             break
         for r in lst:
@@ -185,7 +194,14 @@ def cmd_bars(a):
     json.dump(u, open(os.path.join(a.dir, "universe.json"), "w"))
     end = int(time.time()) // M * M
     start = end - int(a.days * 86400)
-    todo = [r for r in u if not (a.resume and os.path.exists(os.path.join(a.dir, "bars", r["symbol"] + ".csv.gz")))]
+    def complete(r):  # resume keeps a file only if it covers >= 95% of the minutes since max(start, launch)
+        p = os.path.join(a.dir, "bars", r["symbol"] + ".csv.gz")
+        if not os.path.exists(p):
+            return False
+        with gzip.open(p, "rt") as f:
+            n = sum(1 for _ in f)
+        return n >= 0.95 * (end - max(start, r["launch"])) / M
+    todo = [r for r in u if not (a.resume and complete(r))]
     print(f"universe {len(u)}, to fetch {len(todo)}, window {time.strftime('%Y-%m-%d %H:%M', time.gmtime(start))} .. "
           f"{time.strftime('%Y-%m-%d %H:%M', time.gmtime(end))} UTC, {a.threads} threads at {a.rps} rps", flush=True)
     lock, done = threading.Lock(), [0]
@@ -367,7 +383,7 @@ def cmd_study(a):
     Ms = [float(x) for x in a.vols.split(",")]
     Hs = [int(x) for x in a.holds.split(",")]
     caps = [float(x) for x in a.caps.split(",")]
-    sigs, t_lo, t_hi, btc = [], None, None, {}
+    sigs, t_lo, t_hi, btc, cov = [], None, None, {}, []
     for r in u:
         p = os.path.join(a.dir, "bars", r["symbol"] + ".csv.gz")
         if not os.path.exists(p):
@@ -378,6 +394,7 @@ def cmd_study(a):
         if r["symbol"] == "BTCUSDT":
             btc = {b[0]: b[4] for b in bars}
             continue
+        cov.append((len(bars), bars[0][0], r["symbol"]))
         s, t, o = find_signals(bars, ks, Ds, r["symbol"])
         attach_exits(s, t, o, Hs)
         sigs.extend(s)
@@ -401,6 +418,10 @@ def cmd_study(a):
         bmove = abs(bt1 / bt0 - 1) if bt0 and bt1 else 0
         s["mkt"] = len(coins) >= 5 or bmove >= 0.01
     mid = t_lo + (t_hi - t_lo) / 2
+    late = [c for c in cov if c[1] > mid]
+    names = ", ".join(c[2] + " " + time.strftime("%m-%d", time.gmtime(c[1])) for c in sorted(late)[:12])
+    print(f"COVERAGE: {len(cov)} coins with bars; {len(late)} start after the half-way point ({names}); "
+          f"median bars/coin {sorted(c[0] for c in cov)[len(cov) // 2]:,}" if cov else "COVERAGE: none")
     print(f"FLUSH FADES on {len({s['sym'] for s in sigs})} Bybit perps, {days:.1f} days "
           f"({time.strftime('%Y-%m-%d', time.gmtime(t_lo))} .. {time.strftime('%Y-%m-%d', time.gmtime(t_hi))}), "
           f"{len(sigs)} raw signals >= {min(Ds)*100:g}%; books for {len(books)} coins; entry = next minute open, "
