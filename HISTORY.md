@@ -2,6 +2,9 @@
 
 Full dated status history of this repo, moved verbatim out of CLAUDE.md on 2026-11-28 to keep CLAUDE.md small. Newest entries first. Add detailed entries here; keep only a short summary in CLAUDE.md "Current state".
 
+### 2026-12-08 ~06:35 UTC: cexarb helper jobs not progressing; procdiag.py
+- After the stuck report was killed (612 MB free), coins.py on arb.jsonl.gz still printed nothing for 3+ min although it takes ~1 s on a same-length synthetic log (load() reads only non-row lines; prints only at the end). Suspect: the arb2 capture runs at normal priority and is CPU-bound (rounds were already 21 s CPU-heavy), so `nice -n 19` jobs get ~1-2% of the helper's single shared CPU. `research/cexarb/procdiag.py [NAME]`: nice, CPU % over 3 s, total CPU, RSS, read/write position in each .jsonl.gz per python process; with NAME it renices those processes to 0.
+
 ### 2026-12-08 ~06:30 UTC: cexarb report memory fix
 - report_early2 (old 3.7 h file) sat > 1h45m after TICKER vs BOOK, alive, not OOM-killed: scan() kept every perp row of every pair that ever crossed (perp watch logs each once a minute for 24 h) and a ~1 KB dict per spot episode, on a 1 GB helper that also runs the arb2 capture -> page thrash.
 - report.py (md5 185a7109): perp-perp trades are built while the log streams (`_perp_step` per (pair, E): close on convergence / 24 h, else open at gross - 4 fees >= E; censored at the pair's last sighting; same rules as before), `Ep` episode class with __slots__ and dict-style access, one shared key tuple per pair, gc disabled in main(), '(scan done: N spot episodes, M perp trades, peak memory X MB)' line. Synthetic 611-round log (393k episodes, 40k perp trades): output identical, peak 567 -> 299 MB, ~11 s.
