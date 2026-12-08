@@ -2,6 +2,10 @@
 
 Full dated status history of this repo, moved verbatim out of CLAUDE.md on 2026-11-28 to keep CLAUDE.md small. Newest entries first. Add detailed entries here; keep only a short summary in CLAUDE.md "Current state".
 
+### 2026-12-08 ~23:50 UTC: live paper recorder for the dump-buy
+- Jerome asked whether the edge is net of fees and slippage (answer: net of fee, half spread and a modelled book walk from one quiet-time snapshot, priced on 1m bar opens; the real fill in a dump is unmeasured and could turn it negative), then "start that now" = build the live paper recorder.
+- `research/flushfade/live.py` (md5 de410874, stdlib + flush/multi): `run` (poll bulk ticker every 2 s, minute closes, 3-min drop first crossing 5%/8%, kline volume confirm >= 3x, one thread per event: entry book walk $2k/$10k/$30k, venue books, exit books at +5/15/30/60, bar opens after 90 s) -> /tmp/ff/live.jsonl; `report` (bar net vs live net per size and hold, entry/exit fill gaps in bps, event list). Tests `tests/test_flushfade_live.py` (walk, vol_ratio, event end to end + report). Caveats: REST polling lags a real bot 0-2 s + a request; real fills queue behind faster bots; 8% dumps were ~2-4/day in the (truncated) first study, so a week gives maybe 15-25 8% events plus more 5% ones for the fill gap.
+
 ### 2026-12-08 ~23:15 UTC: multi-venue + leverage dump-buy study built
 - Jerome 22:51-22:54: would multi-venue incl. DEX scale it to $300k; can we use spot (it's a long); "give me the full result study with leverage included multi venue spot and perp". Rough answer given: same dump hits all venues at once, so more depth per signal, not more signals; perps ~3-6x Bybit depth, spot +1-2x (alt spot thin, 0.1% fee), DEX small.
 - `research/flushfade/multi.py` (md5 5b35865a): `xbooks [--probe] [--repeat 3 --every 600] [--append]` and `lev [--k 3 --move 8 --vol 3 --holds 15,60 --slots 2 --stop-slip 0.003]`; venue fees in FEES (public base tier; Upbit 0.05%, Bithumb 0.04%, DEX 0.3%). Sets: bybit perp / perps no binance / all perps / perps + spot / + dex. Tests `tests/test_flushfade_multi.py` (4). Full suite: 1 unrelated env failure (test_health needs `solders`).
