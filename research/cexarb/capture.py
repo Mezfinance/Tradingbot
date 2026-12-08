@@ -400,6 +400,9 @@ class Capture:
         self.logged = {}     # (base, A, B) -> (askA, bidB, t) last row written (rows repeat only on change or each 60 s)
         self.prev_keys = set()
         self.w = {}
+        self.fxv = {}         # KRW venue -> its own KRW->USDT rate
+        self.krw_quotes = {}
+        self.depth_busy = False
 
     def write(self, rec):
         if self.out is None: return
@@ -442,7 +445,8 @@ class Capture:
         v = T.REG[n]
         try:
             if n in ("upbit_spot", "bithumb_spot"):
-                qs = q_krw(v, self.krw_syms(n))
+                with self.lock:
+                    qs = dict(self.krw_quotes.get(n) or {})
             elif n == "coinbase_spot":
                 with self.lock:
                     qs = dict(self.cb_quotes)
@@ -453,8 +457,34 @@ class Capture:
         t1 = time.time()
         if n not in ("coinbase_spot", "upbit_spot", "bithumb_spot"):    # those carry their own times
             qs = {s: (*x, (t0 + t1) / 2) for s, x in qs.items()}
+            self.lag[n] = round(t1 - t0, 2)
         res[n] = qs
-        self.lag[n] = round(t1 - t0, 2)
+
+    def krw_loop(self, n, stop):
+        """Upbit / Bithumb sweeps take 4-10 s, so they run in their own loop (chunk-stamped quotes) instead of holding
+        up every round. Each sweep also reads the venue's own KRW-USDT book: KRW prices are put in USDT at that
+        venue's rate (Bithumb's USDT trades ~0.5% off Upbit's, which made fake Bithumb gaps on 12-08)."""
+        v = T.REG[n]
+        while not stop.is_set():
+            t0 = time.time()
+            try:
+                qs = q_krw(v, self.krw_syms(n) + ["KRW-USDT"])
+            except Exception as e:  # noqa: BLE001
+                T.LAST_ERR[n] = f"quote {type(e).__name__}: {e}"; qs = {}
+            u = qs.pop("KRW-USDT", None)
+            if u and u[0] and u[1]:
+                with self.lock:
+                    self.fxv[n] = 2.0 / (u[0] + u[1])
+            if qs:
+                with self.lock:
+                    self.krw_quotes[n] = qs
+            self.lag[n] = round(time.time() - t0, 2)
+            stop.wait(max(0.5, self.a.every - (time.time() - t0)))
+
+    def fxq(self, n, quote):
+        if quote == "KRW" and n in self.fxv:
+            return self.fxv[n]
+        return self.fx.get(quote, 1.0)
 
     def krw_syms(self, n):
         """KRW-venue markets whose coin trades on another venue (the rest can't make a pair)."""
@@ -496,10 +526,10 @@ class Capture:
                 if s not in mk or not bid or not ask or bid <= 0 or ask <= 0 or ask < bid * 0.5: continue
                 if now - t > self.a.stale: continue
                 b, quote, cm, k = mk[s]
-                u = self.fx.get(quote, 1.0) / k
+                fxq = self.fxq(n, quote)
+                u = fxq / k
                 cmult = cm if n in ("okx_perp", "gate_perp", "kucoin_perp", "mexc_perp") else 1.0
                 bu, au = bid * u, ask * u
-                fxq = self.fx.get(quote, 1.0)
                 bd = bsz * cmult * bid * fxq if bsz else None     # $ at the top level (size in contract units x price per unit)
                 ad = asz * cmult * ask * fxq if asz else None
                 by[b].append((n, kind_of(n), bu, au, bd, ad, t, fee, s))
@@ -539,7 +569,7 @@ class Capture:
             def rd(side, r):
                 mk = self.mk[r[0]][r[8]]
                 cm = mk[2] if r[0] in ("okx_perp", "gate_perp", "kucoin_perp", "mexc_perp") else 1.0
-                res[side] = (depth(r[0], r[8], cm), time.time(), self.fx.get(mk[1], 1.0) / mk[3])
+                res[side] = (depth(r[0], r[8], cm), time.time(), self.fxq(r[0], mk[1]) / mk[3])
             ta = threading.Thread(target=rd, args=("a", A)); tb = threading.Thread(target=rd, args=("b", B))
             ta.start(); tb.start(); ta.join(15); tb.join(15)
             if not (res.get("a") and res.get("b") and res["a"][0] and res["b"][0]):
@@ -598,6 +628,9 @@ class Capture:
         threading.Thread(target=self.side_loop, args=(stop,), daemon=True).start()
         if "coinbase_spot" in self.names:
             threading.Thread(target=self.coinbase_loop, args=(stop,), daemon=True).start()
+        for n in ("upbit_spot", "bithumb_spot"):
+            if n in self.names:
+                threading.Thread(target=self.krw_loop, args=(n, stop), daemon=True).start()
         t_end = time.time() + a.hours * 3600
         i = 0
         last_flush = time.time()
@@ -623,12 +656,20 @@ class Capture:
             if ended:
                 self.write({"k": "e", "t": round(now, 1), "e": ended})
             self.write({"k": "r", "t": round(now, 1), "n": nchk, "nb": len(by), "drop": drop, "nx": len(crossed),
-                        "nnet": sum(1 for c in crossed if c[1] > 0), "lag": self.lag, "ok": sorted(n for n, q in res.items() if q)})
+                        "nnet": sum(1 for c in crossed if c[1] > 0), "lag": self.lag, "ok": sorted(n for n, q in res.items() if q),
+                        "fxk": {n: round(1 / x, 2) for n, x in self.fxv.items()}})
             if rows:
                 self.write({"k": "x", "t": round(now, 1), "x": rows})
             cands = [c for c in crossed if a.depth_min <= c[1] and c[0] < a.max_gross]
-            if cands:
-                self.confirm(cands)
+            if cands and not self.depth_busy:      # depth reads run beside the rounds, one batch at a time
+                self.depth_busy = True
+
+                def _bg(c=cands):
+                    try:
+                        self.confirm(c)
+                    finally:
+                        self.depth_busy = False
+                threading.Thread(target=_bg, daemon=True).start()
             stats["x"] += len(crossed); stats["net"] += sum(1 for c in crossed if c[1] > 0)
             i += 1
             if time.time() - last_flush > 60:
@@ -657,6 +698,13 @@ def probe(a):
         for s in [s for s, x in c.mk.get("coinbase_spot", {}).items() if x[0] in ("BTC", "ETH", "SOL")][:6]:
             d = get(f"https://api.exchange.coinbase.com/products/{s}/ticker", tag="coinbase_spot") or {}
             if d.get("bid"): c.cb_quotes[s] = (f(d["bid"]), f(d["ask"]), f(d.get("bid_size")), f(d.get("ask_size")), time.time())
+    for n in ("upbit_spot", "bithumb_spot"):
+        if n in c.names:
+            qs = q_krw(T.REG[n], c.krw_syms(n) + ["KRW-USDT"])
+            u = qs.pop("KRW-USDT", None)
+            if u and u[0]: c.fxv[n] = 2.0 / (u[0] + u[1])
+            c.krw_quotes[n] = qs
+    print("KRW per venue (KRW per USDT): " + " ".join(f"{n}={1 / x:.2f}" for n, x in c.fxv.items()) + f"  (global {1 / c.fx['KRW']:.2f})")
     res = c.round()
     for n in c.names:
         qs = res.get(n) or {}
@@ -716,7 +764,21 @@ def main():
     ap.add_argument("--depth-min", type=float, default=0.001, help="depth read for crossed pairs netting at least this")
     ap.add_argument("--depth-max", type=int, default=12, help="depth reads per round")
     ap.add_argument("--watch-h", type=float, default=24.0, help="keep logging a perp-perp pair this long after its last cross")
+    ap.add_argument("--stop", action="store_true", help="stop every other running capture.py (helper has no pkill) and exit")
     a = ap.parse_args()
+    if a.stop:
+        import signal
+        me, n = os.getpid(), 0
+        for pid in os.listdir("/proc"):
+            if not pid.isdigit() or int(pid) == me: continue
+            try:
+                cmd = open(f"/proc/{pid}/cmdline", "rb").read().split(b"\0")
+            except OSError:
+                continue
+            if any(c.endswith(b"capture.py") for c in cmd) and b"--stop" not in cmd:
+                os.kill(int(pid), signal.SIGTERM); n += 1
+                print("stopped", pid, b" ".join(cmd).decode(errors="replace")[:120])
+        print(f"stopped {n} capture process(es)"); return
     bad = [x for x in a.only.split(",") if x and x not in T.REG]
     if bad:
         sys.exit(f"unknown market(s) {bad}; known: {','.join(T.REG)}")

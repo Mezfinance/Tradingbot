@@ -113,7 +113,7 @@ def test_report_episodes_and_perp(tmp_path, capsys):
     p = str(tmp_path / "arb.jsonl.gz")
     _synthetic_log(p)
     R = RP.load([p])
-    a = types.SimpleNamespace(accounts="bybit,gate,mexc", size=10000.0)
+    a = types.SimpleNamespace(accounts="bybit,gate,mexc", size=10000.0, krw_conv=0.001, recount_min=30.0, inv=10000.0, turns=2.0)
     rep = RP.Rep(R, a)
     eps = rep.scan()
     e = next(x for x in eps if x["key"] == ("FOO", "gate_spot", "bybit_spot"))
@@ -125,7 +125,7 @@ def test_report_episodes_and_perp(tmp_path, capsys):
     assert baz["sus"] == "contract" and abs(baz["dur"] - 100) < 1e-6   # rows deduped, end marker dates the end
     rep.run()
     out = capsys.readouterr().out
-    assert "SPOT-SPOT PRE-FUNDED" in out and "PERP-PERP" in out
+    assert "SPOT-SPOT PRE-FUNDED" in out and "PERP-PERP" in out and "REALISTIC" in out
     # perp trade: entry gross 1%, cost 2*(0.00055+0.0005)=0.0021, exit at i=80: bidA1 1.003, askB1 1.004
     exp = (1.003 / 1.00 - 1) - (1.004 / 1.01 - 1) - 0.0021
     assert "E +0.00%: n 1" in out
@@ -165,3 +165,21 @@ def test_contract_mismatch():
     assert C.contract_mismatch(w, "X", "gate_spot", "kucoin_spot") is False
     assert C.contract_mismatch(w, "X", "gate_spot", "bitget_spot") is True
     assert C.contract_mismatch(w, "X", "gate_spot", "mexc_spot") is None
+
+
+def test_realistic_dedups_pairs_and_recounts(tmp_path, capsys):
+    p = str(tmp_path / "arb.jsonl.gz")
+    _synthetic_log(p)
+    a = types.SimpleNamespace(accounts="", size=10000.0, krw_conv=0.001, recount_min=30.0, inv=1e9, turns=1.0)
+    rep = RP.Rep(RP.load([p]), a)
+    base = dict(n=3, dur=60.0, d=None, cm=None, sus="", gross=0.02, maxnet=0.01, top=None)
+    eps = [dict(base, key=("X", "gate_spot", "bybit_spot"), start=1000, end=1100, net=0.01, usd=50.0),
+           dict(base, key=("X", "mexc_spot", "bybit_spot"), start=1010, end=1090, net=0.01, usd=40.0),   # same sell book, overlapping
+           dict(base, key=("X", "gate_spot", "bybit_spot"), start=1500, end=1600, net=0.01, usd=50.0),   # reopen within 30 min
+           dict(base, key=("X", "gate_spot", "upbit_spot"), start=5000, end=5100, net=0.01, usd=30.0)]   # KRW leg pays conversion
+    rep.realistic(eps)
+    out = capsys.readouterr().out
+    line = next(ln for ln in out.splitlines() if "all venues" in ln)
+    # kept: 50 (first) + 30 * (0.009/0.01) = 77 over rep.days
+    exp = (50 + 27) / rep.days
+    assert f"$/day {exp:9,.0f}" in line

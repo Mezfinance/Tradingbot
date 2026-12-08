@@ -148,6 +148,13 @@ class Rep:
             print(f"   {m:14s} answered {okc[m] / len(rs):6.1%}  fetch median {med(lag[m]):.2f}s  p90 {sorted(lag[m])[int(0.9 * (len(lag[m]) - 1))] if lag[m] else 0:.2f}s")
         print(f"   coins on 2+ venues per round median {med([r['nb'] for r in rs]):.0f}; pairs checked {med([r['n'] for r in rs]):.0f}; "
               f"mismatch drops {med([r['drop'] for r in rs]):.0f}; crossed {med([r['nx'] for r in rs]):.0f}; net>0 {med([r.get('nnet', 0) for r in rs]):.0f}")
+        fk = [r["fxk"] for r in rs if r.get("fxk")]
+        if fk:
+            for n in sorted({k for x in fk for k in x}):
+                vals = [x[n] for x in fk if n in x]
+                print(f"   {n} own KRW per USDT median {med(vals):.2f} (min {min(vals):.2f} max {max(vals):.2f})")
+        elif any("upbit_spot" in (r.get("ok") or []) for r in rs):
+            print("   !! log has no per-venue KRW rate (pre-fix capture): Bithumb prices used Upbit's USDT rate, so Bithumb gaps are biased")
         w = self.R.get("w", [])
         if w:
             print("   transfer status coins known: " + " ".join(f"{k}={len(v)}" for k, v in w[-1]["w"].items()))
@@ -240,7 +247,7 @@ class Rep:
             groups.append((f"accounts {'/'.join(sorted(self.acc))}", lambda e: venue(e['key'][1]) in self.acc and venue(e['key'][2]) in self.acc))
         for gname, fn in groups:
             sub = [e for e in eps if fn(e)]
-            print(f"\n-- {gname}: {len(sub)} episodes ({len(sub) / self.days:.0f}/day), 2+ rounds {sum(1 for e in sub if e['n'] >= 2)}")
+            print(f"\n-- {gname}: {len(sub)} episodes ({len(sub) / self.days:.0f}/day), 2+ rounds {sum(1 for e in sub if self.two(e))}")
             print(f"   {'net at first sight':20s} {'eps/day':>8s} {'2+rnd':>6s} {'len med':>8s} {'depth n':>8s} {'$/ep med':>9s} {'$/day 2+':>10s} {'$/day all':>10s}")
             for lo, hi in BUCKETS:
                 bs = [e for e in sub if lo <= e["net"] < hi]
@@ -254,20 +261,84 @@ class Rep:
             same = [e for e in two if e["cm"] is False]
             print(f"   TOTAL $/day: 2+ rounds {sum(e['usd'] for e in two) / self.days:,.0f} (contracts confirmed same: {sum(e['usd'] for e in same) / self.days:,.0f}); "
                   f"all {sum(e['usd'] for e in sub) / self.days:,.0f}")
+        self.realistic(eps)
         self.by_table(eps, "venue pair", lambda e: f"{e['key'][1]} -> {e['key'][2]}")
         self.by_table(eps, "coin", lambda e: e["key"][0])
         self.transfer_split(eps)
         self.inventory(eps)
 
+    def realistic(self, eps):
+        """The episode table counts every venue pair of a coin and every reopening of a gap as fresh money. Here:
+        (1) 2+ round episodes only; (2) a KRW leg pays --krw-conv (KRW<->USDT conversion back to the other venue's
+        quote); (3) the same (coin, buy, sell) counts at most once per --recount-min (a reopened gap is mostly the
+        same stale quote whose depth was already taken); (4) per coin, episodes that overlap in time and share a buy
+        or sell venue compete for the same book: the best one is kept (greedy by $). Then per-venue inventory turns:
+        what one direction can move per day is capped at --inv x --turns per coin and venue pair."""
+        a = self.a
+        cand = []
+        for e in eps:
+            if not self.two(e): continue
+            krw = bool({e["key"][1], e["key"][2]} & KRW)
+            net = e["net"] - (a.krw_conv if krw else 0.0)
+            if net <= 0: continue
+            cand.append(dict(e, usd_r=e["usd"] * net / e["net"], net_r=net, krw=krw))
+        last = {}
+        kept1 = []
+        for e in sorted(cand, key=lambda e: e["start"]):
+            k = e["key"]
+            if k in last and e["start"] - last[k] < a.recount_min * 60: continue
+            last[k] = e["start"]; kept1.append(e)
+        by_coin = defaultdict(list)
+        for e in kept1:
+            by_coin[e["key"][0]].append(e)
+        kept = []
+        for b, es in by_coin.items():
+            acc = []
+            for e in sorted(es, key=lambda e: -e["usd_r"]):
+                if any(not (e["end"] < x["start"] or e["start"] > x["end"]) and ({e["key"][1], e["key"][2]} & {x["key"][1], x["key"][2]}) for x in acc):
+                    continue
+                acc.append(e)
+            kept += acc
+        flow = defaultdict(float)
+        capped = []
+        cap = a.inv * a.turns * self.days
+        for e in sorted(kept, key=lambda e: e["start"]):
+            b, A, B = e["key"]
+            sz = e["usd_r"] / max(e["net_r"], 1e-9)       # $ traded
+            k = (b, A, B)
+            room = cap - flow[k]
+            if room <= 0: continue
+            f = min(1.0, room / max(sz, 1e-9))
+            flow[k] += sz * f
+            capped.append(dict(e, usd_c=e["usd_r"] * f))
+        print(f"\n   REALISTIC (2+ rounds, KRW conversion {a.krw_conv:.2%}, same pair once per {a.recount_min:g} min, one episode per coin+venue at a time, "
+              f"inventory ${a.inv:,.0f} x {a.turns:g} turns/day per coin and direction):")
+        groups = [("all venues", lambda e: True), ("no KRW leg", lambda e: not e["krw"]), ("KRW leg", lambda e: e["krw"])]
+        if self.acc:
+            groups.append(("accounts " + "/".join(sorted(self.acc)), lambda e: venue(e["key"][1]) in self.acc and venue(e["key"][2]) in self.acc))
+            groups.append(("accounts + Upbit/Bithumb", lambda e: venue(e["key"][1]) in self.acc | {"upbit", "bithumb"} and venue(e["key"][2]) in self.acc | {"upbit", "bithumb"}))
+        for gname, fn in groups:
+            sub = [e for e in capped if fn(e)]
+            same = [e for e in sub if e["cm"] is False]
+            half = self.t0 + (self.t1 - self.t0) / 2
+            h1 = sum(e["usd_c"] for e in sub if e["start"] < half); h2 = sum(e["usd_c"] for e in sub if e["start"] >= half)
+            top = defaultdict(float)
+            for e in sub: top[e["key"][0]] += e["usd_c"]
+            tops = sorted(top.items(), key=lambda kv: -kv[1])[:5]
+            tot = sum(top.values())
+            print(f"     {gname:26s} eps/day {len(sub) / self.days:7.0f}  $/day {tot / self.days:9,.0f}  (halves {h1 / self.days * 2:,.0f} / {h2 / self.days * 2:,.0f}; "
+                  f"contract-confirmed {sum(e['usd_c'] for e in same) / self.days:,.0f}; depth-read share {sum(e['usd_c'] for e in sub if e['d']) / max(tot, 1e-9):.0%})  "
+                  f"top: " + ", ".join(f"{b} {v / max(tot, 1e-9):.0%}" for b, v in tops))
+
     def by_table(self, eps, label, keyf, top=20):
         agg = defaultdict(lambda: [0, 0, 0.0, []])
         for e in eps:
-            if e["n"] < 2 or e["net"] >= 0.1: continue
+            if not self.two(e) or e["net"] >= 0.1: continue
             a = agg[keyf(e)]
             a[0] += 1; a[1] += e["dur"]; a[2] += e["usd"]; a[3].append(e["net"])
         print(f"\n   by {label} (2+ round episodes, net < 10%), top {top} by $/day:")
         for k, (n, dur, usd, nets) in sorted(agg.items(), key=lambda kv: -kv[1][2])[:top]:
-            print(f"     {k:34s} eps/day {n / self.days:7.1f}  net med {pct(med(nets))}  hours in gap/day {dur / 3600 / self.days:5.1f}  $/day {usd / self.days:9.0f}")
+            print(f"     {k:34s} eps/day {n / self.days:7.1f}  net med {pct(med(nets))}  pair-hours in gap/day {dur / 3600 / self.days:6.1f}  $/day {usd / self.days:9.0f}")
 
     def status(self, e):
         w = nearest(self.R.get("w", []), e["start"])
@@ -413,6 +484,10 @@ def main():
     ap.add_argument("paths", nargs="+")
     ap.add_argument("--accounts", default="bybit,gate,mexc", help="venues Jerome can trade (comma list); '' to skip")
     ap.add_argument("--size", type=float, default=10000.0, help="max $ per episode / position")
+    ap.add_argument("--krw-conv", type=float, default=0.001, help="cost of the KRW<->USDT conversion on a KRW leg (fee + half spread)")
+    ap.add_argument("--recount-min", type=float, default=30.0, help="count the same (coin, buy, sell) at most once per this many minutes")
+    ap.add_argument("--inv", type=float, default=10000.0, help="inventory $ per coin per venue (pre-funded)")
+    ap.add_argument("--turns", type=float, default=2.0, help="rebalance transfers per day per coin and direction")
     a = ap.parse_args()
     R = load(a.paths)
     if not R.get("r"):
