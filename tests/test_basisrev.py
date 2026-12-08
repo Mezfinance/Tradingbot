@@ -276,3 +276,35 @@ def test_verify_binance_perp_uses_archive_past_48h(tmp_path):
     assert tr == [(t + 5, 10.0, 2.0, -1), (t + 30, 10.2, 3.0, 1)]
     v = ve.side_vwap({"m": "binance_perp", "s": "EULUSDT"}, t)
     assert v[-1] == (10.0, 20.0) and abs(v[1][0] - 10.2) < 1e-9
+
+
+def test_inventory_carry_variants(tmp_path, capsys, monkeypatch):
+    import gzip as _gz
+    inv = _mod("inventory")
+    d = str(tmp_path)
+    t0 = 1_800_000_000
+    n = 14 * 1440
+    mk = lambda m, s: {"m": m, "s": s, "base": "EUL", "fee": 0.001}
+    uni = {"t0": t0, "t1": t0 + n * 60, "markets": [mk("bybit_perp", "EULUSDT"), mk("binance_spot", "EULUSDT"),
+                                                     mk("okx_perp", "EUL-USDT-SWAP")]}
+    json.dump(uni, open(os.path.join(d, "universe.json"), "w"))
+    fund_bb = [[t0 + 3600 * 8 * (k + 1), -0.01] for k in range(42)]       # -1% per 8 h = -42% over the window
+    fund_ok = [[t0 + 3600 * 8 * (k + 1), -0.001] for k in range(42)]
+    spot = [1.0] * (n // 2) + [1.1] * (n - n // 2)
+    for m, s, rec in (("bybit_perp", "EULUSDT", {"c": [1.0] * n, "fund": fund_bb}),
+                      ("okx_perp", "EUL-USDT-SWAP", {"c": [1.0] * n, "fund": fund_ok}),
+                      ("binance_spot", "EULUSDT", {"c": spot})):
+        os.makedirs(os.path.join(d, "bars", m), exist_ok=True)
+        with _gz.open(os.path.join(d, "bars", m, s + ".json.gz"), "wt") as fh:
+            json.dump(rec, fh)
+    with _gz.open(os.path.join(d, "t.jsonl.gz"), "wt") as fh:
+        fh.write(json.dumps(["PS-x", 0, 0, 0.05, 0.06, 0.0, 1400, 30, 4.0, 1, 1e6, 0,
+                             "EUL bybit_perp/binance_spot", 2, 100, 130]) + "\n")
+    monkeypatch.setattr(sys, "argv", ["inventory.py", "--dir", d, "--trades", os.path.join(d, "t.jsonl.gz")])
+    inv.main()
+    out = capsys.readouterr().out
+    ln = [x for x in out.splitlines() if x.strip().startswith("EUL")][0]
+    assert "  -42.0      |" in ln                 # A: -42% x $1,400 / 14 d
+    assert "-4.2 okx_perp" in ln                  # B: OKX -4.2% x 1,400 / 14
+    assert "+10.0 (" in ln                        # C: +10% spot x 1,400 / 14
+    assert "TOTAL trades(bar) $+5/d" in out and "DONE" in out

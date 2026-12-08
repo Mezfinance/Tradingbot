@@ -2,6 +2,11 @@
 
 Full dated status history of this repo, moved verbatim out of CLAUDE.md on 2026-11-28 to keep CLAUDE.md small. Newest entries first. Add detailed entries here; keep only a short summary in CLAUDE.md "Current state".
 
+### 2026-12-08 ~08:30 UTC: basisrev verify final read; inventory.py
+- verify.out (all pairs, LEVEL cross-venue > 25%, Binance perp archive): 172 events re-priced, 0 no-fill, 23 Bybit rich legs unverifiable, FAR 27 events; LEVEL left out 36 events (ACE, EVAA, QNT; bar $43/d). Bar net +4.77% vs tape +4.50% (med +4.89 / +4.77), win 84%; halves +5.38% ($669/d) / +4.09% ($562/d); tape $615/d vs bar $763/d. Short spot borrow-unknown n98 +6.06% $637/d, borrowable n19 +5.62% $15/d, no short spot n55 +1.34% -$37/d. By base: EUL +140, VANA +80, MEME +77, THE +44, BIGTIME +35, ACE +26.
+- verify_bb.out (Bybit perp / Binance spot, standing Bybit hedge): 35 events, tape +6.60% (bar +6.70%), 100% win, halves +7.80% / +5.70%, $218/d; hedge funding -$333/d (ACE -55.6%, BIGTIME -32.9%, BLUR -18.2% over 14 d) -> TOTAL -$115/d. The spot premium and the deep negative funding come from the same crowding, so a standing perp short gives back what the trades earn.
+- inventory.py (md5 82fd6528): per base carry of the inventory under A Bybit hedge / B other perp venue / C unhedged / D part-time hedge (threshold on trailing 24 h funding). Binance margin borrow (option a) needs the MZF API key (interest rate history is a signed endpoint); not built.
+
 ### 2026-12-08 ~08:10 UTC: basisrev LEVEL guard loosened
 - The 5% LEVEL guard dropped EUL binance_perp/binance_spot (-7.1% over the prior 24 h): same coin, and a day-long Binance spot premium on these negative-funding coins is the effect being traded. verify.py (md5 5f50704a): LEVEL only cross-venue and only > 25% apart (QNT x3.6 still caught; ACE bitget/binance -11% now kept), BAD-PX at 15%. The Binance perp archive cache (DIR/aggt) is reused on rerun.
 
