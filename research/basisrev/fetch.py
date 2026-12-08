@@ -305,6 +305,7 @@ def fname(out, m):
 
 def fetch_market(m, t0, t1, pace, out):
     v = m["m"].split("_")[0]
+    tapes.LAST_ERR.pop(m["m"], None)
     raw = BARS[v](m, t0, t1, pace)
     n = int((t1 - t0) // MIN)
     c, q = [None] * n, [0.0] * n
@@ -316,6 +317,9 @@ def fetch_market(m, t0, t1, pace, out):
     if m["m"].endswith("perp"):
         fu = FUND[v](m, t0 - 86400, t1, pace)
         rec["fund"] = sorted({(int(t), r) for t, r in fu if r is not None and t0 - 86400 <= t <= t1})
+    e = tapes.LAST_ERR.get(m["m"], "")
+    if any(k in e for k in ("HTTP 429", "HTTP 418", "HTTP 403", "HTTP 5")):
+        rec["err"] = e[:200]  # rate limit / ban / server error during this fetch: refetched on the next run
     p = fname(out, m)
     os.makedirs(os.path.dirname(p), exist_ok=True)
     tmp = p + ".tmp"
@@ -323,6 +327,36 @@ def fetch_market(m, t0, t1, pace, out):
         json.dump(rec, fh, separators=(",", ":"))
     os.replace(tmp, p)
     return sum(1 for x in c if x is not None), n, len(rec.get("fund", []))
+
+
+def done_ok(p):
+    """True if a bars file exists, holds >= 1 bar and no rate-limit/server error (else it is refetched)."""
+    if not os.path.exists(p):
+        return False
+    try:
+        with gzip.open(p, "rt") as fh:
+            rec = json.load(fh)
+    except Exception:  # noqa: BLE001
+        return False
+    return not rec.get("err") and any(x is not None for x in rec.get("c") or [])
+
+
+def cmd_stop(a):
+    """Kill other fetch.py processes whose argv holds every --match token (e.g. bars,binance_perp)."""
+    want = ["fetch.py"] + [x for x in a.match.split(",") if x]
+    me, n = os.getpid(), 0
+    for pid in os.listdir("/proc"):
+        if not pid.isdigit() or int(pid) == me:
+            continue
+        try:
+            argv = open(f"/proc/{pid}/cmdline", "rb").read().decode(errors="replace").split("\0")
+        except Exception:  # noqa: BLE001
+            continue
+        if all(any(w in x for x in argv) for w in want) and any("python" in x for x in argv[:1]):
+            os.kill(int(pid), 15)
+            n += 1
+            print("stopped", pid, " ".join(argv).strip(), flush=True)
+    print(f"stopped {n}", flush=True)
 
 
 def cmd_probe(a):
@@ -383,6 +417,20 @@ def cmd_bars(a):
         for n in MARKETS:
             print(f"  {n}: {sum(1 for m in ms if m['m'] == n)}", flush=True)
     todo = uni["markets"]
+    if a.only and not a.add:
+        only = {x for x in a.only.split(",") if x}
+        todo = [m for m in todo if m["m"] in only]
+        print(f"--only {a.only}: {len(todo)} markets", flush=True)
+    if a.wait_log:
+        print(f"waiting for 'BOOKS DONE' in {a.wait_log} ...", flush=True)
+        while True:
+            try:
+                if "BOOKS DONE" in open(a.wait_log).read():
+                    break
+            except OSError:
+                pass
+            time.sleep(30)
+        print(time.strftime("%H:%M:%S"), "books done, starting bars", flush=True)
     if a.add:
         # add markets to an existing universe (e.g. one whose ticker list failed at setup) and fetch only those
         have = {(m["m"], m["s"]) for m in uni["markets"]}
@@ -415,9 +463,9 @@ def cmd_bars(a):
     stats, lock = {}, threading.Lock()
 
     def run(v, ms):
-        pace = Pacer(RPS[v])
+        pace = Pacer(a.rps or RPS[v])
         for m in sorted(ms, key=lambda x: -(x["qv"] or 0)):
-            if os.path.exists(fname(a.out, m)):
+            if done_ok(fname(a.out, m)):
                 with lock:
                     stats[v] = stats.get(v, 0) + 1
                 continue
@@ -485,7 +533,7 @@ def cmd_books(a):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("cmd", choices=["probe", "bars", "books"])
+    ap.add_argument("cmd", choices=["probe", "bars", "books", "stop"])
     ap.add_argument("--out", default="/tmp/br")
     ap.add_argument("--days", type=float, default=14)
     ap.add_argument("--min-qvol", type=float, default=200_000, help="skip markets under this 24 h USD volume")
@@ -493,8 +541,11 @@ def main():
     ap.add_argument("--repeat", type=int, default=1)
     ap.add_argument("--every", type=float, default=600)
     ap.add_argument("--add", default="", help="bars: add these markets to the existing universe.json and fetch only them")
+    ap.add_argument("--rps", type=float, default=0, help="bars: requests/s per venue (default per-venue RPS table)")
+    ap.add_argument("--wait-log", default="", help="bars: wait until this log contains 'BOOKS DONE' before fetching")
+    ap.add_argument("--match", default="", help="stop: comma tokens every killed process's argv must contain")
     a = ap.parse_args()
-    {"probe": cmd_probe, "bars": cmd_bars, "books": cmd_books}[a.cmd](a)
+    {"probe": cmd_probe, "bars": cmd_bars, "books": cmd_books, "stop": cmd_stop}[a.cmd](a)
 
 
 if __name__ == "__main__":

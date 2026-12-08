@@ -124,9 +124,41 @@ def test_fetch_add_markets(monkeypatch, tmp_path):
     monkeypatch.setitem(fe.tapes.REG, "binance_perp", FakeBP())
     got = []
     monkeypatch.setattr(fe, "fetch_market", lambda m, t0, t1, pace, out: got.append(m["s"]) or (1, 2, 0))
-    a = type("A", (), {"out": d, "add": "binance_perp", "only": "", "days": 14, "min_qvol": 100})()
+    a = type("A", (), {"out": d, "add": "binance_perp", "only": "", "days": 14, "min_qvol": 100,
+                         "rps": 0, "wait_log": ""})()
     fe.cmd_bars(a)
     u = json.load(open(os.path.join(d, "universe.json")))
     # X joins (base now on 2 markets); Y is alone on its base; Z is under min volume; only the new market is fetched
     assert [(m["m"], m["s"]) for m in u["markets"]] == [("bybit_perp", "XUSDT"), ("binance_perp", "XUSDT")]
     assert got == ["XUSDT"]
+
+
+def test_fetch_refetches_empty_and_rate_limited(monkeypatch, tmp_path):
+    fe = _mod("fetch")
+    d = str(tmp_path)
+    t0 = 1_800_000_000
+    mk = lambda m, s: {"m": m, "s": s, "base": s[:1], "mult": 1, "fee": 0.0005, "bid": 1, "ask": 1, "qv": 1e6}
+    uni = {"t0": t0, "t1": t0 + 180, "min_qvol": 100, "borrow": {},
+           "markets": [mk("binance_perp", "AUSDT"), mk("binance_perp", "BUSDT"), mk("binance_perp", "CUSDT"),
+                       mk("bybit_perp", "AUSDT")]}
+    json.dump(uni, open(os.path.join(d, "universe.json"), "w"))
+
+    # A: rate limited mid-fetch -> written with err; B: empty; C: good
+    def fake_bars(m, a0, a1, pace):
+        if m["s"] == "AUSDT":
+            fe.tapes.LAST_ERR[m["m"]] = "HTTP 429 https://fapi.binance.com/fapi/v1/klines 'Too many requests'"
+            return {t0: (1.0, 5.0)}
+        return {} if m["s"] == "BUSDT" else {t0: (1.0, 5.0), t0 + 60: (1.1, 5.0)}
+    monkeypatch.setitem(fe.BARS, "binance", fake_bars)
+    monkeypatch.setitem(fe.FUND, "binance", lambda m, a0, a1, pace: [])
+    for s in ("AUSDT", "BUSDT", "CUSDT"):
+        fe.fetch_market(mk("binance_perp", s), t0, t0 + 180, fe.Pacer(100), d)
+    ok = {s: fe.done_ok(fe.fname(d, mk("binance_perp", s))) for s in ("AUSDT", "BUSDT", "CUSDT")}
+    assert ok == {"AUSDT": False, "BUSDT": False, "CUSDT": True}
+    got = []
+    monkeypatch.setattr(fe, "fetch_market", lambda m, a0, a1, pace, out: got.append((m["m"], m["s"])) or (1, 3, 0))
+    a = type("A", (), {"out": d, "add": "", "only": "binance_perp", "days": 14, "min_qvol": 100,
+                       "rps": 3, "wait_log": ""})()
+    fe.cmd_bars(a)
+    # only binance_perp, and only the empty / rate-limited files are fetched again
+    assert sorted(got) == [("binance_perp", "AUSDT"), ("binance_perp", "BUSDT")]
