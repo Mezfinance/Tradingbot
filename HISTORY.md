@@ -2,6 +2,10 @@
 
 Full dated status history of this repo, moved verbatim out of CLAUDE.md on 2026-11-28 to keep CLAUDE.md small. Newest entries first. Add detailed entries here; keep only a short summary in CLAUDE.md "Current state".
 
+### 2026-12-08 ~23:15 UTC: multi-venue + leverage dump-buy study built
+- Jerome 22:51-22:54: would multi-venue incl. DEX scale it to $300k; can we use spot (it's a long); "give me the full result study with leverage included multi venue spot and perp". Rough answer given: same dump hits all venues at once, so more depth per signal, not more signals; perps ~3-6x Bybit depth, spot +1-2x (alt spot thin, 0.1% fee), DEX small.
+- `research/flushfade/multi.py` (md5 5b35865a): `xbooks [--probe] [--repeat 3 --every 600] [--append]` and `lev [--k 3 --move 8 --vol 3 --holds 15,60 --slots 2 --stop-slip 0.003]`; venue fees in FEES (public base tier; Upbit 0.05%, Bithumb 0.04%, DEX 0.3%). Sets: bybit perp / perps no binance / all perps / perps + spot / + dex. Tests `tests/test_flushfade_multi.py` (4). Full suite: 1 unrelated env failure (test_health needs `solders`).
+
 ### 2026-12-08 ~22:55 UTC: flush fades first run + truncation fix
 - study.txt (156 perps, 90 d, 70,546 raw signals >= 2%, cap $10k): starred cells (CI low > 0, both halves +) are all k3 down 8%: vol>=3x hold 60 n212 +1.86% $335/d; vol>=0 hold 15 n346 +1.21% $316/d; vol>=3x hold 15 n235 +1.47% 65% win $219/d; vol>=3x hold 5 n249 +1.13% $190/d. 32 of 192 cells mean > 0. Up-spike fades all lose; 2-3% moves lose (k5 down 2% hold 5: n11,321 -0.63%).
 - Walk-forward broken: H1 n 3-19 vs H2 n 99-327 per cell (k1 up 8% H1 +12% on n 3 then H2 -1.7%). Suspect: klines() broke out of the page loop when get() returned None after retries (rate limit at 4 threads / 8 rps), keeping only the recent part of a coin's history; not yet confirmed (bars.log per-coin counts asked).
