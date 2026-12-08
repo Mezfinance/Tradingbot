@@ -115,7 +115,7 @@ def test_fetch_add_markets(monkeypatch, tmp_path):
     json.dump(uni, open(os.path.join(d, "universe.json"), "w"))
 
     class FakeBP:
-        fee = 0.0005
+        fee, name = 0.0005, "binance_perp"
         def markets(self):
             return [{"s": "XUSDT", "base": "X", "quote": "USDT"}, {"s": "YUSDT", "base": "Y", "quote": "USDT"},
                     {"s": "ZUSDT", "base": "Z", "quote": "USDT"}]

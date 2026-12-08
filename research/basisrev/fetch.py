@@ -264,12 +264,26 @@ def borrowable():
     return out
 
 
+def tickers_retry(mk, ms, tries=4):
+    """bulk tickers, retried while fewer than half the markets carry a 24 h volume (a failed bulk call returns {})."""
+    tk = {}
+    for k in range(tries):
+        tk = mk.tickers() or {}
+        if sum(1 for m in ms if (tk.get(m["s"]) or (None, None, None))[2]) >= len(ms) / 2:
+            return tk
+        print(f"  {mk.name}: tickers carry volume for {sum(1 for m in ms if (tk.get(m['s']) or (None, None, None))[2])}/{len(ms)} "
+              f"markets, retry {k + 1} | {tapes.LAST_ERR.get(mk.name, '')}", flush=True)
+        time.sleep(5 * (k + 1))
+    return tk
+
+
 def universe(min_qvol, only=None):
     names = only or MARKETS
     rows = []
     for n in names:
         mk = tapes.REG[n]
-        ms, tk = mk.markets(), mk.tickers()
+        ms = mk.markets()
+        tk = tickers_retry(mk, ms)
         for m in ms:
             if m.get("quote") != "USDT" or not m.get("base"):
                 continue
@@ -378,7 +392,8 @@ def cmd_bars(a):
         rows = []
         for n in a.add.split(","):
             mk = tapes.REG[n]
-            ms, tk = mk.markets(), mk.tickers()
+            ms = mk.markets()
+            tk = tickers_retry(mk, ms)
             print(f"  add {n}: {len(ms)} markets, {len(tk)} tickers {tapes.LAST_ERR.get(n, '')}", flush=True)
             for m in ms:
                 bid, ask, qv = tk.get(m["s"], (None, None, None))
