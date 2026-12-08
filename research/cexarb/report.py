@@ -60,9 +60,35 @@ def _is_row(ln):
     return h.startswith('{"k":"x"') or h.startswith('{"k":"e"')
 
 
-def load(paths):
-    """Everything except the crossing rows ('x') and end markers ('e'), which are streamed by stream()."""
+def _canon_w(w, cache):
+    """Transfer snapshots ('w', every 30 min) hold ~20k venue/coin entries each and barely change between
+    snapshots: share identical entries (and contract strings) across snapshots so 30+ of them cost ~one."""
+    out = {}
+    for v, coins in (w or {}).items():
+        d = {}
+        for b, ent in coins.items():
+            try:
+                key = (b, json.dumps(ent, separators=(",", ":")))
+            except Exception:  # noqa: BLE001
+                d[b] = ent
+                continue
+            hit = cache.get(key)
+            if hit is None:
+                hit = cache[key] = ent
+            d[sys.intern(b) if isinstance(b, str) else b] = hit
+        out[sys.intern(v) if isinstance(v, str) else v] = d
+    return out
+
+
+def load(paths, from_h=None, to_h=None):
+    """Everything except the crossing rows ('x') and end markers ('e'), which are streamed by stream().
+    With from_h/to_h (hours after the first round) rounds and depth reads outside the window are never kept,
+    and only the transfer snapshot in force at the window start plus those inside it are kept."""
     R = defaultdict(list)
+    cache = {}
+    t00 = lo = None
+    hi = float("inf")
+    win = from_h is not None or to_h is not None
     for ln in lines(paths):
         if _is_row(ln):
             continue
@@ -70,10 +96,29 @@ def load(paths):
             r = json.loads(ln)
         except Exception:  # noqa: BLE001
             continue
-        R[r.get("k")].append(r)
+        k = r.get("k")
+        t = r.get("t", 0)
+        if k == "r" and t00 is None:
+            t00 = t
+            lo = t00 + 3600 * (from_h or 0.0)
+            if to_h is not None:
+                hi = t00 + 3600 * to_h
+        if k == "w":
+            r["w"] = _canon_w(r.get("w"), cache)
+            if win and lo is not None:
+                if t > hi:
+                    continue
+                if t < lo:          # keep only the latest snapshot before the window
+                    R["w"] = [x for x in R["w"] if x["t"] >= lo]
+        elif win and k in ("r", "d"):
+            if lo is None or not (lo <= t <= hi):
+                continue
+        R[k].append(r)
     for k in R:
         R[k].sort(key=lambda r: r["t"])
     R["_paths"] = paths
+    if win:
+        R["_win"] = (lo if lo is not None else 0.0, hi)
     return R
 
 
@@ -116,6 +161,22 @@ class Ep:
 
     def keys(self):
         return [k for k in self.__slots__ if getattr(self, k, None) is not None or k in ("d", "cm")]
+
+
+class EpR(Ep):
+    """Episode plus the REALISTIC table's fields; a view that shares the base episode's values (no dict copy)."""
+    __slots__ = ("usd_r", "net_r", "krw", "usd_c")
+
+    @classmethod
+    def of(cls, e, **kw):
+        x = cls.__new__(cls)
+        for k in Ep.__slots__:
+            setattr(x, k, getattr(e, k, None) if isinstance(e, Ep) else e.get(k))
+        for k in cls.__slots__:
+            setattr(x, k, getattr(e, k, None) if isinstance(e, EpR) else None)
+        for k, v in kw.items():
+            setattr(x, k, v)
+        return x
 
 
 def med(xs):
@@ -197,8 +258,11 @@ class Rep:
         keys = {}
         pos = {}          # (key, E) -> (t, row) of the open perp position
         plast = {}        # key -> (t, row) last perp sighting (for censored exits)
+        lo, hi = self.R.get("_win", (None, None))
         for rec in stream(self.R["_paths"]):
             t = rec["t"]
+            if lo is not None and not (lo <= t <= hi):
+                continue
             if rec["k"] == "e":
                 for k in rec["e"]:
                     key = tuple(k)
@@ -314,7 +378,7 @@ class Rep:
             krw = bool({e["key"][1], e["key"][2]} & KRW)
             net = e["net"] - (a.krw_conv if krw else 0.0)
             if net <= 0: continue
-            cand.append(dict(e, usd_r=e["usd"] * net / e["net"], net_r=net, krw=krw))
+            cand.append(EpR.of(e, usd_r=e["usd"] * net / e["net"], net_r=net, krw=krw))
         last = {}
         kept1 = []
         for e in sorted(cand, key=lambda e: e["start"]):
@@ -343,7 +407,8 @@ class Rep:
             if room <= 0: continue
             f = min(1.0, room / max(sz, 1e-9))
             flow[k] += sz * f
-            capped.append(dict(e, usd_c=e["usd_r"] * f))
+            e.usd_c = e.usd_r * f
+            capped.append(e)
         print(f"\n   REALISTIC (2+ rounds, KRW conversion {a.krw_conv:.2%}, same pair once per {a.recount_min:g} min, one episode per coin+venue at a time, "
               f"inventory ${a.inv:,.0f} x {a.turns:g} turns/day per coin and direction):")
         groups = [("all venues", lambda e: True), ("no KRW leg", lambda e: not e["krw"]), ("KRW leg", lambda e: e["krw"])]
@@ -596,13 +661,25 @@ def main():
     ap.add_argument("--recount-min", type=float, default=30.0, help="count the same (coin, buy, sell) at most once per this many minutes")
     ap.add_argument("--inv", type=float, default=10000.0, help="inventory $ per coin per venue (pre-funded)")
     ap.add_argument("--turns", type=float, default=2.0, help="rebalance transfers per day per coin and direction")
+    ap.add_argument("--from-h", type=float, default=None, help="only rounds from this many hours after the first round")
+    ap.add_argument("--to-h", type=float, default=None, help="only rounds up to this many hours after the first round")
+    ap.add_argument("--max-mb", type=int, default=0, help="hard memory cap (address space, MB): the report stops with MemoryError "
+                    "instead of pushing a small helper into swap-less thrash next to the capture; 0 = no cap")
     a = ap.parse_args()
+    if a.max_mb:
+        import resource
+        resource.setrlimit(resource.RLIMIT_AS, (a.max_mb * 1024 * 1024, a.max_mb * 1024 * 1024))
     import gc
     gc.disable()        # millions of small records, no reference cycles: the cyclic GC only costs time here
-    R = load(a.paths)
+    R = load(a.paths, a.from_h, a.to_h)
     if not R.get("r"):
-        sys.exit("no round records in " + ", ".join(a.paths))
-    Rep(R, a).run()
+        sys.exit("no round records in " + ", ".join(a.paths) + (" inside the --from-h/--to-h window" if "_win" in R else ""))
+    if "_win" in R:
+        print(f"window: hours {a.from_h or 0:g} to {a.to_h if a.to_h is not None else 'end'} after the first round")
+    try:
+        Rep(R, a).run()
+    except MemoryError:
+        sys.exit(f"\n!! stopped at the --max-mb {a.max_mb} memory cap: rerun on a shorter window (--from-h/--to-h)")
 
 
 if __name__ == "__main__":
