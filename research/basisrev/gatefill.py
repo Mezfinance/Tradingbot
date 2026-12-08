@@ -6,6 +6,9 @@ Gate's REST API serves only the last 10,000 1m candles (~6.9 days), so fetch.py 
   biz spot | futures_usdt, type candlesticks_1m (also _5m, _1h, ...)
   spot columns:    timestamp, volume, close, high, low, open
   futures columns: timestamp, size, close, high, low, open
+Gate publishes no spot 1m candles (probe 12-08: candlesticks_1m 404 for spot, 1h only), so spot minutes are built
+from the month's trade file (spot/deals: timestamp, dealid, price, amount, side; streamed): close = last trade
+price in the minute, USD volume = sum(amount x price). Perp minutes come from futures_usdt/candlesticks_1m.
 A month's file appears after the month ends, so the current month stays on the API bars (there can be a gap of
 a few hours between the archive's last month and the API's first minute; it is reported).
 
@@ -92,6 +95,56 @@ def download(biz, typ, ym, mk, cache=None):
     return "ok", rows
 
 
+def deals_bars(mk, ym, t0, t1, peek=0):
+    """Spot 1m bars built from Gate's monthly spot trade file (spot/deals; columns timestamp, dealid, price, amount,
+    side), streamed so a big month never sits in memory. -> (status, rows [(minute_ts, quote_usd, close)]).
+    close = price of the latest trade in the minute. peek=N returns the first N raw lines instead (probe)."""
+    url = URL.format(biz="spot", typ="deals", ym=ym, mk=mk)
+    last = {}
+    for i in range(3):
+        try:
+            with urllib.request.urlopen(urllib.request.Request(url, headers=UA), timeout=120) as r:
+                gz = gzip.GzipFile(fileobj=r)
+                out = []
+                for k, raw in enumerate(io.TextIOWrapper(gz, encoding="utf-8", errors="replace")):
+                    if peek:
+                        out.append(raw.strip())
+                        if len(out) >= peek:
+                            return "ok", out
+                        continue
+                    p = raw.split(",")
+                    if len(p) < 4:
+                        continue
+                    ts, px, amt = f(p[0]), f(p[2]), f(p[3])
+                    if ts is None or not px:
+                        continue
+                    if ts > 1e12:
+                        ts /= 1000
+                    if not (t0 <= ts < t1):
+                        continue
+                    mn = int(ts // MIN * MIN)
+                    q = abs(amt or 0.0) * px
+                    o = last.get(mn)
+                    if o is None:
+                        last[mn] = [ts, px, q]
+                    else:
+                        o[2] += q
+                        if ts >= o[0]:
+                            o[0], o[1] = ts, px
+                if peek:
+                    return "ok", out
+            return "ok", sorted((mn, v[2], v[1]) for mn, v in last.items())
+        except urllib.error.HTTPError as e:
+            if e.code in (403, 404):
+                return f"HTTP {e.code}", []
+            err = f"HTTP {e.code}"
+        except Exception as e:  # noqa: BLE001
+            err = repr(e)[:120]
+        last = {}
+        time.sleep(3 * (i + 1))
+    return err, []
+
+
 def rest_1h(spot, mk, a, b):
     """{ts: (close, quote_vol, base_vol_or_contracts)} from the REST 1h candles."""
     out = {}
@@ -160,6 +213,9 @@ def cmd_probe(a):
                     f"{time.strftime('%m-%d %H:%M', time.gmtime(rows[-1][0]))} UTC") if rows else ""
             steps = sorted({rows[i + 1][0] - rows[i][0] for i in range(min(50, len(rows) - 1))}) if len(rows) > 1 else []
             print(f"  {biz} candlesticks_1m {ym} BTC_USDT: {st}, {len(rows)} rows {span} step(s) {steps[:3]}", flush=True)
+            if spot:
+                st, lines = deals_bars("BTC_USDT", ym, 0, 0, peek=3)
+                print(f"  spot deals {ym} BTC_USDT: {st} {lines}", flush=True)
     print("PROBE DONE")
 
 
@@ -192,11 +248,17 @@ def cmd_fill(a):
         got, stat = 0, []
         for ym in yms:
             st, rows = download("spot" if spot else "futures_usdt", "candlesticks_1m", ym, m["s"], cache)
+            from_deals = False
+            if spot and not rows:   # Gate publishes no spot 1m candles: build them from the month's trades
+                st2, rows = deals_bars(m["s"], ym, rec["t0"], rec["t0"] + n * MIN)
+                st, from_deals = f"1m {st}, deals {st2}", True
             stat.append(f"{ym} {st}")
             for ts, vol, cl in rows:
                 i = int((ts + shift - rec["t0"]) // MIN)
                 if 0 <= i < n and rec["c"][i] is None and cl:
-                    if spot:
+                    if from_deals:
+                        q = vol
+                    elif spot:
                         q = vol * cl if unit == "base" else vol
                     else:
                         q = abs(vol) * (m.get("mult") or 1.0) * cl if unit == "contracts" else vol

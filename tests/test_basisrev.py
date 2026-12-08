@@ -357,3 +357,28 @@ def test_inventory_carry_variants(tmp_path, capsys, monkeypatch):
     assert "-4.2 okx_perp" in ln                  # B: OKX -4.2% x 1,400 / 14
     assert "+10.0 (" in ln                        # C: +10% spot x 1,400 / 14
     assert "TOTAL trades(bar) $+5/d" in out and "DONE" in out
+
+
+def test_gatefill_spot_from_deals(tmp_path, monkeypatch):
+    import contextlib
+    import io as _io
+    gf = _mod("gatefill")
+    t0 = 1_800_000_000 // 3600 * 3600
+    raw = "\n".join([f"{t0 + 5}.1,1,2.0,10,1", f"{t0 + 50}.2,2,2.2,5,2", f"{t0 + 20},3,2.1,1,1",
+                     f"{t0 + 70},4,3.0,1,1", f"{t0 - 30},5,9.0,1,1"]).encode()
+    buf = _io.BytesIO()
+    with gzip.GzipFile(fileobj=buf, mode="wb") as g:
+        g.write(raw)
+    monkeypatch.setattr(gf.urllib.request, "urlopen",
+                        lambda req, timeout=0: contextlib.nullcontext(_io.BytesIO(buf.getvalue())))
+    st, rows = gf.deals_bars("X_USDT", "202611", t0, t0 + 180)
+    assert st == "ok" and rows == [(t0, 20.0 + 11.0 + 2.1, 2.2), (t0 + 60, 3.0, 3.0)]   # last trade = close
+    d = str(tmp_path)
+    _write(d, "gate_spot", "X_USDT", "X", t0, np.array([np.nan, np.nan, 3.0]), [0, 0, 30])
+    json.dump({"t0": t0, "t1": t0 + 180, "markets": [{"m": "gate_spot", "s": "X_USDT", "base": "X", "qv": 1}]},
+              open(os.path.join(d, "universe.json"), "w"))
+    monkeypatch.setattr(gf, "calibrate", lambda spot, **k: (0, "base" if spot else "contracts"))
+    monkeypatch.setattr(gf, "download", lambda *a, **k: ("HTTP 404", []))
+    gf.cmd_fill(type("A", (), {"dir": d, "only": ""})())
+    sp = json.load(gzip.open(os.path.join(d, "bars", "gate_spot", "X_USDT.json.gz"), "rt"))
+    assert sp["c"] == [2.2, 3.0, 3.0] and sp["q"][:2] == [33.1, 3.0]
