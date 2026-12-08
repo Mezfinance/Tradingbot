@@ -72,3 +72,27 @@ def test_main_with_fake_http(tmp_path, monkeypatch, capsys):
     assert "past 2 years: 1 cliffs" in out and "FOO" in out
     saved = json.load(open(tmp_path / "cliffs.json"))
     assert saved[0]["base"] == "FOO" and saved[0]["oi"] == 25e6
+
+
+def test_index_events(tmp_path, monkeypatch, capsys):
+    now = T0 + 400 * D
+    monkeypatch.setattr(P.time, "time", lambda: now)
+    idx = {"data": [
+        {"protocolSlug": "foo", "gecko_id": "foo-token", "name": "Foo", "maxSupply": "1000", "circSupply": "300",
+         "events": [{"timestamp": T0 + 100 * D, "noOfTokens": [20], "category": "insiders", "unlockType": "cliff"},
+                    {"timestamp": T0 + 101 * D, "noOfTokens": [1], "category": "insiders", "unlockType": "cliff"},
+                    {"timestamp": now + 10 * D, "noOfTokens": [50], "category": "privateSale", "unlockType": "cliff"}]},
+        {"protocolSlug": "btc", "gecko_id": "bitcoin", "name": "Bitcoin", "maxSupply": "21000000", "events": "[]"}]}
+
+    def fake(url, timeout=25, headers=None):
+        if url == P.CG_LIST:
+            return 200, json.dumps([{"id": "foo-token", "symbol": "foo"}, {"id": "bitcoin", "symbol": "btc"}]).encode(), "", ""
+        return 404, None, "", "HTTP 404"
+
+    monkeypatch.setattr(P, "fetch", fake)
+    P.index_events(str(tmp_path), {"FOO": {"bybit": 20e6}}, 0.5, body=json.dumps(idx).encode())
+    out = capsys.readouterr().out
+    assert "past 2 years: 1 = " in out and "next 6 months: 1 (OI >= $10M: 1)" in out
+    assert "insiders:1" in out and "2.00%  FOO" in out
+    ev = json.load(open(tmp_path / "events.json"))
+    assert len(ev) == 3 and ev[0]["pct"] == 2.0

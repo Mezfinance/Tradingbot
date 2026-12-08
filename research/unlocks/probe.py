@@ -14,6 +14,10 @@ Parts (each fail-soft; a part that gets nothing says so and the rest still run):
      Prints events per month on perp coins, date range, and the 20 biggest cliffs with the coin's OI now.
   D  GitHub: does the open-source DefiLlama/emissions-adapters repo exist (fallback: run the adapters ourselves).
   E  optional keyed sources, only if the key is in env: CRYPTORANK_API_KEY (upcoming unlocks endpoint).
+  F  events straight from DefiLlama's free emissionsIndex (12-08 probe: 374 protocols, each with events,
+     maxSupply, gecko_id; no symbol): gecko_id -> symbol via CoinGecko coins/list, match to perps, events >=
+     --cliff-pct % of max supply per month, by category and size, biggest past + next upcoming, OUT/events.json.
+     `--index-only` runs A + F only.
 Nothing here trades or needs an account key.
 """
 import argparse
@@ -163,7 +167,7 @@ def protocols_from(j):
             continue
         if not isinstance(p, dict):
             continue
-        slug = p.get("token") or p.get("protocolId") or p.get("slug") or p.get("name") or ""
+        slug = p.get("protocolSlug") or p.get("slug") or p.get("token") or p.get("protocolId") or p.get("name") or ""
         if isinstance(slug, str) and slug.startswith("coingecko:"):
             slug = p.get("name") or slug
         sym = p.get("tSymbol") or p.get("symbol") or p.get("tokenSymbol") or ""
@@ -334,6 +338,126 @@ def defillama(out, perps, max_protocols, cliff_pct, rps):
     print(f"  saved {os.path.join(out, 'cliffs.json')}")
 
 
+# ---------- F: events from the emissions index ----------
+INDEX_URL = "https://defillama-datasets.llama.fi/emissionsIndex"
+CG_LIST = "https://api.coingecko.com/api/v3/coins/list"
+
+
+def _as_list(v):
+    if isinstance(v, list):
+        return v
+    if isinstance(v, str) and v.strip().startswith("["):
+        j = jload(v.encode())
+        if j is None:
+            import ast
+            try:
+                j = ast.literal_eval(v)
+            except Exception:  # noqa: BLE001
+                j = None
+        return j if isinstance(j, list) else []
+    return []
+
+
+def _fnum(x):
+    if isinstance(x, (list, tuple)):
+        return sum(v for v in (_fnum(e) for e in x) if v is not None) if x else None
+    try:
+        return float(x)
+    except (TypeError, ValueError):
+        return None
+
+
+def event_of(e):
+    """One index event -> (ts, tokens, category, type) or None. Keys seen in DefiLlama data: timestamp,
+    noOfTokens (list), category, unlockType; fallbacks for date/amount/toUnlock."""
+    if not isinstance(e, dict):
+        return None
+    ts = _fnum(e.get("timestamp", e.get("date", e.get("t"))))
+    amt = _fnum(e.get("noOfTokens", e.get("amount", e.get("toUnlock"))))
+    if ts is None or amt is None:
+        return None
+    if ts > 1e12:
+        ts /= 1000
+    return ts, amt, str(e.get("category") or "?"), str(e.get("unlockType") or e.get("type") or "?")
+
+
+def index_events(out, perps, cliff_pct, body=None):
+    if body is None:
+        st, body, _, err = fetch(INDEX_URL, timeout=90)
+        if not body:
+            print(f"F {INDEX_URL}: {err or st}")
+            return
+    j = jload(body)
+    rows = (j or {}).get("data") if isinstance(j, dict) else j
+    if not isinstance(rows, list) or not rows:
+        print("F index has no data list")
+        return
+    sample = next((r for r in rows if _as_list(r.get("events"))), rows[0])
+    print(f"F index: {len(rows)} protocols; every key of one entry with events ({sample.get('name')}):")
+    for k, v in sample.items():
+        print(f"    {k}: {type(v).__name__} {str(v)[:90]!r}")
+    evs = _as_list(sample.get("events"))
+    print(f"F its events: {len(evs)}; first 3:")
+    for e in evs[:3]:
+        print(f"    {str(e)[:300]}")
+    # gecko_id -> symbol
+    st, b, _, err = fetch(CG_LIST, timeout=60)
+    cg = {c.get("id"): (c.get("symbol") or "").upper() for c in (jload(b) or []) if isinstance(c, dict)} if b else {}
+    print(f"F coingecko coins/list: {err or st}, {len(cg)} ids")
+    out_rows, unmatched, n_ev, n_bad = [], 0, 0, 0
+    now = time.time()
+    for r in rows:
+        sym = (r.get("symbol") or r.get("tSymbol") or cg.get(r.get("gecko_id")) or "").upper()
+        base = base_of(sym)
+        if not base or base not in perps:
+            unmatched += 1
+            continue
+        oi = max(perps[base].values())
+        mx = _fnum(r.get("maxSupply")) or 0.0
+        circ = _fnum(r.get("circSupply")) or 0.0
+        sup = mx if mx > 0 else circ + (_fnum(r.get("totalLocked")) or 0.0)
+        for e in _as_list(r.get("events")):
+            ev = event_of(e)
+            if not ev:
+                n_bad += 1
+                continue
+            n_ev += 1
+            ts, amt, cat, typ = ev
+            pct = amt / sup * 100 if sup > 0 else None
+            out_rows.append({"ts": ts, "base": base, "slug": r.get("protocolSlug"), "tokens": amt, "pct": pct,
+                             "cat": cat, "type": typ, "oi": oi, "max": mx, "circ": circ})
+    print(f"F matched protocols' events: {n_ev} (unparsed {n_bad}); protocols not on a Bybit/Gate perp: {unmatched}")
+    with open(os.path.join(out, "events.json"), "w") as f:
+        json.dump(out_rows, f)
+    big = [e for e in out_rows if e["pct"] is not None and e["pct"] >= cliff_pct]
+    past = [e for e in big if now - 730 * D <= e["ts"] <= now]
+    fut = [e for e in big if now < e["ts"] <= now + 180 * D]
+    if out_rows:
+        lo = min(e["ts"] for e in out_rows)
+        hi = max(e["ts"] for e in out_rows)
+        print(f"F event dates {_utc(lo).date()} .. {_utc(hi).date()}; coins {len({e['base'] for e in out_rows})}")
+    print(f"F SUMMARY (event >= {cliff_pct}% of max supply, coin on a Bybit/Gate perp)")
+    print(f"  past 2 years: {len(past)} = {len(past)/24:.1f}/month; OI >= $10M: "
+          f"{sum(1 for e in past if e['oi'] >= 10e6)/24:.1f}/month; coins {len({e['base'] for e in past})}")
+    print(f"  next 6 months: {len(fut)} (OI >= $10M: {sum(1 for e in fut if e['oi'] >= 10e6)})")
+    by_m, by_c = {}, {}
+    for e in past:
+        k = _utc(e["ts"]).strftime("%Y-%m")
+        by_m[k] = by_m.get(k, 0) + 1
+        by_c[e["cat"]] = by_c.get(e["cat"], 0) + 1
+    print("  per month: " + " ".join(f"{k}:{v}" for k, v in sorted(by_m.items())))
+    print("  by category: " + " ".join(f"{k}:{v}" for k, v in sorted(by_c.items(), key=lambda x: -x[1])))
+    print("  size buckets (% of max supply): " + " ".join(
+        f"{a}-{b}%:{sum(1 for e in past if a <= e['pct'] < b)}" for a, b in ((0.5, 1), (1, 2), (2, 5), (5, 1e9))))
+    print("  20 biggest past events (date, %, coin, category, OI now):")
+    for e in sorted(past, key=lambda e: -e["pct"])[:20]:
+        print(f"    {_utc(e['ts']).date()}  {e['pct']:6.2f}%  {e['base']:<10} {e['cat']:<12} ${e['oi']/1e6:.1f}M")
+    print("  next 10 upcoming (date, %, coin, category, OI now):")
+    for e in sorted(fut, key=lambda e: e["ts"])[:10]:
+        print(f"    {_utc(e['ts']).date()}  {e['pct']:6.2f}%  {e['base']:<10} {e['cat']:<12} ${e['oi']/1e6:.1f}M")
+    print(f"  saved {os.path.join(out, 'events.json')} ({len(out_rows)} events)")
+
+
 def github():
     st, b, _, err = fetch("https://api.github.com/repos/DefiLlama/emissions-adapters")
     j = jload(b) if b else None
@@ -363,11 +487,14 @@ def main(argv=None):
     ap.add_argument("--max-protocols", type=int, default=60)
     ap.add_argument("--cliff-pct", type=float, default=0.5)
     ap.add_argument("--rps", type=float, default=2.0)
+    ap.add_argument("--index-only", action="store_true", help="skip parts B/C, read events from the index (part F)")
     a = ap.parse_args(argv)
     os.makedirs(a.out, exist_ok=True)
     t0 = time.time()
     perps = perp_universe()
-    defillama(a.out, perps, a.max_protocols, a.cliff_pct, a.rps)
+    if not a.index_only:
+        defillama(a.out, perps, a.max_protocols, a.cliff_pct, a.rps)
+    index_events(a.out, perps, a.cliff_pct)
     github()
     keyed()
     print(f"done in {time.time() - t0:.0f} s")
