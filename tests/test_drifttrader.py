@@ -936,3 +936,20 @@ def test_live_book_feed_labelled_live_with_real_equity(tmp_path):
     assert f["label"] == "LIVE FADE 15 min" and f["mode"] == "LIVE"
     assert f["start_usd"] == 1517.0 and abs(f["nav_usd"] - 1491.22) < 1e-6
     assert f["equity"][-1][1] == 1491.22
+
+
+def test_feed_next_time_retries_then_reports_miss(monkeypatch):
+    import argparse
+    fl = tr.fundlive
+    f = object.__new__(fl.Feed)
+    f.next_t = {}
+    monkeypatch.setattr(fl.time, "sleep", lambda x: None)
+    calls = {"A": 0, "B": 0}
+
+    def nxt(s):
+        calls[s] += 1
+        return 0 if s == "B" or calls[s] < 2 else 2_000_000_000
+    a = argparse.Namespace(min_turn=0, thr=0.25, venue_thr="")
+    out = f._lazy_next("bitget", [("A", -0.007, 5e6), ("B", -0.006, 5e6)], a, nxt)
+    assert [r[0] for r in out if r[2] > 0] == ["A"] and calls == {"A": 2, "B": 3}
+    assert f.next_miss == {"bitget": ["B"]}

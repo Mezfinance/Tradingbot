@@ -143,7 +143,18 @@ class Feed:
                 continue
             nt = self.next_t.get((v, s), 0)
             if nt < time.time() - 5:
-                nt = fn(s)
+                nt = 0
+                for wait in (0.3, 0.8, 0):       # 12-09: a rate-limited/empty reply dropped the coin silently
+                    try:
+                        nt = fn(s)
+                    except Exception:  # noqa: BLE001
+                        nt = 0
+                    if nt > 0 or not wait:
+                        break
+                    time.sleep(wait)
+                if nt <= 0:
+                    self.next_miss = getattr(self, "next_miss", {})
+                    self.next_miss.setdefault(v, []).append(s)
                 self.next_t[(v, s)] = nt
                 time.sleep(0.1)
             out.append((s, f, nt, tv))

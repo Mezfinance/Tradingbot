@@ -1014,6 +1014,10 @@ class Trader:
             t0 = self.now()
             try:
                 rows = self.feed.candidates(v, a)
+                miss = (getattr(self.feed, "next_miss", None) or {}).pop(v, None)
+                if miss:        # next settlement time unreadable after retries: coin not tradable this round
+                    self.book.log({"k": "warn", "v": v, "msg": f"no next funding time for {len(miss)} coin(s): "
+                                                             f"{','.join(miss[:8])}"[:200]})
                 self.ahead[v] = [(sym, f, T) for sym, f, T, _tv in rows if 0 < T - t0 <= WATCH_AHEAD_S]
                 for sym, f, T, _tv in rows:
                     if abs(f) * 100 >= self.cfg.thr_for(v):
@@ -2191,7 +2195,7 @@ def cmd_check(a):
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     ap.add_argument("cmd", choices=["run", "status", "report", "stop", "resume", "flatten", "check", "mexc-probe", "bitget-probe", "serve", "books", "end", "audit", "replay", "backfill"])
-    ap.add_argument("--dirs", default="/data/drift_live,/data/drift,/data/drift_both10s,/data/drift_fade1,/data/drift_fade2,/data/drift_fade15", help="serve/books: book dirs")
+    ap.add_argument("--dirs", default="/data/drift_live,/data/drift_live_paper,/data/drift,/data/drift_both10s,/data/drift_fade1,/data/drift_fade2,/data/drift_fade15", help="serve/books: book dirs")
     ap.add_argument("--port", type=int, default=8090, help="serve: port")
     ap.add_argument("--host", default="::", help="serve: bind address (:: = Fly private network)")
     ap.add_argument("--symbol", default=None, help="mexc-probe / bitget-probe contract (DOGE_USDT / DOGEUSDT)")
