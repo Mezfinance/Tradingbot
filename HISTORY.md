@@ -2,6 +2,12 @@
 
 Full dated status history of this repo, moved verbatim out of CLAUDE.md on 2026-11-28 to keep CLAUDE.md small. Newest entries first. Add detailed entries here; keep only a short summary in CLAUDE.md "Current state".
 
+### 2026-12-09 ~06:30 UTC: first fundlive read: BOTH fails on real books; paper fade mode added
+
+- Keys: Jerome loaded all five venues (bybit, gate, mexc, bitget, hl); OKX and Binance out until extra KYC. HL secrets HL_DRIFT_ADDRESS (main 0x) + HL_DRIFT_AGENT_KEY (API wallet, unused until eth signing).
+- fundlive report (22 settlements, 12-09 03:00-05:00 UTC = 3 settlement hours, your accounts 19): BOTH -15m->+1s->+120s $2k -1.19% (31% win), $10k -2.09%, $30k -4.41%; RUN -15m->+1s $10k -1.77% (bars over the same hours: BOTH +0.11% vs +1.2% in the 90 d backtest, i.e. no rise into T this window). FADE +1s->+120s $2k +0.07%, $10k -0.32% vs BAR FADE T->+2m +1.37% 89% win: the drop is done inside the first second. Only longer fades are positive: +1s->+300s $10k +1.54% 88% win, +1s->+900s +3.76% 78% (med +2.17%), but 3 hours, mostly shorts (market dip?), ex-top-3 n 5-6. Read: don't take BOTH live on this; recorder continues to ~12-16.
+- trader.py md5 70c75010: `DRIFT_MODE=fade` (paper only; Cfg refuses it with DRIFT_LIVE_CONFIRM): no run-in leg, enter the fade side at T+DRIFT_FLIP_S, close at T+DRIFT_EXIT_S; meant to run in its own --dir (e.g. /data/drift_f5 with EXIT 300, /data/drift_f15 with EXIT 900) beside the BOTH book. Test `test_fade_mode_paper_only_enters_after_T_and_closes_at_exit` (12 drift tests pass). Pending Jerome's pick on the card; next = 90 d bar check of 5-15 min fades vs a market-move control.
+
 ### 2026-12-09 ~06:10 UTC: drift trader: OKX left out for now
 
 - Jerome: "okx is being annoying, we'll leave it out for now". trader.py md5 d6f23f7e: default venues = bybit, gate, mexc, bitget, hl (`DEFAULT_VENUES`); `DRIFT_VENUES` can add okx back. Also makes `check` fast (OKX per-coin funding was the slow part).

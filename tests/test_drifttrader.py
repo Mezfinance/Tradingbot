@@ -1,4 +1,5 @@
 """Offline tests for drifttrader/trader.py (funding-settlement drift trader, DRY by default)."""
+import pytest
 import json
 import os
 import sys
@@ -264,3 +265,27 @@ def test_alloc_caps_shared_account_and_skips_outside_positions(tmp_path):
     assert not ex2.orders
     rows = [json.loads(x) for x in open(tmp_path / "b" / "trades.jsonl")]
     assert rows[-1]["why"].startswith("outside position")
+
+
+def test_fade_mode_paper_only_enters_after_T_and_closes_at_exit(tmp_path):
+    with pytest.raises(SystemExit):
+        tr.Cfg({"DRIFT_MODE": "fade", "DRIFT_LIVE_CONFIRM": tr.LIVE_CONFIRM})
+    with pytest.raises(SystemExit):
+        tr.Cfg({"DRIFT_MODE": "sideways"})
+    t, c = mk(tmp_path, env={"DRIFT_MODE": "fade", "DRIFT_EXIT_S": "300"})
+    T = c.t + 900
+    t.consider("bybit", "XUSDT", -0.012, T)           # f < 0: longs receive, the fade is a short
+    eid = f"bybit|XUSDT|{T}"
+    at, _, e2, what = t.heap[0]
+    assert at == T + 1 and e2 == eid and what == "enter"
+    c.t = T + 1
+    t.enter(eid)
+    pos = t.book.open["bybit|XUSDT"]
+    assert pos["leg"] == "fade" and pos["side"] == -1
+    assert any(x[0] == T + 300 and x[3] == "close" for x in t.heap)
+    c.t = T + 300
+    t.feed.bk = book(mid=98.0)                        # price fell after T: the fade short gains
+    t.close(eid)
+    rows = [json.loads(x) for x in open(tmp_path / "trades.jsonl")]
+    cl = [r for r in rows if r["k"] == "close"][0]
+    assert cl["net"] > 0 and cl["leg"] == "fade" and cl["funding"] == 0.0 and cl["run_pnl"] is None

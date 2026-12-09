@@ -37,6 +37,10 @@ allocation + this book's realised live P&L); a contract where the account alread
 open is skipped (one-way mode would net it, and set-leverage would change it); stop/flatten only touch this book's
 own positions.
 
+Fade test (DRIFT_MODE=fade, PAPER ONLY, refuses DRIFT_LIVE_CONFIRM; Jerome 12-09 after the first fundlive read showed
+the run-in leg losing on real books): no run-in leg; open the fade side at T + DRIFT_FLIP_S, close at T + DRIFT_EXIT_S
+(e.g. 300 or 900). Run it in its own --dir beside the BOTH book.
+
 Log: DIR/trades.jsonl (one line per action), DIR/state.json (equity, open positions, day P&L)."""
 from __future__ import annotations
 
@@ -98,6 +102,11 @@ class Cfg:
         self.min_lead_s = env_f(env, "DRIFT_MIN_LEAD_S", 120)         # found later than T - 2 min: skip
         self.flip_s = env_f(env, "DRIFT_FLIP_S", 1)                   # flip at T + 1 s
         self.exit_s = env_f(env, "DRIFT_EXIT_S", 120)                 # close at T + 2 min
+        # DRIFT_MODE: "both" (default, the rule above) or "fade" = PAPER-ONLY test (Jerome 12-09 after the first
+        # fundlive read): no run-in leg; open the fade side at T + DRIFT_FLIP_S, close at T + DRIFT_EXIT_S
+        self.mode = env.get("DRIFT_MODE", "both").strip().lower()
+        if self.mode not in ("both", "fade"):
+            raise SystemExit(f"DRIFT_MODE must be both or fade, not {self.mode!r}")
         self.lev = env_f(env, "DRIFT_LEV", 3)
         self.size_x = env_f(env, "DRIFT_SIZE_X", 2.0)                 # notional = 2 x venue equity ($1k -> $2k)
         self.max_notional = env_f(env, "DRIFT_MAX_NOTIONAL", 1000)   # Jerome 12-09: run at full edge; $1k/trade
@@ -110,6 +119,8 @@ class Cfg:
         self.min_turn = env_f(env, "DRIFT_MIN_TURN", 2e6)             # 24 h turnover floor (fundlive default)
         self.every = env_f(env, "DRIFT_REFRESH_S", 60)
         self.real = env.get("DRIFT_LIVE_CONFIRM") == LIVE_CONFIRM
+        if self.real and self.mode == "fade":
+            raise SystemExit("DRIFT_MODE=fade is a paper test only: unset DRIFT_LIVE_CONFIRM")
         # DRIFT_ALLOC "gate=300,okx=1000": live equity this book may use per venue (start value; realised drift P&L
         # is added, so it compounds). For accounts shared with other books (Jerome 12-09: Gate main account also
         # holds the shortbook's fallback money): sizing and the day-loss base never see the rest of the account.
@@ -599,7 +610,8 @@ class Trader:
         if lead < self.cfg.min_lead_s or lead > self.cfg.lead_s + self.cfg.every * 2:
             return
         self.events[eid] = {"v": v, "sym": sym, "T": T, "f": f}
-        self.push(max(T - self.cfg.lead_s, self.now()), eid, "enter")
+        at = T + self.cfg.flip_s if self.cfg.mode == "fade" else max(T - self.cfg.lead_s, self.now())
+        self.push(at, eid, "enter")
 
     def refresher(self, v, stop_evt):
         a = argparse.Namespace(min_turn=self.cfg.min_turn, thr=self.cfg.thr, venue_thr=self.cfg.venue_thr)
@@ -634,7 +646,10 @@ class Trader:
             self.book.roll_day(total)
             if self.book.day_halted():
                 skip = f"day loss limit ({self.book.day['pnl']:,.0f})"
-        side = -1 if f > 0 else 1
+        fade = self.cfg.mode == "fade"
+        side = -1 if f > 0 else 1      # the side that receives funding (run-in leg)
+        if fade:
+            side = -side               # fade mode opens straight on the fade side after T
         if skip is None and self.cfg.real and hasattr(ex, "position"):
             # one-way mode nets positions per contract, and setting leverage would change it for everyone: never
             # trade a contract where the account already holds a position this book didn't open (e.g. a shortbook short)
@@ -663,14 +678,15 @@ class Trader:
             self.events.pop(eid, None)
             return
         pos = {"id": eid, "v": v, "sym": sym, "T": T, "f": f, "side": side, "usd": n, "qty": fill["qty"],
-               "px": fill["px"], "fees": fill["fee"], "pnl": 0.0, "leg": "run", "mode": self.mode(),
+               "px": fill["px"], "fees": fill["fee"], "pnl": 0.0, "leg": "fade" if fade else "run", "mode": self.mode(),
                "stop": stop_px(fill["px"], side, self.cfg.stop_pct)}
         self._stop_on_exchange(ex, pos)
         with self.book.lock:
             self.book.open[key] = pos
         self.book.save()
-        self.book.log({"k": "enter", **pos, "mid": mid_of(bk), "walk": walk_pct(bk, side, n)})
-        self.push(T + self.cfg.flip_s, eid, "flip")
+        self.book.log({"k": "enter", **pos, "mid": mid_of(bk), "walk": walk_pct(bk, side, n),
+                       "late_ms": round((self.now() - T) * 1000) if fade else None})
+        self.push(T + (self.cfg.exit_s if fade else self.cfg.flip_s), eid, "close" if fade else "flip")
 
     def _stop_on_exchange(self, ex, pos):
         try:
