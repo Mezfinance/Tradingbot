@@ -21,7 +21,8 @@ Modes: without DRIFT_LIVE_CONFIRM=I_ACCEPT_TOTAL_LOSS_RISK everything is paper: 
 taker fees, the predicted funding at T, paper equity DRIFT_START_EQ per venue. With it, venues that have a live
 executor AND keys in env trade real orders; the others are skipped (never silently paper-traded in live mode).
 Live executors so far: Bybit (BYBIT_DRIFT_KEY / BYBIT_DRIFT_SECRET; use a SUBACCOUNT so equity and margin are not the
-shortbook's). The rest are added and checked one venue at a time (`check` first). Key env names: MEXC_DRIFT_KEY /
+shortbook's) and Bitget (BITGET_DRIFT_KEY / _SECRET / _PASSPHRASE; 12-09, `bitget-probe` checks order permission
+with one unfillable post-only order first). The rest are added and checked one venue at a time (`check` first). Key env names: MEXC_DRIFT_KEY /
 MEXC_DRIFT_SECRET (read-only check so far), later OKX_DRIFT_KEY/_SECRET/_PASSPHRASE, GATE_DRIFT_KEY/_SECRET,
 BITGET_DRIFT_KEY/_SECRET/_PASSPHRASE, HL_DRIFT_ADDRESS/_SECRET.
 
@@ -39,8 +40,8 @@ allocation + this book's realised live P&L); a contract where the account alread
 open is skipped (one-way mode would net it, and set-leverage would change it); stop/flatten only touch this book's
 own positions.
 
-Fade test (DRIFT_MODE=fade, PAPER ONLY, refuses DRIFT_LIVE_CONFIRM; Jerome 12-09 after the first fundlive read showed
-the run-in leg losing on real books): no run-in leg; open the fade side at T + DRIFT_FLIP_S, close at T + DRIFT_EXIT_S
+Fade book (DRIFT_MODE=fade; Jerome 12-09 after the first fundlive read showed the run-in leg losing on real books;
+LIVE allowed since 12-09 ~21:00 UTC for the first $1k on Bitget, DRIFT_MAX_OPEN=2): no run-in leg; open the fade side at T + DRIFT_FLIP_S, close at T + DRIFT_EXIT_S
 (e.g. 300 or 900). Run it in its own --dir beside the BOTH book. DRIFT_SIDE=short|long keeps only fades opening on
 that side (short = negative-funding coins).
 
@@ -132,8 +133,10 @@ class Cfg:
         # only then; Jerome 12-09 short-lead books, e.g. DRIFT_LEAD_S=10: a late fill misses the snapshot)
         self.fund_guard_s = env_f(env, "DRIFT_FUND_GUARD_S", 0)
         self.real = env.get("DRIFT_LIVE_CONFIRM") == LIVE_CONFIRM
-        if self.real and self.mode == "fade":
-            raise SystemExit("DRIFT_MODE=fade is a paper test only: unset DRIFT_LIVE_CONFIRM")
+        # DRIFT_MAX_OPEN: most open trades per venue at once (0 = no cap). 12-09 Jerome: first live capital = $1k on
+        # Bitget in the 15 min fade book at 3x -> 2 trades of $1k. When more settle at the same time than slots are
+        # free, the biggest |f| wins (the rest are skipped 'max open').
+        self.max_open = int(env_f(env, "DRIFT_MAX_OPEN", 0))
         # DRIFT_ALLOC "gate=300,okx=1000": live equity this book may use per venue (start value; realised drift P&L
         # is added, so it compounds). For accounts shared with other books (Jerome 12-09: Gate main account also
         # holds the shortbook's fallback money): sizing and the day-loss base never see the rest of the account.
@@ -190,9 +193,15 @@ def size_trade(cfg, equity, free, bk, side):
     n = min(cfg.size_x * equity, cap, cfg.max_notional)
     if n < cfg.min_notional:
         return 0.0, f"size ${n:,.0f} < min (equity ${equity:,.0f}, depth cap ${cap:,.0f})"
-    if n / cfg.lev > free:
-        return 0.0, f"margin full (needs ${n / cfg.lev:,.0f}, free ${free:,.0f})"
+    room = max(free, 0.0) * MARGIN_USE * cfg.lev      # 12-09 Jerome (no trade cap): shrink to the margin left
+    if n > room:
+        if room < cfg.min_notional:
+            return 0.0, f"margin full (needs ${n / cfg.lev:,.0f}, free ${free:,.0f})"
+        n = room
     return n, ""
+
+
+MARGIN_USE = 0.9      # use at most 90% of the free margin for a new trade (fees, rounding, exchange margin buffer)
 
 
 def stop_px(entry, side, pct):
@@ -531,6 +540,194 @@ class BitgetRead:
         return {"marginMode": f"posMode {r.get('posMode')} (one_way_mode ok)", "unifiedMarginStatus": f"marginMode {r.get('marginMode')}"}
 
 
+class BitgetExec(BitgetRead):
+    """Bitget v2 mix USDT-FUTURES, isolated DRIFT_LEV x. REAL MONEY. Works in one-way mode (side = order direction,
+    reduceOnly on closes) and hedge mode (side = position side, tradeSide open/close). The 8% stop rides on the
+    opening order as presetStopLossPrice (Bitget attaches it to the position; closing the position cancels it), and
+    the trader also watches the book mid. Keys BITGET_DRIFT_KEY / _SECRET / _PASSPHRASE (trade permission, IP-locked).
+    12-09 Jerome: first live capital ($1,000) goes to the 15 min fade book on Bitget."""
+    live = True
+    preset_stop = True
+    PT, MC = "USDT-FUTURES", "USDT"
+
+    def __init__(self, key, secret, passphrase, feed, lev, http=http_json, now=time.time, sleep=time.sleep):
+        super().__init__(key, secret, passphrase, http=http, now=now)
+        self.feed, self.lev, self.sleep, self.v = feed, lev, sleep, "bitget"
+        self._spec, self._ready, self._pos_mode = {}, set(), None
+
+    def _send(self, method, path, params=None):
+        """Signed request -> raw (http code, reply). GET params go in the query (signed as path?query)."""
+        ts = str(int(self.now() * 1000))
+        body = None
+        if method == "GET":
+            qs = urllib.parse.urlencode(params or {})
+            path = path + (f"?{qs}" if qs else "")
+            pre = ts + "GET" + path
+        else:
+            body = json.dumps(params or {}, separators=(",", ":"))
+            pre = ts + method + path + body
+        sign = _b64.b64encode(hmac.new(self.secret.encode(), pre.encode(), hashlib.sha256).digest()).decode()
+        h = {"ACCESS-KEY": self.key, "ACCESS-SIGN": sign, "ACCESS-TIMESTAMP": ts, "ACCESS-PASSPHRASE": self.pp,
+             "Content-Type": "application/json", "locale": "en-US", "User-Agent": "mzfq-drift"}
+        return self.http(method, self.B + path, h, body)
+
+    def _req(self, method, path, params=None):
+        code, d = self._send(method, path, params)
+        if str(d.get("code")) != "00000":
+            raise LiveError(f"bitget {path}: HTTP {code} {d.get('code')} {d.get('msg')}")
+        return d.get("data")
+
+    def book(self, sym):
+        return self.feed.book("bitget", sym)
+
+    def available(self):
+        rows = self._req("GET", "/api/v2/mix/account/accounts", {"productType": self.PT}) or []
+        return sum(_f(r.get("available")) for r in rows)
+
+    def pos_mode(self):
+        if self._pos_mode is None:
+            rows = self._req("GET", "/api/v2/mix/account/accounts", {"productType": self.PT}) or [{}]
+            self._pos_mode = (rows[0] if rows else {}).get("posMode") or "one_way_mode"
+        return self._pos_mode
+
+    def spec(self, sym):
+        """(qty step, min qty, min USDT, price step) from the contract config."""
+        if sym not in self._spec:
+            rows = self._req("GET", "/api/v2/mix/market/contracts", {"productType": self.PT, "symbol": sym}) or []
+            c = rows[0] if rows else {}
+            vp, pp = int(_f(c.get("volumePlace"), 0)), int(_f(c.get("pricePlace"), 4))
+            step = _f(c.get("sizeMultiplier")) or 10 ** -vp
+            pstep = (_f(c.get("priceEndStep"), 1) or 1) * 10 ** -pp
+            self._spec[sym] = (step, _f(c.get("minTradeNum")), _f(c.get("minTradeUSDT"), 5.0), pstep, vp, pp)
+        return self._spec[sym]
+
+    def prepare(self, sym):
+        """Isolated margin + leverage, once per symbol (Bitget refuses a margin-mode change with a position open:
+        `position` is checked first by the trader, so a refusal here means something is open)."""
+        if sym in self._ready:
+            return
+        base = {"symbol": sym, "productType": self.PT, "marginCoin": self.MC}
+        code, d = self._send("POST", "/api/v2/mix/account/set-margin-mode", {**base, "marginMode": "isolated"})
+        if str(d.get("code")) != "00000":
+            acct = self._req("GET", "/api/v2/mix/account/account", {**base}) or {}
+            if acct.get("marginMode") != "isolated":
+                raise LiveError(f"bitget {sym}: margin mode not isolated ({d.get('code')} {d.get('msg')})")
+        L = f"{self.lev:g}"
+        code, d = self._send("POST", "/api/v2/mix/account/set-leverage", {**base, "leverage": L})
+        if str(d.get("code")) != "00000":      # isolated: some accounts want it per side
+            for hs in ("long", "short"):
+                self._req("POST", "/api/v2/mix/account/set-leverage", {**base, "leverage": L, "holdSide": hs})
+        self._ready.add(sym)
+
+    def position(self, sym):
+        rows = self._req("GET", "/api/v2/mix/position/single-position",
+                         {"symbol": sym, "productType": self.PT, "marginCoin": self.MC}) or []
+        q = 0.0
+        for r in rows:
+            q += _f(r.get("total")) * (1 if r.get("holdSide") == "long" else -1 if r.get("holdSide") == "short" else 0)
+        return q
+
+    def _order(self, sym, coid):
+        code, d = self._send("GET", "/api/v2/mix/order/detail", {"symbol": sym, "productType": self.PT, "clientOid": coid})
+        if str(d.get("code")) != "00000" or not d.get("data"):
+            return None
+        o = d["data"]
+        return {"status": o.get("state"), "qty": _f(o.get("baseVolume")), "px": _f(o.get("priceAvg")),
+                "fee": abs(_f(o.get("fee"))), "id": o.get("orderId")}
+
+    @staticmethod
+    def _fmt(x, places):
+        return f"{x:.{max(places, 0)}f}"
+
+    def order_body(self, sym, side, qty, reduce=False, stop=None, coid=None, limit=None, post_only=False):
+        step, mn, mnot, pstep, vp, pp = self.spec(sym)
+        b = {"symbol": sym, "productType": self.PT, "marginMode": "isolated", "marginCoin": self.MC,
+             "size": self._fmt(qty, vp), "orderType": "limit" if limit else "market", "clientOid": coid}
+        if limit:
+            b["price"] = self._fmt(math.floor(limit / pstep) * pstep, pp)
+            b["force"] = "post_only" if post_only else "gtc"
+        if self.pos_mode() == "hedge_mode":
+            # hedge: side = the POSITION side; closing a long is side=buy + tradeSide=close
+            pos_side = -side if reduce else side
+            b["side"] = "buy" if pos_side > 0 else "sell"
+            b["tradeSide"] = "close" if reduce else "open"
+        else:
+            b["side"] = "buy" if side > 0 else "sell"
+            if reduce:
+                b["reduceOnly"] = "YES"
+        if stop and not reduce:
+            b["presetStopLossPrice"] = self._fmt(round(stop / pstep) * pstep, pp)
+        return b
+
+    def market(self, sym, side, usd, bk=None, qty=None, reduce=False, link=None, stop=None):
+        """Market order; usd -> qty at the book mid unless qty is given. Fill read back by clientOid."""
+        if not reduce:
+            self.prepare(sym)
+        step, mn, mnot, *_ = self.spec(sym)
+        bk = bk or self.book(sym)
+        m = mid_of(bk) if bk else 0
+        if qty is None:
+            if m <= 0:
+                raise LiveError(f"bitget {sym}: no price")
+            qty = math.floor(usd / m / step + 1e-9) * step if step else usd / m
+        if qty < mn or (not reduce and qty * (m or 1) < mnot):
+            raise LiveError(f"bitget {sym}: qty {qty} below minimum ({mn}, ${mnot})")
+        coid = link or f"dr{int(self.now() * 1000)}{'r' if reduce else 'o'}"
+        code, d = self._send("POST", "/api/v2/mix/order/place-order",
+                             self.order_body(sym, side, qty, reduce=reduce, stop=stop, coid=coid))
+        if str(d.get("code")) != "00000" and not self._order(sym, coid):
+            raise LiveError(f"bitget {sym}: place-order HTTP {code} {d.get('code')} {d.get('msg')}")
+        t0, o = self.now(), None
+        while True:
+            o = self._order(sym, coid)
+            if o and o["status"] in ("filled", "canceled", "cancelled"):
+                break
+            if self.now() - t0 > 5:
+                break
+            self.sleep(0.15)
+        if not o or o["qty"] <= 0:
+            raise LiveError(f"bitget {sym}: order {coid} not filled ({o})")
+        return o
+
+    def set_stop(self, sym, side, px):
+        return None     # attached to the opening order (presetStopLossPrice)
+
+    def probe_order(self, sym="DOGEUSDT", far=0.5):
+        """Order-permission probe (12-09, like mexc-probe): ONE post-only limit BUY of the minimum size at `far` x the
+        last price (50% under market: cannot fill), cancelled at once. Does not change margin mode or leverage.
+        Returns (step, result) lines; ends with the open-order count for the symbol (must be 0)."""
+        out = []
+        try:
+            rows = self._req("GET", "/api/v2/mix/account/accounts", {"productType": self.PT}) or [{}]
+            r = rows[0] if rows else {}
+            out.append(("account", {k: r.get(k) for k in ("marginCoin", "usdtEquity", "available", "posMode",
+                                                           "marginMode", "crossedMarginLeverage")}))
+        except LiveError as e:
+            out.append(("account", str(e)))
+            return out
+        step, mn, mnot, pstep, vp, pp = self.spec(sym)
+        code, tk = self.http("GET", f"{self.B}/api/v2/mix/market/ticker?symbol={sym}&productType={self.PT}", None, None)
+        last = _f((((tk or {}).get("data") or [{}])[0]).get("lastPr"))
+        if not last:
+            out.append(("abort", f"no last price (HTTP {code})"))
+            return out
+        px = last * far
+        qty = max(mn, math.ceil(mnot * 1.05 / px / step) * step)     # min size that clears the min USDT at that price
+        coid = f"mzfqprobe{int(self.now())}"
+        b = self.order_body(sym, 1, qty, coid=coid, limit=px, post_only=True)
+        out.append(("order", {"last": last, **b}))
+        code, r = self._send("POST", "/api/v2/mix/order/place-order", b)
+        out.append(("order reply", {"http": code, "code": r.get("code"), "msg": r.get("msg"), "data": r.get("data")}))
+        if str(r.get("code")) == "00000":
+            code, c = self._send("POST", "/api/v2/mix/order/cancel-order",
+                                 {"symbol": sym, "productType": self.PT, "marginCoin": self.MC, "clientOid": coid})
+            out.append(("cancel reply", {"http": code, "code": c.get("code"), "msg": c.get("msg")}))
+        code, p = self._send("GET", "/api/v2/mix/order/orders-pending", {"symbol": sym, "productType": self.PT})
+        lst = ((p or {}).get("data") or {}).get("entrustedList") or []
+        out.append(("open orders now", {"http": code, "code": p.get("code"), "count": len(lst)}))
+        return out
+
+
 class HlRead:
     """Hyperliquid: public account read by address (no key needed to read). HL_DRIFT_ADDRESS = the MAIN account
     address the API wallet trades for (not the API wallet's own address)."""
@@ -574,6 +771,9 @@ def live_execs(env, feed, lev):
     out = {}
     if env.get("BYBIT_DRIFT_KEY") and env.get("BYBIT_DRIFT_SECRET"):
         out["bybit"] = BybitExec(env["BYBIT_DRIFT_KEY"], env["BYBIT_DRIFT_SECRET"], feed, lev)
+    if env.get("BITGET_DRIFT_KEY") and env.get("BITGET_DRIFT_SECRET") and env.get("BITGET_DRIFT_PASSPHRASE"):
+        out["bitget"] = BitgetExec(env["BITGET_DRIFT_KEY"], env["BITGET_DRIFT_SECRET"], env["BITGET_DRIFT_PASSPHRASE"],
+                                   feed, lev)
     return out
 
 
@@ -781,7 +981,35 @@ class Trader:
             stop_evt.wait(max(5.0, self.cfg.every - (self.now() - t0)))
 
     # -- actions
+    def _vlock(self, v):
+        with self._idl_lock:
+            return self._idl.setdefault("venue:" + v, threading.Lock())
+
+    def _slot_skip(self, eid, v, T):
+        """DRIFT_MAX_OPEN: None if this event may take a slot on venue v, else the skip reason. Rank by |f| among the
+        events settling at the same T on v that haven't traded yet (this one included)."""
+        cap = self.cfg.max_open
+        if cap <= 0:
+            return None
+        used = sum(1 for p in self.book.open.values() if p["v"] == v)
+        free = cap - used
+        if free <= 0:
+            return f"max open ({used}/{cap} on {v})"
+        mine = abs(self.events[eid]["f"])
+        rivals = [x for k, x in self.events.items() if k != eid and x["v"] == v and x["T"] == T
+                  and not x.get("entered") and k not in self.done and abs(x["f"]) > mine]
+        if len(rivals) >= free:
+            return f"max open: {len(rivals)} bigger |f| at this settlement for {free} free slot(s) on {v}"
+        return None
+
     def _enter(self, eid):
+        e = self.events.get(eid)
+        if not e:
+            return
+        with self._vlock(e["v"]):     # one entry at a time per venue (slot cap + margin read stay consistent)
+            self._enter_locked(eid)
+
+    def _enter_locked(self, eid):
         e = self.events.get(eid)
         if not e:
             return
@@ -797,6 +1025,8 @@ class Trader:
             skip = "already open"
         elif abs(f) * 100 < self.cfg.thr_for(v):
             skip = f"|f| {abs(f) * 100:.3f}% fell under the bar"
+        else:
+            skip = self._slot_skip(eid, v, T)
         if skip is None:
             total = sum(self.equity(x, self.ex(x)) for x in self.cfg.venues if self.ex(x) is not None)
             self.book.roll_day(total)
@@ -820,7 +1050,13 @@ class Trader:
                 skip = "no book"
             else:
                 eq = self.equity(v, ex)
-                n, why = size_trade(self.cfg, eq, eq - self.book.margin_used(v), bk, side)
+                free = eq - self.book.margin_used(v)
+                if self.cfg.real and hasattr(ex, "available"):     # the exchange's own free margin, if lower
+                    try:
+                        free = min(free, ex.available())
+                    except Exception as e2:  # noqa: BLE001
+                        self.book.log({"k": "warn", "v": v, "msg": f"available read failed: {e2}"[:200]})
+                n, why = size_trade(self.cfg, eq, free, bk, side)
                 if why:
                     skip = why
         if skip:
@@ -828,7 +1064,10 @@ class Trader:
             self.events.pop(eid, None)
             return
         try:
-            fill = ex.market(sym, side, n, bk=bk)
+            if getattr(ex, "preset_stop", False):     # exchange stop rides on the opening order (Bitget)
+                fill = ex.market(sym, side, n, bk=bk, stop=stop_px(mid_of(bk), side, self.cfg.stop_pct))
+            else:
+                fill = ex.market(sym, side, n, bk=bk)
         except Exception as e:  # noqa: BLE001
             self.book.log({"k": "error", "id": eid, "v": v, "sym": sym, "step": "enter", "msg": str(e)[:200]})
             self.events.pop(eid, None)
@@ -1746,7 +1985,20 @@ def cmd_mexc_probe(a):
     if not key or not sec:
         print("MEXC_DRIFT_KEY / MEXC_DRIFT_SECRET not set")
         return
-    for step, res in MexcRead(key, sec).probe_order(a.symbol):
+    for step, res in MexcRead(key, sec).probe_order(a.symbol or "DOGE_USDT"):
+        print(f"{step}: {json.dumps(res)}")
+
+
+def cmd_bitget_probe(a):
+    """Order-permission probe on Bitget futures: ONE unfillable post-only limit buy (50% under market, minimum size),
+    cancelled at once, then the open-order count. Changes no settings. Needs BITGET_DRIFT_KEY/_SECRET/_PASSPHRASE."""
+    force_ipv4()
+    e = os.environ
+    if not (e.get("BITGET_DRIFT_KEY") and e.get("BITGET_DRIFT_SECRET") and e.get("BITGET_DRIFT_PASSPHRASE")):
+        print("BITGET_DRIFT_KEY / BITGET_DRIFT_SECRET / BITGET_DRIFT_PASSPHRASE not set")
+        return
+    ex = BitgetExec(e["BITGET_DRIFT_KEY"], e["BITGET_DRIFT_SECRET"], e["BITGET_DRIFT_PASSPHRASE"], None, 3)
+    for step, res in ex.probe_order(a.symbol or "DOGEUSDT"):
         print(f"{step}: {json.dumps(res)}")
 
 
@@ -1781,11 +2033,11 @@ def cmd_check(a):
 
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
-    ap.add_argument("cmd", choices=["run", "status", "report", "stop", "resume", "flatten", "check", "mexc-probe", "serve", "books", "end", "audit", "replay", "backfill"])
+    ap.add_argument("cmd", choices=["run", "status", "report", "stop", "resume", "flatten", "check", "mexc-probe", "bitget-probe", "serve", "books", "end", "audit", "replay", "backfill"])
     ap.add_argument("--dirs", default="/data/drift,/data/drift_both10s,/data/drift_fade1,/data/drift_fade2,/data/drift_fade15", help="serve/books: book dirs")
     ap.add_argument("--port", type=int, default=8090, help="serve: port")
     ap.add_argument("--host", default="::", help="serve: bind address (:: = Fly private network)")
-    ap.add_argument("--symbol", default="DOGE_USDT", help="mexc-probe contract")
+    ap.add_argument("--symbol", default=None, help="mexc-probe / bitget-probe contract (DOGE_USDT / DOGEUSDT)")
     ap.add_argument("--dir", default="/data/drift")
     ap.add_argument("--hours", type=float, default=1e9)
     ap.add_argument("--live", default="/tmp/fl/live.jsonl", help="replay: fundlive live.jsonl path or http url")

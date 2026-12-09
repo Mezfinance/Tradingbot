@@ -66,7 +66,9 @@ def test_size_compounds_and_caps():
     assert tr.size_trade(cfg, 1000, 1000, bk, 1)[0] == 2000
     assert tr.size_trade(cfg, 3000, 3000, bk, 1)[0] == 6000
     assert tr.size_trade(cfg, 50000, 50000, bk, 1)[0] == 10000
-    n, why = tr.size_trade(cfg, 1000, 300, bk, 1)                      # needs $667 margin at 3x
+    n, why = tr.size_trade(cfg, 1000, 300, bk, 1)                      # needs $667 margin at 3x: shrinks
+    assert why == "" and abs(n - 810) < 1e-6                           # 300 x 0.9 x 3
+    n, why = tr.size_trade(cfg, 1000, 60, bk, 1)
     assert n == 0 and why.startswith("margin full")
     n, why = tr.size_trade(cfg, 1000, 1000, book(lvl_usd=5), 1)        # thin book
     assert n == 0 and "min" in why
@@ -268,8 +270,7 @@ def test_alloc_caps_shared_account_and_skips_outside_positions(tmp_path):
 
 
 def test_fade_mode_paper_only_enters_after_T_and_closes_at_exit(tmp_path):
-    with pytest.raises(SystemExit):
-        tr.Cfg({"DRIFT_MODE": "fade", "DRIFT_LIVE_CONFIRM": tr.LIVE_CONFIRM})
+    assert tr.Cfg({"DRIFT_MODE": "fade", "DRIFT_LIVE_CONFIRM": tr.LIVE_CONFIRM}).real   # live fade allowed (12-09)
     with pytest.raises(SystemExit):
         tr.Cfg({"DRIFT_MODE": "sideways"})
     t, c = mk(tmp_path, env={"DRIFT_MODE": "fade", "DRIFT_EXIT_S": "300"})
@@ -662,3 +663,154 @@ def test_fade15_history_merges_short_only_and_recorder_backfill(tmp_path, capsys
     tr.main(["report", "--dir", str(own)])
     out = capsys.readouterr().out
     assert "complete history: recorder backfill then short-only then both sides" in out
+
+
+class FakeBitget:
+    """Bitget v2 mix stand-in: records requests, fills market orders at 100."""
+
+    def __init__(self, pos_mode="one_way_mode", lev_needs_side=False, place_code="00000"):
+        self.sent, self.pos_mode, self.lev_needs_side, self.place_code = [], pos_mode, lev_needs_side, place_code
+        self.orders = {}
+
+    def __call__(self, method, url, headers=None, body=None):
+        self.sent.append((method, url, headers, body))
+        b = json.loads(body) if body else {}
+        if "/account/accounts" in url:
+            return 200, {"code": "00000", "data": [{"marginCoin": "USDT", "usdtEquity": "1000", "available": "1000",
+                                                     "posMode": self.pos_mode, "marginMode": "isolated"}]}
+        if "/market/contracts" in url:
+            return 200, {"code": "00000", "data": [{"symbol": "XUSDT", "minTradeNum": "0.1", "sizeMultiplier": "0.1",
+                                                     "minTradeUSDT": "5", "pricePlace": "3", "priceEndStep": "1",
+                                                     "volumePlace": "1"}]}
+        if "/market/ticker" in url:
+            return 200, {"code": "00000", "data": [{"lastPr": "100"}]}
+        if "set-margin-mode" in url:
+            return 200, {"code": "00000", "data": {}}
+        if "set-leverage" in url:
+            if self.lev_needs_side and "holdSide" not in b:
+                return 400, {"code": "40019", "msg": "holdSide required"}
+            return 200, {"code": "00000", "data": {}}
+        if "single-position" in url:
+            return 200, {"code": "00000", "data": []}
+        if "place-order" in url:
+            if self.place_code != "00000":
+                return 400, {"code": self.place_code, "msg": "no"}
+            self.orders[b["clientOid"]] = b
+            return 200, {"code": "00000", "data": {"orderId": "1", "clientOid": b["clientOid"]}}
+        if "/order/detail" in url:
+            coid = urllib.parse.parse_qs(urllib.parse.urlparse(url).query)["clientOid"][0]
+            o = self.orders.get(coid)
+            if not o:
+                return 400, {"code": "40109", "msg": "not found"}
+            return 200, {"code": "00000", "data": {"orderId": "1", "state": "filled", "baseVolume": o["size"],
+                                                    "priceAvg": "100", "fee": "-0.6"}}
+        if "cancel-order" in url:
+            return 200, {"code": "00000", "data": {}}
+        if "orders-pending" in url:
+            return 200, {"code": "00000", "data": {"entrustedList": None}}
+        return 404, {"code": "404"}
+
+
+import urllib.parse  # noqa: E402
+
+
+def test_bitget_exec_one_way_order_stop_signature_and_close():
+    http = FakeBitget()
+    ex = tr.BitgetExec("k", "s", "pp", FakeFeed(), 3, http=http, now=lambda: 1700000000.0, sleep=lambda x: None)
+    o = ex.market("XUSDT", -1, 1000, stop=108.0)
+    assert o["qty"] == 10.0 and o["px"] == 100.0 and o["fee"] == 0.6
+    m, url, h, body = [x for x in http.sent if "place-order" in x[1]][0]
+    b = json.loads(body)
+    assert b["side"] == "sell" and b["size"] == "10.0" and b["marginMode"] == "isolated" and b["orderType"] == "market"
+    assert b["presetStopLossPrice"] == "108.000" and "reduceOnly" not in b and "tradeSide" not in b
+    import base64, hashlib, hmac
+    pre = "1700000000000" + "POST" + "/api/v2/mix/order/place-order" + body
+    assert h["ACCESS-SIGN"] == base64.b64encode(hmac.new(b"s", pre.encode(), hashlib.sha256).digest()).decode()
+    assert h["ACCESS-PASSPHRASE"] == "pp"
+    g = [x for x in http.sent if "/order/detail" in x[1]][0]       # GET: signed over path?query
+    q = g[1].split("api.bitget.com")[1]
+    assert g[2]["ACCESS-SIGN"] == base64.b64encode(hmac.new(b"s", ("1700000000000GET" + q).encode(),
+                                                            hashlib.sha256).digest()).decode()
+    lev = json.loads([x for x in http.sent if "set-leverage" in x[1]][0][3])
+    assert lev["leverage"] == "3"
+    ex.market("XUSDT", 1, 0, qty=10.0, reduce=True)
+    b2 = json.loads([x for x in http.sent if "place-order" in x[1]][-1][3])
+    assert b2["side"] == "buy" and b2["reduceOnly"] == "YES" and "presetStopLossPrice" not in b2
+
+
+def test_bitget_exec_hedge_mode_and_leverage_per_side():
+    http = FakeBitget(pos_mode="hedge_mode", lev_needs_side=True)
+    ex = tr.BitgetExec("k", "s", "pp", FakeFeed(), 3, http=http, now=lambda: 1700000000.0, sleep=lambda x: None)
+    ex.market("XUSDT", -1, 1000)                       # open short
+    ex.market("XUSDT", 1, 0, qty=10.0, reduce=True)    # close short
+    o, c = [json.loads(x[3]) for x in http.sent if "place-order" in x[1]]
+    assert (o["side"], o["tradeSide"]) == ("sell", "open")
+    assert (c["side"], c["tradeSide"]) == ("sell", "close") and "reduceOnly" not in c
+    sides = [json.loads(x[3]).get("holdSide") for x in http.sent if "set-leverage" in x[1]]
+    assert sides == [None, "long", "short"]
+
+
+def test_bitget_probe_unfillable_post_only_then_cancel():
+    http = FakeBitget()
+    ex = tr.BitgetExec("k", "s", "pp", None, 3, http=http, now=lambda: 1700000000.0)
+    out = dict(ex.probe_order("XUSDT"))
+    b = json.loads([x for x in http.sent if "place-order" in x[1]][0][3])
+    assert b["orderType"] == "limit" and b["force"] == "post_only" and b["side"] == "buy"
+    assert float(b["price"]) == 50.0 and float(b["size"]) * 50 >= 5
+    assert out["cancel reply"]["code"] == "00000" and out["open orders now"]["count"] == 0
+    assert not [x for x in http.sent if "set-leverage" in x[1] or "set-margin" in x[1]]   # changes no settings
+
+
+def test_live_fade_bitget_cap_two_open_biggest_f_first(tmp_path):
+    env = {"DRIFT_LIVE_CONFIRM": tr.LIVE_CONFIRM, "DRIFT_MODE": "fade", "DRIFT_EXIT_S": "900", "DRIFT_THR": "0.5",
+           "DRIFT_VENUES": "bitget", "DRIFT_MAX_OPEN": "2"}
+    cfg = tr.Cfg(env)
+    c = Clock()
+    http = FakeBitget()
+    ex = tr.BitgetExec("k", "s", "pp", FakeFeed(), cfg.lev, http=http, now=c, sleep=lambda x: None)
+    t = tr.Trader(cfg, str(tmp_path), feed=FakeFeed(), execs={"bitget": ex}, env=env, now=c)
+    T = c.t + 900
+    for sym, f in (("AUSDT", -0.006), ("BUSDT", -0.016), ("CUSDT", -0.008)):
+        t.consider("bitget", sym, f, T)
+    c.t = T + 1
+    for sym in ("AUSDT", "BUSDT", "CUSDT"):           # smallest |f| tries first: must yield to the two bigger ones
+        t.enter(f"bitget|{sym}|{T}")
+    assert sorted(t.book.open) == ["bitget|BUSDT", "bitget|CUSDT"]
+    rows = [json.loads(x) for x in open(tmp_path / "trades.jsonl")]
+    sk = [r for r in rows if r["k"] == "skip"]
+    assert len(sk) == 1 and sk[0]["sym"] == "AUSDT" and sk[0]["why"].startswith("max open")
+    places = [json.loads(x[3]) for x in http.sent if "place-order" in x[1]]
+    assert all(p["side"] == "sell" and "presetStopLossPrice" in p for p in places)   # negative f -> fade short + stop
+    assert float(places[0]["presetStopLossPrice"]) > 100
+    c.t = T + 900
+    t.close(f"bitget|BUSDT|{T}")
+    cl = json.loads([x[3] for x in http.sent if "place-order" in x[1]][-1])
+    assert cl["side"] == "buy" and cl["reduceOnly"] == "YES"
+    assert [r for r in (json.loads(x) for x in open(tmp_path / "trades.jsonl")) if r["k"] == "close"][0]["mode"] == "LIVE"
+
+
+def test_margin_shrinks_new_trade_instead_of_skipping():
+    cfg = tr.Cfg({"DRIFT_MAX_NOTIONAL": "1000"})
+    bk = book(lvl_usd=1e6)
+    assert tr.size_trade(cfg, 1500, 1500, bk, 1) == (1000, "")
+    n, why = tr.size_trade(cfg, 1500, 167, bk, 1)            # 4 x $1k open at 3x on $1,500: $167 free
+    assert why == "" and abs(n - 167 * 0.9 * 3) < 1e-6
+    n, why = tr.size_trade(cfg, 1500, 50, bk, 1)             # $135 < $200 min: skipped
+    assert n == 0 and why.startswith("margin full")
+
+
+def test_live_fade_bitget_no_cap_uses_exchange_available(tmp_path):
+    env = {"DRIFT_LIVE_CONFIRM": tr.LIVE_CONFIRM, "DRIFT_MODE": "fade", "DRIFT_EXIT_S": "900", "DRIFT_THR": "0.5",
+           "DRIFT_VENUES": "bitget"}
+    cfg = tr.Cfg(env)
+    c = Clock()
+    http = FakeBitget()
+    ex = tr.BitgetExec("k", "s", "pp", FakeFeed(), cfg.lev, http=http, now=c, sleep=lambda x: None)
+    ex.available = lambda: 250.0                              # exchange says only $250 free
+    t = tr.Trader(cfg, str(tmp_path), feed=FakeFeed(), execs={"bitget": ex}, env=env, now=c)
+    T = c.t + 900
+    t.consider("bitget", "XUSDT", 0.009, T)                   # f > 0: fade is a long
+    c.t = T + 1
+    t.enter(f"bitget|XUSDT|{T}")
+    p = json.loads([x[3] for x in http.sent if "place-order" in x[1]][0])
+    assert p["side"] == "buy" and abs(float(p["size"]) * 100 - 675) < 10   # 250 x 0.9 x 3 = $675, not $1k
