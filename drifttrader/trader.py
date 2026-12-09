@@ -578,6 +578,63 @@ def live_execs(env, feed, lev):
 
 
 # ---------------------------------------------------------------- state + log
+# ---------------------------------------------------------------- paid funding (12-09, Jerome: book the ACTUAL rate)
+FUND_WAIT_S = 150           # first look for the paid rate this long after T (venues publish it within ~1-2 min)
+FUND_RETRY_S = 300
+FUND_TRIES = 6              # then give up: row with f_paid null, paper funding stays at the predicted rate
+
+
+def paid_rate(feed, v, sym, T):
+    """The funding rate the venue actually settled at T (its funding history), or None."""
+    A = fundxv.ADAPT[v]()
+    if v == "gate":
+        A.qm = getattr(feed, "mult", {}).get("gate", {})
+    paid = None
+    for t, f in A.funding(sym, T - 3600):
+        if abs(t - T) <= 120:
+            paid = f
+    return paid
+
+
+def fund_due(rows, now, wait=FUND_WAIT_S):
+    """BOTH trades whose run leg went through T (a flip row) and that have no 'fund' row yet, T + wait passed.
+    -> [{id, v, sym, T, side, f_pred, notional, booked}] (side = run-leg side; booked = paper funding already booked)."""
+    enters = {r.get("id"): r for r in rows if r.get("k") == "enter" and r.get("leg") == "run"}
+    done = {r.get("id") for r in rows if r.get("k") == "fund"}
+    out = []
+    for r in rows:
+        if r.get("k") != "flip" or r.get("id") in done:
+            continue
+        e = enters.get(r.get("id"))
+        if not e or now < e["T"] + wait or e.get("mode") == "LIVE":
+            continue
+        out.append({"id": r["id"], "v": e["v"], "sym": e["sym"], "T": e["T"], "side": e["side"], "f_pred": e["f"],
+                    "notional": e["qty"] * r["px"], "booked": r.get("funding") or 0.0,
+                    "missed": bool(r.get("funding_missed"))})
+    return out
+
+
+def with_paid(rows):
+    """Close rows with the paid-funding correction applied (funding / net / ret_pct = paid; funding_pred kept)."""
+    fund = {r.get("id"): r for r in rows if r.get("k") == "fund"}
+    out = []
+    for r in rows:
+        if r.get("k") != "close":
+            continue
+        fr = fund.get(r.get("id"))
+        if fr:
+            r = dict(r)
+            adj = fr.get("adj") or 0.0
+            r["funding_pred"] = r.get("funding")
+            r["funding"] = (r.get("funding") or 0.0) + adj
+            r["net"] = (r.get("net") or 0.0) + adj
+            if r.get("usd"):
+                r["ret_pct"] = r["net"] / r["usd"] * 100
+            r["f_paid"], r["f_pred"] = fr.get("f_paid"), fr.get("f_pred")
+        out.append(r)
+    return out
+
+
 class Book:
     def __init__(self, d, cfg, now=time.time):
         self.dir, self.cfg, self.now = d, cfg, now
@@ -835,6 +892,41 @@ class Trader:
                        if pos["leg"] == "fade" else None, "fees": pos["fees"] + fill["fee"], "mode": pos.get("mode")})
         self.events.pop(eid, None)
 
+    def settle_paid(self):
+        """Book the venue's PAID funding rate for every finished BOTH trade (paper): adj = actual - booked, applied to
+        the venue's paper equity and logged as a 'fund' row. Also back-corrects trades from before this existed."""
+        lk = self.__dict__.setdefault("_fund_lock", threading.Lock())
+        if not lk.acquire(blocking=False):      # one sweep at a time (no duplicate 'fund' rows)
+            return
+        try:
+            self._settle_paid()
+        finally:
+            lk.release()
+
+    def _settle_paid(self):
+        tries = self.__dict__.setdefault("_fund_tries", {})
+        for d in fund_due(load(self.book.dir), self.now()):
+            n = tries.get(d["id"], 0)
+            if n and self.now() < tries.get(d["id"] + ":next", 0):
+                continue
+            try:
+                paid = paid_rate(self.feed, d["v"], d["sym"], d["T"])
+            except Exception:  # noqa: BLE001
+                paid = None
+            tries[d["id"]] = n + 1
+            tries[d["id"] + ":next"] = self.now() + FUND_RETRY_S
+            if paid is None and n + 1 < FUND_TRIES:
+                continue
+            actual = 0.0 if d["missed"] else (-d["side"] * paid * d["notional"] if paid is not None else d["booked"])
+            adj = actual - d["booked"]
+            with self.book.lock:
+                self.book.eq[d["v"]] = self.book.eq.get(d["v"], self.cfg.start_eq) + adj
+                self.book.day["pnl"] = self.book.day.get("pnl", 0.0) + adj
+            self.book.save()
+            self.book.log({"k": "fund", "id": d["id"], "v": d["v"], "sym": d["sym"], "T": d["T"], "f_pred": d["f_pred"],
+                           "f_paid": paid, "booked": round(d["booked"], 4), "actual": round(actual, 4),
+                           "adj": round(adj, 4), "missed": d["missed"]})
+
     def check_stops(self):
         for key, pos in list(self.book.open.items()):
             try:
@@ -866,7 +958,7 @@ class Trader:
         for v in self.cfg.venues:
             threading.Thread(target=self.refresher, args=(v, stop_evt), daemon=True).start()
         end = self.now() + hours * 3600
-        last_stop = last_beat = 0
+        last_stop = last_beat = last_fund = 0
         try:
             while self.now() < end:
                 if os.path.exists(os.path.join(self.book.dir, "FLATTEN")):
@@ -882,6 +974,9 @@ class Trader:
                 if now - last_stop >= self.cfg.stop_poll_s and self.book.open:
                     self.pool.submit(self.check_stops)
                     last_stop = now
+                if now - last_fund >= 60 and self.cfg.mode != "fade":
+                    self.pool.submit(self.settle_paid)
+                    last_fund = now
                 if now - last_beat > 600:
                     self.book.log({"k": "beat", "mode": self.mode(), "watching": len(self.events),
                                    "open": len(self.book.open), "eq": self.book.eq, "day": self.book.day,
@@ -917,6 +1012,8 @@ def _stats(rs):
     return {"n": len(rs), "net": round(sum(net), 2), "mean_pct": round(sum(ret) / len(ret), 3),
             "median_pct": round(ret[len(ret) // 2], 3), "win_pct": round(sum(1 for x in net if x > 0) / len(net) * 100, 1),
             "funding": round(sum(r.get("funding") or 0 for r in rs), 2),
+            "funding_pred": round(sum(r.get("funding_pred", r.get("funding")) or 0 for r in rs), 2),
+            "paid_known": sum(1 for r in rs if r.get("f_paid") is not None),
             "run": round(sum(r.get("run_pnl") or 0 for r in rs), 2),
             "fade": round(sum(r.get("fade_pnl") or 0 for r in rs), 2),
             "fees": round(sum(r.get("fees") or 0 for r in rs), 2)}
@@ -952,7 +1049,7 @@ def book_feed(d, now=time.time):
     venues = cfg.get("venues") or DEFAULT_VENUES
     eq = st.get("eq") or {}
     start_eq = cfg.get("start_eq") or 1000
-    closes = [r for r in rows if r.get("k") == "close"]
+    closes = with_paid(rows)          # funding / net at the venue's PAID rate once known
     by = {}
     for r in closes:
         by.setdefault(r.get("v"), []).append(r)
@@ -975,7 +1072,8 @@ def book_feed(d, now=time.time):
         out_closes.append({"t": r.get("t"), "id": r.get("id"), "v": r.get("v"), "sym": r.get("sym"),
                            "T": e.get("T"), "f": e.get("f"), "side": e.get("side"), "usd": r.get("usd"),
                            "why": r.get("why"), "net": r.get("net"), "ret_pct": r.get("ret_pct"),
-                           "funding": r.get("funding"), "run_pnl": r.get("run_pnl"), "fade_pnl": r.get("fade_pnl"),
+                           "funding": r.get("funding"), "funding_pred": r.get("funding_pred"),
+                           "f_paid": r.get("f_paid"), "run_pnl": r.get("run_pnl"), "fade_pnl": r.get("fade_pnl"),
                            "fees": r.get("fees"), "late_ms": e.get("late_ms"), "walk": e.get("walk")})
     return {"name": name, "dir": d, "exists": True, "label": book_label(cfg), "cfg": cfg,
             "mode": "LIVE" if cfg.get("real") else "DRY", "killed": os.path.exists(os.path.join(d, "KILL")),
@@ -1019,6 +1117,16 @@ def trader_procs():
         elif "serve" in argv:
             out.setdefault("serve", []).append(int(pid))
     return out
+
+
+def cmd_end(a):
+    """Stop the run process of one book (--dir). Its state.json and trades.jsonl stay; open paper positions are
+    re-queued when the book is started again."""
+    import signal
+    pids = trader_procs().get("run:" + os.path.normpath(a.dir), [])
+    for pid in pids:
+        os.kill(pid, signal.SIGTERM)
+    print(f"{a.dir}: stopped {len(pids)} run process(es) {pids}")
 
 
 def cmd_books(a):
@@ -1083,8 +1191,14 @@ def cmd_serve(a):
 
 def cmd_report(a):
     rows = load(a.dir)
-    closes = [r for r in rows if r.get("k") == "close"]
+    closes = with_paid(rows)
     skips = [r for r in rows if r.get("k") == "skip"]
+    fr = [r for r in rows if r.get("k") == "fund"]
+    if fr:
+        known = [r for r in fr if r.get("f_paid") is not None]
+        print(f"paid funding known for {len(known)}/{len(fr)} settled trades: booked (predicted) "
+              f"${sum(r['booked'] for r in fr):,.2f} -> paid ${sum(r['actual'] for r in fr):,.2f} "
+              f"(adj ${sum(r['adj'] for r in fr):+,.2f}); missed snapshot {sum(1 for r in fr if r.get('missed'))}")
     print(f"{len(closes)} closed trades, {len(skips)} skips, "
           f"{sum(1 for r in rows if r.get('k') == 'error')} errors, {sum(1 for r in rows if r.get('k') == 'stop')} stops")
     by = {}
@@ -1178,8 +1292,8 @@ def cmd_check(a):
 
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
-    ap.add_argument("cmd", choices=["run", "status", "report", "stop", "resume", "flatten", "check", "mexc-probe", "serve", "books"])
-    ap.add_argument("--dirs", default="/data/drift,/data/drift_short15,/data/drift_short2,/data/drift_short1,/data/drift_both10s", help="serve/books: book dirs")
+    ap.add_argument("cmd", choices=["run", "status", "report", "stop", "resume", "flatten", "check", "mexc-probe", "serve", "books", "end"])
+    ap.add_argument("--dirs", default="/data/drift,/data/drift_both10s,/data/drift_fade1,/data/drift_fade2,/data/drift_fade15", help="serve/books: book dirs")
     ap.add_argument("--port", type=int, default=8090, help="serve: port")
     ap.add_argument("--host", default="::", help="serve: bind address (:: = Fly private network)")
     ap.add_argument("--symbol", default="DOGE_USDT", help="mexc-probe contract")

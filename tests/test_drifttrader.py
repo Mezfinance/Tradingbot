@@ -387,3 +387,33 @@ def test_short_lead_both_book_and_funding_guard(tmp_path):
     rows = [json.loads(x) for x in open(tmp_path / "trades.jsonl")]
     fl = [r for r in rows if r["k"] == "flip"]
     assert [r["funding_missed"] for r in fl] == [False, True]
+
+
+def test_paid_funding_replaces_predicted(tmp_path, monkeypatch):
+    t, c = mk(tmp_path)
+    T = c.t + 900
+    t.consider("bybit", "PUSDT", -0.012, T)           # long receives 1.2% predicted
+    eid = f"bybit|PUSDT|{T}"
+    t.enter(eid)
+    c.t = T + 1
+    t.flip(eid)
+    booked = t.book.open["bybit|PUSDT"]["funding"]
+    c.t = T + 120
+    t.close(eid)
+    eq0 = t.book.eq["bybit"]
+    c.t = T + 60                                       # too early: nothing settled
+    monkeypatch.setattr(tr, "paid_rate", lambda feed, v, s, TT: -0.008)
+    t.settle_paid()
+    assert not [r for r in tr.load(str(tmp_path)) if r["k"] == "fund"]
+    c.t = T + 200
+    t.settle_paid()
+    t.settle_paid()                                    # second sweep: no duplicate
+    fr = [r for r in tr.load(str(tmp_path)) if r["k"] == "fund"]
+    assert len(fr) == 1 and fr[0]["f_paid"] == -0.008
+    assert abs(fr[0]["actual"] - booked * 0.8 / 1.2) < 1e-3 and fr[0]["adj"] < 0
+    assert abs(t.book.eq["bybit"] - (eq0 + fr[0]["adj"])) < 1e-6
+    cl = tr.with_paid(tr.load(str(tmp_path)))[0]
+    assert abs(cl["funding"] - fr[0]["actual"]) < 1e-3 and abs(cl["funding_pred"] - booked) < 1e-9
+    feed = tr.book_feed(str(tmp_path), now=c)
+    assert feed["closes"][0]["f_paid"] == -0.008
+    assert feed["stats"]["ALL"]["paid_known"] == 1
