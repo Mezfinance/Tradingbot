@@ -2,6 +2,9 @@
 
 Full dated status history of this repo, moved verbatim out of CLAUDE.md on 2026-11-28 to keep CLAUDE.md small. Newest entries first. Add detailed entries here; keep only a short summary in CLAUDE.md "Current state".
 
+### 2026-12-09 ~13:05 UTC: plain ZETA short vs the 15 min fade book
+- Jerome: 'if we just shorted zeta today what would have happened'. `drifttrader/holdcheck.py`: short $1k per venue from 03:00 UTC to now (1m opens, taker fees, funding paid by shorts on negative funding), compared with fade15's ZETA trades (~$820 per the coordinator). Sandbox can't reach exchanges; Jerome runs it on mzfq-drift. Result pending.
+
 ### 2026-12-09 ~13:00 UTC: complete history for the fade books (short-only period + recorder backfill)
 - Jerome: 'do we have a report for the 15 minute fade book's complete results, not just this last period?' and add the first period (recorder 03:00-05:00 UTC, the 15 min fade looked ~+$500 on 8 trades at |f| >= 1%).
 - trader md5 8d9793d5: fade15/fade2/fade1 report + dashboard merge their short-only predecessors (drift_short15/2/1, stopped 09:20 UTC) and DIR/backfill.jsonl, tagged by period. `backfill` prices the book's rule (both sides, its own bar 0.5%, $1k on the recorder's $2k VWAP, T+1 s in, T+exit out, no stop) on recorder settlements before the book's first paper row. Not backfilled: long fades during the short-only period (09:20 onwards only both sides).
