@@ -853,8 +853,8 @@ def test_dispatch_same_time_entries_biggest_f_first(tmp_path):
                     fn(*a)
             self.pool = P()
 
-        def enter(self, eid):
-            self.order.append(eid)
+        def _enter_many(self, ids):
+            self.order.extend(ids)
 
         def close(self, eid):
             self.order.append("close:" + eid)
@@ -862,3 +862,77 @@ def test_dispatch_same_time_entries_biggest_f_first(tmp_path):
     t.dispatch([(1, 1, "a", "enter"), (1, 2, "x", "close"), (1, 3, "b", "enter"), (1, 4, "c", "enter"),
                 (1, 5, "d", "enter")])
     assert t.order == ["close:x", "b", "a", "c", "d"]   # shorts (f<0) by |f|, then longs
+
+
+def test_batch_entries_sized_up_front_then_sent_at_once(tmp_path):
+    # 12-09 Jerome: 'all at once so we don't miss a move'. Sizes come from ONE free-margin read in priority order
+    # (shorts by |f|, then longs; the tail shrinks or is skipped), then every order goes out concurrently.
+    import threading
+    env = {"DRIFT_LIVE_CONFIRM": tr.LIVE_CONFIRM, "DRIFT_MODE": "fade", "DRIFT_EXIT_S": "900", "DRIFT_THR": "0.5",
+           "DRIFT_VENUES": "bitget"}
+    cfg = tr.Cfg(env)
+    c = Clock()
+    fake = FakeBitget()
+    gate = threading.Barrier(3, timeout=3)         # all three entry orders must be in flight together
+
+    def http(method, url, headers=None, body=None):
+        if "place-order" in url:
+            gate.wait()
+        return fake(method, url, headers, body)
+    ex = tr.BitgetExec("k", "s", "pp", FakeFeed(), cfg.lev, http=http, now=c, sleep=lambda x: None)
+    ex.available = lambda: 900.0                    # room 900 x 0.9 x 3 = $2,430
+    t = tr.Trader(cfg, str(tmp_path), feed=FakeFeed(), execs={"bitget": ex}, env=env, now=c)
+    T = c.t + 900
+    for sym, f in (("AUSDT", 0.012), ("BUSDT", -0.016), ("CUSDT", -0.008), ("DUSDT", 0.006)):
+        t.consider("bitget", sym, f, T)
+    c.t = T + 1
+    t.dispatch([(T + 1, i, f"bitget|{s}|{T}", "enter") for i, s in enumerate(("AUSDT", "BUSDT", "CUSDT", "DUSDT"))])
+    t.pool.shutdown(wait=True)
+    t.fire_pool.shutdown(wait=True)
+    rows = [json.loads(x) for x in open(tmp_path / "trades.jsonl")]
+    assert not [r for r in rows if r["k"] == "error"], rows
+    usd = {r["sym"]: r["usd"] for r in rows if r["k"] == "enter"}
+    assert usd["BUSDT"] == 1000 and usd["CUSDT"] == 1000      # shorts first, full size
+    assert abs(usd["AUSDT"] - 430) < 1e-6                     # biggest long gets what is left
+    sk = [r for r in rows if r["k"] == "skip"]
+    assert [r["sym"] for r in sk] == ["DUSDT"] and sk[0]["why"].startswith("margin full")
+    coids = [json.loads(x[3])["clientOid"] for x in fake.sent if "place-order" in x[1]]
+    assert len(coids) == 3 and len(set(coids)) == 3            # same millisecond, still unique order ids
+    assert sorted(t.book.open) == ["bitget|AUSDT", "bitget|BUSDT", "bitget|CUSDT"]
+
+
+def test_bitget_unconfirmed_fill_booked_from_position():
+    # order detail never confirms (rate limit): the open position is booked instead of being left unmanaged
+    fake = FakeBitget()
+    clock = Clock(1700000000.0)
+
+    def http(method, url, headers=None, body=None):
+        if "/order/detail" in url:
+            return 429, {"code": "429", "msg": "Too Many Requests"}
+        if "single-position" in url:
+            return 200, {"code": "00000", "data": [{"holdSide": "short", "total": "10", "openPriceAvg": "99.5"}]}
+        return fake(method, url, headers, body)
+
+    def sleep(x):
+        clock.t += x
+    ex = tr.BitgetExec("k", "s", "pp", FakeFeed(), 3, http=http, now=clock, sleep=sleep)
+    ex._ready.add("XUSDT")
+    o = ex.market("XUSDT", -1, 1000)
+    assert o["qty"] == 10.0 and o["px"] == 99.5 and o["status"] == "position"
+
+
+def test_live_book_feed_labelled_live_with_real_equity(tmp_path):
+    rows = [{"t": 1.0, "k": "start", "mode": "LIVE", "cfg": {"mode": "fade", "exit_s": 900.0, "venues": ["bitget"],
+                                                             "real": True, "start_eq": 1000.0}},
+            {"t": 2.0, "k": "beat", "day": {"d": "", "start": 0.0, "pnl": 0.0}},
+            {"t": 3.0, "k": "enter", "id": "x", "v": "bitget", "sym": "IOTXUSDT", "T": 3, "f": -0.007, "side": -1},
+            {"t": 4.0, "k": "beat", "day": {"d": "2026-12-09", "start": 1517.0, "pnl": 0.0}},
+            {"t": 5.0, "k": "close", "id": "x", "v": "bitget", "sym": "IOTXUSDT", "net": -25.78, "usd": 1000.0,
+             "ret_pct": -2.578}]
+    with open(tmp_path / "trades.jsonl", "w") as fh:
+        for r in rows:
+            fh.write(json.dumps(r) + "\n")
+    f = tr.book_feed(str(tmp_path), now=lambda: 10.0)
+    assert f["label"] == "LIVE FADE 15 min" and f["mode"] == "LIVE"
+    assert f["start_usd"] == 1517.0 and abs(f["nav_usd"] - 1491.22) < 1e-6
+    assert f["equity"][-1][1] == 1491.22

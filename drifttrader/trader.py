@@ -201,6 +201,8 @@ def size_trade(cfg, equity, free, bk, side):
     return n, ""
 
 
+_OID = itertools.count()
+FIRE_MAX = 10         # entries sent at once per settlement batch (Bitget place-order limit is 10/s per account)
 MARGIN_USE = 0.9      # use at most 90% of the free margin for a new trade (fees, rounding, exchange margin buffer)
 
 
@@ -347,7 +349,7 @@ class BybitExec:
             qty = math.floor(usd / m / step + 1e-9) * step if step else usd / m
         if qty < mn or qty * (m or 1) < mnot:
             raise LiveError(f"bybit {sym}: qty {qty} below minimum ({mn}, ${mnot})")
-        link = link or f"dr{int(self.now() * 1000)}"
+        link = link or f"dr{int(self.now() * 1000)}{next(_OID) % 1000:03d}"   # unique when sent at once
         p = {"category": "linear", "symbol": sym, "side": "Buy" if side > 0 else "Sell", "orderType": "Market",
              "qty": f"{qty:.12g}", "orderLinkId": link, "positionIdx": 0}
         if reduce:
@@ -691,7 +693,7 @@ class BitgetExec(BitgetRead):
             qty = math.floor(usd / m / step + 1e-9) * step if step else usd / m
         if qty < mn or (not reduce and qty * (m or 1) < mnot):
             raise LiveError(f"bitget {sym}: qty {qty} below minimum ({mn}, ${mnot})")
-        coid = link or f"dr{int(self.now() * 1000)}{'r' if reduce else 'o'}"
+        coid = link or f"dr{int(self.now() * 1000)}{next(_OID) % 1000:03d}{'r' if reduce else 'o'}"   # unique when sent at once
         _, code, d = self._place(lambda: self.order_body(sym, side, qty, reduce=reduce, stop=stop, coid=coid))
         if str(d.get("code")) != "00000" and not self._order(sym, coid):
             raise LiveError(f"bitget {sym}: place-order HTTP {code} {d.get('code')} {d.get('msg')}")
@@ -700,12 +702,31 @@ class BitgetExec(BitgetRead):
             o = self._order(sym, coid)
             if o and o["status"] in ("filled", "canceled", "cancelled"):
                 break
-            if self.now() - t0 > 5:
+            if self.now() - t0 > 8:
                 break
-            self.sleep(0.15)
+            self.sleep(0.25)     # orders sent at once share the 10/s order-detail limit
+        if (not o or o["qty"] <= 0) and not reduce:
+            # detail never confirmed (rate limit / slow): if the position is there, book it from the position so a
+            # real open position is never left unbooked (it would miss its timed close)
+            pf = self._pos_fill(sym, side)
+            if pf:
+                return pf
         if not o or o["qty"] <= 0:
             raise LiveError(f"bitget {sym}: order {coid} not filled ({o})")
         return o
+
+    def _pos_fill(self, sym, side):
+        try:
+            rows = self._req("GET", "/api/v2/mix/position/single-position",
+                             {"symbol": sym, "productType": self.PT, "marginCoin": self.MC}) or []
+        except LiveError:
+            return None
+        want = "long" if side > 0 else "short"
+        for r in rows:
+            if r.get("holdSide") == want and _f(r.get("total")) > 0:
+                return {"status": "position", "qty": _f(r.get("total")), "px": _f(r.get("openPriceAvg")),
+                        "fee": 0.0, "id": None}
+        return None
 
     def set_stop(self, sym, side, px):
         return None     # attached to the opening order (presetStopLossPrice)
@@ -915,6 +936,7 @@ class Trader:
         self.done = {r["id"] for r in load(d) if r.get("k") == "close" and r.get("id")}
         self.heap, self.hlock, self.seq = [], threading.Lock(), itertools.count()
         self.pool = ThreadPoolExecutor(max_workers=16)
+        self.fire_pool = ThreadPoolExecutor(max_workers=FIRE_MAX)   # concurrent entry orders + their pre-reads
         self._idl, self._idl_lock = {}, threading.Lock()
         self.ahead = {}          # venue -> [(sym, f, T)] next settlements with |f| >= WATCH_NEAR x the bar (watch list)
         self._depth, self._watching = {}, threading.Lock()
@@ -923,7 +945,7 @@ class Trader:
         """One lock per trade id: enter / flip / close / stop for the same trade never run at once (12-09: a raced
         double flip booked the funding twice and two closes logged the same trade twice)."""
         with self._idl_lock:
-            return self._idl.setdefault(eid, threading.Lock())
+            return self._idl.setdefault(eid, threading.RLock())
 
     def enter(self, eid):
         with self._lk(eid):
@@ -1017,23 +1039,45 @@ class Trader:
             self.pool.submit(self._enter_many, ids)
 
     def _enter_many(self, ids):
-        for eid in ids:
-            try:
-                self.enter(eid)
-            except Exception as ex:      # one failed entry must not block the weaker ones behind it
-                self.book.log({"k": "warn", "id": eid, "msg": f"enter: {ex}"[:200]})
+        """All entries due together on one venue (12-09, Jerome: 'all at once so we don't miss a move'): claim them,
+        size every one up front from ONE free-margin read in priority order (the tail shrinks or is skipped), then
+        send the orders concurrently. Waits for the fills before releasing the venue (next batch sees the margin)."""
+        ids = [i for i in ids if i in self.events]
+        if not ids:
+            return
+        v = self.events[ids[0]]["v"]
+        try:
+            with self._vlock(v):
+                claimed = []
+                for eid in ids:
+                    with self._lk(eid):
+                        e = self.events.get(eid)
+                        if not e or e.get("entered") or eid in self.done:
+                            continue
+                        e["entered"] = True
+                        claimed.append(eid)
+                plans = self._plan(v, claimed)
+                if len(plans) == 1:
+                    self._fire_safe(plans[0])
+                elif plans:
+                    futs = [self.fire_pool.submit(self._fire_safe, p) for p in plans]
+                    for fu in futs:
+                        fu.result()
+        except Exception as ex:      # noqa: BLE001  (never kill the worker; the run loop keeps going)
+            self.book.log({"k": "warn", "v": v, "msg": f"enter batch: {ex}"[:200]})
 
     def _vlock(self, v):
         with self._idl_lock:
-            return self._idl.setdefault("venue:" + v, threading.Lock())
+            return self._idl.setdefault("venue:" + v, threading.RLock())
 
-    def _slot_skip(self, eid, v, T):
+    def _slot_skip(self, eid, v, T, planned=0):
         """DRIFT_MAX_OPEN: None if this event may take a slot on venue v, else the skip reason. Rank by |f| among the
-        events settling at the same T on v that haven't traded yet (this one included)."""
+        events settling at the same T on v that haven't traded yet (this one included); `planned` = slots already
+        given to earlier entries of the same batch."""
         cap = self.cfg.max_open
         if cap <= 0:
             return None
-        used = sum(1 for p in self.book.open.values() if p["v"] == v)
+        used = sum(1 for p in self.book.open.values() if p["v"] == v) + planned
         free = cap - used
         if free <= 0:
             return f"max open ({used}/{cap} on {v})"
@@ -1048,63 +1092,122 @@ class Trader:
         e = self.events.get(eid)
         if not e:
             return
-        with self._vlock(e["v"]):     # one entry at a time per venue (slot cap + margin read stay consistent)
+        with self._vlock(e["v"]):     # one entry batch at a time per venue (slot cap + margin read stay consistent)
             self._enter_locked(eid)
 
     def _enter_locked(self, eid):
+        for p in self._plan(self.events[eid]["v"], [eid]) if eid in self.events else []:
+            self._fire(p)
+
+    def _plan(self, v, ids):
+        """Checks + sizes for entries on venue v, in the given (priority) order -> plans ready to send. Skips are
+        logged and dropped. Exchange reads (position, book, margin/leverage setup) run concurrently; sizing runs in
+        order on one free-margin figure, each planned trade taking its margin (n / lev / MARGIN_USE) off it."""
+        ex = self.ex(v)
+        fade = self.cfg.mode == "fade"
+        skips, todo = [], []
+
+        def skip(eid, why):
+            skips.append((eid, why))
+
+        common = None
+        if self.book.killed():
+            common = "kill switch"
+        elif ex is None:
+            common = "no live executor/keys for venue"
+        for eid in ids:
+            e = self.events.get(eid)
+            if not e:
+                continue
+            key = f"{v}|{e['sym']}"
+            if common:
+                skip(eid, common)
+            elif key in self.book.open:
+                skip(eid, "already open")
+            elif abs(e["f"]) * 100 < self.cfg.thr_for(v):
+                skip(eid, f"|f| {abs(e['f']) * 100:.3f}% fell under the bar")
+            else:
+                todo.append(eid)
+        if todo:
+            total = sum(self.equity(x, self.ex(x)) for x in self.cfg.venues if self.ex(x) is not None)
+            self.book.roll_day(total)
+            if self.book.day_halted():
+                for eid in todo:
+                    skip(eid, f"day loss limit ({self.book.day['pnl']:,.0f})")
+                todo = []
+
+        def side_of(eid):
+            s = -1 if self.events[eid]["f"] > 0 else 1    # the side that receives funding (run-in leg)
+            return -s if fade else s                       # fade mode opens straight on the fade side after T
+
+        def read(eid):
+            sym = self.events[eid]["sym"]
+            if self.cfg.real and hasattr(ex, "position"):
+                # one-way mode nets positions per contract, and setting leverage would change it for everyone: never
+                # trade a contract where the account already holds a position this book didn't open
+                try:
+                    if abs(ex.position(sym)) > 0:
+                        return None, "outside position on this contract (another book's?)"
+                except Exception as e:  # noqa: BLE001
+                    return None, f"position read failed: {e}"[:120]
+            bk = ex.book(sym)
+            if not bk:
+                return None, "no book"
+            if self.cfg.real and hasattr(ex, "prepare"):    # margin mode + leverage now, not on the order path
+                try:
+                    ex.prepare(sym)
+                except Exception as e:  # noqa: BLE001
+                    return None, f"margin/leverage setup failed: {e}"[:160]
+            return bk, None
+
+        if len(todo) > 1:
+            reads = list(self.fire_pool.map(read, todo))
+        else:
+            reads = [read(eid) for eid in todo]
+        plans = []
+        if todo:
+            eq = self.equity(v, ex)
+            free = eq - self.book.margin_used(v)
+            if self.cfg.real and hasattr(ex, "available"):     # the exchange's own free margin, if lower
+                try:
+                    free = min(free, ex.available())
+                except Exception as e2:  # noqa: BLE001
+                    self.book.log({"k": "warn", "v": v, "msg": f"available read failed: {e2}"[:200]})
+            for eid, (bk, why) in zip(todo, reads):
+                e = self.events[eid]
+                if why is None:
+                    why = self._slot_skip(eid, v, e["T"], planned=len(plans))
+                if why is None:
+                    side = side_of(eid)
+                    n, why = size_trade(self.cfg, eq, free, bk, side)
+                    if not why:
+                        free -= n / self.cfg.lev / MARGIN_USE
+                        plans.append({"eid": eid, "ex": ex, "side": side, "n": n, "bk": bk})
+                        continue
+                skip(eid, why)
+        for eid, why in skips:
+            e = self.events.get(eid) or {}
+            self.book.log({"k": "skip", "id": eid, "v": v, "sym": e.get("sym"), "f": e.get("f"), "T": e.get("T"),
+                           "why": why})
+            self.events.pop(eid, None)
+        return plans
+
+    def _fire_safe(self, plan):
+        try:
+            with self._lk(plan["eid"]):
+                self._fire(plan)
+        except Exception as ex:  # noqa: BLE001
+            self.book.log({"k": "error", "id": plan["eid"], "step": "enter", "msg": f"fire: {ex}"[:200]})
+            self.events.pop(plan["eid"], None)
+
+    def _fire(self, plan):
+        eid, ex, side, n, bk = plan["eid"], plan["ex"], plan["side"], plan["n"], plan["bk"]
         e = self.events.get(eid)
         if not e:
             return
         v, sym, f, T = e["v"], e["sym"], e["f"], e["T"]
         key = f"{v}|{sym}"
-        skip = None
-        ex = self.ex(v)
-        if self.book.killed():
-            skip = "kill switch"
-        elif ex is None:
-            skip = "no live executor/keys for venue"
-        elif key in self.book.open:
-            skip = "already open"
-        elif abs(f) * 100 < self.cfg.thr_for(v):
-            skip = f"|f| {abs(f) * 100:.3f}% fell under the bar"
-        else:
-            skip = self._slot_skip(eid, v, T)
-        if skip is None:
-            total = sum(self.equity(x, self.ex(x)) for x in self.cfg.venues if self.ex(x) is not None)
-            self.book.roll_day(total)
-            if self.book.day_halted():
-                skip = f"day loss limit ({self.book.day['pnl']:,.0f})"
         fade = self.cfg.mode == "fade"
-        side = -1 if f > 0 else 1      # the side that receives funding (run-in leg)
-        if fade:
-            side = -side               # fade mode opens straight on the fade side after T
-        if skip is None and self.cfg.real and hasattr(ex, "position"):
-            # one-way mode nets positions per contract, and setting leverage would change it for everyone: never
-            # trade a contract where the account already holds a position this book didn't open (e.g. a shortbook short)
-            try:
-                if abs(ex.position(sym)) > 0:
-                    skip = "outside position on this contract (another book's?)"
-            except Exception as e:  # noqa: BLE001
-                skip = f"position read failed: {e}"[:120]
-        if skip is None:
-            bk = ex.book(sym)
-            if not bk:
-                skip = "no book"
-            else:
-                eq = self.equity(v, ex)
-                free = eq - self.book.margin_used(v)
-                if self.cfg.real and hasattr(ex, "available"):     # the exchange's own free margin, if lower
-                    try:
-                        free = min(free, ex.available())
-                    except Exception as e2:  # noqa: BLE001
-                        self.book.log({"k": "warn", "v": v, "msg": f"available read failed: {e2}"[:200]})
-                n, why = size_trade(self.cfg, eq, free, bk, side)
-                if why:
-                    skip = why
-        if skip:
-            self.book.log({"k": "skip", "id": eid, "v": v, "sym": sym, "f": f, "T": T, "why": skip})
-            self.events.pop(eid, None)
-            return
         try:
             if getattr(ex, "preset_stop", False):     # exchange stop rides on the opening order (Bitget)
                 fill = ex.market(sym, side, n, bk=bk, stop=stop_px(mid_of(bk), side, self.cfg.stop_pct))
@@ -1517,6 +1620,8 @@ def _stats(rs):
 
 
 def book_label(cfg):
+    if (cfg or {}).get("real"):      # 12-09 Jerome: the live book must be unmistakable on the dashboard
+        return "LIVE " + book_label({**cfg, "real": False})
     if (cfg or {}).get("mode") == "fade":
         side = cfg.get("side") or "both"
         return f"FADE {'short-only ' if side == 'short' else 'long-only ' if side == 'long' else ''}" \
@@ -1559,7 +1664,15 @@ def book_feed(d, now=time.time):
                 w = "|f| fell under the bar"
             skips[w] = skips.get(w, 0) + 1
     last_ts = rows[-1].get("t") if rows else None
-    curve, nav = [], start_eq * len(venues)
+    start_usd = start_eq * len(venues)
+    live_start = None
+    if cfg.get("real"):     # live book: real account equity at the first day roll, not the paper placeholders
+        live_start = next((r["day"]["start"] for r in rows if r.get("k") == "beat"
+                           and ((r.get("day") or {}).get("start") or 0) > 0), None) \
+            or ((st.get("day") or {}).get("start") or None)
+        if live_start:
+            start_usd = live_start
+    curve, nav = [], start_usd
     for r in closes:
         nav += r.get("net") or 0.0
         curve.append([r.get("t"), round(nav, 2)])
@@ -1579,6 +1692,9 @@ def book_feed(d, now=time.time):
         for r in closes:
             if r.get("period") != periods[-1]:
                 eq[r.get("v")] = eq.get(r.get("v"), start_eq) + (r.get("net") or 0.0)
+    if live_start:
+        eq = {v: live_start / len(venues) + sum(r.get("net") or 0.0 for r in by.get(v, [])) for v in venues}
+        start_eq = live_start / len(venues)
     first_t = next((r.get("t") for r in rows if r.get("t")), None)
     return {"name": name, "dir": d, "exists": True, "cfg": cfg,
             "label": book_label(cfg) + (f" (incl. {', '.join(periods[:-1])})" if periods else ""),
@@ -1586,7 +1702,7 @@ def book_feed(d, now=time.time):
             "mode": "LIVE" if cfg.get("real") else "DRY", "killed": os.path.exists(os.path.join(d, "KILL")),
             "running": bool(last_ts and now() - last_ts < FEED_ALIVE_S), "last_ts": last_ts,
             "started_ts": first_t if periods else (starts[0].get("t") if starts else None), "restarts": max(len(starts) - 1, 0),
-            "start_usd": start_eq * len(venues), "nav_usd": round(sum(eq.get(v, start_eq) for v in venues), 2),
+            "start_usd": start_usd, "nav_usd": round(sum(eq.get(v, start_eq) for v in venues), 2),
             "eq": {v: round(eq.get(v, start_eq), 2) for v in venues}, "day": st.get("day"),
             "open": list((st.get("open") or {}).values()), "stats": {"ALL": _stats(closes),
             **{v: _stats(rs) for v, rs in sorted(by.items())}}, "closes": out_closes, "equity": curve,
@@ -2075,7 +2191,7 @@ def cmd_check(a):
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     ap.add_argument("cmd", choices=["run", "status", "report", "stop", "resume", "flatten", "check", "mexc-probe", "bitget-probe", "serve", "books", "end", "audit", "replay", "backfill"])
-    ap.add_argument("--dirs", default="/data/drift,/data/drift_both10s,/data/drift_fade1,/data/drift_fade2,/data/drift_fade15", help="serve/books: book dirs")
+    ap.add_argument("--dirs", default="/data/drift_live,/data/drift,/data/drift_both10s,/data/drift_fade1,/data/drift_fade2,/data/drift_fade15", help="serve/books: book dirs")
     ap.add_argument("--port", type=int, default=8090, help="serve: port")
     ap.add_argument("--host", default="::", help="serve: bind address (:: = Fly private network)")
     ap.add_argument("--symbol", default=None, help="mexc-probe / bitget-probe contract (DOGE_USDT / DOGEUSDT)")
