@@ -27,6 +27,7 @@ class Config:
     pending_max_h: float = 72.0            # stop waiting for a new market's first trade after this
     max_entry_delay_h: float = 2.0         # skip if we only see trading this long after it began
     detect_s: float = 30.0                 # listing poll interval
+    venue_down_alert_s: float = 300.0      # log a venue_down event when a venue's market/contract read fails this long
     manage_s: float = 300.0                # price / funding / exit pass
     equity_s: float = 3600.0               # equity snapshot interval
     leverage_profiles: str = "1,2,3,4"     # live leverage profiles on the same shorts (shortbook/leverage.py)

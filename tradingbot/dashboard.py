@@ -1993,7 +1993,8 @@ return{all,pnl,cap:all.reduce((a,b)=>a+b.cash,0),trades:tr.length,open:all.reduc
 function shortsState(){if(!S.shortsEnabled)return["off","Not connected: set TB_SHORTBOOK_FEED_URL on the Supermeme app."];
 if(!S.shorts||S.shorts.nav_usd==null)return["wait",S.shorts&&S.shorts.error?`Short book unreachable: ${S.shorts.error}`:"Waiting for the short book's first update."];
 if(S.shorts.stale)return["stale",`Showing the last update from ${when(S.shorts.fetched_ts||S.shorts.built_ts)} UTC: the short book is unreachable (${S.shorts.error||"no answer"}).`];
-if(!S.shorts.healthy)return["stale","The short book's loop looks stalled (its heartbeat is old)."];return["ok",""]}
+if(!S.shorts.healthy)return["stale","The short book's loop looks stalled (its heartbeat is old)."];
+const vd=S.shorts.venues_down||[];if(vd.length)return["stale",`Venue down, new listings there can be missed: ${vd.map(v=>`${v.venue} (since ${when(v.since_ts)} UTC, ${fmt(v.down_min,0)} min)`).join(", ")}.`];return["ok",""]}
 function shortStats(){const f=S.shorts;if(!f||f.nav_usd==null)return null;const cl=f.closed||[],rets=cl.map(p=>p.pnl_pct).filter(x=>x!=null);
 return{nav:f.nav_usd,pnl:f.nav_usd-f.start_usd,ret:f.return_pct,open:(f.open||[]).length,exposure:(f.open||[]).reduce((a,p)=>a+p.size_usd,0),
 closed:f.closed_total||0,mean:mean(rets),dd:f.max_drawdown_pct,pending:f.pending}}
