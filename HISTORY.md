@@ -2,6 +2,11 @@
 
 Full dated status history of this repo, moved verbatim out of CLAUDE.md on 2026-11-28 to keep CLAUDE.md small. Newest entries first. Add detailed entries here; keep only a short summary in CLAUDE.md "Current state".
 
+### 2026-12-09 ~05:55 UTC: drift trader keys: Bybit + Gate checked; shared-account guard
+
+- Signed checks from mzfq-drift: Bybit subaccount ok ($0, marginMode REGULAR_MARGIN: must be switched to ISOLATED before live, the Bybit executor refuses otherwise); Gate ok $301 single (one-way). The Gate sub-account route broke Jerome's futures account (USER_NOT_FOUND, then he dropped it), so the Gate key is on his MAIN Gate account, which also holds the shortbook's ~$300 fallback money.
+- trader.py md5 73a9bf1f: `DRIFT_ALLOC` ("gate=300") = live equity slice per venue; sizing and the day-loss base use min(account equity, slice + this book's realised live P&L (state live_pnl)); a contract where the account already holds a position the book didn't open is skipped (one-way netting + set-leverage would touch the shortbook's short); stop/flatten only close own positions. No Gate live executor yet (Bybit only), so nothing changes until one is built. Test `test_alloc_caps_shared_account_and_skips_outside_positions` (11 drift tests pass).
+
 ### 2026-12-09 ~05:30 UTC: drift trader capped at $1k per trade (full edge)
 
 - Jerome: run at full edge; if the mean edge per trade (net of costs) degrades above $1k, $1k is the size. `DRIFT_MAX_NOTIONAL` default 10000 -> 1000 (trader.py md5 5fcfe3bc); compounding (2x equity) and the 0.25% depth cap still apply below it, so a $1k venue book trades $1k. Basis: first fundlive read (2 settlements) BOTH $2k +1.43% / $10k +0.24% / $30k -2.44% vs bar +2.77%, i.e. edge already falls by $2k; fundlive has no $1k level, but the dry run fills each paper trade on the live book at its real size, so its trades.jsonl is the $1k live read. Raise the cap only when live/paper fills show the same mean edge at a bigger size (env override, no code change).

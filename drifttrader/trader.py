@@ -32,6 +32,11 @@ BITGET_DRIFT_KEY/_SECRET/_PASSPHRASE, HL_DRIFT_ADDRESS/_SECRET.
 
 Stdlib only (runs on a plain python:3.12-slim machine). All connections are forced to IPv4 so they leave through
 the app's static egress IPv4 (the address the API keys are locked to).
+Shared accounts (DRIFT_ALLOC "gate=300"): in live mode sizing and the day-loss base use only min(account equity,
+allocation + this book's realised live P&L); a contract where the account already holds a position this book didn't
+open is skipped (one-way mode would net it, and set-leverage would change it); stop/flatten only touch this book's
+own positions.
+
 Log: DIR/trades.jsonl (one line per action), DIR/state.json (equity, open positions, day P&L)."""
 from __future__ import annotations
 
@@ -104,6 +109,13 @@ class Cfg:
         self.min_turn = env_f(env, "DRIFT_MIN_TURN", 2e6)             # 24 h turnover floor (fundlive default)
         self.every = env_f(env, "DRIFT_REFRESH_S", 60)
         self.real = env.get("DRIFT_LIVE_CONFIRM") == LIVE_CONFIRM
+        # DRIFT_ALLOC "gate=300,okx=1000": live equity this book may use per venue (start value; realised drift P&L
+        # is added, so it compounds). For accounts shared with other books (Jerome 12-09: Gate main account also
+        # holds the shortbook's fallback money): sizing and the day-loss base never see the rest of the account.
+        self.alloc = {}
+        for kv in env.get("DRIFT_ALLOC", "").split(","):
+            if "=" in kv:
+                self.alloc[kv.split("=")[0].strip()] = float(kv.split("=")[1])
 
     def thr_for(self, v):
         for kv in self.venue_thr.split(","):
@@ -511,11 +523,12 @@ class Book:
         self.eq = st.get("eq") or {v: cfg.start_eq for v in VENUES}      # paper equity per venue
         self.open = st.get("open") or {}                                  # key v|sym -> position dict
         self.day = st.get("day") or {"d": "", "start": 0.0, "pnl": 0.0}
+        self.live_pnl = st.get("live_pnl") or {}                          # realised LIVE net per venue (DRIFT_ALLOC)
 
     def save(self):
         with self.lock:
             tmp = self.path + ".tmp"
-            json.dump({"eq": self.eq, "open": self.open, "day": self.day}, open(tmp, "w"))
+            json.dump({"eq": self.eq, "open": self.open, "day": self.day, "live_pnl": self.live_pnl}, open(tmp, "w"))
             os.replace(tmp, self.path)
 
     def log(self, rec):
@@ -563,10 +576,13 @@ class Trader:
 
     def equity(self, v, ex):
         try:
-            return ex.equity()
+            eq = ex.equity()
         except Exception as e:  # noqa: BLE001
             self.book.log({"k": "warn", "v": v, "msg": f"equity read failed: {e}"[:200]})
             return 0.0
+        if self.cfg.real and v in self.cfg.alloc:   # shared account: only this book's slice
+            eq = min(eq, self.cfg.alloc[v] + self.book.live_pnl.get(v, 0.0))
+        return max(eq, 0.0)
 
     # -- scheduling
     def push(self, at, eid, what):
@@ -618,6 +634,14 @@ class Trader:
             if self.book.day_halted():
                 skip = f"day loss limit ({self.book.day['pnl']:,.0f})"
         side = -1 if f > 0 else 1
+        if skip is None and self.cfg.real and hasattr(ex, "position"):
+            # one-way mode nets positions per contract, and setting leverage would change it for everyone: never
+            # trade a contract where the account already holds a position this book didn't open (e.g. a shortbook short)
+            try:
+                if abs(ex.position(sym)) > 0:
+                    skip = "outside position on this contract (another book's?)"
+            except Exception as e:  # noqa: BLE001
+                skip = f"position read failed: {e}"[:120]
         if skip is None:
             bk = ex.book(sym)
             if not bk:
@@ -716,6 +740,8 @@ class Trader:
             self.book.open.pop(key, None)
             if pos.get("mode") != "LIVE":
                 self.book.eq[pos["v"]] = self.book.eq.get(pos["v"], self.cfg.start_eq) + net
+            else:
+                self.book.live_pnl[pos["v"]] = self.book.live_pnl.get(pos["v"], 0.0) + net
             self.book.day["pnl"] = self.book.day.get("pnl", 0.0) + net
         self.book.save()
         self.book.log({"k": "close", "id": eid, "v": pos["v"], "sym": pos["sym"], "why": why, "leg": pos["leg"],

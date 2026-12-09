@@ -217,3 +217,50 @@ def test_read_clients_sign_and_parse():
            "BITGET_DRIFT_PASSPHRASE": "c", "HL_DRIFT_ADDRESS": "0x1"}
     assert sorted(tr.read_execs(env)) == ["bitget", "gate", "hl", "okx"]
     assert all(not x.live for x in tr.read_execs(env).values())
+
+
+class FakeLive:
+    """Live executor stand-in on a shared account: real equity $5k, maybe an outside position."""
+    live = True
+
+    def __init__(self, outside=0.0):
+        self.outside, self.orders = outside, []
+
+    def equity(self):
+        return 5000.0
+
+    def book(self, sym):
+        return book(lvl_usd=1e6)
+
+    def position(self, sym):
+        return self.outside
+
+    def market(self, sym, side, usd, bk=None, qty=None, reduce=False):
+        self.orders.append((sym, side, usd))
+        return {"px": 100.0, "qty": usd / 100.0 if usd else qty, "fee": 0.0}
+
+    def set_stop(self, *a):
+        pass
+
+
+def test_alloc_caps_shared_account_and_skips_outside_positions(tmp_path):
+    env = {"DRIFT_LIVE_CONFIRM": tr.LIVE_CONFIRM, "DRIFT_ALLOC": "gate=300", "DRIFT_MAX_NOTIONAL": "10000"}
+    cfg = tr.Cfg(env)
+    assert cfg.alloc == {"gate": 300.0}
+    c = Clock()
+    ex = FakeLive()
+    t = tr.Trader(cfg, str(tmp_path / "a"), feed=FakeFeed(), execs={"gate": ex}, env=env, now=c)
+    assert t.equity("gate", ex) == 300.0                      # not the account's $5k
+    t.book.live_pnl["gate"] = 50.0
+    assert t.equity("gate", ex) == 350.0                      # compounds on its own realised P&L
+    T = c.t + 900
+    t.consider("gate", "X_USDT", 0.02, T)
+    t.enter(f"gate|X_USDT|{T}")
+    assert ex.orders and ex.orders[0][2] == 700.0             # 2 x $350, not 2 x $5k
+    ex2 = FakeLive(outside=-3.0)                              # shortbook short already on this contract
+    t2 = tr.Trader(cfg, str(tmp_path / "b"), feed=FakeFeed(), execs={"gate": ex2}, env=env, now=c)
+    t2.consider("gate", "Y_USDT", 0.02, T)
+    t2.enter(f"gate|Y_USDT|{T}")
+    assert not ex2.orders
+    rows = [json.loads(x) for x in open(tmp_path / "b" / "trades.jsonl")]
+    assert rows[-1]["why"].startswith("outside position")
