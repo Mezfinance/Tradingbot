@@ -128,6 +128,9 @@ class Cfg:
         self.start_eq = env_f(env, "DRIFT_START_EQ", 1000)            # paper equity per venue
         self.min_turn = env_f(env, "DRIFT_MIN_TURN", 2e6)             # 24 h turnover floor (fundlive default)
         self.every = env_f(env, "DRIFT_REFRESH_S", 60)
+        # BOTH: the run leg must be FILLED at least this many seconds before T to count the funding (paper credits it
+        # only then; Jerome 12-09 short-lead books, e.g. DRIFT_LEAD_S=10: a late fill misses the snapshot)
+        self.fund_guard_s = env_f(env, "DRIFT_FUND_GUARD_S", 0)
         self.real = env.get("DRIFT_LIVE_CONFIRM") == LIVE_CONFIRM
         if self.real and self.mode == "fade":
             raise SystemExit("DRIFT_MODE=fade is a paper test only: unset DRIFT_LIVE_CONFIRM")
@@ -739,7 +742,8 @@ class Trader:
             return
         pos = {"id": eid, "v": v, "sym": sym, "T": T, "f": f, "side": side, "usd": n, "qty": fill["qty"],
                "px": fill["px"], "fees": fill["fee"], "pnl": 0.0, "leg": "fade" if fade else "run", "mode": self.mode(),
-               "stop": stop_px(fill["px"], side, self.cfg.stop_pct)}
+               "stop": stop_px(fill["px"], side, self.cfg.stop_pct),
+               "in_by_s": None if fade else round(T - self.now(), 3)}   # run leg filled this long before T
         self._stop_on_exchange(ex, pos)
         with self.book.lock:
             self.book.open[key] = pos
@@ -780,6 +784,10 @@ class Trader:
             return
         leg_pnl = self._close_leg(pos, fill)
         funding = abs(pos["f"]) * pos["qty"] * fill["px"]   # paper: predicted f; live: reconciled later
+        in_by = pos.get("in_by_s")
+        missed = in_by is not None and in_by < self.cfg.fund_guard_s
+        if missed:      # the run leg landed too late for the settlement snapshot: no funding
+            funding = 0.0
         with self.book.lock:
             pos["pnl"] += leg_pnl + funding
             pos["fees"] += fill["fee"]
@@ -788,7 +796,7 @@ class Trader:
         self._stop_on_exchange(ex, pos)
         self.book.save()
         self.book.log({"k": "flip", "id": eid, "px": fill["px"], "run_pnl": leg_pnl, "funding": funding,
-                       "late_ms": round((self.now() - pos["T"]) * 1000)})
+                       "late_ms": round((self.now() - pos["T"]) * 1000), "in_by_s": in_by, "funding_missed": missed})
         self.push(pos["T"] + self.cfg.exit_s, eid, "close")
 
     def close(self, eid, why="exit"):
@@ -919,7 +927,10 @@ def book_label(cfg):
         side = cfg.get("side") or "both"
         return f"FADE {'short-only ' if side == 'short' else 'long-only ' if side == 'long' else ''}" \
                f"{(cfg.get('exit_s') or 0) / 60:g} min"
-    return "BOTH"
+    lead = (cfg or {}).get("lead_s")
+    if lead is None or lead == 900:
+        return "BOTH"
+    return f"BOTH {lead / 60:g} min lead" if lead >= 60 else f"BOTH {lead:g} s lead"
 
 
 def book_feed(d, now=time.time):
@@ -935,7 +946,7 @@ def book_feed(d, now=time.time):
         pass
     starts = [r for r in rows if r.get("k") == "start"]
     cfg = (starts[-1].get("cfg") if starts else {}) or {}
-    keep = ("mode", "side", "thr", "venue_thr", "venues", "lead_s", "flip_s", "exit_s", "lev", "size_x",
+    keep = ("mode", "side", "thr", "venue_thr", "venues", "lead_s", "min_lead_s", "fund_guard_s", "flip_s", "exit_s", "lev", "size_x",
             "max_notional", "min_notional", "slip_cap", "stop_pct", "day_loss_pct", "start_eq", "real")
     cfg = {k: cfg.get(k) for k in keep if k in cfg}
     venues = cfg.get("venues") or DEFAULT_VENUES
@@ -1168,7 +1179,7 @@ def cmd_check(a):
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     ap.add_argument("cmd", choices=["run", "status", "report", "stop", "resume", "flatten", "check", "mexc-probe", "serve", "books"])
-    ap.add_argument("--dirs", default="/data/drift,/data/drift_short15,/data/drift_short2", help="serve/books: book dirs")
+    ap.add_argument("--dirs", default="/data/drift,/data/drift_short15,/data/drift_short2,/data/drift_both10s", help="serve/books: book dirs")
     ap.add_argument("--port", type=int, default=8090, help="serve: port")
     ap.add_argument("--host", default="::", help="serve: bind address (:: = Fly private network)")
     ap.add_argument("--symbol", default="DOGE_USDT", help="mexc-probe contract")

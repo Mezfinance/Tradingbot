@@ -355,3 +355,35 @@ def test_book_feed_summarises_a_book_dir_for_the_dashboard(tmp_path):
     assert f["skips"] == {"|f| fell under the bar": 1} and f["equity"] == [[now - 2000, 10030.0]]
     assert not tr.book_feed(str(d), now=lambda: now + 2000)["running"]
     assert tr.book_feed(str(tmp_path / "none"))["exists"] is False
+
+
+def test_short_lead_both_book_and_funding_guard(tmp_path):
+    env = {"DRIFT_LEAD_S": "10", "DRIFT_MIN_LEAD_S": "20", "DRIFT_FUND_GUARD_S": "2"}
+    t, c = mk(tmp_path, env=env)
+    assert tr.book_label(vars(t.cfg)) == "BOTH 10 s lead"
+    assert tr.book_label({"mode": "both", "lead_s": 60}) == "BOTH 1 min lead"
+    assert tr.book_label({"mode": "both", "lead_s": 900}) == "BOTH"
+    T = c.t + 100                                       # found at T-100: inside [20, 10 + 2 x 60]
+    t.consider("bybit", "AUSDT", -0.012, T)
+    eid = f"bybit|AUSDT|{T}"
+    assert t.events[eid]
+    assert t.heap[0][0] == T - 10                       # entry scheduled at T-10 s
+    c.t = T - 10
+    t.enter(eid)
+    assert t.book.open["bybit|AUSDT"]["in_by_s"] == 10
+    c.t = T + 1
+    t.flip(eid)
+    assert t.book.open["bybit|AUSDT"]["funding"] > 0
+    # a run leg filled only 1 s before T (guard 2 s) gets no funding
+    T2 = T + 3600
+    c.t = T2 - 100
+    t.consider("gate", "B_USDT", -0.012, T2)
+    eid2 = f"gate|B_USDT|{T2}"
+    c.t = T2 - 1
+    t.enter(eid2)
+    c.t = T2 + 1
+    t.flip(eid2)
+    assert t.book.open["gate|B_USDT"]["funding"] == 0
+    rows = [json.loads(x) for x in open(tmp_path / "trades.jsonl")]
+    fl = [r for r in rows if r["k"] == "flip"]
+    assert [r["funding_missed"] for r in fl] == [False, True]

@@ -2,6 +2,15 @@
 
 Full dated status history of this repo, moved verbatim out of CLAUDE.md on 2026-11-28 to keep CLAUDE.md small. Newest entries first. Add detailed entries here; keep only a short summary in CLAUDE.md "Current state".
 
+### 2026-12-09 ~09:15 UTC: late-entry BOTH (long seconds before T): venue rules, recorder cells, fourth paper book
+
+- Jerome 08:57-08:59 UTC: in the BOTH paper book funding (+$200) beats the run-leg losses (-$170), so take the funding side only seconds before T, flip at T+1s ("if we can grab the funding no matter when we go long").
+- Venue rules (help pages read 12-09): funding goes to whoever holds a position at the settlement time; no time weighting (the time-weighted part is the premium index that sets the rate). Bybit: opening/closing within 5 s before or after the funding time is NOT guaranteed to be in or out of that cycle, no refunds. MEXC: settlement can lag up to 15 s (batch), positions opened shortly after may still be included. Gate: snapshot at the exact hour; a position opened at 00:00:00 may still be charged. Bitget: held at settlement time, closed before = no fee. Hyperliquid: hourly, `size x oracle x rate` at the interval; holding-period rule not spelled out. Consequence: the T+1 s flip itself sits inside Bybit's 5 s / MEXC's 15 s fuzzy window for EVERY BOTH book (the snapshot can see the flipped side and charge funding instead of paying it); only a live micro test with the account's own funding records can settle it.
+- fundlive.py md5 d5e11db7: OFFSETS add -10 and -3 s (recorder restart needed: `fundlive.py stop`, then run again); RUN/BOTH cells from -15m/-5m/-1m/-10s/-5s/-3s reads (each must land by T-840/-240/-30/-1/-1/-0.5 s); `DRIFT -15m->-1m (no f, no fee)` = price move of the part a late entry skips; landing lines for the -10/-5/-3 s reads (share landing after T-1 s / at or after T = late-entry risk). Later-entry rows print only for the +1 s flip.
+- trader.py md5 8cbe80b7: `DRIFT_FUND_GUARD_S` (default 0): paper credits funding only if the run leg FILLED at least that many seconds before T (`in_by_s` on the position, `funding_missed` on the flip row); `book_label` shows the lead for non-default BOTH books ('BOTH 10 s lead'); serve/books default dirs add /data/drift_both10s; feed cfg carries min_lead_s, fund_guard_s.
+- Fourth paper book /data/drift_both10s: DRIFT_LEAD_S=10 DRIFT_MIN_LEAD_S=20 DRIFT_FUND_GUARD_S=2 (10 s keeps the entry outside Bybit's 5 s window; flip T+1, close T+2m, |f| >= 1% as BOTH).
+- push_to_fly.py: `--dest`, `--files` (also copies fundlive.py to the fundrift helper: `--app supermeme --dest /tmp/fl --files research/flushfade/fundlive.py`).
+
 ### 2026-12-09 ~09:00 UTC: third drift paper book, short-only 2 min fade
 
 - Jerome 08:53 UTC: BOTH loses on every run so far, but most of its fades (T+1s -> +2m) win, and 2 min fades beat the 15 min book (some big 15 min losers, the big winners mostly held within 2 min); approved a third paper book.

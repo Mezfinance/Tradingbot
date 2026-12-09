@@ -16,6 +16,8 @@ Trades priced in report (payers' direction d = -sign(f); fade = -d):
         at ask VWAP, + 2 x venue taker fee.
   RUN   with d from the T-900 s read (taken only if it landed by T-840), closed at T+k, + paid |f|.
   BOTH  RUN -15m -> T+k then FADE T+k -> T+120 s (4 fees).
+  RUN/BOTH also from the T-300/-60/-10/-5/-3 s reads (later entries; a read must land by T-240/-30/-1/-1/-0.5 s);
+  DRIFT -15m->-1m = price move only over the part of the run a 1-minute entry skips.
   BAR   the same cells from 1m bar opens (fundxv method: T bar open = entry) with the T-5 s read's half spread.
 Log: DIR/live.jsonl, one line per book read ({"k": "snap"}) and per finished settlement ({"k": "done"}).
 """
@@ -38,7 +40,9 @@ import fundxv  # noqa: E402  (universe / funding history / bars adapters, fees)
 
 VENUES = ["bybit", "binance", "okx", "bitget", "gate", "mexc", "hl"]
 ACCOUNTS = ["bybit", "gate", "mexc", "okx", "hl", "bitget"]  # Jerome 12-09: tradable perps (no Binance for now)
-OFFSETS = [-900, -300, -60, -5, 1, 2, 5, 10, 30, 60, 120, 300, 900, 3600]
+OFFSETS = [-900, -300, -60, -10, -5, -3, 1, 2, 5, 10, 30, 60, 120, 300, 900, 3600]
+# RUN/BOTH entry reads: (seconds before T, label, latest acceptable landing in seconds before T)
+RUN_LEADS = [(900, "-15m", 840), (300, "-5m", 240), (60, "-1m", 30), (10, "-10s", 1), (5, "-5s", 1), (3, "-3s", 0.5)]
 SIZES = [2000, 10000, 30000]
 ENTS = [1, 2, 5, 10, 30]
 EXTS = [60, 120, 300, 900]
@@ -421,15 +425,23 @@ def live_cells(e, S, size):
             px_ = price(S.get(x), d, size)
             if pk_in and px_:
                 out[f"FADE +{k}s->+{x}s"] = -d * (px_ / pk_in - 1) - 2 * fee
-        r0 = S.get(-900)
-        if r0 and r0["t"] <= e["T"] - 840:
+        for lead, lab, late in RUN_LEADS:
+            r0 = S.get(-lead)
+            if not (r0 and r0["t"] <= e["T"] - late):
+                continue
             pa = price(r0, d, size)
             pb = price(S.get(120), d, size)
             if pa and pk_run_out:
                 run = d * (pk_run_out / pa - 1) + abs(f) - 2 * fee
-                out[f"RUN -15m->+{k}s"] = run
+                out[f"RUN {lab}->+{k}s"] = run
                 if pb and pk_in:
-                    out[f"BOTH -15m->+{k}s->+120s"] = run - d * (pb / pk_in - 1) - 2 * fee
+                    out[f"BOTH {lab}->+{k}s->+120s"] = run - d * (pb / pk_in - 1) - 2 * fee
+    # price-only drift of the part of the run a later entry skips (no funding, no fees): -15m -> -1m
+    ra, rb = S.get(-900), S.get(-60)
+    if ra and rb and ra["t"] <= e["T"] - 840 and rb["t"] <= e["T"] - 30:
+        pa, pb = price(ra, d, size), price(rb, -d, size)
+        if pa and pb:
+            out["DRIFT -15m->-1m (no f, no fee)"] = d * (pb / pa - 1)
     return out
 
 
@@ -468,6 +480,12 @@ def cmd_report(a):
     lag = [r["t"] - (done[i]["T"] + 1) for i, S in snaps.items() if i in done for o, r in S.items() if o == 1]
     if lag:
         print(f"T+1 s read landed at T+{stt.median(lag)+1:.2f} s median")
+    for o in (-10, -5, -3):   # late-entry risk: a read (stand-in for a taker order) sent at T+o that lands at/after T
+        ls = [r["t"] - done[i]["T"] for i, S in snaps.items() if i in done for oo, r in S.items() if oo == o]
+        if ls:
+            ls.sort()
+            print(f"T{o} s read: landed T{stt.median(ls):+.2f} s median, p90 T{ls[int(len(ls)*0.9)]:+.2f} s, "
+                  f"after T-1 s {sum(1 for x in ls if x > -1)/len(ls)*100:.1f}%, at/after T {sum(1 for x in ls if x >= 0)/len(ls)*100:.1f}% (n {len(ls)})")
     paidc = [e for e in done.values() if e["f_paid"] is not None]
     if paidc:
         drop = sum(1 for e in paidc if abs(e["f_paid"]) * 100 < thr_for(e["v"], a))
@@ -501,12 +519,15 @@ def cmd_report(a):
             order = sorted(rows, key=lambda k: (k[0].startswith("BAR"), k[0].split()[0], k[0], k[1]))
             for cell, size in order:
                 v = [x for x, _ in rows[(cell, size)]]
-                if size != 10000 and not cell.startswith(("FADE +1s->+60", "FADE +1s->+120", "BOTH -15m->+1s")):
+                if cell.split(" ")[1].split("->")[0] in ("-5m", "-1m", "-10s", "-5s", "-3s") and "->+1s" not in cell:
+                    continue  # later entries: only the +1 s flip/close rows
+                if size != 10000 and not cell.startswith(("FADE +1s->+60", "FADE +1s->+120", "BOTH -15m->+1s", "BOTH -1m->+1s", "RUN -1m->+1s", "BOTH -10s->+1s", "RUN -10s->+1s",
+                                                        "BOTH -5s->+1s", "BOTH -3s->+1s", "RUN -3s->+1s", "DRIFT")):
                     continue
-                print(f"  {cell:<26} ${size//1000:>2}k n {len(v):4d} mean {stt.mean(v)*100:+6.2f}% med "
+                print(f"  {cell:<30} ${size//1000:>2}k n {len(v):4d} mean {stt.mean(v)*100:+6.2f}% med "
                       f"{sorted(v)[len(v)//2]*100:+6.2f}% win {sum(1 for x in v if x > 0)/len(v)*100:3.0f}% "
                       f"$ {sum(v)*size/days:8,.0f}/d")
-            for cell in ("FADE +1s->+120s", "BOTH -15m->+1s->+120s", "BAR FADE T->+2m", "BAR BOTH -15m->T->+2m"):
+            for cell in ("FADE +1s->+120s", "BOTH -15m->+1s->+120s", "BOTH -1m->+1s->+120s", "BAR FADE T->+2m", "BAR BOTH -15m->T->+2m"):
                 rr = rows.get((cell, 10000)) or []
                 by = {}
                 for x, e in rr:
@@ -529,9 +550,27 @@ def cmd_report(a):
               f"live {'   n/a' if lv is None else f'{lv*100:+6.2f}%'} bar {'   n/a' if bv is None else f'{bv*100:+6.2f}%'}")
 
 
+def cmd_stop(a):
+    """SIGTERM every other `fundlive.py run` process (helpers have no ps/pkill)."""
+    import signal
+    me, n = os.getpid(), 0
+    for p in os.listdir("/proc"):
+        if not p.isdigit() or int(p) == me:
+            continue
+        try:
+            argv = open(f"/proc/{p}/cmdline", "rb").read().split(b"\0")
+        except OSError:
+            continue
+        if any(x.endswith(b"fundlive.py") for x in argv) and b"run" in argv:
+            os.kill(int(p), signal.SIGTERM)
+            print(f"stopped pid {p}")
+            n += 1
+    print(f"{n} recorder process(es) stopped")
+
+
 def main(argv=None):
     p = argparse.ArgumentParser()
-    p.add_argument("cmd", choices=["probe", "run", "report"])
+    p.add_argument("cmd", choices=["probe", "run", "report", "stop"])
     p.add_argument("--dir", default="/tmp/fl")
     p.add_argument("--venues", default=",".join(VENUES))
     p.add_argument("--thr", type=float, default=0.5, help="|funding| %% to record")
@@ -541,7 +580,7 @@ def main(argv=None):
     p.add_argument("--every", type=float, default=60, help="seconds between funding refreshes per venue")
     p.add_argument("--hours", type=float, default=168)
     a = p.parse_args(argv)
-    {"probe": cmd_probe, "run": cmd_run, "report": cmd_report}[a.cmd](a)
+    {"probe": cmd_probe, "run": cmd_run, "report": cmd_report, "stop": cmd_stop}[a.cmd](a)
 
 
 if __name__ == "__main__":
