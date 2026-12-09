@@ -39,7 +39,8 @@ own positions.
 
 Fade test (DRIFT_MODE=fade, PAPER ONLY, refuses DRIFT_LIVE_CONFIRM; Jerome 12-09 after the first fundlive read showed
 the run-in leg losing on real books): no run-in leg; open the fade side at T + DRIFT_FLIP_S, close at T + DRIFT_EXIT_S
-(e.g. 300 or 900). Run it in its own --dir beside the BOTH book.
+(e.g. 300 or 900). Run it in its own --dir beside the BOTH book. DRIFT_SIDE=short|long keeps only fades opening on
+that side (short = negative-funding coins).
 
 Log: DIR/trades.jsonl (one line per action), DIR/state.json (equity, open positions, day P&L)."""
 from __future__ import annotations
@@ -107,6 +108,13 @@ class Cfg:
         self.mode = env.get("DRIFT_MODE", "both").strip().lower()
         if self.mode not in ("both", "fade"):
             raise SystemExit(f"DRIFT_MODE must be both or fade, not {self.mode!r}")
+        # DRIFT_SIDE (fade mode): "both" (default), "short" or "long" = only fades that open on that side
+        # (Jerome 12-09: short-only 15 min fade paper book = negative-funding coins only)
+        self.side = env.get("DRIFT_SIDE", "both").strip().lower()
+        if self.side not in ("both", "short", "long"):
+            raise SystemExit(f"DRIFT_SIDE must be both, short or long, not {self.side!r}")
+        if self.side != "both" and self.mode != "fade":
+            raise SystemExit("DRIFT_SIDE only applies with DRIFT_MODE=fade")
         self.lev = env_f(env, "DRIFT_LEV", 3)
         self.size_x = env_f(env, "DRIFT_SIZE_X", 2.0)                 # notional = 2 x venue equity ($1k -> $2k)
         self.max_notional = env_f(env, "DRIFT_MAX_NOTIONAL", 1000)   # Jerome 12-09: run at full edge; $1k/trade
@@ -609,6 +617,10 @@ class Trader:
             return
         if lead < self.cfg.min_lead_s or lead > self.cfg.lead_s + self.cfg.every * 2:
             return
+        if self.cfg.mode == "fade" and self.cfg.side != "both":
+            fade_side = 1 if f > 0 else -1          # fade opens against the funding receiver
+            if (fade_side == -1) != (self.cfg.side == "short"):
+                return
         self.events[eid] = {"v": v, "sym": sym, "T": T, "f": f}
         at = T + self.cfg.flip_s if self.cfg.mode == "fade" else max(T - self.cfg.lead_s, self.now())
         self.push(at, eid, "enter")

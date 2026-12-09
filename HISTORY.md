@@ -2,6 +2,10 @@
 
 Full dated status history of this repo, moved verbatim out of CLAUDE.md on 2026-11-28 to keep CLAUDE.md small. Newest entries first. Add detailed entries here; keep only a short summary in CLAUDE.md "Current state".
 
+### 2026-12-09 ~06:55 UTC: short-only 15 min fade paper book
+
+- Jerome 06:48 UTC: "let's run a parallel dry run short only and 15 minute hold" (reverses his 06:23 'keep BOTH only' for this one book). trader.py md5 c9eeadb9: `DRIFT_SIDE` both|short|long (fade mode only; `consider` drops events whose fade opens on the other side, so short = negative-funding coins). Book: --dir /data/drift_short15, DRIFT_MODE=fade DRIFT_SIDE=short DRIFT_EXIT_S=900 DRIFT_THR=0.5 (matches the fundlive rows) DRIFT_START_EQ=5000 (paper equity per venue, so clumped settlements don't hit 'margin full'; size stays capped at $1k). Paper only. Test `test_fade_short_only_ignores_positive_funding` (13 drift tests pass).
+
 ### 2026-12-09 ~06:30 UTC: first fundlive read: BOTH fails on real books; paper fade mode added
 
 - Keys: Jerome loaded all five venues (bybit, gate, mexc, bitget, hl); OKX and Binance out until extra KYC. HL secrets HL_DRIFT_ADDRESS (main 0x) + HL_DRIFT_AGENT_KEY (API wallet, unused until eth signing).

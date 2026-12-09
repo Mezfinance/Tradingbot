@@ -289,3 +289,17 @@ def test_fade_mode_paper_only_enters_after_T_and_closes_at_exit(tmp_path):
     rows = [json.loads(x) for x in open(tmp_path / "trades.jsonl")]
     cl = [r for r in rows if r["k"] == "close"][0]
     assert cl["net"] > 0 and cl["leg"] == "fade" and cl["funding"] == 0.0 and cl["run_pnl"] is None
+
+
+def test_fade_short_only_ignores_positive_funding(tmp_path):
+    with pytest.raises(SystemExit):
+        tr.Cfg({"DRIFT_SIDE": "short"})                 # needs fade mode
+    t, c = mk(tmp_path, env={"DRIFT_MODE": "fade", "DRIFT_SIDE": "short", "DRIFT_EXIT_S": "900"})
+    T = c.t + 900
+    t.consider("bybit", "AUSDT", 0.012, T)            # f > 0: fade would be a long -> ignored
+    t.consider("bybit", "BUSDT", -0.012, T)           # f < 0: fade short -> kept
+    assert list(t.events) == [f"bybit|BUSDT|{T}"]
+    c.t = T + 1
+    t.enter(f"bybit|BUSDT|{T}")
+    assert t.book.open["bybit|BUSDT"]["side"] == -1
+    assert any(x[0] == T + 900 and x[3] == "close" for x in t.heap)
