@@ -2,6 +2,12 @@
 
 Full dated status history of this repo, moved verbatim out of CLAUDE.md on 2026-11-28 to keep CLAUDE.md small. Newest entries first. Add detailed entries here; keep only a short summary in CLAUDE.md "Current state".
 
+### 2026-12-09 ~09:00 UTC: third drift paper book, short-only 2 min fade
+
+- Jerome 08:53 UTC: BOTH loses on every run so far, but most of its fades (T+1s -> +2m) win, and 2 min fades beat the 15 min book (some big 15 min losers, the big winners mostly held within 2 min); approved a third paper book.
+- Book /data/drift_short2: DRIFT_MODE=fade DRIFT_SIDE=short DRIFT_EXIT_S=120 DRIFT_THR=0.5 DRIFT_START_EQ=5000 (same as short15 except the exit). Label on the dashboard: 'FADE short-only 2 min'.
+- trader.py md5 07e3b1f7: `serve`/`books` default dirs include /data/drift_short2; starting `serve` stops a running serve first (so a restart is one command); `trader_procs` skips its own process and parents. No dashboard code change (the tab lists whatever books the feed sends).
+
 ### 2026-12-09 ~08:45 UTC: .dockerignore drops *.npz / *.npy
 
 - Jerome's supermeme `fly deploy` uploaded `table.npz` (~250 MB, research/upmove build_table output left in the checkout). `.dockerignore` now drops `*.npz`, `**/*.npz`, `*.npy`, `**/*.npy` (neither Dockerfile copies them).

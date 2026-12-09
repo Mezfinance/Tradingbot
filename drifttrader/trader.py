@@ -986,9 +986,15 @@ def drift_feed(dirs, now=time.time):
 
 def trader_procs():
     """{'run:<dir>' | 'serve': [pid]} for trader.py processes on this machine (helpers have no ps)."""
-    out = {}
+    out, mine, p = {}, set(), os.getpid()
+    while p > 1 and p not in mine:          # this process and its parents (a wrapper's argv also names trader.py)
+        mine.add(p)
+        try:
+            p = int(open(f"/proc/{p}/stat").read().rsplit(")", 1)[1].split()[1])
+        except (OSError, ValueError, IndexError):
+            break
     for pid in os.listdir("/proc"):
-        if not pid.isdigit() or int(pid) == os.getpid():
+        if not pid.isdigit() or int(pid) in mine:
             continue
         try:
             argv = open(f"/proc/{pid}/cmdline", "rb").read().decode(errors="replace").split("\0")
@@ -1026,6 +1032,14 @@ def cmd_serve(a):
     ([::]:PORT, the app has no public services). GET /api/feed; nothing can be changed through it."""
     from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
     dirs = [x for x in a.dirs.split(",") if x]
+    import signal
+    for pid in trader_procs().get("serve", []):   # one feed at a time: starting serve replaces the old one
+        try:
+            os.kill(pid, signal.SIGTERM)
+            print(f"stopped old serve pid {pid}", flush=True)
+        except OSError:
+            pass
+    time.sleep(1)
     cache = {"t": 0.0, "body": b""}
     lock = threading.Lock()
 
@@ -1154,7 +1168,7 @@ def cmd_check(a):
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     ap.add_argument("cmd", choices=["run", "status", "report", "stop", "resume", "flatten", "check", "mexc-probe", "serve", "books"])
-    ap.add_argument("--dirs", default="/data/drift,/data/drift_short15", help="serve/books: book dirs")
+    ap.add_argument("--dirs", default="/data/drift,/data/drift_short15,/data/drift_short2", help="serve/books: book dirs")
     ap.add_argument("--port", type=int, default=8090, help="serve: port")
     ap.add_argument("--host", default="::", help="serve: bind address (:: = Fly private network)")
     ap.add_argument("--symbol", default="DOGE_USDT", help="mexc-probe contract")
