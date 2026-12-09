@@ -5,6 +5,6 @@ FROM ${BASE_IMAGE}
 ENV PYTHONUNBUFFERED=1 PYTHONDONTWRITEBYTECODE=1 PIP_NO_CACHE_DIR=1 SB_DB_PATH=/data/shortbook.db \
     PYTHONPATH=/app
 WORKDIR /app
-RUN pip install "httpx>=0.27"
+RUN pip install "httpx>=0.27" "eth-account>=0.13"   # eth-account: vault mode signs Base txs (shortbook/vault.py)
 COPY shortbook ./shortbook
 CMD ["python", "-m", "shortbook.multi"]

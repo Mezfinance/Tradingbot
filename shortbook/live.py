@@ -301,7 +301,10 @@ class LiveBook:
         self.cfg, self.s, self.now = cfg, store, now
         self.real = env.get("SB_LIVE_CONFIRM") == LIVE_CONFIRM
         self.venues = venues if venues is not None else (venues_from_env(env) if self.real else {})
-        self.order = [v for v in cfg.names("live_venues")]
+        self.vault_mode = bool(getattr(cfg, "vault", 0))
+        self.order = ["bybit"] if self.vault_mode else [v for v in cfg.names("live_venues")]
+        if self.vault_mode:   # the vault's capital sits on Bybit only (ADR 0014)
+            self.venues = {k: v for k, v in self.venues.items() if k == "bybit"}
         with self.s.lock:
             self.s.db.executescript(SCHEMA)
         if arm and self.s.get("live_armed_ts") is None:
@@ -315,6 +318,12 @@ class LiveBook:
         return self.s.q(f"SELECT * FROM live_positions WHERE {where} ORDER BY id", args)
 
     def nav(self) -> float | None:
+        if self.vault_mode:   # vault NAV net of queued exits, from the last vault pass (shortbook/vault.py)
+            from .vault import sizing_nav
+            v = sizing_nav(self.s, 2 * self.cfg.vault_report_s, self.now())
+            if v is None:
+                raise LiveError("vault NAV missing or stale: no new shorts")
+            return v
         if not self.real:
             closed = sum(r["pnl_usd"] or 0 for r in self.rows("status='dry_closed'"))
             return self.cfg.live_cash_usd + closed
@@ -347,6 +356,8 @@ class LiveBook:
             log.warning("live nav failed: %s", e)
             return
         self.s.put("live_nav", nav)
+        if self.vault_mode and nav < self.cfg.live_min_nav_usd:
+            return   # a vault with little or no capital opens nothing; deposits later resume it without a halt
         if nav is not None and nav < self.cfg.live_min_nav_usd:
             self.s.put("live_halt", f"NAV ${nav:,.2f} below ${self.cfg.live_min_nav_usd:,.0f}")
             self.s.event("live_halt", nav=nav)
@@ -366,7 +377,12 @@ class LiveBook:
             perps = (json.loads(p["ld"] or "{}").get("perps")) or {}
             venue = self.pick(perps)
             room = nav * self.cfg.live_gross_cap_pct / 100 - open_usd
-            usd = min(nav * self.cfg.live_trade_pct / 100, self.cfg.live_max_trade_usd, room)
+            if self.vault_mode:   # no dollar cap; at most live_oi_cap_pct of the venue's open interest
+                oi = (perps.get(venue) or {}).get("oi_usd") if venue else None
+                oi_cap = oi * self.cfg.live_oi_cap_pct / 100 if oi else 0.0
+                usd = min(nav * self.cfg.live_trade_pct / 100, room, oi_cap)
+            else:
+                usd = min(nav * self.cfg.live_trade_pct / 100, self.cfg.live_max_trade_usd, room)
             base = dict(paper_id=p["id"], base=p["base"], due=p["due_ts"])
             if not venue:
                 self._insert(**base, venue=None, symbol=None, status="skipped", usd=0, note="no Bybit/Gate perp")
@@ -487,7 +503,7 @@ class LiveBook:
     def status(self) -> dict:
         rows = [dict(r) for r in self.rows()]
         closed = [r for r in rows if r["status"] in ("closed", "dry_closed") and r["pnl_usd"] is not None]
-        return {"mode": self.mode, "venues": sorted(self.venues), "halt": self.s.get("live_halt"),
+        return {"mode": self.mode, "vault_mode": self.vault_mode, "venues": sorted(self.venues), "halt": self.s.get("live_halt"),
                 "nav_usd": self.s.get("live_nav"), "armed_ts": self.s.get("live_armed_ts"),
                 "open": [r for r in rows if r["status"] in ("open", "opening", "closing", "dry")],
                 "closed_pnl_usd_excl_funding": round(sum(r["pnl_usd"] for r in closed), 2), "rows": rows[-50:]}

@@ -252,6 +252,8 @@ class Book:
                 ("manage", self.cfg.manage_s, self.manage),
                 ("equity", self.cfg.equity_s, self.snapshot),
                 ("marks", self.cfg.manage_s, lambda: market.track(self)))
+        if getattr(self, "vault", None) is not None:   # before live: the mirror sizes off the vault's NAV
+            jobs += (("vault", self.cfg.vault_report_s, self.vault.sync),)
         if getattr(self, "live", None) is not None:
             jobs += (("live", self.cfg.detect_s, self.live.sync),)
         for name, every, fn in jobs:
