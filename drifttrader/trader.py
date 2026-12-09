@@ -584,11 +584,30 @@ class BitgetExec(BitgetRead):
         rows = self._req("GET", "/api/v2/mix/account/accounts", {"productType": self.PT}) or []
         return sum(_f(r.get("available")) for r in rows)
 
-    def pos_mode(self):
+    def pos_mode(self, sym="BTCUSDT"):
+        """one_way_mode / hedge_mode. The accounts list leaves posMode null on an empty account (12-09 probe: Bitget's
+        default is HEDGE and a one-way order failed 40774), so fall back to the single-account read, then hedge."""
         if self._pos_mode is None:
             rows = self._req("GET", "/api/v2/mix/account/accounts", {"productType": self.PT}) or [{}]
-            self._pos_mode = (rows[0] if rows else {}).get("posMode") or "one_way_mode"
+            m = (rows[0] if rows else {}).get("posMode")
+            if not m:
+                code, d = self._send("GET", "/api/v2/mix/account/account",
+                                     {"symbol": sym, "productType": self.PT, "marginCoin": self.MC})
+                m = ((d or {}).get("data") or {}).get("posMode") if str((d or {}).get("code")) == "00000" else None
+            self._pos_mode = m or "hedge_mode"
         return self._pos_mode
+
+    MODE_ERR = ("40774",)    # 'order type for unilateral position must also be the unilateral position type'
+
+    def _place(self, build):
+        """place-order; on a position-mode mismatch flip the cached mode, rebuild and retry once."""
+        b = build()
+        code, d = self._send("POST", "/api/v2/mix/order/place-order", b)
+        if str(d.get("code")) in self.MODE_ERR:
+            self._pos_mode = "one_way_mode" if self.pos_mode() == "hedge_mode" else "hedge_mode"
+            b = build()
+            code, d = self._send("POST", "/api/v2/mix/order/place-order", b)
+        return b, code, d
 
     def spec(self, sym):
         """(qty step, min qty, min USDT, price step) from the contract config."""
@@ -673,8 +692,7 @@ class BitgetExec(BitgetRead):
         if qty < mn or (not reduce and qty * (m or 1) < mnot):
             raise LiveError(f"bitget {sym}: qty {qty} below minimum ({mn}, ${mnot})")
         coid = link or f"dr{int(self.now() * 1000)}{'r' if reduce else 'o'}"
-        code, d = self._send("POST", "/api/v2/mix/order/place-order",
-                             self.order_body(sym, side, qty, reduce=reduce, stop=stop, coid=coid))
+        _, code, d = self._place(lambda: self.order_body(sym, side, qty, reduce=reduce, stop=stop, coid=coid))
         if str(d.get("code")) != "00000" and not self._order(sym, coid):
             raise LiveError(f"bitget {sym}: place-order HTTP {code} {d.get('code')} {d.get('msg')}")
         t0, o = self.now(), None
@@ -714,10 +732,12 @@ class BitgetExec(BitgetRead):
         px = last * far
         qty = max(mn, math.ceil(mnot * 1.05 / px / step) * step)     # min size that clears the min USDT at that price
         coid = f"mzfqprobe{int(self.now())}"
-        b = self.order_body(sym, 1, qty, coid=coid, limit=px, post_only=True)
+        self.pos_mode(sym)
+        out.append(("position mode", self._pos_mode))
+        b, code, r = self._place(lambda: self.order_body(sym, 1, qty, coid=coid, limit=px, post_only=True))
         out.append(("order", {"last": last, **b}))
-        code, r = self._send("POST", "/api/v2/mix/order/place-order", b)
-        out.append(("order reply", {"http": code, "code": r.get("code"), "msg": r.get("msg"), "data": r.get("data")}))
+        out.append(("order reply", {"http": code, "code": r.get("code"), "msg": r.get("msg"), "data": r.get("data"),
+                                    "mode used": self._pos_mode}))
         if str(r.get("code")) == "00000":
             code, c = self._send("POST", "/api/v2/mix/order/cancel-order",
                                  {"symbol": sym, "productType": self.PT, "marginCoin": self.MC, "clientOid": coid})

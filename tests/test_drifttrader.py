@@ -671,6 +671,7 @@ class FakeBitget:
     def __init__(self, pos_mode="one_way_mode", lev_needs_side=False, place_code="00000"):
         self.sent, self.pos_mode, self.lev_needs_side, self.place_code = [], pos_mode, lev_needs_side, place_code
         self.orders = {}
+        self.single_mode, self.true_mode = None, None
 
     def __call__(self, method, url, headers=None, body=None):
         self.sent.append((method, url, headers, body))
@@ -692,7 +693,12 @@ class FakeBitget:
             return 200, {"code": "00000", "data": {}}
         if "single-position" in url:
             return 200, {"code": "00000", "data": []}
+        if "/account/account?" in url:
+            return 200, {"code": "00000", "data": {"posMode": self.single_mode}}
         if "place-order" in url:
+            if self.true_mode and ("tradeSide" in b) != (self.true_mode == "hedge_mode"):
+                return 400, {"code": "40774", "msg": "The order type for unilateral position must also be the "
+                                                     "unilateral position type."}
             if self.place_code != "00000":
                 return 400, {"code": self.place_code, "msg": "no"}
             self.orders[b["clientOid"]] = b
@@ -814,3 +820,22 @@ def test_live_fade_bitget_no_cap_uses_exchange_available(tmp_path):
     t.enter(f"bitget|XUSDT|{T}")
     p = json.loads([x[3] for x in http.sent if "place-order" in x[1]][0])
     assert p["side"] == "buy" and abs(float(p["size"]) * 100 - 675) < 10   # 250 x 0.9 x 3 = $675, not $1k
+
+
+def test_bitget_null_posmode_reads_single_account_then_retries_on_40774():
+    # 12-09 live probe: accounts list posMode null, order sent one-way -> 40774. Now: single-account read, else
+    # hedge; a 40774 flips the mode and retries once.
+    http = FakeBitget(pos_mode=None)
+    http.single_mode, http.true_mode = "hedge_mode", "hedge_mode"
+    ex = tr.BitgetExec("k", "s", "pp", None, 3, http=http, now=lambda: 1700000000.0)
+    out = dict(ex.probe_order("XUSDT"))
+    assert out["position mode"] == "hedge_mode" and out["order reply"]["code"] == "00000"
+    assert out["order"]["tradeSide"] == "open" and out["order"]["side"] == "buy"
+    # nothing readable -> default hedge; account actually one-way -> 40774 -> retried one-way
+    http = FakeBitget(pos_mode=None)
+    http.true_mode = "one_way_mode"
+    ex = tr.BitgetExec("k", "s", "pp", FakeFeed(), 3, http=http, now=lambda: 1700000000.0, sleep=lambda x: None)
+    o = ex.market("XUSDT", -1, 1000)
+    places = [json.loads(x[3]) for x in http.sent if "place-order" in x[1]]
+    assert len(places) == 2 and places[0].get("tradeSide") == "open" and "tradeSide" not in places[1]
+    assert o["qty"] == 10.0 and ex.pos_mode() == "one_way_mode"
