@@ -393,6 +393,52 @@ class MexcRead:
         pos = self._get("/api/v1/private/position/open_positions") or []
         return {"marginMode": "n/a", "unifiedMarginStatus": f"{len(pos)} open positions"}
 
+    def _post(self, path, body):
+        """Signed POST: signature = HMAC-SHA256(secret, accessKey + Request-Time + raw JSON body). Returns the raw
+        reply (no raise) so the probe can show MEXC's own code/message."""
+        raw = json.dumps(body, separators=(",", ":"))
+        ts = str(int(self.now() * 1000))
+        sign = hmac.new(self.secret.encode(), (self.key + ts + raw).encode(), hashlib.sha256).hexdigest()
+        h = {"ApiKey": self.key, "Request-Time": ts, "Signature": sign, "Content-Type": "application/json",
+             "User-Agent": "mzfq-drift"}
+        return self.http("POST", self.B + path, h, raw)
+
+    def probe_order(self, sym="DOGE_USDT", far=0.5, lev=3):
+        """Order-permission probe (Jerome 12-09): ONE post-only limit LONG of the minimum size at `far` x the last
+        price (50% below market: cannot fill), cancelled at once if MEXC accepts it. With $0 futures balance the
+        expected 'works' answer is an insufficient-balance rejection; a permission rejection means the futures order
+        API is closed to this account. Returns a list of (step, result) lines."""
+        out = []
+        _, det = self.http("GET", f"{self.B}/api/v1/contract/detail?symbol={sym}", None, None)
+        d = (det or {}).get("data") or {}
+        out.append(("contract", {k: d.get(k) for k in ("symbol", "contractSize", "priceUnit", "minVol", "apiAllowed")}))
+        _, tk = self.http("GET", f"{self.B}/api/v1/contract/ticker?symbol={sym}", None, None)
+        last = _f(((tk or {}).get("data") or {}).get("lastPrice"))
+        unit = _f(d.get("priceUnit")) or 0.00001
+        if not last or not d:
+            out.append(("abort", "no contract detail / last price"))
+            return out
+        px = round(round(last * far / unit) * unit, 10)
+        try:
+            pm = self._get("/api/v1/private/position/position_mode")
+        except LiveError as e:
+            pm = None
+            out.append(("position_mode", str(e)))
+        body = {"symbol": sym, "price": px, "vol": _f(d.get("minVol")) or 1, "leverage": int(lev), "side": 1,
+                "type": 2, "openType": 1, "externalOid": f"mzfq-probe-{int(self.now())}"}
+        if pm in (1, 2):
+            body["positionMode"] = pm
+        out.append(("order", {"last": last, **body}))
+        code, r = self._post("/api/v1/private/order/create", body)
+        out.append(("order reply", {"http": code, "success": r.get("success"), "code": r.get("code"),
+                                    "message": r.get("message"), "data": r.get("data")}))
+        oid = (r.get("data") or {}).get("orderId") if isinstance(r.get("data"), dict) else None
+        if r.get("success") and oid:
+            code, c = self._post("/api/v1/private/order/cancel", [int(oid)])
+            out.append(("cancel reply", {"http": code, "success": c.get("success"), "code": c.get("code"),
+                                         "data": c.get("data")}))
+        return out
+
 
 import base64 as _b64
 import datetime as _dt
@@ -903,6 +949,18 @@ def cmd_flatten(a):
     print("FLATTEN requested: the running trader closes every open position within a second.")
 
 
+def cmd_mexc_probe(a):
+    """Order-permission probe on MEXC futures: places ONE unfillable post-only limit (50% under market, minimum size)
+    and cancels it at once. Needs MEXC_DRIFT_KEY/_SECRET. Never runs from `run`."""
+    force_ipv4()
+    key, sec = os.environ.get("MEXC_DRIFT_KEY", ""), os.environ.get("MEXC_DRIFT_SECRET", "")
+    if not key or not sec:
+        print("MEXC_DRIFT_KEY / MEXC_DRIFT_SECRET not set")
+        return
+    for step, res in MexcRead(key, sec).probe_order(a.symbol):
+        print(f"{step}: {json.dumps(res)}")
+
+
 def cmd_check(a):
     cfg = Cfg()
     feed = fundlive.Feed()
@@ -934,7 +992,8 @@ def cmd_check(a):
 
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
-    ap.add_argument("cmd", choices=["run", "status", "report", "stop", "resume", "flatten", "check"])
+    ap.add_argument("cmd", choices=["run", "status", "report", "stop", "resume", "flatten", "check", "mexc-probe"])
+    ap.add_argument("--symbol", default="DOGE_USDT", help="mexc-probe contract")
     ap.add_argument("--dir", default="/data/drift")
     ap.add_argument("--hours", type=float, default=1e9)
     a = ap.parse_args(argv)
@@ -942,7 +1001,7 @@ def main(argv=None):
     if a.cmd == "run":
         Trader(Cfg(), a.dir).run(a.hours)
     else:
-        globals()["cmd_" + a.cmd](a)
+        globals()["cmd_" + a.cmd.replace("-", "_")](a)
 
 
 if __name__ == "__main__":

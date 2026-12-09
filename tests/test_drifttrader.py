@@ -303,3 +303,31 @@ def test_fade_short_only_ignores_positive_funding(tmp_path):
     t.enter(f"bybit|BUSDT|{T}")
     assert t.book.open["bybit|BUSDT"]["side"] == -1
     assert any(x[0] == T + 900 and x[3] == "close" for x in t.heap)
+
+
+def test_mexc_probe_places_unfillable_post_only_and_cancels():
+    calls = []
+
+    def http(method, url, headers=None, body=None):
+        calls.append((method, url, body, headers))
+        if "contract/detail" in url:
+            return 200, {"success": True, "data": {"symbol": "DOGE_USDT", "contractSize": 100, "priceUnit": 0.00001,
+                                                   "minVol": 1, "apiAllowed": True}}
+        if "contract/ticker" in url:
+            return 200, {"success": True, "data": {"lastPrice": 0.2}}
+        if "position_mode" in url:
+            return 200, {"success": True, "data": 2}
+        if "order/create" in url:
+            return 200, {"success": True, "code": 0, "data": {"orderId": "123", "ts": 1}}
+        if "order/cancel" in url:
+            return 200, {"success": True, "code": 0, "data": [{"orderId": 123, "errorCode": 0}]}
+        return 404, {}
+    ex = tr.MexcRead("k", "s", http=http, now=lambda: 1000.0)
+    out = dict(ex.probe_order())
+    o = json.loads([c for c in calls if "order/create" in c[1]][0][2])
+    assert o["side"] == 1 and o["type"] == 2 and o["price"] == 0.1 and o["vol"] == 1 and o["positionMode"] == 2
+    cr = [c for c in calls if "order/create" in c[1]][0]
+    import hashlib, hmac
+    assert cr[3]["Signature"] == hmac.new(b"s", ("k" + "1000000" + cr[2]).encode(), hashlib.sha256).hexdigest()
+    assert json.loads([c for c in calls if "order/cancel" in c[1]][0][2]) == [123]
+    assert out["cancel reply"]["success"] is True

@@ -2,6 +2,10 @@
 
 Full dated status history of this repo, moved verbatim out of CLAUDE.md on 2026-11-28 to keep CLAUDE.md small. Newest entries first. Add detailed entries here; keep only a short summary in CLAUDE.md "Current state".
 
+### 2026-12-09 ~07:10 UTC: MEXC futures order-permission probe
+
+- Jerome: test whether MEXC lets his key place futures orders before trusting any MEXC results. MEXC futures update log: 2022-07-25 place/cancel endpoints unavailable; 2026-03-31 "Futures Trading API maintenance ended; trading access reopened"; order endpoint now POST /api/v1/private/order/create (permission "Order Placing"; side 1 open long / 3 open short / 2 close short / 4 close long; type 1 limit, 2 post-only, 3 IOC, 4 FOK, 5 market; openType 1 isolated; positionMode 1 hedge / 2 one-way; contract detail field apiAllowed). trader.py md5 503cac62: `mexc-probe [--symbol DOGE_USDT]` reads contract detail + last price + the account's position mode, sends ONE post-only limit long at 50% under last, minimum vol, isolated 3x, and cancels it at once if accepted; prints MEXC's own reply. With a $0 futures wallet, an insufficient-balance rejection = order API open; a permission rejection = closed (or the key lacks Order Placing). Test `test_mexc_probe_places_unfillable_post_only_and_cancels` (14 drift tests pass).
+
 ### 2026-12-09 ~06:55 UTC: short-only 15 min fade paper book
 
 - Jerome 06:48 UTC: "let's run a parallel dry run short only and 15 minute hold" (reverses his 06:23 'keep BOTH only' for this one book). trader.py md5 c9eeadb9: `DRIFT_SIDE` both|short|long (fade mode only; `consider` drops events whose fade opens on the other side, so short = negative-funding coins). Book: --dir /data/drift_short15, DRIFT_MODE=fade DRIFT_SIDE=short DRIFT_EXIT_S=900 DRIFT_THR=0.5 (matches the fundlive rows) DRIFT_START_EQ=5000 (paper equity per venue, so clumped settlements don't hit 'margin full'; size stays capped at $1k). Paper only. Test `test_fade_short_only_ignores_positive_funding` (13 drift tests pass).
