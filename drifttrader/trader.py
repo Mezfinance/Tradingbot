@@ -690,6 +690,9 @@ class Trader:
         self.book = Book(d, cfg, now)
         self.live = execs if execs is not None else (live_execs(env, self.feed, cfg.lev) if cfg.real else {})
         self.events = {}
+        # settlements already traded (closed) in this book: never entered again, also after a stop or a restart
+        # (12-09: a Bybit ZETA run leg was stopped 12 min before T and the same settlement was entered again)
+        self.done = {r["id"] for r in load(d) if r.get("k") == "close" and r.get("id")}
         self.heap, self.hlock, self.seq = [], threading.Lock(), itertools.count()
         self.pool = ThreadPoolExecutor(max_workers=16)
         self._idl, self._idl_lock = {}, threading.Lock()
@@ -703,7 +706,7 @@ class Trader:
     def enter(self, eid):
         with self._lk(eid):
             e = self.events.get(eid)
-            if not e or e.get("entered"):
+            if not e or e.get("entered") or eid in self.done:
                 return
             e["entered"] = True
             self._enter(eid)
@@ -743,6 +746,8 @@ class Trader:
     def consider(self, v, sym, f, T):
         eid = f"{v}|{sym}|{T}"
         lead = T - self.now()
+        if eid in self.done:
+            return
         if eid in self.events:
             self.events[eid]["f"] = f
             return
@@ -901,6 +906,7 @@ class Trader:
             return
         leg = self._close_leg(pos, fill)
         net = pos["pnl"] + leg - pos["fees"] - fill["fee"]
+        self.done.add(eid)
         with self.book.lock:
             self.book.open.pop(key, None)
             if pos.get("mode") != "LIVE":
@@ -1263,9 +1269,29 @@ def cmd_report(a):
         print(f"flip lateness after T: median {late[len(late) // 2]} ms, p90 {late[int(len(late) * 0.9)]} ms")
 
 
+def split_instances(rows):
+    """Give every trade instance its own id. A settlement entered again after a stop (pre-12-09 bug) reused the id:
+    rows after the 2nd/3rd enter of an id are renamed id#2, id#3 (fund rows follow the instance that flipped)."""
+    n, cur, flipped, out = {}, {}, {}, []
+    for r in rows:
+        i = r.get("id")
+        if i is None or r.get("k") not in ONCE + ("stop",):
+            out.append(r)
+            continue
+        if r["k"] == "enter":
+            n[i] = n.get(i, 0) + 1
+            cur[i] = i if n[i] == 1 else f"{i}#{n[i]}"
+        new = flipped.get(i, cur.get(i, i)) if r["k"] == "fund" else cur.get(i, i)
+        if r["k"] == "flip":
+            flipped[i] = new
+        out.append(r if new == i else {**r, "id": new})
+    return out
+
+
 def audit_rows(rows):
-    """Per trade id from the RAW log: duplicate rows and closes whose net doesn't match the trade rebuilt from its
-    first enter / first flip / close prices. -> (dups {id: {k: n}}, fixes {id: corrected close row}, notes)."""
+    """Per trade instance (split_instances) from the RAW log: duplicate rows and closes whose net doesn't match the
+    trade rebuilt from its enter / first flip / first close. -> (dups {id: {k: n}}, fixes {id: close row}, by)."""
+    rows = split_instances(rows)
     by = {}
     for r in rows:
         if r.get("k") in ONCE and r.get("id") is not None:
@@ -1294,39 +1320,55 @@ def audit_rows(rows):
                 run, fade = e["side"] * qty * (c["px"] - e["px"]), None
             fees = (e.get("fees") or 0.0) + qty * c["px"] * fee
         net = (run or 0.0) + funding + (fade or 0.0) - fees
-        if i in dups and abs(net - (c.get("net") or 0.0)) > 0.05:
+        if len(g.get("flip", [])) > 1 and abs(net - (c.get("net") or 0.0)) > 0.05:
             fixes[i] = {**c, "net": net, "ret_pct": net / c["usd"] * 100 if c.get("usd") else 0.0, "run_pnl": run,
                         "funding": funding, "fade_pnl": fade, "fees": fees, "net_logged": c.get("net"),
-                        "fixed": "audit 12-09: rebuilt from first enter/flip/close"}
+                        "fixed": "audit 12-09: rebuilt from enter / first flip / first close"}
     return dups, fixes, by
 
 
 def cmd_audit(a):
-    """Duplicate rows and mis-booked nets in one book (--dir). --fix (book stopped): back up trades.jsonl, drop the
-    duplicate rows, replace each mis-booked close with the rebuilt one, and recompute the paper equity per venue."""
-    raw = load(a.dir, raw=True)
+    """Duplicate rows, re-entered settlements and mis-booked nets in one book (--dir). --raw FILE = audit the original
+    log (e.g. a trades.jsonl.bak-* from an earlier --fix) plus every current row written after it. --fix (book
+    stopped): back up trades.jsonl, split re-entries into their own ids, drop duplicate rows, replace mis-booked
+    closes and recompute the paper equity per venue."""
+    cur = load(a.dir, raw=True)
+    if a.raw:
+        base = []
+        for ln in open(a.raw):
+            try:
+                base.append(json.loads(ln))
+            except ValueError:
+                pass
+        last = max((r.get("t") or 0 for r in base), default=0)
+        raw = base + [r for r in cur if (r.get("t") or 0) > last]
+        print(f"raw log {a.raw} ({len(base)} rows) + {len(raw) - len(base)} newer rows from trades.jsonl")
+    else:
+        raw = cur
     dups, fixes, by = audit_rows(raw)
-    print(f"{a.dir}: {len(raw)} rows, {len(by)} trade ids, {len(dups)} with duplicate rows, {len(fixes)} mis-booked")
+    split = sorted(i for i in by if "#" in i)
+    print(f"{a.dir}: {len(raw)} rows, {len(by)} trades, {len(split)} re-entries split off, {len(dups)} with duplicate "
+          f"rows, {len(fixes)} mis-booked")
     for r in [r for r in raw if r.get("k") == "start"][-6:]:
         print(f"  start {time.strftime('%m-%d %H:%M:%S', time.gmtime(r['t']))} UTC pid {r.get('pid', '?')}")
-    for i in sorted(dups):
-        print(f"  DUP {i}: {dups[i]}")
+    for i in sorted(set(dups) | set(split)):
+        print(f"  {i}: dups {dups.get(i, {})}")
         for k in ONCE:
             for r in by[i].get(k, []):
-                print("    " + json.dumps({x: r.get(x) for x in ("t", "k", "px", "qty", "side", "leg", "run_pnl", "funding",
-                                                                 "fade_pnl", "fees", "fee", "net", "adj", "late_ms")
+                print("    " + json.dumps({x: r.get(x) for x in ("t", "k", "why", "px", "qty", "side", "leg", "run_pnl",
+                                                                 "funding", "fade_pnl", "fees", "fee", "net", "adj")
                                          if r.get(x) is not None}, separators=(",", ":")))
         if i in fixes:
             f = fixes[i]
             print(f"    -> logged net {f['net_logged']:+.2f}, rebuilt net {f['net']:+.2f} (run {f['run_pnl'] or 0:+.2f} "
                   f"funding {f['funding']:+.2f} fade {f['fade_pnl'] or 0:+.2f} fees {f['fees']:.2f})")
     if not a.fix:
-        if dups:
+        if dups or split:
             print("run with --fix after `trader.py end --dir ...` to correct the book")
         return
     if trader_procs().get("run:" + os.path.normpath(a.dir)):
         sys.exit("book is running: `trader.py end --dir ...` first")
-    rows = dedupe(raw)
+    rows = dedupe(split_instances(raw))
     rows = [fixes.get(r.get("id"), r) if r.get("k") == "close" else r for r in rows]
     p = os.path.join(a.dir, "trades.jsonl")
     bak = p + time.strftime(".bak-%Y%m%d-%H%M%S", time.gmtime())
@@ -1340,12 +1382,11 @@ def cmd_audit(a):
     st = json.load(open(sp)) if os.path.exists(sp) else {}
     eq = {v: start_eq for v in (st.get("eq") or {v: 0 for v in VENUES})}
     for r in rows:
-        if r.get("mode") == "LIVE":
+        if r.get("mode") == "LIVE" or r.get("k") not in ("close", "fund"):
             continue
-        if r.get("k") == "close" or (r.get("k") == "fund"):
-            v = r.get("v") or (by.get(r.get("id"), {}).get("enter") or [{}])[0].get("v")
-            if v:
-                eq[v] = eq.get(v, start_eq) + (r.get("net") if r.get("k") == "close" else r.get("adj") or 0.0)
+        v = r.get("v")
+        if v:
+            eq[v] = eq.get(v, start_eq) + (r.get("net") if r["k"] == "close" else r.get("adj") or 0.0)
     for v in sorted(eq):
         print(f"  equity {v}: {(st.get('eq') or {}).get(v, start_eq):,.2f} -> {eq[v]:,.2f}")
     st["eq"] = eq
@@ -1502,6 +1543,7 @@ def main(argv=None):
     ap.add_argument("--dir", default="/data/drift")
     ap.add_argument("--hours", type=float, default=1e9)
     ap.add_argument("--live", default="/tmp/fl/live.jsonl", help="replay: fundlive live.jsonl path or http url")
+    ap.add_argument("--raw", default=None, help="audit: original log to audit (a trades.jsonl.bak-* file)")
     ap.add_argument("--fix", action="store_true", help="audit: correct the book (book stopped)")
     a = ap.parse_args(argv)
     if a.cmd not in ("serve", "replay"):     # serve binds [::] and replay reads the recorder over Fly private net (IPv6); trading stays IPv4

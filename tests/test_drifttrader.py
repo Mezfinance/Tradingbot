@@ -480,7 +480,7 @@ def test_audit_fixes_the_old_race(tmp_path, capsys):
     assert len([r for r in tr.load(str(tmp_path)) if r["k"] == "close"]) == 1     # readers dedupe
     tr.main(["audit", "--dir", str(tmp_path), "--fix"])
     out = capsys.readouterr().out
-    assert "DUP" in out and "fixed: backup" in out
+    assert "dups" in out and "fixed: backup" in out
     raw2 = tr.load(str(tmp_path), raw=True)
     cl2 = [r for r in raw2 if r["k"] == "close"]
     assert len(cl2) == 1 and cl2[0]["net_logged"] == cl[0]["net"]
@@ -519,3 +519,54 @@ def test_replay_prices_late_run_entry_on_recorder_reads(tmp_path, capsys):
     out = capsys.readouterr().out
     assert "1 BOTH trades" in out and "-10s  n   1" in out
     assert en["side"] == 1
+
+
+def test_no_reentry_after_stop(tmp_path):
+    t, c = mk(tmp_path)
+    T = c.t + 900
+    t.consider("bybit", "SUSDT", -0.02, T)
+    eid = f"bybit|SUSDT|{T}"
+    t.enter(eid)
+    c.t = T - 600
+    t.close(eid, why="stop")
+    t.consider("bybit", "SUSDT", -0.02, T)        # still inside the entry window: must not come back
+    t.enter(eid)
+    assert [r["k"] for r in tr.load(str(tmp_path)) if r["k"] in tr.ONCE] == ["enter", "close"]
+    t2, _ = mk(tmp_path, clock=c)                 # restart: closed settlements stay done
+    t2.consider("bybit", "SUSDT", -0.02, T)
+    assert eid not in t2.events
+
+
+ZETA_RAW = [  # Jerome's raw rows 12-09 (bybit ZETA 09:00): stopped run leg, re-entry, raced flip + close, paid funding
+    {"t": 1796805900.276, "k": "enter", "id": "bybit|ZETAUSDT|1796806800", "v": "bybit", "sym": "ZETAUSDT", "T": 1796806800, "f": -0.02, "side": 1, "usd": 1000.0, "qty": 22656.970788043476, "px": 0.044136526870914246, "fees": 0.55, "leg": "run", "mode": "DRY"},
+    {"t": 1796806101.137, "k": "stop", "id": "bybit|ZETAUSDT|1796806800"},
+    {"t": 1796806101.797, "k": "stop", "id": "bybit|ZETAUSDT|1796806800"},
+    {"t": 1796806101.916, "k": "close", "id": "bybit|ZETAUSDT|1796806800", "v": "bybit", "sym": "ZETAUSDT", "why": "stop", "leg": "run", "px": 0.04038218737800165, "net": -86.11614579026495, "ret_pct": -8.6, "usd": 1000.0, "funding": 0.0, "run_pnl": None, "fade_pnl": None, "fees": 1.0541855709463315, "mode": "DRY"},
+    {"t": 1796806102.883, "k": "close", "id": "bybit|ZETAUSDT|1796806800", "v": "bybit", "sym": "ZETAUSDT", "why": "stop", "leg": "run", "px": 0.04052106825751502, "net": -82.97120804019386, "ret_pct": -8.3, "usd": 1000.0, "funding": 0.0, "run_pnl": None, "fade_pnl": None, "fees": 1.0558678510273438, "mode": "DRY"},
+    {"t": 1796806148.566, "k": "enter", "id": "bybit|ZETAUSDT|1796806800", "v": "bybit", "sym": "ZETAUSDT", "T": 1796806800, "f": -0.02, "side": 1, "usd": 1000.0, "qty": 24404.07733593559, "px": 0.040976759179806234, "fees": 0.55, "leg": "run", "mode": "DRY"},
+    {"t": 1796806801.157, "k": "flip", "id": "bybit|ZETAUSDT|1796806800", "px": 0.041951190211141264, "run_pnl": 23.78009024723554, "funding": 20.47560180494471},
+    {"t": 1796806801.168, "k": "flip", "id": "bybit|ZETAUSDT|1796806800", "px": 0.041951190211141264, "run_pnl": -0.0, "funding": 20.47560180494471},
+    {"t": 1796806920.164, "k": "close", "id": "bybit|ZETAUSDT|1796806800", "v": "bybit", "sym": "ZETAUSDT", "why": "exit", "leg": "fade", "px": 0.041579350357082094, "net": 70.44501771417558, "ret_pct": 7.04, "usd": 1000.0, "funding": 20.47560180494471, "run_pnl": -0.0, "fade_pnl": 9.074408555042975, "fees": 3.3606846979923763, "mode": "DRY"},
+    {"t": 1796806920.167, "k": "close", "id": "bybit|ZETAUSDT|1796806800", "v": "bybit", "sym": "ZETAUSDT", "why": "exit", "leg": "fade", "px": 0.041579350357082094, "net": 70.44501771417558, "ret_pct": 7.04, "usd": 1000.0, "funding": 20.47560180494471, "run_pnl": -0.0, "fade_pnl": 9.074408555042975, "fees": 3.3606846979923763, "mode": "DRY"},
+    {"t": 1796807717.719, "k": "fund", "id": "bybit|ZETAUSDT|1796806800", "v": "bybit", "sym": "ZETAUSDT", "T": 1796806800, "f_pred": -0.02, "f_paid": -0.01826857, "booked": 20.4756, "actual": 18.703, "adj": -1.7726, "missed": False},
+]
+
+
+def test_audit_splits_reentry_and_keeps_stop(tmp_path, capsys):
+    raw = tmp_path / "old.jsonl"
+    raw.write_text("".join(json.dumps(r) + "\n" for r in ZETA_RAW))
+    (tmp_path / "trades.jsonl").write_text(json.dumps(ZETA_RAW[-1]) + "\n")    # current file: the earlier fix's leftovers
+    tr.main(["audit", "--dir", str(tmp_path), "--raw", str(raw), "--fix"])
+    capsys.readouterr()
+    rows = tr.load(str(tmp_path))
+    closes = {r["id"]: r for r in tr.with_paid(rows)}
+    first, second = "bybit|ZETAUSDT|1796806800", "bybit|ZETAUSDT|1796806800#2"
+    assert set(closes) == {first, second}
+    assert abs(closes[first]["net"] - (-86.116)) < 0.01                       # stop loss kept, once
+    s = closes[second]
+    assert abs(s["run_pnl"] - 23.78) < 0.01 and abs(s["funding"] - 18.703) < 0.01
+    assert abs(s["net"] - (s["run_pnl"] + s["funding"] + s["fade_pnl"] - s["fees"])) < 1e-6
+    total = closes[first]["net"] + s["net"]
+    assert -40 < total < -35
+    st = json.load(open(tmp_path / "state.json"))
+    assert abs(st["eq"]["bybit"] - (1000 + total)) < 0.01

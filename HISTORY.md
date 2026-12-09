@@ -2,6 +2,11 @@
 
 Full dated status history of this repo, moved verbatim out of CLAUDE.md on 2026-11-28 to keep CLAUDE.md small. Newest entries first. Add detailed entries here; keep only a short summary in CLAUDE.md "Current state".
 
+### 2026-12-09 ~09:50 UTC: re-entry after a stop (Bybit ZETA 09:00)
+- Raw rows (Jerome): enter 08:45 at 0.04414, run leg stopped 08:48 (-$86.12, two stop checks raced -> two closes), then the SAME settlement was entered again at 08:49 at 0.04098 (close popped the event, the refresher re-found the settlement still inside the entry window), flipped twice (race), closed twice. The first audit --fix kept only the first close row and rebuilt it with the re-entry's flip: wrong (dropped the -$86).
+- Fix (trader md5 01d56d97): `Trader.done` = settlements already closed (from the log at start + every close); consider/enter skip them. `audit` splits each extra enter of an id into `id#2`.. (stop/flip/close follow, fund follows the instance that flipped), dedupes per instance, rebuilds only instances with raced flips; `--raw FILE` audits the original log (first fix's backup) plus newer rows.
+- Expected ZETA 09:00 Bybit: -$86.12 (stop) + ~+$49.3 (re-entry, paid funding) = ~-$36.8; BOTH ~+$31 over 22 trades (from +$70.52 / 21), plus trades since.
+
 ### 2026-12-09 ~09:45 UTC: BOTH replay with a later run-leg entry
 - After audit --fix BOTH /data/drift = 21 trades +$70.52 (+0.34%, 57% win; funding $279.75 paid, run -$330, fade +$157, fees $36); the 3 removed duplicate rows were all Bybit (ZETA + 2 rows booked ~$78 below their parts).
 - Jerome: 'can we see what would have happened?' -> `trader.py replay` (md5 09e61ab5): each BOTH trade's run leg re-entered at -15m/-5m/-1m/-10s/-5s/-3s on the fundlive recorder's book read for the same settlement (ask/bid VWAP $2k, read must land before T - late), funding (paid), flip, fade and fees as booked. Reads the recorder's live.jsonl over Fly private networking (http.server on helper fundrift). -10/-5/-3 s rows keep the funding = best case (Bybit +-5 s, MEXC up to 15 s).
