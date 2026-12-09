@@ -2,6 +2,9 @@
 
 Full dated status history of this repo, moved verbatim out of CLAUDE.md on 2026-11-28 to keep CLAUDE.md small. Newest entries first. Add detailed entries here; keep only a short summary in CLAUDE.md "Current state".
 
+### 2026-12-09 ~05:05 UTC: drift trader secrets gotcha
+- MEXC_DRIFT_KEY/_SECRET set with `fly secrets set -a mzfq-drift`: flyctl found no app-managed machine to update (machine made by `fly machine run`); `fly machine restart` left both env vars empty; `fly machine update e82de00b19e7e8 -a mzfq-drift -y` loaded them (Jerome 05:02). Use update for every future key.
+
 ### 2026-12-09 ~05:00 UTC: drift trader machine up + MEXC key check
 - Machine e82de00b19e7e8 (mzfq-drift, syd), static egress IPv4 209.71.110.151 confirmed from inside the machine; `check` reached Bybit (854 perps). `check` is slow (OKX funding per coin), so it runs backgrounded.
 - Jerome made a MEXC key (futures view + order placing, IP-locked). trader.py md5 fd166b86 adds `MexcRead` (signed read-only equity/positions for `check`, keys MEXC_DRIFT_KEY/_SECRET); MEXC orders still not built (venue skipped in live mode).
