@@ -692,6 +692,29 @@ class Trader:
         self.events = {}
         self.heap, self.hlock, self.seq = [], threading.Lock(), itertools.count()
         self.pool = ThreadPoolExecutor(max_workers=16)
+        self._idl, self._idl_lock = {}, threading.Lock()
+
+    def _lk(self, eid):
+        """One lock per trade id: enter / flip / close / stop for the same trade never run at once (12-09: a raced
+        double flip booked the funding twice and two closes logged the same trade twice)."""
+        with self._idl_lock:
+            return self._idl.setdefault(eid, threading.Lock())
+
+    def enter(self, eid):
+        with self._lk(eid):
+            e = self.events.get(eid)
+            if not e or e.get("entered"):
+                return
+            e["entered"] = True
+            self._enter(eid)
+
+    def flip(self, eid):
+        with self._lk(eid):
+            self._flip(eid)
+
+    def close(self, eid, why="exit"):
+        with self._lk(eid):
+            self._close(eid, why)
 
     def mode(self):
         return "LIVE" if self.cfg.real else "DRY"
@@ -745,7 +768,7 @@ class Trader:
             stop_evt.wait(max(5.0, self.cfg.every - (self.now() - t0)))
 
     # -- actions
-    def enter(self, eid):
+    def _enter(self, eid):
         e = self.events.get(eid)
         if not e:
             return
@@ -819,7 +842,7 @@ class Trader:
         """Realise the open leg at fill px; returns P&L of the leg (price only)."""
         return pos["side"] * pos["qty"] * (fill["px"] - pos["px"])
 
-    def flip(self, eid):
+    def _flip(self, eid):
         e = self.events.get(eid)
         key = f"{e['v']}|{e['sym']}" if e else None
         pos = self.book.open.get(key) if key else None
@@ -852,11 +875,11 @@ class Trader:
                         "stop": stop_px(fill["px"], side, self.cfg.stop_pct), "run_pnl": leg_pnl, "funding": funding})
         self._stop_on_exchange(ex, pos)
         self.book.save()
-        self.book.log({"k": "flip", "id": eid, "px": fill["px"], "run_pnl": leg_pnl, "funding": funding,
+        self.book.log({"k": "flip", "id": eid, "px": fill["px"], "run_pnl": leg_pnl, "funding": funding, "fee": fill["fee"],
                        "late_ms": round((self.now() - pos["T"]) * 1000), "in_by_s": in_by, "funding_missed": missed})
         self.push(pos["T"] + self.cfg.exit_s, eid, "close")
 
-    def close(self, eid, why="exit"):
+    def _close(self, eid, why="exit"):
         e = self.events.get(eid) or {}
         key = f"{e.get('v')}|{e.get('sym')}" if e else next((k for k, p in self.book.open.items() if p["id"] == eid), None)
         pos = self.book.open.get(key) if key else None
@@ -946,11 +969,11 @@ class Trader:
 
     # -- loop
     def run(self, hours=1e9):
-        self.book.log({"k": "start", "mode": self.mode(), "venues": self.cfg.venues,
+        self.book.log({"k": "start", "pid": os.getpid(), "mode": self.mode(), "venues": self.cfg.venues,
                        "live_execs": sorted(self.live), "cfg": {k: v for k, v in vars(self.cfg).items()}})
         print("setup:", self.feed.setup(), flush=True)
         for pos in self.book.open.values():   # restart: re-queue what was open (past the exit time: close now)
-            self.events[pos["id"]] = {"v": pos["v"], "sym": pos["sym"], "T": pos["T"], "f": pos["f"]}
+            self.events[pos["id"]] = {"v": pos["v"], "sym": pos["sym"], "T": pos["T"], "f": pos["f"], "entered": True}
             late = self.now() >= pos["T"] + self.cfg.exit_s
             what = "flip" if pos["leg"] == "run" and not late else "close"
             self.push(pos["T"] + (self.cfg.flip_s if what == "flip" else self.cfg.exit_s), pos["id"], what)
@@ -988,7 +1011,23 @@ class Trader:
 
 
 # ---------------------------------------------------------------- reports + commands
-def load(d):
+ONCE = ("enter", "flip", "close", "fund")     # one row per trade id; a repeat is a duplicate write
+
+
+def dedupe(rows):
+    """Drop repeated enter/flip/close/fund rows of the same trade id (first kept)."""
+    seen, out = set(), []
+    for r in rows:
+        if r.get("k") in ONCE and r.get("id") is not None:
+            key = (r["k"], r["id"])
+            if key in seen:
+                continue
+            seen.add(key)
+        out.append(r)
+    return out
+
+
+def load(d, raw=False):
     out = []
     p = os.path.join(d, "trades.jsonl")
     if os.path.exists(p):
@@ -997,7 +1036,7 @@ def load(d):
                 out.append(json.loads(ln))
             except ValueError:
                 pass
-    return out
+    return out if raw else dedupe(out)
 
 
 FEED_ALIVE_S = 900          # the run loop logs a beat every 600 s: older than this = not running
@@ -1224,6 +1263,97 @@ def cmd_report(a):
         print(f"flip lateness after T: median {late[len(late) // 2]} ms, p90 {late[int(len(late) * 0.9)]} ms")
 
 
+def audit_rows(rows):
+    """Per trade id from the RAW log: duplicate rows and closes whose net doesn't match the trade rebuilt from its
+    first enter / first flip / close prices. -> (dups {id: {k: n}}, fixes {id: corrected close row}, notes)."""
+    by = {}
+    for r in rows:
+        if r.get("k") in ONCE and r.get("id") is not None:
+            by.setdefault(r["id"], {}).setdefault(r["k"], []).append(r)
+    dups, fixes = {}, {}
+    for i, g in by.items():
+        n = {k: len(v) for k, v in g.items() if len(v) > 1}
+        if n:
+            dups[i] = n
+        if not g.get("enter") or not g.get("close"):
+            continue
+        e, c = g["enter"][0], g["close"][0]
+        fee = fundxv.FEES.get(e["v"], 0.0)
+        qty = e["qty"]
+        if g.get("flip"):
+            fl = g["flip"][0]
+            run = e["side"] * qty * (fl["px"] - e["px"])
+            funding = fl.get("funding") or 0.0
+            fade = -e["side"] * qty * (c["px"] - fl["px"])
+            fees = (e.get("fees") or 0.0) + fl.get("fee", 2 * qty * fl["px"] * fee) + qty * c["px"] * fee
+        else:
+            run, funding = None, 0.0
+            if e.get("leg") == "fade":
+                fade = e["side"] * qty * (c["px"] - e["px"])
+            else:       # closed from the run leg (stop / no flip)
+                run, fade = e["side"] * qty * (c["px"] - e["px"]), None
+            fees = (e.get("fees") or 0.0) + qty * c["px"] * fee
+        net = (run or 0.0) + funding + (fade or 0.0) - fees
+        if i in dups and abs(net - (c.get("net") or 0.0)) > 0.05:
+            fixes[i] = {**c, "net": net, "ret_pct": net / c["usd"] * 100 if c.get("usd") else 0.0, "run_pnl": run,
+                        "funding": funding, "fade_pnl": fade, "fees": fees, "net_logged": c.get("net"),
+                        "fixed": "audit 12-09: rebuilt from first enter/flip/close"}
+    return dups, fixes, by
+
+
+def cmd_audit(a):
+    """Duplicate rows and mis-booked nets in one book (--dir). --fix (book stopped): back up trades.jsonl, drop the
+    duplicate rows, replace each mis-booked close with the rebuilt one, and recompute the paper equity per venue."""
+    raw = load(a.dir, raw=True)
+    dups, fixes, by = audit_rows(raw)
+    print(f"{a.dir}: {len(raw)} rows, {len(by)} trade ids, {len(dups)} with duplicate rows, {len(fixes)} mis-booked")
+    for r in [r for r in raw if r.get("k") == "start"][-6:]:
+        print(f"  start {time.strftime('%m-%d %H:%M:%S', time.gmtime(r['t']))} UTC pid {r.get('pid', '?')}")
+    for i in sorted(dups):
+        print(f"  DUP {i}: {dups[i]}")
+        for k in ONCE:
+            for r in by[i].get(k, []):
+                print("    " + json.dumps({x: r.get(x) for x in ("t", "k", "px", "qty", "side", "leg", "run_pnl", "funding",
+                                                                 "fade_pnl", "fees", "fee", "net", "adj", "late_ms")
+                                         if r.get(x) is not None}, separators=(",", ":")))
+        if i in fixes:
+            f = fixes[i]
+            print(f"    -> logged net {f['net_logged']:+.2f}, rebuilt net {f['net']:+.2f} (run {f['run_pnl'] or 0:+.2f} "
+                  f"funding {f['funding']:+.2f} fade {f['fade_pnl'] or 0:+.2f} fees {f['fees']:.2f})")
+    if not a.fix:
+        if dups:
+            print("run with --fix after `trader.py end --dir ...` to correct the book")
+        return
+    if trader_procs().get("run:" + os.path.normpath(a.dir)):
+        sys.exit("book is running: `trader.py end --dir ...` first")
+    rows = dedupe(raw)
+    rows = [fixes.get(r.get("id"), r) if r.get("k") == "close" else r for r in rows]
+    p = os.path.join(a.dir, "trades.jsonl")
+    bak = p + time.strftime(".bak-%Y%m%d-%H%M%S", time.gmtime())
+    os.replace(p, bak)
+    with open(p, "w") as fh:
+        for r in rows:
+            fh.write(json.dumps(r, separators=(",", ":")) + "\n")
+    starts = [r for r in rows if r.get("k") == "start"]
+    start_eq = ((starts[-1].get("cfg") or {}).get("start_eq") if starts else None) or Cfg().start_eq
+    sp = os.path.join(a.dir, "state.json")
+    st = json.load(open(sp)) if os.path.exists(sp) else {}
+    eq = {v: start_eq for v in (st.get("eq") or {v: 0 for v in VENUES})}
+    for r in rows:
+        if r.get("mode") == "LIVE":
+            continue
+        if r.get("k") == "close" or (r.get("k") == "fund"):
+            v = r.get("v") or (by.get(r.get("id"), {}).get("enter") or [{}])[0].get("v")
+            if v:
+                eq[v] = eq.get(v, start_eq) + (r.get("net") if r.get("k") == "close" else r.get("adj") or 0.0)
+    for v in sorted(eq):
+        print(f"  equity {v}: {(st.get('eq') or {}).get(v, start_eq):,.2f} -> {eq[v]:,.2f}")
+    st["eq"] = eq
+    json.dump(st, open(sp + ".tmp", "w"))
+    os.replace(sp + ".tmp", sp)
+    print(f"fixed: backup {bak}; restart the book with its usual run command")
+
+
 def cmd_status(a):
     st = json.load(open(os.path.join(a.dir, "state.json"))) if os.path.exists(os.path.join(a.dir, "state.json")) else {}
     print(json.dumps({"mode": "LIVE" if Cfg().real else "DRY", "killed": os.path.exists(os.path.join(a.dir, "KILL")),
@@ -1292,17 +1422,25 @@ def cmd_check(a):
 
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
-    ap.add_argument("cmd", choices=["run", "status", "report", "stop", "resume", "flatten", "check", "mexc-probe", "serve", "books", "end"])
+    ap.add_argument("cmd", choices=["run", "status", "report", "stop", "resume", "flatten", "check", "mexc-probe", "serve", "books", "end", "audit"])
     ap.add_argument("--dirs", default="/data/drift,/data/drift_both10s,/data/drift_fade1,/data/drift_fade2,/data/drift_fade15", help="serve/books: book dirs")
     ap.add_argument("--port", type=int, default=8090, help="serve: port")
     ap.add_argument("--host", default="::", help="serve: bind address (:: = Fly private network)")
     ap.add_argument("--symbol", default="DOGE_USDT", help="mexc-probe contract")
     ap.add_argument("--dir", default="/data/drift")
     ap.add_argument("--hours", type=float, default=1e9)
+    ap.add_argument("--fix", action="store_true", help="audit: correct the book (book stopped)")
     a = ap.parse_args(argv)
     if a.cmd != "serve":     # serve binds [::] for Fly's private network; trading sockets stay IPv4
         force_ipv4()
     if a.cmd == "run":
+        import fcntl
+        os.makedirs(a.dir, exist_ok=True)
+        lockf = open(os.path.join(a.dir, "run.lock"), "w")
+        try:        # one run process per book dir (two would each trade and both write state.json / trades.jsonl)
+            fcntl.flock(lockf, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            sys.exit(f"{a.dir}: another run process holds run.lock; `trader.py end --dir {a.dir}` first")
         Trader(Cfg(), a.dir).run(a.hours)
     else:
         globals()["cmd_" + a.cmd.replace("-", "_")](a)

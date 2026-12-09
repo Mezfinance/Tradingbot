@@ -417,3 +417,74 @@ def test_paid_funding_replaces_predicted(tmp_path, monkeypatch):
     feed = tr.book_feed(str(tmp_path), now=c)
     assert feed["closes"][0]["f_paid"] == -0.008
     assert feed["stats"]["ALL"]["paid_known"] == 1
+
+
+class SlowFeed(FakeFeed):
+    """Each book read takes 0.2 s and the mid steps up 0.5%: two racing actions see different books."""
+    def __init__(self):
+        super().__init__()
+        self.mid = 100.0
+
+    def book(self, v, s):
+        import time as _t
+        _t.sleep(0.2)
+        self.mid *= 1.005
+        return book(mid=self.mid)
+
+
+def _race(fn, eid, n=2):
+    import threading
+    th = [threading.Thread(target=fn, args=(eid,)) for _ in range(n)]
+    [x.start() for x in th]
+    [x.join() for x in th]
+
+
+def _slow(tmp_path):
+    c = Clock()
+    t = tr.Trader(tr.Cfg({}), str(tmp_path), feed=SlowFeed(), execs={}, env={}, now=c)
+    T = c.t + 900
+    t.consider("bybit", "ZUSDT", -0.02, T)
+    return t, c, f"bybit|ZUSDT|{T}", T
+
+
+def test_racing_flip_and_close_book_once(tmp_path):
+    t, c, eid, T = _slow(tmp_path)
+    _race(t.enter, eid)
+    c.t = T + 1
+    _race(t.flip, eid)
+    c.t = T + 120
+    _race(t.close, eid)
+    raw = tr.load(str(tmp_path), raw=True)
+    assert [r["k"] for r in raw if r["k"] in tr.ONCE] == ["enter", "flip", "close"]
+    cl = raw[-1]
+    parts = cl["run_pnl"] + cl["funding"] + cl["fade_pnl"] - cl["fees"]
+    assert abs(cl["net"] - parts) < 1e-6
+    assert abs(t.book.eq["bybit"] - (1000 + cl["net"])) < 1e-6
+    dups, fixes, _ = tr.audit_rows(raw)
+    assert not dups and not fixes
+
+
+def test_audit_fixes_the_old_race(tmp_path, capsys):
+    """Reproduce the 12-09 ZETA bug (unlocked flips/closes) and correct it with audit --fix."""
+    t, c, eid, T = _slow(tmp_path)
+    t.enter(eid)
+    c.t = T + 1
+    _race(t._flip, eid)                     # the old, unlocked path
+    c.t = T + 120
+    _race(t._close, eid)
+    raw = tr.load(str(tmp_path), raw=True)
+    cl = [r for r in raw if r["k"] == "close"]
+    assert len([r for r in raw if r["k"] == "flip"]) == 2 and len(cl) == 2
+    bad = cl[0]["net"] - (cl[0]["run_pnl"] + cl[0]["funding"] + cl[0]["fade_pnl"] - cl[0]["fees"])
+    assert bad > 15                         # funding booked twice (2% of ~$1k)
+    assert len([r for r in tr.load(str(tmp_path)) if r["k"] == "close"]) == 1     # readers dedupe
+    tr.main(["audit", "--dir", str(tmp_path), "--fix"])
+    out = capsys.readouterr().out
+    assert "DUP" in out and "fixed: backup" in out
+    raw2 = tr.load(str(tmp_path), raw=True)
+    cl2 = [r for r in raw2 if r["k"] == "close"]
+    assert len(cl2) == 1 and cl2[0]["net_logged"] == cl[0]["net"]
+    f = cl2[0]
+    assert abs(f["net"] - (f["run_pnl"] + f["funding"] + f["fade_pnl"] - f["fees"])) < 1e-6
+    st = json.load(open(os.path.join(tmp_path, "state.json")))
+    assert abs(st["eq"]["bybit"] - (1000 + f["net"])) < 1e-6
