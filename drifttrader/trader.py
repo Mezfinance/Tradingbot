@@ -5,7 +5,8 @@ settlement T DRIFT_LEAD_S seconds away, take the side that RECEIVES funding (f >
 T to collect it, flip to the opposite side at T + DRIFT_FLIP_S (one order of 2x size, one-way mode) and close at
 T + DRIFT_EXIT_S. Venues: Bybit, OKX, Gate, MEXC, Bitget, Hyperliquid (no Binance).
 
-Sizing: notional = min(DRIFT_SIZE_X x venue equity (compounds), the depth cap, DRIFT_MAX_NOTIONAL). The depth cap is
+Sizing: notional = min(DRIFT_SIZE_X x venue equity (compounds), the depth cap, DRIFT_MAX_NOTIONAL (default
+$1,000: Jerome 12-09, run only at the size that keeps the full edge). The depth cap is
 the largest notional whose book walk (VWAP vs mid) stays <= DRIFT_SLIP_CAP % for the entry (1x) AND for the flip (2x,
 other side), read from the live book when the trade is taken. Skipped below DRIFT_MIN_NOTIONAL, or when the margin
 (notional / DRIFT_LEV) doesn't fit in the venue's free equity ('margin full').
@@ -93,7 +94,7 @@ class Cfg:
         self.exit_s = env_f(env, "DRIFT_EXIT_S", 120)                 # close at T + 2 min
         self.lev = env_f(env, "DRIFT_LEV", 3)
         self.size_x = env_f(env, "DRIFT_SIZE_X", 2.0)                 # notional = 2 x venue equity ($1k -> $2k)
-        self.max_notional = env_f(env, "DRIFT_MAX_NOTIONAL", 10000)
+        self.max_notional = env_f(env, "DRIFT_MAX_NOTIONAL", 1000)   # Jerome 12-09: run at full edge; $1k/trade
         self.min_notional = env_f(env, "DRIFT_MIN_NOTIONAL", 200)
         self.slip_cap = env_f(env, "DRIFT_SLIP_CAP", 0.25)            # % book walk allowed (1x entry, 2x flip)
         self.stop_pct = env_f(env, "DRIFT_STOP_PCT", 8)               # % adverse move per leg

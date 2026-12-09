@@ -2,6 +2,10 @@
 
 Full dated status history of this repo, moved verbatim out of CLAUDE.md on 2026-11-28 to keep CLAUDE.md small. Newest entries first. Add detailed entries here; keep only a short summary in CLAUDE.md "Current state".
 
+### 2026-12-09 ~05:30 UTC: drift trader capped at $1k per trade (full edge)
+
+- Jerome: run at full edge; if the mean edge per trade (net of costs) degrades above $1k, $1k is the size. `DRIFT_MAX_NOTIONAL` default 10000 -> 1000 (trader.py md5 5fcfe3bc); compounding (2x equity) and the 0.25% depth cap still apply below it, so a $1k venue book trades $1k. Basis: first fundlive read (2 settlements) BOTH $2k +1.43% / $10k +0.24% / $30k -2.44% vs bar +2.77%, i.e. edge already falls by $2k; fundlive has no $1k level, but the dry run fills each paper trade on the live book at its real size, so its trades.jsonl is the $1k live read. Raise the cap only when live/paper fills show the same mean edge at a bigger size (env override, no code change).
+
 ### 2026-12-09 ~05:15 UTC: drift trader read-only key checks for every venue
 
 - trader.py md5 7456848d: `check` now verifies keys for Gate (`/futures/usdt/accounts`: total, in_dual_mode; must be single mode), OKX (`/api/v5/account/balance` totalEq + `/account/config` posMode/acctLv), Bitget (`/api/v2/mix/account/accounts` usdtEquity/posMode) and Hyperliquid (public clearinghouseState for HL_DRIFT_ADDRESS), beside MEXC. Secrets: GATE_DRIFT_KEY/_SECRET, OKX_DRIFT_KEY/_SECRET/_PASSPHRASE, BITGET_DRIFT_KEY/_SECRET/_PASSPHRASE, HL_DRIFT_ADDRESS. Signed checks run only for venues in DRIFT_VENUES (so `DRIFT_VENUES=okx check` is quick). Read-only: live orders still Bybit only. Test `test_read_clients_sign_and_parse` (10 drift tests pass).

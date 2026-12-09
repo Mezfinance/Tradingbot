@@ -59,9 +59,12 @@ def test_depth_cap_respects_flip_side():
 def test_size_compounds_and_caps():
     cfg = tr.Cfg({})
     bk = book(lvl_usd=1e6)
+    assert tr.size_trade(cfg, 300, 300, bk, 1)[0] == 600
+    assert tr.size_trade(cfg, 1000, 1000, bk, 1)[0] == 1000         # DRIFT_MAX_NOTIONAL default $1k
+    cfg = tr.Cfg({"DRIFT_MAX_NOTIONAL": "10000"})
     assert tr.size_trade(cfg, 1000, 1000, bk, 1)[0] == 2000
     assert tr.size_trade(cfg, 3000, 3000, bk, 1)[0] == 6000
-    assert tr.size_trade(cfg, 50000, 50000, bk, 1)[0] == 10000       # DRIFT_MAX_NOTIONAL
+    assert tr.size_trade(cfg, 50000, 50000, bk, 1)[0] == 10000
     n, why = tr.size_trade(cfg, 1000, 300, bk, 1)                      # needs $667 margin at 3x
     assert n == 0 and why.startswith("margin full")
     n, why = tr.size_trade(cfg, 1000, 1000, book(lvl_usd=5), 1)        # thin book
@@ -75,7 +78,7 @@ def test_full_cycle_short_receiver_then_fade(tmp_path):
     eid = f"bybit|XUSDT|{T}"
     t.enter(eid)
     pos = t.book.open["bybit|XUSDT"]
-    assert pos["side"] == -1 and pos["usd"] == 2000 and pos["stop"] > pos["px"]
+    assert pos["side"] == -1 and pos["usd"] == 1000 and pos["stop"] > pos["px"]
     c.t = T + 1
     t.feed.bk = book(mid=99.0)                         # price fell into T: the short gains
     t.flip(eid)
