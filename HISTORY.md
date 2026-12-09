@@ -2,6 +2,9 @@
 
 Full dated status history of this repo, moved verbatim out of CLAUDE.md on 2026-11-28 to keep CLAUDE.md small. Newest entries first. Add detailed entries here; keep only a short summary in CLAUDE.md "Current state".
 
+### 2026-12-09 ~00:45 UTC: fundrift on its own helper
+- Jerome (via coordinator): copy the image to a new helper so the funding-drift study runs beside study2. New helper `fundrift` (supermeme app, syd, 1 GB, image of `flush`). `fundrift.py pull --src http://<flush id>.vm.supermeme.internal:8000/` copies flush.py / universe / books / bars from `flush` (served with `python3 -m http.server 8000 --bind :: --directory /tmp/ff`), then fund + study chained. fundrift md5 76c2a5e6 (lazy flush import, `pull`); test added.
+
 ### 2026-12-09 ~00:15 UTC: funding-settlement drift screen + recorder started
 - Live recorder started on helper `flush` 12-08 23:31 UTC (universe 171, until 12-15 23:31 UTC). Helper has no `ps`; process list via /proc/*/cmdline.
 - xbooks done (2 rounds). Round 1 median per-coin depth share: binance_perp 23%, bitget_perp 18%, bybit_perp 12%, okx_perp 8%, gate_perp 6% (Gate's $164M total sits in a few big coins), binance_spot 8%, okx_spot 5%, bybit_spot 2%, upbit 3%, bithumb 2%, hl 4%, dex 0.1%. So all perps ~8x Bybit depth, without Binance perps ~5-6x, spot adds ~15-20%. Jerome: scalable to maybe ~$2k/day rather than $6k; a second strategy needed (told him it is a ceiling until study2/lev/recorder confirm).

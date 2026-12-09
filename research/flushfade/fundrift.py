@@ -4,6 +4,8 @@ Idea: when a perp pays extreme funding, the paying side has a reason to close ju
 (and reopen after), which may push price in the minutes before T and snap back after. Trade = one Bybit perp order,
 fixed minute offsets around T. Read only, stdlib, reuses flush.py's 1m bars (DIR/bars/SYM.csv.gz) and books.json.
 
+  python fundrift.py pull  --dir /tmp/ff --src http://OLD.vm.supermeme.internal:8000/   # copy flush.py, universe,
+                                                       # books and bars from another helper serving its /tmp/ff
   python fundrift.py fund  --dir /tmp/ff --days 90            # Bybit funding history per universe coin -> funding.json
   python fundrift.py study --dir /tmp/ff > fundrift.txt        # paths + trade grid
 
@@ -30,14 +32,51 @@ import sys
 import time
 from types import SimpleNamespace
 
-sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-import flush  # noqa: E402
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, HERE)
+flush = None  # imported lazily so `pull` can fetch flush.py first
+
+
+def _flush():
+    global flush
+    if flush is None:
+        import flush as f
+        flush = f
+    return flush
 
 M = 60
 OFFS = list(range(-60, 61))
 
 
+def cmd_pull(a):
+    import urllib.request
+    os.makedirs(os.path.join(a.dir, "bars"), exist_ok=True)
+
+    def get(rel):
+        data = urllib.request.urlopen(a.src.rstrip("/") + "/" + rel, timeout=120).read()
+        with open(os.path.join(a.dir, rel) + ".tmp", "wb") as f:
+            f.write(data)
+        os.replace(os.path.join(a.dir, rel) + ".tmp", os.path.join(a.dir, rel))
+        return len(data)
+
+    tot = sum(get(f) for f in ("flush.py", "universe.json", "books.json"))
+    u = json.load(open(os.path.join(a.dir, "universe.json")))
+    n = miss = 0
+    for i, r in enumerate(u, 1):
+        try:
+            tot += get("bars/" + r["symbol"] + ".csv.gz")
+            n += 1
+        except Exception as e:
+            miss += 1
+            print(f"  miss {r['symbol']}: {e}", flush=True)
+        if i % 25 == 0:
+            print(f"  {i}/{len(u)} ({tot / 1e6:.0f} MB)", flush=True)
+    print(f"pull done: {n} bar files, {miss} missing, {tot / 1e6:.0f} MB", flush=True)
+    return 0
+
+
 def cmd_fund(a):
+    _flush()
     flush.RATE.gap = 1.0 / a.rps
     u = json.load(open(os.path.join(a.dir, "universe.json")))
     path = os.path.join(a.dir, "funding.json")
@@ -149,6 +188,7 @@ def trade(e, ent, ext, side, cap, a):
 
 
 def cmd_study(a):
+    _flush()
     a.thr_list = [float(x) for x in a.thr.split(",")]
     ca = SimpleNamespace(fee=a.fee, min_half_spread=a.min_half_spread, book_mult=a.book_mult)
     ca.turn_cap = a.turn_cap
@@ -263,6 +303,9 @@ def cmd_study(a):
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     sp = ap.add_subparsers(dest="cmd", required=True)
+    p = sp.add_parser("pull")
+    p.add_argument("--dir", default="/tmp/ff")
+    p.add_argument("--src", required=True)
     p = sp.add_parser("fund")
     p.add_argument("--dir", default="/tmp/ff")
     p.add_argument("--days", type=float, default=90)
@@ -281,7 +324,7 @@ def main(argv=None):
     p.add_argument("--min-n", type=int, default=30)
     p.add_argument("--top", type=int, default=40)
     a = ap.parse_args(argv)
-    return {"fund": cmd_fund, "study": cmd_study}[a.cmd](a)
+    return {"pull": cmd_pull, "fund": cmd_fund, "study": cmd_study}[a.cmd](a)
 
 
 if __name__ == "__main__":

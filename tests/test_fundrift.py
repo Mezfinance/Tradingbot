@@ -40,3 +40,26 @@ def test_study_finds_planted_drift(tmp_path, capsys):
     assert "win 100%" in row  # short at T-5, cover T-1 rides the planted drop
     bounce = [l for l in grid.splitlines() if "|f|>=0.1  AGNST   -1->  +0" in l][0]
     assert "win 100%" in bounce  # long at T-1, out at T rides the bounce
+
+
+def test_pull_copies_from_http(tmp_path):
+    import functools
+    import http.server
+    import threading
+    src = tmp_path / "src"
+    (src / "bars").mkdir(parents=True)
+    (src / "flush.py").write_text("x = 1\n")
+    (src / "universe.json").write_text(json.dumps([{"symbol": "AUSDT"}, {"symbol": "BUSDT"}]))
+    (src / "books.json").write_text("{}")
+    (src / "bars" / "AUSDT.csv.gz").write_bytes(b"abc")
+    h = functools.partial(http.server.SimpleHTTPRequestHandler, directory=str(src))
+    srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), h)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    try:
+        dst = tmp_path / "dst"
+        assert F.main(["pull", "--dir", str(dst), "--src", f"http://127.0.0.1:{srv.server_port}/"]) == 0
+    finally:
+        srv.shutdown()
+    assert (dst / "bars" / "AUSDT.csv.gz").read_bytes() == b"abc"
+    assert not (dst / "bars" / "BUSDT.csv.gz").exists()
+    assert (dst / "flush.py").exists()
