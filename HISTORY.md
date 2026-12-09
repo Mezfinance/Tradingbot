@@ -2,6 +2,10 @@
 
 Full dated status history of this repo, moved verbatim out of CLAUDE.md on 2026-11-28 to keep CLAUDE.md small. Newest entries first. Add detailed entries here; keep only a short summary in CLAUDE.md "Current state".
 
+### 2026-12-09 ~13:30 UTC: extreme-funding HOLD backtest (fundhold.py)
+- ZETA result (Jerome, holdcheck): short $1k on 5 venues 03:00-13:03 UTC = +$2,086.68 (price +$2,463.72, funding -$373.57, fees $3.46; HL worst mark -$603.80) vs fade15's 28 ZETA trades +$838.15 (backfill 11 +$601.05, short-only 7 +$8.83, both sides 10 +$228.27).
+- Jerome: 'would we have had a signal to short it all this time and is there a reliable edge there? If it's repeatable, it's preferable.' -> `research/flushfade/fundhold.py` (md5 2f4f955e): reuses fundxv's xv_<venue>.json events + funding history; fetches 1m bars T-2m..T+24h+2m per coin (merged, resumable, DIR/xh_<venue>.json) + Bybit BTCUSDT 1m (xh_btc.json). SHORT after a settled f <= -0.5/-1/-2% (mirror LONG after f >= +thr), entry T bar open, hold 4h/12h/24h/'until' (first settlement |f| < thr/2, 24h cap), stops 8/15%/none on 1m opens, every settlement paid while held, $1k/trade, one position per venue+coin. Report: n, /d, mean/median/win, 90% range, halves, $/d, price vs funding parts, BTC-hedged mean, MAE; ROBUSTNESS ex-top3/5 + LOO; top coins + worst 10. Runs on helper fundrift (/tmp/fx). Results pending.
+
 ### 2026-12-09 ~13:05 UTC: plain ZETA short vs the 15 min fade book
 - Jerome: 'if we just shorted zeta today what would have happened'. `drifttrader/holdcheck.py`: short $1k per venue from 03:00 UTC to now (1m opens, taker fees, funding paid by shorts on negative funding), compared with fade15's ZETA trades (~$820 per the coordinator). Sandbox can't reach exchanges; Jerome runs it on mzfq-drift. Result pending.
 
