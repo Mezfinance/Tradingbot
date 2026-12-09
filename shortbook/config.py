@@ -40,6 +40,20 @@ class Config:
     live_min_nav_usd: float = 750.0        # no new shorts below this NAV
     live_min_trade_usd: float = 10.0
     live_max_lag_s: float = 1800.0         # copy a paper short only within this long of its entry
+    live_oi_cap_pct: float = 2.0           # vault mode: each live short <= this % of the venue's open interest
+    # vault mode (shortbook/vault.py): the live mirror trades for an MZF strategy vault on Base. vault=1 runs DRY
+    # unless SB_VAULT_CONFIRM=I_ACCEPT_TOTAL_LOSS_RISK is set. Sizing NAV = vault NAV net of queued exits, Bybit only,
+    # no live_max_trade_usd cap, no NAV-floor halt (a vault with no deposits simply opens nothing)
+    vault: int = 0
+    vault_address: str = ""                # MZFStrategyVault proxy on Base
+    vault_rpc: str = "https://mainnet.base.org"
+    vault_chain_id: int = 8453
+    vault_deposit_address: str = ""        # Bybit USDC deposit address on Base (timelock-whitelisted venue)
+    vault_report_s: float = 300.0          # NAV report interval (the vault refuses NAV older than 15 min)
+    vault_min_move_usd: float = 25.0       # smallest vault->Bybit send or Bybit->vault withdrawal
+    vault_withdraw_chain: str = "BASE"     # Bybit chain name for USDC withdrawals to the vault
+    vault_withdraw_fee_usd: float = 1.0    # Bybit's USDC withdrawal fee, taken off the reported NAV
+    vault_close_fee_pct: float = 0.055     # taker fee per side used in the conservative close cost
     health_port: int = 8080
     watchdog_s: float = 900.0              # /health fails if the loop is older than this
 
@@ -69,7 +83,7 @@ class Config:
 
 
 # a second paper book never runs the live mirror and keeps its own database and health port
-BOOK_FORCED = {"SB_LIVE": "0"}
+BOOK_FORCED = {"SB_LIVE": "0", "SB_VAULT": "0"}
 
 
 def book_env(env, book: str) -> dict:
@@ -84,4 +98,5 @@ def book_env(env, book: str) -> dict:
             out["SB_" + k[len(pre):]] = v
     out.update(BOOK_FORCED)
     out.pop("SB_LIVE_CONFIRM", None)
+    out.pop("SB_VAULT_CONFIRM", None)
     return out

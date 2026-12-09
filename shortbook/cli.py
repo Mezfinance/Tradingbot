@@ -12,7 +12,11 @@ live-check   keys, equity and margin mode on Bybit / Gate (reads only, no orders
 live-setup   put the Bybit unified account in ISOLATED_MARGIN (one-off, no orders)
 live-status  live NAV, halt state, open and closed live shorts
 live-stop    KILL SWITCH: no new live shorts, cover every live short now (reduce-only market orders)
-live-resume  clear the halt; shorts the paper book opened while halted are not copied"""
+live-resume  clear the halt; shorts the paper book opened while halted are not copied
+
+Vault mode (shortbook/vault.py, SB_VAULT=1; REAL MONEY only with SB_VAULT_CONFIRM and SB_LIVE_CONFIRM):
+vault-check  vault state on Base, Bybit mark (equity, funding wallet, close cost), keys present (reads only)
+vault-status last vault pass (NAV reported, landed, withdrawn, sent) and the cash-move journal"""
 from __future__ import annotations
 import argparse, collections, json, logging, sys, threading, time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -20,7 +24,7 @@ from .book import Book
 from .config import Config
 from .http import Http
 from .store import Store
-from . import leverage, market, live as livemod
+from . import leverage, market, live as livemod, vault as vaultmod
 from .venues import LISTING, PERPS, SpotAges, BinanceSpot
 
 EXPECTED = {"B upbit": 13.3, "B binance": 16.7, "A upbit": 29.5, "B coinbase": 6.0, "all": 14.3,  # research, % per trade
@@ -59,7 +63,42 @@ def build(cfg: Config, http: Http | None = None) -> Book:
     perps = {n: PERPS[n](http) for n in cfg.names("perp_venues") if n in PERPS}
     book = Book(cfg, Store(cfg.db_path), listing, perps, ages=SpotAges(http), spot_age=BinanceSpot(http))
     book.live = livemod.LiveBook(cfg, book.s, arm=True) if cfg.live else None
+    book.vault = vaultmod.VaultSync(cfg, book.s) if cfg.vault else None
     return book
+
+
+def vault_check(cfg: Config, env=None) -> dict:
+    """Reads only: vault state, the Bybit mark, which keys are present. Never sends or withdraws."""
+    import os
+    env = os.environ if env is None else env
+    out = {"SB_VAULT": env.get("SB_VAULT", "0"), "confirm_set": env.get("SB_VAULT_CONFIRM") == vaultmod.VAULT_CONFIRM,
+           "vault": cfg.vault_address or "unset (SB_VAULT_ADDRESS)", "chain_id": cfg.vault_chain_id,
+           "deposit_address": cfg.vault_deposit_address or "unset (SB_VAULT_DEPOSIT_ADDRESS)",
+           "keys": {k: bool(env.get(k)) for k in ("VAULT_REPORTER_KEY", "VAULT_OPERATOR_KEY", "BYBIT_API_KEY",
+                                                   "BYBIT_WD_API_KEY")}}
+    vs = vaultmod.VaultSync(cfg, Store(":memory:"), env=env)
+    for k in ("VAULT_REPORTER_KEY", "VAULT_OPERATOR_KEY"):
+        if env.get(k):
+            try:
+                out[k.lower().replace("_key", "_address")] = vaultmod.address_of(env[k])
+            except Exception as e:
+                out[k.lower() + "_error"] = str(e)[:200]
+    if vs.chain:
+        try:
+            out["vault_state"] = vs.chain.state()["usd"]
+        except Exception as e:
+            out["vault_error"] = str(e)[:300]
+    if vs.bybit:
+        try:
+            out["bybit_mark"] = vs.mark()
+        except Exception as e:
+            out["bybit_error"] = str(e)[:300]
+    if vs.bybit_wd:
+        try:
+            out["wd_transferable_usdc"] = vs.bybit_wd.transferable("USDC")
+        except Exception as e:
+            out["wd_error"] = str(e)[:300]
+    return out
 
 
 def live_check(env=None) -> dict:
@@ -309,14 +348,15 @@ def serve(book: Book, port: int):
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(prog="shortbook")
     ap.add_argument("cmd", choices=["run", "status", "report", "market", "leverage", "check",
-                                    "live-check", "live-setup", "live-status", "live-stop", "live-resume"])
+                                    "live-check", "live-setup", "live-status", "live-stop", "live-resume",
+                                    "vault-check", "vault-status"])
     ap.add_argument("--json", action="store_true")
     ap.add_argument("--book", default=None, help="an extra paper book from SB_EXTRA_BOOKS, e.g. r3 (its own db, never live)")
     a = ap.parse_args(argv)
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
     logging.getLogger("httpx").setLevel(logging.WARNING)
     cfg = Config.from_env(book=a.book)
-    if a.book and a.cmd.startswith("live"):
+    if a.book and (a.cmd.startswith("live") or a.cmd.startswith("vault")):
         print("extra paper books have no live mirror")
         return 1
     if a.cmd == "check":
@@ -325,6 +365,12 @@ def main(argv=None) -> int:
         return 0
     if a.cmd == "live-check":
         print(json.dumps(live_check(), indent=2, default=str))
+        return 0
+    if a.cmd == "vault-check":
+        print(json.dumps(vault_check(cfg), indent=2, default=str))
+        return 0
+    if a.cmd == "vault-status":
+        print(json.dumps(vaultmod.VaultSync(cfg, Store(cfg.db_path)).status(), indent=2, default=str))
         return 0
     if a.cmd == "live-setup":
         v = livemod.venues_from_env().get("bybit")
@@ -347,6 +393,8 @@ def main(argv=None) -> int:
         if cfg.health_port:
             serve(book, cfg.health_port)
         logging.info("shortbook paper book: NAV $%s, groups %s", f"{book.nav():,.0f}", cfg.groups)
+        if book.vault:
+            logging.warning("VAULT MODE ON (%s), vault %s", book.vault.mode.upper(), cfg.vault_address or "unset")
         if book.live:
             logging.warning("LIVE MIRROR ON (%s), venues %s", book.live.mode.upper(), book.live.venues and sorted(book.live.venues))
         book.run_forever()

@@ -268,6 +268,36 @@ Fallbacks: close the positions in the Bybit / Gate app; `fly secrets unset SB_LI
 (back to dry); delete the API keys. `live-resume` clears the halt (shorts opened while halted are never copied).
 No new shorts while live NAV < `SB_LIVE_MIN_NAV_USD`=750.
 
+### Vault mode (REAL MONEY, `shortbook/vault.py`; MZF strategy vault on Base)
+
+The live mirror trades for `MZFStrategyVault` (mzf-protocol ADR 0014/0015) instead of the $1k account: every
+`SB_VAULT_REPORT_S`=300 s it marks the Bybit account conservatively (unified equity + funding wallet minus the cost
+of closing every short now: ask above mark, 0.055% taker, sqrt impact), books vault sends Bybit has credited
+(by deposit tx hash), withdraws free USDC to the vault when queued exits need it (never margin of open shorts),
+posts `reportNav`, runs `settle`, sends free idle USDC to Bybit, and sweeps landed USDC from the funding wallet into
+trading. The mirror then sizes each short at 10% of vault NAV net of queued exits, Bybit only, no $150 cap, at most
+`SB_LIVE_OI_CAP_PCT`=2% of Bybit open interest; it opens nothing when the last vault pass is older than 2 x 300 s
+or NAV < 750 (no halt). One live mirror per app: vault mode replaces the $1k sizing, so its keys point at the
+vault's own Bybit subaccount. Without `SB_VAULT_CONFIRM=I_ACCEPT_TOTAL_LOSS_RISK` it is DRY (reads, logs, journals
+what it would do; no transaction, no withdrawal). The image needs `eth-account` (Dockerfile.shortbook installs it).
+
+1. Deploy the vault on Base (mzf-protocol `script/DeployStrategyVault.s.sol`, venue = the subaccount's USDC deposit
+   address on Base), grant `NAV_REPORTER` and `STRATEGY_OPERATOR` to two fresh hot keys, governance multisig keeps
+   admin.
+2. Bybit: a dedicated Unified subaccount in ISOLATED_MARGIN. Trading key as for the live mirror (withdrawals OFF).
+   A second key with transfer + withdrawal only, IP allow-listed, withdrawal whitelist = the vault address only.
+3. `fly secrets set SB_VAULT=1 SB_VAULT_ADDRESS=0x... SB_VAULT_DEPOSIT_ADDRESS=0x... VAULT_REPORTER_KEY=... VAULT_OPERATOR_KEY=... BYBIT_WD_API_KEY=... BYBIT_WD_API_SECRET=... -a shortbook-paper`
+   (plus `BYBIT_API_KEY/SECRET` of the vault subaccount). Logs show `VAULT MODE ON (DRY)`.
+4. Check: `fly machine exec M "python -m shortbook vault-check" -a shortbook-paper` = vault state, Bybit mark,
+   key addresses, transferable USDC (reads only). `vault-status` = the last pass and the cash-move journal.
+5. First real run with a small deposit (e.g. $500), arm only after the go-ahead:
+   `fly secrets set SB_VAULT_CONFIRM=I_ACCEPT_TOTAL_LOSS_RISK SB_LIVE_CONFIRM=I_ACCEPT_TOTAL_LOSS_RISK -a shortbook-paper`.
+   Verify on that run: the send to Bybit is credited with its tx hash and marked `landed`; a test redeem pulls USDC
+   on chain BASE and `settle` pays it; the reported NAV matches the account within the close cost.
+
+Kill switch: `live-stop` as above (covers every short); `fly secrets unset SB_VAULT_CONFIRM` stops reports and cash
+moves (the vault then refuses deposits and settles after 15 min of stale NAV); governance can pause the vault.
+
 
 ## Real-money launch canary (canary_rw50_sz)
 
