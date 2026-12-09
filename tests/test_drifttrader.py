@@ -953,3 +953,35 @@ def test_feed_next_time_retries_then_reports_miss(monkeypatch):
     out = f._lazy_next("bitget", [("A", -0.007, 5e6), ("B", -0.006, 5e6)], a, nxt)
     assert [r[0] for r in out if r[2] > 0] == ["A"] and calls == {"A": 2, "B": 3}
     assert f.next_miss == {"bitget": ["B"]}
+
+
+def test_feed_next_time_rereads_after_ttl_interval_change(monkeypatch):
+    # Bitget moved IOTX from 8 h to 1 h funding: a cached 00:00 must not hide the hourly settlements
+    import argparse
+    fl = tr.fundlive
+    f = object.__new__(fl.Feed)
+    f.next_t = {}
+    now = [1000.0]
+    monkeypatch.setattr(fl.time, "time", lambda: now[0])
+    monkeypatch.setattr(fl.time, "sleep", lambda x: None)
+    nxt = {"v": 1000 + 8 * 3600}
+    a = argparse.Namespace(min_turn=0, thr=0.25, venue_thr="")
+    rows = [("IOTXUSDT", -0.007, 5e6)]
+    assert f._lazy_next("bitget", rows, a, lambda s: nxt["v"])[0][2] == 1000 + 8 * 3600
+    nxt["v"] = 1000 + 3600                      # interval changed to hourly
+    now[0] += 60
+    assert f._lazy_next("bitget", rows, a, lambda s: nxt["v"])[0][2] == 1000 + 8 * 3600   # still cached
+    now[0] += fl.NEXT_TTL
+    assert f._lazy_next("bitget", rows, a, lambda s: nxt["v"])[0][2] == 1000 + 3600       # re-read
+
+
+def test_restart_env_rebuilds_config_and_guards_live():
+    env = {"DRIFT_MODE": "fade", "DRIFT_EXIT_S": "900", "DRIFT_THR": "0.5", "DRIFT_START_EQ": "5000",
+           "DRIFT_VENUES": "bybit,bitget", "DRIFT_LEAD_S": "10"}
+    cfg = json.loads(json.dumps(vars(tr.Cfg(env))))
+    out = tr.restart_env(cfg, {"PATH": "/bin", "DRIFT_THR": "9"})
+    assert out["PATH"] == "/bin"
+    assert json.loads(json.dumps(vars(tr.Cfg(out)))) == cfg            # same config back, stray DRIFT_* dropped
+    live = json.loads(json.dumps(vars(tr.Cfg({**env, "DRIFT_LIVE_CONFIRM": tr.LIVE_CONFIRM}))))
+    assert tr.restart_env(live, {}) is None                             # live needs the confirm on the command
+    assert tr.Cfg(tr.restart_env(live, {"DRIFT_LIVE_CONFIRM": tr.LIVE_CONFIRM})).real

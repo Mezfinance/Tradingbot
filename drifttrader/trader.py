@@ -1757,6 +1757,74 @@ def cmd_end(a):
     print(f"{a.dir}: stopped {len(pids)} run process(es) {pids}")
 
 
+CFG_ENV = {"thr": "DRIFT_THR", "venue_thr": "DRIFT_VENUE_THR", "venues": "DRIFT_VENUES", "lead_s": "DRIFT_LEAD_S",
+           "min_lead_s": "DRIFT_MIN_LEAD_S", "flip_s": "DRIFT_FLIP_S", "exit_s": "DRIFT_EXIT_S", "mode": "DRIFT_MODE",
+           "side": "DRIFT_SIDE", "lev": "DRIFT_LEV", "size_x": "DRIFT_SIZE_X", "max_notional": "DRIFT_MAX_NOTIONAL",
+           "min_notional": "DRIFT_MIN_NOTIONAL", "slip_cap": "DRIFT_SLIP_CAP", "stop_pct": "DRIFT_STOP_PCT",
+           "stop_poll_s": "DRIFT_STOP_POLL_S", "day_loss_pct": "DRIFT_DAY_LOSS_PCT", "start_eq": "DRIFT_START_EQ",
+           "min_turn": "DRIFT_MIN_TURN", "every": "DRIFT_REFRESH_S", "fund_guard_s": "DRIFT_FUND_GUARD_S",
+           "max_open": "DRIFT_MAX_OPEN"}
+
+
+def restart_env(cfg, base):
+    """Env that rebuilds a book's config from its last start row (cfg dict). Live only if base carries the confirm."""
+    env = {k: v for k, v in base.items() if not k.startswith("DRIFT_")}
+    for k, name in CFG_ENV.items():
+        if cfg.get(k) is None:
+            continue
+        v = cfg[k]
+        env[name] = ",".join(v) if isinstance(v, list) else (f"{v:g}" if isinstance(v, float) else str(v))
+    if cfg.get("alloc"):
+        env["DRIFT_ALLOC"] = ",".join(f"{k}={v:g}" for k, v in cfg["alloc"].items())
+    if cfg.get("real"):
+        if base.get("DRIFT_LIVE_CONFIRM") != LIVE_CONFIRM:
+            return None
+        env["DRIFT_LIVE_CONFIRM"] = LIVE_CONFIRM
+    return env
+
+
+def cmd_restart(a):
+    """Restart books onto the trader.py on disk with the SAME config as their last start (12-09: one command after a
+    code push instead of retyping every book's env). Each book keeps its log file (its current stdout, else
+    /data/<dir name>.log). A live book is restarted only if DRIFT_LIVE_CONFIRM is given on this command; otherwise
+    it is left running untouched."""
+    import signal
+    import subprocess
+    me = os.path.abspath(__file__)
+    for d in [x for x in a.dirs.split(",") if x]:
+        rows = [r for r in load(d) if r.get("k") == "start"] if os.path.exists(os.path.join(d, "trades.jsonl")) else []
+        if not rows:
+            print(f"{d}: never started, left alone")
+            continue
+        cfg = rows[-1].get("cfg") or {}
+        env = restart_env(cfg, os.environ)
+        if env is None:
+            print(f"{d}: LIVE book, left running (add DRIFT_LIVE_CONFIRM=... to this command to restart it)")
+            continue
+        pids = trader_procs().get("run:" + os.path.normpath(d), [])
+        log = os.path.normpath(d) + ".log"          # /data/drift_fade15 -> /data/drift_fade15.log
+        for pid in pids:
+            try:
+                t = os.readlink(f"/proc/{pid}/fd/1")
+                if t.startswith("/") and os.path.exists(t):
+                    log = t
+            except OSError:
+                pass
+            os.kill(pid, signal.SIGTERM)
+        for _ in range(100):           # wait for the old process to exit (run.lock released)
+            if not trader_procs().get("run:" + os.path.normpath(d)):
+                break
+            time.sleep(0.1)
+        else:
+            print(f"{d}: old process {pids} did not exit, NOT restarted")
+            continue
+        fh = open(log, "a")
+        p = subprocess.Popen([sys.executable, "-u", me, "run", "--dir", d], stdout=fh, stderr=subprocess.STDOUT,
+                             stdin=subprocess.DEVNULL, cwd=os.path.dirname(me), env=env, start_new_session=True)
+        print(f"{d}: restarted (old {pids or 'none'} -> pid {p.pid}, {'LIVE' if cfg.get('real') else 'paper'}, "
+              f"log {log})")
+
+
 def cmd_books(a):
     """One line per paper book: process alive, last log line, closed trades, equity. Plus the dashboard feed process."""
     procs = trader_procs()
@@ -2194,7 +2262,7 @@ def cmd_check(a):
 
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
-    ap.add_argument("cmd", choices=["run", "status", "report", "stop", "resume", "flatten", "check", "mexc-probe", "bitget-probe", "serve", "books", "end", "audit", "replay", "backfill"])
+    ap.add_argument("cmd", choices=["run", "status", "report", "stop", "resume", "flatten", "check", "mexc-probe", "bitget-probe", "serve", "books", "end", "restart", "audit", "replay", "backfill"])
     ap.add_argument("--dirs", default="/data/drift_live,/data/drift_live_paper,/data/drift,/data/drift_both10s,/data/drift_fade1,/data/drift_fade2,/data/drift_fade15", help="serve/books: book dirs")
     ap.add_argument("--port", type=int, default=8090, help="serve: port")
     ap.add_argument("--host", default="::", help="serve: bind address (:: = Fly private network)")

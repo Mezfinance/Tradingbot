@@ -66,6 +66,9 @@ f_ = fundxv.f_
 
 
 # ---------------- funding candidates: venue -> [(sym, f, T_seconds, turnover24)]
+NEXT_TTL = 300     # s: max age of a cached per-coin next-funding time (interval changes, e.g. 8 h -> 1 h)
+
+
 class Feed:
     def __init__(self):
         self.mult = {"okx": {}, "gate": {}, "mexc": {}}
@@ -137,12 +140,18 @@ class Feed:
         return out
 
     def _lazy_next(self, v, rows, a, fn):
+        """(sym, f, next settlement, turnover) for coins near the bar; the next time is read per coin (Bitget,
+        MEXC) and cached for at most NEXT_TTL s, so a change of funding interval is picked up."""
         out = []
         for s, f, tv in rows:
             if tv < a.min_turn or abs(f) * 100 < thr_for(v, a) * 0.8:
                 continue
             nt = self.next_t.get((v, s), 0)
-            if nt < time.time() - 5:
+            self.next_at = getattr(self, "next_at", {})
+            # 12-09: re-read every NEXT_TTL s, not only once the cached time has passed. Bitget moved IOTX from
+            # 8 h to 1 h funding; a process that cached 00:00 at 16:00 never saw the 17:00..23:00 settlements.
+            if nt < time.time() - 5 or time.time() - self.next_at.get((v, s), 0) > NEXT_TTL:
+                self.next_at[(v, s)] = time.time()
                 nt = 0
                 for wait in (0.3, 0.8, 0):       # 12-09: a rate-limited/empty reply dropped the coin silently
                     try:
