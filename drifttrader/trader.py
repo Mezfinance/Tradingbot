@@ -1,0 +1,731 @@
+"""MZFq funding-settlement drift trader ("BOTH"). DRY RUN unless armed. REAL MONEY when armed.
+
+Rule (research/flushfade fundxv / fundlive, 12-09): for a perp whose predicted funding |f| >= DRIFT_THR % with the
+settlement T DRIFT_LEAD_S seconds away, take the side that RECEIVES funding (f > 0: short, f < 0: long), hold through
+T to collect it, flip to the opposite side at T + DRIFT_FLIP_S (one order of 2x size, one-way mode) and close at
+T + DRIFT_EXIT_S. Venues: Bybit, OKX, Gate, MEXC, Bitget, Hyperliquid (no Binance).
+
+Sizing: notional = min(DRIFT_SIZE_X x venue equity (compounds), the depth cap, DRIFT_MAX_NOTIONAL). The depth cap is
+the largest notional whose book walk (VWAP vs mid) stays <= DRIFT_SLIP_CAP % for the entry (1x) AND for the flip (2x,
+other side), read from the live book when the trade is taken. Skipped below DRIFT_MIN_NOTIONAL, or when the margin
+(notional / DRIFT_LEV) doesn't fit in the venue's free equity ('margin full').
+
+Tails: every leg has a hard stop at DRIFT_STOP_PCT % adverse price move from its entry (3x isolated is liquidated near
+33% - maintenance margin, so the default 8% = -24% of margin, well before it). Dry run checks the stop on the book
+mid every DRIFT_STOP_POLL_S; live puts the stop on the exchange (Bybit: position trading-stop on mark price) AND
+watches it. New trades halt for the UTC day once the day's realised P&L < -DRIFT_DAY_LOSS_PCT % of start-of-day
+equity, and at once after `stop` (kill switch file DIR/KILL; `flatten` also closes everything open).
+
+Modes: without DRIFT_LIVE_CONFIRM=I_ACCEPT_TOTAL_LOSS_RISK everything is paper: real public books, VWAP fills, venue
+taker fees, the predicted funding at T, paper equity DRIFT_START_EQ per venue. With it, venues that have a live
+executor AND keys in env trade real orders; the others are skipped (never silently paper-traded in live mode).
+Live executors so far: Bybit (BYBIT_DRIFT_KEY / BYBIT_DRIFT_SECRET; use a SUBACCOUNT so equity and margin are not the
+shortbook's). The rest are added and checked one venue at a time (`check` first).
+
+  python trader.py run --dir /data/drift          # main loop (nohup ... &)
+  python trader.py status|report --dir /data/drift
+  python trader.py stop|resume|flatten --dir /data/drift
+  python trader.py check --dir /data/drift        # read-only: public reach per venue, signed balance where keys exist
+
+Stdlib only (runs on a plain python:3.12-slim machine). All connections are forced to IPv4 so they leave through
+the app's static egress IPv4 (the address the API keys are locked to).
+Log: DIR/trades.jsonl (one line per action), DIR/state.json (equity, open positions, day P&L)."""
+from __future__ import annotations
+
+import argparse
+import hashlib
+import heapq
+import hmac
+import itertools
+import json
+import math
+import os
+import socket
+import sys
+import threading
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+from concurrent.futures import ThreadPoolExecutor
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+for p in (HERE, os.path.join(HERE, "..", "research", "flushfade")):
+    if os.path.isdir(p) and p not in sys.path:
+        sys.path.insert(0, p)
+import fundlive  # noqa: E402  (Feed: funding candidates + books on every venue)
+import fundxv  # noqa: E402  (FEES)
+
+LIVE_CONFIRM = "I_ACCEPT_TOTAL_LOSS_RISK"
+VENUES = ["bybit", "okx", "gate", "mexc", "bitget", "hl"]
+
+
+# ---------------------------------------------------------------- IPv4 only (static egress IP is the IPv4)
+_orig_gai = socket.getaddrinfo
+
+
+def _gai4(host, port, family=0, *a, **k):
+    return _orig_gai(host, port, socket.AF_INET, *a, **k)
+
+
+def force_ipv4():
+    socket.getaddrinfo = _gai4
+
+
+# ---------------------------------------------------------------- config
+def env_f(env, k, d):
+    try:
+        return float(env.get(k, d))
+    except (TypeError, ValueError):
+        return float(d)
+
+
+class Cfg:
+    def __init__(self, env=os.environ):
+        self.thr = env_f(env, "DRIFT_THR", 1.0)                       # |f| in % at the settlement
+        self.venue_thr = env.get("DRIFT_VENUE_THR", "")               # e.g. "hl=0.1"
+        self.venues = [v for v in env.get("DRIFT_VENUES", ",".join(VENUES)).split(",") if v]
+        self.lead_s = env_f(env, "DRIFT_LEAD_S", 900)                 # enter T - 15 min
+        self.min_lead_s = env_f(env, "DRIFT_MIN_LEAD_S", 120)         # found later than T - 2 min: skip
+        self.flip_s = env_f(env, "DRIFT_FLIP_S", 1)                   # flip at T + 1 s
+        self.exit_s = env_f(env, "DRIFT_EXIT_S", 120)                 # close at T + 2 min
+        self.lev = env_f(env, "DRIFT_LEV", 3)
+        self.size_x = env_f(env, "DRIFT_SIZE_X", 2.0)                 # notional = 2 x venue equity ($1k -> $2k)
+        self.max_notional = env_f(env, "DRIFT_MAX_NOTIONAL", 10000)
+        self.min_notional = env_f(env, "DRIFT_MIN_NOTIONAL", 200)
+        self.slip_cap = env_f(env, "DRIFT_SLIP_CAP", 0.25)            # % book walk allowed (1x entry, 2x flip)
+        self.stop_pct = env_f(env, "DRIFT_STOP_PCT", 8)               # % adverse move per leg
+        self.stop_poll_s = env_f(env, "DRIFT_STOP_POLL_S", 2)
+        self.day_loss_pct = env_f(env, "DRIFT_DAY_LOSS_PCT", 10)
+        self.start_eq = env_f(env, "DRIFT_START_EQ", 1000)            # paper equity per venue
+        self.min_turn = env_f(env, "DRIFT_MIN_TURN", 2e6)             # 24 h turnover floor (fundlive default)
+        self.every = env_f(env, "DRIFT_REFRESH_S", 60)
+        self.real = env.get("DRIFT_LIVE_CONFIRM") == LIVE_CONFIRM
+
+    def thr_for(self, v):
+        for kv in self.venue_thr.split(","):
+            if "=" in kv and kv.split("=")[0].strip() == v:
+                return float(kv.split("=")[1])
+        return self.thr
+
+
+# ---------------------------------------------------------------- book maths
+def mid_of(bk):
+    b, a = bk
+    return (b[0][0] + a[0][0]) / 2
+
+
+def vwap(levels, usd):
+    return fundlive.vwap(levels, usd)
+
+
+def walk_pct(bk, side, usd):
+    """% the VWAP for usd sits beyond mid on side (+1 buy at asks, -1 sell at bids); None if the book is too short."""
+    m = mid_of(bk)
+    p = vwap(bk[1] if side > 0 else bk[0], usd)
+    if p is None or m <= 0:
+        return None
+    return (p / m - 1) * 100 * side
+
+
+def depth_cap(bk, side, cap_pct, hi=1e6):
+    """Largest notional n with walk(side, n) <= cap AND walk(-side, 2n) <= cap (the flip), by bisection."""
+    def ok(n):
+        w1, w2 = walk_pct(bk, side, n), walk_pct(bk, -side, 2 * n)
+        return w1 is not None and w2 is not None and w1 <= cap_pct and w2 <= cap_pct
+    lo, top = 0.0, hi
+    if not ok(1.0):
+        return 0.0
+    for _ in range(40):
+        m = (lo + top) / 2
+        lo, top = (m, top) if ok(m) else (lo, m)
+        if top - lo < 1:
+            break
+    return lo
+
+
+def size_trade(cfg, equity, free, bk, side):
+    """-> (notional, reason). reason is '' when the trade is taken."""
+    cap = depth_cap(bk, side, cfg.slip_cap, hi=cfg.max_notional * 2)
+    n = min(cfg.size_x * equity, cap, cfg.max_notional)
+    if n < cfg.min_notional:
+        return 0.0, f"size ${n:,.0f} < min (equity ${equity:,.0f}, depth cap ${cap:,.0f})"
+    if n / cfg.lev > free:
+        return 0.0, f"margin full (needs ${n / cfg.lev:,.0f}, free ${free:,.0f})"
+    return n, ""
+
+
+def stop_px(entry, side, pct):
+    return entry * (1 - pct / 100) if side > 0 else entry * (1 + pct / 100)
+
+
+# ---------------------------------------------------------------- executors
+class PaperExec:
+    """Fills at the live book VWAP (side +1 buy at asks, -1 sell at bids) + venue taker fee. No keys."""
+    live = False
+
+    def __init__(self, venue, feed, equity):
+        self.v, self.feed, self.eq = venue, feed, equity
+
+    def equity(self):
+        return self.eq
+
+    def book(self, sym):
+        return self.feed.book(self.v, sym)
+
+    def market(self, sym, side, usd, bk=None):
+        bk = bk or self.book(sym)
+        if not bk:
+            raise RuntimeError("no book")
+        px = vwap(bk[1] if side > 0 else bk[0], usd)
+        if px is None:
+            raise RuntimeError(f"book too short for ${usd:,.0f}")
+        return {"px": px, "qty": usd / px, "fee": usd * fundxv.FEES[self.v]}
+
+    def set_stop(self, sym, side, px):
+        return None
+
+
+class LiveError(Exception):
+    pass
+
+
+def _f(x, d=0.0):
+    try:
+        return float(x)
+    except (TypeError, ValueError):
+        return d
+
+
+def http_json(method, url, headers=None, body=None, timeout=8):
+    req = urllib.request.Request(url, data=body.encode() if body else None, method=method,
+                                 headers=headers or {"User-Agent": "mzfq-drift"})
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            return r.status, json.loads(r.read().decode() or "{}")
+    except urllib.error.HTTPError as e:
+        try:
+            return e.code, json.loads(e.read().decode() or "{}")
+        except ValueError:
+            return e.code, {}
+    except Exception as e:  # noqa: BLE001  (network error: fail soft, callers see retCode missing)
+        return 0, {"_err": str(e)[:120]}
+
+
+class BybitExec:
+    """Bybit v5 linear, one-way mode (positionIdx 0), isolated DRIFT_LEV x. REAL MONEY."""
+    live = True
+    B = "https://api.bybit.com"
+    RECV = "5000"
+
+    def __init__(self, key, secret, feed, lev, http=http_json, now=time.time):
+        self.key, self.secret, self.feed, self.lev = key, secret, feed, lev
+        self.http, self.now = http, now
+        self.v = "bybit"
+        self._lot = {}
+        self._lev_set = set()
+
+    def _req(self, method, path, params=None, ok=(0,)):
+        ts = str(int(self.now() * 1000))
+        if method == "GET":
+            qs = urllib.parse.urlencode(params or {})
+            payload, url, body = qs, self.B + path + (f"?{qs}" if qs else ""), None
+        else:
+            body = json.dumps(params or {}, separators=(",", ":"))
+            payload, url = body, self.B + path
+        sign = hmac.new(self.secret.encode(), (ts + self.key + self.RECV + payload).encode(), hashlib.sha256).hexdigest()
+        h = {"X-BAPI-API-KEY": self.key, "X-BAPI-TIMESTAMP": ts, "X-BAPI-RECV-WINDOW": self.RECV, "X-BAPI-SIGN": sign,
+             "Content-Type": "application/json", "User-Agent": "mzfq-drift"}
+        code, d = self.http(method, url, h, body)
+        if d.get("retCode") not in ok:
+            raise LiveError(f"bybit {path}: HTTP {code} {d.get('retCode')} {d.get('retMsg')}")
+        return d.get("result") or {}
+
+    def equity(self):
+        d = self._req("GET", "/v5/account/wallet-balance", {"accountType": "UNIFIED"})
+        return _f((d.get("list") or [{}])[0].get("totalEquity"))
+
+    def account(self):
+        return self._req("GET", "/v5/account/info")
+
+    def book(self, sym):
+        return self.feed.book("bybit", sym)
+
+    def lot(self, sym):
+        if sym not in self._lot:
+            d = self._req("GET", "/v5/market/instruments-info", {"category": "linear", "symbol": sym})
+            f = ((d.get("list") or [{}])[0].get("lotSizeFilter")) or {}
+            self._lot[sym] = (_f(f.get("qtyStep")), _f(f.get("minOrderQty")), _f(f.get("minNotionalValue"), 5.0))
+        return self._lot[sym]
+
+    def prepare(self, sym):
+        """Isolated (account-wide on unified: must already be ISOLATED_MARGIN) + leverage, once per symbol."""
+        if sym in self._lev_set:
+            return
+        acct = self.account()
+        if int(_f(acct.get("unifiedMarginStatus"), 1)) > 1 and acct.get("marginMode") != "ISOLATED_MARGIN":
+            raise LiveError(f"bybit margin mode {acct.get('marginMode')}, not ISOLATED_MARGIN")
+        L = f"{self.lev:g}"
+        self._req("POST", "/v5/position/set-leverage", {"category": "linear", "symbol": sym, "buyLeverage": L,
+                                                        "sellLeverage": L}, ok=(0, 110043))
+        self._lev_set.add(sym)
+
+    def position(self, sym):
+        d = self._req("GET", "/v5/position/list", {"category": "linear", "symbol": sym})
+        q = 0.0
+        for p in d.get("list") or []:
+            q += _f(p.get("size")) * (1 if p.get("side") == "Buy" else -1 if p.get("side") == "Sell" else 0)
+        return q
+
+    def _order(self, link):
+        for path in ("/v5/order/realtime", "/v5/order/history"):
+            d = self._req("GET", path, {"category": "linear", "orderLinkId": link})
+            if d.get("list"):
+                o = d["list"][0]
+                return {"status": o.get("orderStatus"), "qty": _f(o.get("cumExecQty")), "px": _f(o.get("avgPrice")),
+                        "fee": _f(o.get("cumExecFee"))}
+        return None
+
+    def market(self, sym, side, usd, bk=None, qty=None, reduce=False, link=None):
+        """Market order; usd -> qty at the book mid unless qty is given. Returns the fill read back by link id."""
+        self.prepare(sym)
+        step, mn, mnot = self.lot(sym)
+        bk = bk or self.book(sym)
+        m = mid_of(bk) if bk else 0
+        if qty is None:
+            if m <= 0:
+                raise LiveError(f"bybit {sym}: no price")
+            qty = math.floor(usd / m / step + 1e-9) * step if step else usd / m
+        if qty < mn or qty * (m or 1) < mnot:
+            raise LiveError(f"bybit {sym}: qty {qty} below minimum ({mn}, ${mnot})")
+        link = link or f"dr{int(self.now() * 1000)}"
+        p = {"category": "linear", "symbol": sym, "side": "Buy" if side > 0 else "Sell", "orderType": "Market",
+             "qty": f"{qty:.12g}", "orderLinkId": link, "positionIdx": 0}
+        if reduce:
+            p["reduceOnly"] = True
+        try:
+            self._req("POST", "/v5/order/create", p)
+        except LiveError:
+            if not self._order(link):
+                raise
+        t0 = self.now()
+        while True:
+            o = self._order(link)
+            if o and o["status"] in ("Filled", "PartiallyFilledCanceled", "Cancelled", "Rejected", "Deactivated"):
+                break
+            if self.now() - t0 > 5:
+                break
+            time.sleep(0.1)
+        if not o or o["qty"] <= 0:
+            raise LiveError(f"bybit {sym}: order {link} not filled ({o})")
+        return o
+
+    def set_stop(self, sym, side, px):
+        return self._req("POST", "/v5/position/trading-stop", {"category": "linear", "symbol": sym, "positionIdx": 0,
+                                                               "tpslMode": "Full", "stopLoss": f"{px:.8g}",
+                                                               "slTriggerBy": "MarkPrice"}, ok=(0, 34040))
+
+
+def live_execs(env, feed, lev):
+    out = {}
+    if env.get("BYBIT_DRIFT_KEY") and env.get("BYBIT_DRIFT_SECRET"):
+        out["bybit"] = BybitExec(env["BYBIT_DRIFT_KEY"], env["BYBIT_DRIFT_SECRET"], feed, lev)
+    return out
+
+
+# ---------------------------------------------------------------- state + log
+class Book:
+    def __init__(self, d, cfg, now=time.time):
+        self.dir, self.cfg, self.now = d, cfg, now
+        os.makedirs(d, exist_ok=True)
+        self.lock = threading.RLock()
+        self.path = os.path.join(d, "state.json")
+        self.log_path = os.path.join(d, "trades.jsonl")
+        st = {}
+        if os.path.exists(self.path):
+            try:
+                st = json.load(open(self.path))
+            except ValueError:
+                st = {}
+        self.eq = st.get("eq") or {v: cfg.start_eq for v in VENUES}      # paper equity per venue
+        self.open = st.get("open") or {}                                  # key v|sym -> position dict
+        self.day = st.get("day") or {"d": "", "start": 0.0, "pnl": 0.0}
+
+    def save(self):
+        with self.lock:
+            tmp = self.path + ".tmp"
+            json.dump({"eq": self.eq, "open": self.open, "day": self.day}, open(tmp, "w"))
+            os.replace(tmp, self.path)
+
+    def log(self, rec):
+        rec = {"t": round(self.now(), 3), **rec}
+        with self.lock, open(self.log_path, "a") as fh:
+            fh.write(json.dumps(rec, separators=(",", ":")) + "\n")
+        print(json.dumps(rec, separators=(",", ":")), flush=True)
+
+    def killed(self):
+        return os.path.exists(os.path.join(self.dir, "KILL"))
+
+    def roll_day(self, total_eq):
+        d = time.strftime("%Y-%m-%d", time.gmtime(self.now()))
+        with self.lock:
+            if self.day.get("d") != d:
+                self.day = {"d": d, "start": total_eq, "pnl": 0.0}
+
+    def day_halted(self):
+        st = self.day.get("start") or 0
+        return st > 0 and self.day.get("pnl", 0) < -self.cfg.day_loss_pct / 100 * st
+
+    def margin_used(self, v):
+        return sum(p["usd"] / self.cfg.lev for p in self.open.values() if p["v"] == v)
+
+
+# ---------------------------------------------------------------- engine
+class Trader:
+    def __init__(self, cfg, d, feed=None, execs=None, env=os.environ, now=time.time):
+        self.cfg, self.now = cfg, now
+        self.feed = feed or fundlive.Feed()
+        self.book = Book(d, cfg, now)
+        self.live = execs if execs is not None else (live_execs(env, self.feed, cfg.lev) if cfg.real else {})
+        self.events = {}
+        self.heap, self.hlock, self.seq = [], threading.Lock(), itertools.count()
+        self.pool = ThreadPoolExecutor(max_workers=16)
+
+    def mode(self):
+        return "LIVE" if self.cfg.real else "DRY"
+
+    def ex(self, v):
+        """Executor for venue v, or None (live mode without a live executor: the venue is skipped)."""
+        if self.cfg.real:
+            return self.live.get(v)
+        return PaperExec(v, self.feed, self.book.eq.get(v, self.cfg.start_eq))
+
+    def equity(self, v, ex):
+        try:
+            return ex.equity()
+        except Exception as e:  # noqa: BLE001
+            self.book.log({"k": "warn", "v": v, "msg": f"equity read failed: {e}"[:200]})
+            return 0.0
+
+    # -- scheduling
+    def push(self, at, eid, what):
+        with self.hlock:
+            heapq.heappush(self.heap, (at, next(self.seq), eid, what))
+
+    def consider(self, v, sym, f, T):
+        eid = f"{v}|{sym}|{T}"
+        lead = T - self.now()
+        if eid in self.events:
+            self.events[eid]["f"] = f
+            return
+        if lead < self.cfg.min_lead_s or lead > self.cfg.lead_s + self.cfg.every * 2:
+            return
+        self.events[eid] = {"v": v, "sym": sym, "T": T, "f": f}
+        self.push(max(T - self.cfg.lead_s, self.now()), eid, "enter")
+
+    def refresher(self, v, stop_evt):
+        a = argparse.Namespace(min_turn=self.cfg.min_turn, thr=self.cfg.thr, venue_thr=self.cfg.venue_thr)
+        while not stop_evt.is_set():
+            t0 = self.now()
+            try:
+                for sym, f, T, _tv in self.feed.candidates(v, a):
+                    self.consider(v, sym, f, T)
+            except Exception as e:  # noqa: BLE001
+                self.book.log({"k": "warn", "v": v, "msg": f"refresh: {e}"[:200]})
+            stop_evt.wait(max(5.0, self.cfg.every - (self.now() - t0)))
+
+    # -- actions
+    def enter(self, eid):
+        e = self.events.get(eid)
+        if not e:
+            return
+        v, sym, f, T = e["v"], e["sym"], e["f"], e["T"]
+        key = f"{v}|{sym}"
+        skip = None
+        ex = self.ex(v)
+        if self.book.killed():
+            skip = "kill switch"
+        elif ex is None:
+            skip = "no live executor/keys for venue"
+        elif key in self.book.open:
+            skip = "already open"
+        elif abs(f) * 100 < self.cfg.thr_for(v):
+            skip = f"|f| {abs(f) * 100:.3f}% fell under the bar"
+        if skip is None:
+            total = sum(self.equity(x, self.ex(x)) for x in self.cfg.venues if self.ex(x) is not None)
+            self.book.roll_day(total)
+            if self.book.day_halted():
+                skip = f"day loss limit ({self.book.day['pnl']:,.0f})"
+        side = -1 if f > 0 else 1
+        if skip is None:
+            bk = ex.book(sym)
+            if not bk:
+                skip = "no book"
+            else:
+                eq = self.equity(v, ex)
+                n, why = size_trade(self.cfg, eq, eq - self.book.margin_used(v), bk, side)
+                if why:
+                    skip = why
+        if skip:
+            self.book.log({"k": "skip", "id": eid, "v": v, "sym": sym, "f": f, "T": T, "why": skip})
+            self.events.pop(eid, None)
+            return
+        try:
+            fill = ex.market(sym, side, n, bk=bk)
+        except Exception as e:  # noqa: BLE001
+            self.book.log({"k": "error", "id": eid, "v": v, "sym": sym, "step": "enter", "msg": str(e)[:200]})
+            self.events.pop(eid, None)
+            return
+        pos = {"id": eid, "v": v, "sym": sym, "T": T, "f": f, "side": side, "usd": n, "qty": fill["qty"],
+               "px": fill["px"], "fees": fill["fee"], "pnl": 0.0, "leg": "run", "mode": self.mode(),
+               "stop": stop_px(fill["px"], side, self.cfg.stop_pct)}
+        self._stop_on_exchange(ex, pos)
+        with self.book.lock:
+            self.book.open[key] = pos
+        self.book.save()
+        self.book.log({"k": "enter", **pos, "mid": mid_of(bk), "walk": walk_pct(bk, side, n)})
+        self.push(T + self.cfg.flip_s, eid, "flip")
+
+    def _stop_on_exchange(self, ex, pos):
+        try:
+            ex.set_stop(pos["sym"], pos["side"], pos["stop"])
+        except Exception as e:  # noqa: BLE001
+            self.book.log({"k": "warn", "id": pos["id"], "msg": f"exchange stop not set: {e}"[:200]})
+
+    def _close_leg(self, pos, fill):
+        """Realise the open leg at fill px; returns P&L of the leg (price only)."""
+        return pos["side"] * pos["qty"] * (fill["px"] - pos["px"])
+
+    def flip(self, eid):
+        e = self.events.get(eid)
+        key = f"{e['v']}|{e['sym']}" if e else None
+        pos = self.book.open.get(key) if key else None
+        if not pos or pos.get("id") != eid or pos["leg"] != "run":
+            return
+        ex = self.ex(pos["v"])
+        side = -pos["side"]
+        try:
+            bk = ex.book(pos["sym"])
+            if ex.live:
+                fill = ex.market(pos["sym"], side, 0, bk=bk, qty=2 * pos["qty"])
+                fill = {**fill, "qty": fill["qty"] / 2}   # half closed the run leg, half opened the fade leg
+            else:
+                fill = ex.market(pos["sym"], side, 2 * pos["qty"] * mid_of(bk), bk=bk)
+                fill = {"px": fill["px"], "qty": pos["qty"], "fee": fill["fee"]}
+        except Exception as e2:  # noqa: BLE001
+            self.book.log({"k": "error", "id": eid, "step": "flip", "msg": str(e2)[:200]})
+            self.push(self.now(), eid, "close")   # couldn't flip: close the run leg now
+            return
+        leg_pnl = self._close_leg(pos, fill)
+        funding = abs(pos["f"]) * pos["qty"] * fill["px"]   # paper: predicted f; live: reconciled later
+        with self.book.lock:
+            pos["pnl"] += leg_pnl + funding
+            pos["fees"] += fill["fee"]
+            pos.update({"leg": "fade", "side": side, "px": fill["px"], "qty": fill["qty"],
+                        "stop": stop_px(fill["px"], side, self.cfg.stop_pct), "run_pnl": leg_pnl, "funding": funding})
+        self._stop_on_exchange(ex, pos)
+        self.book.save()
+        self.book.log({"k": "flip", "id": eid, "px": fill["px"], "run_pnl": leg_pnl, "funding": funding,
+                       "late_ms": round((self.now() - pos["T"]) * 1000)})
+        self.push(pos["T"] + self.cfg.exit_s, eid, "close")
+
+    def close(self, eid, why="exit"):
+        e = self.events.get(eid) or {}
+        key = f"{e.get('v')}|{e.get('sym')}" if e else next((k for k, p in self.book.open.items() if p["id"] == eid), None)
+        pos = self.book.open.get(key) if key else None
+        if not pos or pos.get("id") != eid:
+            self.events.pop(eid, None)
+            return
+        ex = self.ex(pos["v"]) or (self.live.get(pos["v"]) if pos.get("mode") == "LIVE" else
+                                   PaperExec(pos["v"], self.feed, 0))
+        try:
+            bk = ex.book(pos["sym"])
+            if ex.live:
+                fill = ex.market(pos["sym"], -pos["side"], 0, bk=bk, qty=pos["qty"], reduce=True)
+            else:
+                fill = ex.market(pos["sym"], -pos["side"], pos["qty"] * mid_of(bk), bk=bk)
+                fill = {"px": fill["px"], "qty": pos["qty"], "fee": fill["fee"]}
+        except Exception as e2:  # noqa: BLE001
+            self.book.log({"k": "error", "id": eid, "step": "close", "msg": str(e2)[:200]})
+            self.push(self.now() + 2, eid, "close")   # retry in 2 s; the exchange stop stays as the backstop
+            return
+        leg = self._close_leg(pos, fill)
+        net = pos["pnl"] + leg - pos["fees"] - fill["fee"]
+        with self.book.lock:
+            self.book.open.pop(key, None)
+            if pos.get("mode") != "LIVE":
+                self.book.eq[pos["v"]] = self.book.eq.get(pos["v"], self.cfg.start_eq) + net
+            self.book.day["pnl"] = self.book.day.get("pnl", 0.0) + net
+        self.book.save()
+        self.book.log({"k": "close", "id": eid, "v": pos["v"], "sym": pos["sym"], "why": why, "leg": pos["leg"],
+                       "px": fill["px"], "net": net, "ret_pct": net / pos["usd"] * 100, "usd": pos["usd"],
+                       "funding": pos.get("funding", 0.0), "run_pnl": pos.get("run_pnl"), "fade_pnl": leg
+                       if pos["leg"] == "fade" else None, "fees": pos["fees"] + fill["fee"], "mode": pos.get("mode")})
+        self.events.pop(eid, None)
+
+    def check_stops(self):
+        for key, pos in list(self.book.open.items()):
+            try:
+                bk = self.feed.book(pos["v"], pos["sym"])
+            except Exception:  # noqa: BLE001
+                continue
+            if not bk:
+                continue
+            m = mid_of(bk)
+            if (pos["side"] > 0 and m <= pos["stop"]) or (pos["side"] < 0 and m >= pos["stop"]):
+                self.book.log({"k": "stop", "id": pos["id"], "mid": m, "stop": pos["stop"], "leg": pos["leg"]})
+                self.close(pos["id"], why="stop")
+
+    def flatten(self):
+        for pos in list(self.book.open.values()):
+            self.close(pos["id"], why="flatten")
+
+    # -- loop
+    def run(self, hours=1e9):
+        self.book.log({"k": "start", "mode": self.mode(), "venues": self.cfg.venues,
+                       "live_execs": sorted(self.live), "cfg": {k: v for k, v in vars(self.cfg).items()}})
+        print("setup:", self.feed.setup(), flush=True)
+        for pos in self.book.open.values():   # restart: re-queue what was open (past the exit time: close now)
+            self.events[pos["id"]] = {"v": pos["v"], "sym": pos["sym"], "T": pos["T"], "f": pos["f"]}
+            late = self.now() >= pos["T"] + self.cfg.exit_s
+            what = "flip" if pos["leg"] == "run" and not late else "close"
+            self.push(pos["T"] + (self.cfg.flip_s if what == "flip" else self.cfg.exit_s), pos["id"], what)
+        stop_evt = threading.Event()
+        for v in self.cfg.venues:
+            threading.Thread(target=self.refresher, args=(v, stop_evt), daemon=True).start()
+        end = self.now() + hours * 3600
+        last_stop = last_beat = 0
+        try:
+            while self.now() < end:
+                if os.path.exists(os.path.join(self.book.dir, "FLATTEN")):
+                    os.remove(os.path.join(self.book.dir, "FLATTEN"))
+                    self.flatten()
+                now = self.now()
+                due = []
+                with self.hlock:
+                    while self.heap and self.heap[0][0] <= now:
+                        due.append(heapq.heappop(self.heap))
+                for _, _, eid, what in due:
+                    self.pool.submit(getattr(self, what), eid)
+                if now - last_stop >= self.cfg.stop_poll_s and self.book.open:
+                    self.pool.submit(self.check_stops)
+                    last_stop = now
+                if now - last_beat > 600:
+                    self.book.log({"k": "beat", "mode": self.mode(), "watching": len(self.events),
+                                   "open": len(self.book.open), "eq": self.book.eq, "day": self.book.day,
+                                   "killed": self.book.killed()})
+                    last_beat = now
+                time.sleep(0.02)
+        finally:
+            stop_evt.set()
+
+
+# ---------------------------------------------------------------- reports + commands
+def load(d):
+    out = []
+    p = os.path.join(d, "trades.jsonl")
+    if os.path.exists(p):
+        for ln in open(p):
+            try:
+                out.append(json.loads(ln))
+            except ValueError:
+                pass
+    return out
+
+
+def cmd_report(a):
+    rows = load(a.dir)
+    closes = [r for r in rows if r.get("k") == "close"]
+    skips = [r for r in rows if r.get("k") == "skip"]
+    print(f"{len(closes)} closed trades, {len(skips)} skips, "
+          f"{sum(1 for r in rows if r.get('k') == 'error')} errors, {sum(1 for r in rows if r.get('k') == 'stop')} stops")
+    by = {}
+    for r in closes:
+        by.setdefault(r["v"], []).append(r)
+    for v, rs in sorted(by.items()) + ([("ALL", closes)] if closes else []):
+        net = [r["net"] for r in rs]
+        ret = sorted(r["ret_pct"] for r in rs)
+        print(f"  {v:<7} n {len(rs):>4}  net ${sum(net):>9,.2f}  mean {sum(ret) / len(ret):+.3f}%  "
+              f"median {ret[len(ret) // 2]:+.3f}%  win {sum(1 for x in net if x > 0) / len(net) * 100:.0f}%  "
+              f"funding ${sum(r.get('funding') or 0 for r in rs):,.2f}  "
+              f"run ${sum(r.get('run_pnl') or 0 for r in rs):,.2f}  fade ${sum(r.get('fade_pnl') or 0 for r in rs):,.2f}  "
+              f"fees ${sum(r.get('fees') or 0 for r in rs):,.2f}")
+    why = {}
+    for r in skips:
+        w = r["why"].split(" (")[0].split(" $")[0]
+        why[w] = why.get(w, 0) + 1
+    if why:
+        print("skips:", ", ".join(f"{k} {n}" for k, n in sorted(why.items(), key=lambda x: -x[1])))
+    late = [r["late_ms"] for r in rows if r.get("k") == "flip"]
+    if late:
+        late.sort()
+        print(f"flip lateness after T: median {late[len(late) // 2]} ms, p90 {late[int(len(late) * 0.9)]} ms")
+
+
+def cmd_status(a):
+    st = json.load(open(os.path.join(a.dir, "state.json"))) if os.path.exists(os.path.join(a.dir, "state.json")) else {}
+    print(json.dumps({"mode": "LIVE" if Cfg().real else "DRY", "killed": os.path.exists(os.path.join(a.dir, "KILL")),
+                      **st}, indent=1))
+
+
+def cmd_stop(a):
+    os.makedirs(a.dir, exist_ok=True)
+    open(os.path.join(a.dir, "KILL"), "w").write(time.strftime("%Y-%m-%d %H:%M:%S UTC", time.gmtime()))
+    print("KILL set: no new trades. Open trades still flip/close on schedule; `flatten` closes them now.")
+
+
+def cmd_resume(a):
+    p = os.path.join(a.dir, "KILL")
+    if os.path.exists(p):
+        os.remove(p)
+    print("KILL cleared")
+
+
+def cmd_flatten(a):
+    cmd_stop(a)
+    open(os.path.join(a.dir, "FLATTEN"), "w").write("1")
+    print("FLATTEN requested: the running trader closes every open position within a second.")
+
+
+def cmd_check(a):
+    cfg = Cfg()
+    feed = fundlive.Feed()
+    print("mode:", "LIVE (confirm set)" if cfg.real else "DRY")
+    print("setup:", feed.setup())
+    code, d = http_json("GET", "https://api.ipify.org?format=json")
+    print("egress IPv4:", d.get("ip"), f"(HTTP {code})")
+    na = argparse.Namespace(min_turn=cfg.min_turn, thr=cfg.thr, venue_thr=cfg.venue_thr)
+    for v in cfg.venues:
+        t0 = time.time()
+        try:
+            c = feed.candidates(v, na)
+            n = feed.last_n.get(v, 0)
+            print(f"  {v:<7} public {'ok' if n else 'FAILED (0 perps read)'}: {n} perps, {len(c)} at |f| >= {cfg.thr_for(v)}% "
+                  f"({(time.time() - t0) * 1000:.0f} ms)")
+        except Exception as e:  # noqa: BLE001
+            print(f"  {v:<7} public FAILED: {e}")
+    for v, ex in live_execs(os.environ, feed, cfg.lev).items():
+        try:
+            acct = ex.account()
+            print(f"  {v:<7} signed ok: equity ${ex.equity():,.2f}, marginMode {acct.get('marginMode')}, "
+                  f"unifiedMarginStatus {acct.get('unifiedMarginStatus')}")
+        except Exception as e:  # noqa: BLE001
+            print(f"  {v:<7} signed FAILED: {e}")
+    print("check done")
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
+    ap.add_argument("cmd", choices=["run", "status", "report", "stop", "resume", "flatten", "check"])
+    ap.add_argument("--dir", default="/data/drift")
+    ap.add_argument("--hours", type=float, default=1e9)
+    a = ap.parse_args(argv)
+    force_ipv4()
+    if a.cmd == "run":
+        Trader(Cfg(), a.dir).run(a.hours)
+    else:
+        globals()["cmd_" + a.cmd](a)
+
+
+if __name__ == "__main__":
+    main()
