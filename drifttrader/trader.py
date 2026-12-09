@@ -66,6 +66,7 @@ import fundxv  # noqa: E402  (FEES)
 
 LIVE_CONFIRM = "I_ACCEPT_TOTAL_LOSS_RISK"
 VENUES = ["bybit", "okx", "gate", "mexc", "bitget", "hl"]
+DEFAULT_VENUES = [v for v in VENUES if v != "okx"]   # Jerome 12-09: OKX left out for now (DRIFT_VENUES adds it back)
 
 
 # ---------------------------------------------------------------- IPv4 only (static egress IP is the IPv4)
@@ -92,7 +93,7 @@ class Cfg:
     def __init__(self, env=os.environ):
         self.thr = env_f(env, "DRIFT_THR", 1.0)                       # |f| in % at the settlement
         self.venue_thr = env.get("DRIFT_VENUE_THR", "")               # e.g. "hl=0.1"
-        self.venues = [v for v in env.get("DRIFT_VENUES", ",".join(VENUES)).split(",") if v]
+        self.venues = [v for v in env.get("DRIFT_VENUES", ",".join(DEFAULT_VENUES)).split(",") if v]
         self.lead_s = env_f(env, "DRIFT_LEAD_S", 900)                 # enter T - 15 min
         self.min_lead_s = env_f(env, "DRIFT_MIN_LEAD_S", 120)         # found later than T - 2 min: skip
         self.flip_s = env_f(env, "DRIFT_FLIP_S", 1)                   # flip at T + 1 s

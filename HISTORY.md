@@ -2,6 +2,10 @@
 
 Full dated status history of this repo, moved verbatim out of CLAUDE.md on 2026-11-28 to keep CLAUDE.md small. Newest entries first. Add detailed entries here; keep only a short summary in CLAUDE.md "Current state".
 
+### 2026-12-09 ~06:10 UTC: drift trader: OKX left out for now
+
+- Jerome: "okx is being annoying, we'll leave it out for now". trader.py md5 d6f23f7e: default venues = bybit, gate, mexc, bitget, hl (`DEFAULT_VENUES`); `DRIFT_VENUES` can add okx back. Also makes `check` fast (OKX per-coin funding was the slow part).
+
 ### 2026-12-09 ~05:55 UTC: drift trader keys: Bybit + Gate checked; shared-account guard
 
 - Signed checks from mzfq-drift: Bybit subaccount ok ($0, marginMode REGULAR_MARGIN: must be switched to ISOLATED before live, the Bybit executor refuses otherwise); Gate ok $301 single (one-way). The Gate sub-account route broke Jerome's futures account (USER_NOT_FOUND, then he dropped it), so the Gate key is on his MAIN Gate account, which also holds the shortbook's ~$300 fallback money.
