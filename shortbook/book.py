@@ -37,6 +37,7 @@ class Book:
         new = []
         for name, v in self.listing.items():
             mk = v.markets()
+            self.venue_health(name, bool(mk))
             if not mk:
                 continue
             known = {r["base"] for r in self.s.q("SELECT base FROM markets WHERE venue=?", (name,))}
@@ -60,6 +61,38 @@ class Book:
                 log.info("baseline %s: %d markets", name, len(mk))
         return new
 
+    def venue_health(self, name: str, ok: bool) -> None:
+        """Venue reads fail soft (None), so a dead poll would otherwise be silent. After `venue_down_alert_s` of
+        failed reads log one `venue_down` event (dashboard banner, `status`); `venue_up` when reads work again."""
+        k, now = f"down:{name}", self.now()
+        d = self.s.get(k)
+        if ok:
+            if d:
+                self.s.x("DELETE FROM state WHERE k=?", (k,))
+                if d.get("alerted"):
+                    mins = round((now - d["since"]) / 60, 1)
+                    self.s.event("venue_up", venue=name, down_min=mins, fails=d["fails"])
+                    log.warning("venue %s back after %.1f min down", name, mins)
+            return
+        d = d or {"since": now, "fails": 0, "alerted": False}
+        d["fails"] += 1
+        d["last"] = now
+        if not d["alerted"] and now - d["since"] >= self.cfg.venue_down_alert_s:
+            d["alerted"] = True
+            self.s.event("venue_down", venue=name, since=d["since"], fails=d["fails"])
+            log.error("venue %s: reads failing for %.1f min", name, (now - d["since"]) / 60)
+        self.s.put(k, d)
+
+    def venues_down(self) -> list[dict]:
+        """Venues whose reads have failed past the alert threshold, oldest first."""
+        out = []
+        for r in self.s.q("SELECT k, v FROM state WHERE k LIKE 'down:%'"):
+            d = json.loads(r["v"])
+            if d.get("alerted"):
+                out.append({"venue": r["k"][5:], "since_ts": d["since"], "last_fail_ts": d["last"], "fails": d["fails"],
+                            "down_min": round((self.now() - d["since"]) / 60, 1)})
+        return sorted(out, key=lambda x: x["since_ts"])
+
     def check_pending(self) -> None:
         for r in self.s.q("SELECT * FROM listings WHERE status='pending'"):
             if self.now() - r["seen_ts"] > self.cfg.pending_max_h * 3600:
@@ -76,6 +109,7 @@ class Book:
         if force or not self._contracts or self.now() - self._contracts_ts > CONTRACTS_TTL_S:
             for name, p in self.perps.items():
                 c = p.contracts()
+                self.venue_health(f"perp:{name}", bool(c))
                 if c is not None:
                     self._contracts[name] = c
             self._contracts_ts = self.now()

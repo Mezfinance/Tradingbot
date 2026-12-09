@@ -276,3 +276,41 @@ def test_feed_serves_nav_positions_and_groups_over_ipv6_and_ipv4():
             assert body["closed_total"] == 1
     finally:
         srv.shutdown()
+
+
+def test_venue_down_alert_after_five_minutes_then_up():
+    clock = Clock()
+    book, up = make(clock)
+    book.detect()
+    up.markets = lambda: None                       # poll fails soft
+    for _ in range(9):                              # 9 polls x 30 s = 4 min: no alert yet
+        book.detect(); clock.t += 30
+    assert book.venues_down() == []
+    assert not book.s.q("SELECT 1 FROM events WHERE kind='venue_down'")
+    for _ in range(3):
+        book.detect(); clock.t += 30
+    down = book.venues_down()
+    assert [d["venue"] for d in down] == ["upbit"] and down[0]["fails"] >= 11
+    assert len(book.s.q("SELECT 1 FROM events WHERE kind='venue_down'")) == 1   # one alert, not one per poll
+    up.markets = lambda: dict(up.m)
+    book.detect()
+    assert book.venues_down() == []
+    ev = book.s.q("SELECT data FROM events WHERE kind='venue_up'")
+    assert len(ev) == 1 and '"upbit"' in ev[0]["data"]
+
+
+def test_short_blip_leaves_no_event_and_perp_reads_are_tracked():
+    clock = Clock()
+    perp = FakePerp("bybit", {"BTC": None}, {})
+    book, up = make(clock, perps={"bybit": perp})
+    book.detect()
+    up.markets = lambda: None
+    book.detect(); clock.t += 60
+    up.markets = lambda: dict(up.m)
+    book.detect()
+    assert not book.s.q("SELECT 1 FROM events WHERE kind IN ('venue_down','venue_up')")
+    assert not book.s.q("SELECT 1 FROM state WHERE k LIKE 'down:%'")
+    perp.contracts = lambda: None
+    book.contracts(force=True); clock.t += 400
+    book.contracts(force=True)
+    assert [d["venue"] for d in book.venues_down()] == ["perp:bybit"]

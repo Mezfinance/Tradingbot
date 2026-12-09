@@ -142,6 +142,8 @@ def status(book: Book) -> dict:
                       unrealized_usd=round(book.unrealized(p), 2), opened=_ts(p["entry_ts"]), due=_ts(p["due_ts"]))
                  for p in book.open_positions()],
         "recent_errors": [dict(ts=_ts(r["ts"]), **json.loads(r["data"])) for r in s.q("SELECT * FROM events WHERE kind='loop_error' ORDER BY ts DESC LIMIT 5")],
+        "venues_down": [dict(v, since=_ts(v["since_ts"])) for v in book.venues_down()],
+        "venue_events": [dict(ts=_ts(r["ts"]), kind=r["kind"], **json.loads(r["data"])) for r in s.q("SELECT * FROM events WHERE kind IN ('venue_down','venue_up') ORDER BY ts DESC LIMIT 10")],
     }
 
 
@@ -258,6 +260,7 @@ def feed(book: Book, now: float | None = None) -> dict:
         "cash_usd": round(float(s.get("cash")), 2), "return_pct": round((nav / start - 1) * 100, 3) if start else None,
         "max_drawdown_pct": round(dd * 100, 2), "heartbeat_age_s": round(now - hb) if hb else None,
         "healthy": hb is not None and now - hb < book.cfg.watchdog_s, "started_ts": s.get("started"),
+        "venues_down": book.venues_down(),
         "book": book.cfg.book or "main",
         "strategies": [{"name": STRATEGY + (f" ({book.cfg.book.upper()} paper book)" if book.cfg.book else ""),
                         "groups": groups, "about": about(book.cfg)}],
