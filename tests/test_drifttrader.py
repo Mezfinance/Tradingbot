@@ -839,3 +839,26 @@ def test_bitget_null_posmode_reads_single_account_then_retries_on_40774():
     places = [json.loads(x[3]) for x in http.sent if "place-order" in x[1]]
     assert len(places) == 2 and places[0].get("tradeSide") == "open" and "tradeSide" not in places[1]
     assert o["qty"] == 10.0 and ex.pos_mode() == "one_way_mode"
+
+
+def test_dispatch_same_time_entries_biggest_f_first(tmp_path):
+    class T(tr.Trader):
+        def __init__(self):
+            self.events = {"a": {"v": "bitget", "f": -0.55}, "b": {"v": "bitget", "f": -1.45},
+                           "c": {"v": "bitget", "f": 0.93}, "d": {"v": "bybit", "f": -2.0}}
+            self.order = []
+
+            class P:
+                def submit(_, fn, *a):
+                    fn(*a)
+            self.pool = P()
+
+        def enter(self, eid):
+            self.order.append(eid)
+
+        def close(self, eid):
+            self.order.append("close:" + eid)
+    t = T()
+    t.dispatch([(1, 1, "a", "enter"), (1, 2, "x", "close"), (1, 3, "b", "enter"), (1, 4, "c", "enter"),
+                (1, 5, "d", "enter")])
+    assert t.order == ["close:x", "b", "c", "a", "d"]

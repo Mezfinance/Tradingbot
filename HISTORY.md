@@ -2,6 +2,10 @@
 
 Full dated status history of this repo, moved verbatim out of CLAUDE.md on 2026-11-28 to keep CLAUDE.md small. Newest entries first. Add detailed entries here; keep only a short summary in CLAUDE.md "Current state".
 
+### 2026-12-09 ~23:35 UTC: same-settlement entries biggest |f| first
+- Jerome (5 Bitget signals at 00:00 UTC, ~$1,667 margin vs $1,517): how are trades prioritised? Before: entries due at the same second were submitted in discovery order and raced for the venue lock, so not strongest-first. trader md5 602c41eb: `Trader.dispatch` runs entries due together on one venue in ONE task sorted by |f| desc (`_enter_many`, a failed entry doesn't block the rest); the weakest gets the margin shrink (room = 90% free x lev, skip < $200). Test `test_dispatch_same_time_entries_biggest_f_first`.
+- Bitget probe clean 21:30 UTC (hedge_mode, order + cancel 00000, $1,517); live book /data/drift_live armed by Jerome.
+
 ### 2026-12-09 ~21:30 UTC: Bitget position-mode fix (probe 40774) + fundhold result
 - bitget-probe after KYC + $1,517 funded: accounts list returns posMode null, so the executor assumed one-way and Bitget refused the order with 40774 (account is in hedge mode, Bitget's default). trader md5 9015d6e8: `pos_mode` falls back to the single-account read (/api/v2/mix/account/account), else hedge; `_place` flips the cached mode and retries once on 40774 (live orders and the probe); probe prints the mode used. Test `test_bitget_null_posmode_reads_single_account_then_retries_on_40774`.
 - fundhold.txt (Jerome): LONG after +f loses everywhere (dead). SHORT after f <= -1%: 4h no stop accounts +4.87% $80/d, but ex-top3 (EVAA/ZETA/BTW) +1.85% 76% win $21/d, ex-top5 $7/d; 'until' ex-top3 $16/d; stops make it worse; |f| >= 0.5 flat/negative ex-top3; worst trades -60..-110% at 1x (INIT, AKE). Call: not a main strategy; offered a 1x paper book.

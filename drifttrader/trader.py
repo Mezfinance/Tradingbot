@@ -1001,6 +1001,27 @@ class Trader:
             stop_evt.wait(max(5.0, self.cfg.every - (self.now() - t0)))
 
     # -- actions
+    def dispatch(self, due):
+        """Submit due actions. Entries due together on one venue run in ONE task, biggest |f| first (12-09, Jerome:
+        when margin runs short the strongest signals get the full size and the weakest is the one shrunk/skipped)."""
+        enters = {}
+        for _, _, eid, what in due:
+            e = self.events.get(eid) if what == "enter" else None
+            if e:
+                enters.setdefault(e["v"], []).append(eid)
+            else:
+                self.pool.submit(getattr(self, what), eid)
+        for v, ids in enters.items():
+            ids.sort(key=lambda i: -abs(self.events[i]["f"]))
+            self.pool.submit(self._enter_many, ids)
+
+    def _enter_many(self, ids):
+        for eid in ids:
+            try:
+                self.enter(eid)
+            except Exception as ex:      # one failed entry must not block the weaker ones behind it
+                self.book.log({"k": "warn", "id": eid, "msg": f"enter: {ex}"[:200]})
+
     def _vlock(self, v):
         with self._idl_lock:
             return self._idl.setdefault("venue:" + v, threading.Lock())
@@ -1329,8 +1350,7 @@ class Trader:
                 with self.hlock:
                     while self.heap and self.heap[0][0] <= now:
                         due.append(heapq.heappop(self.heap))
-                for _, _, eid, what in due:
-                    self.pool.submit(getattr(self, what), eid)
+                self.dispatch(due)
                 if now - last_stop >= self.cfg.stop_poll_s and self.book.open:
                     self.pool.submit(self.check_stops)
                     last_stop = now
