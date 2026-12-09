@@ -135,7 +135,7 @@ class Feed:
     def _lazy_next(self, v, rows, a, fn):
         out = []
         for s, f, tv in rows:
-            if tv < a.min_turn or abs(f) * 100 < a.thr * 0.8:
+            if tv < a.min_turn or abs(f) * 100 < thr_for(v, a) * 0.8:
                 continue
             nt = self.next_t.get((v, s), 0)
             if nt < time.time() - 5:
@@ -185,7 +185,7 @@ class Feed:
             else getattr(self, v)(a)
         self.last_n = getattr(self, "last_n", {})
         self.last_n[v] = len(rows)
-        return [r for r in rows if r[3] >= a.min_turn and abs(r[1]) * 100 >= a.thr and r[2] > 0]
+        return [r for r in rows if r[3] >= a.min_turn and abs(r[1]) * 100 >= thr_for(v, a) and r[2] > 0]
 
     # ---------------- books -> (bids, asks) as [(price, usd)] best first, native price units
     def book(self, v, s):
@@ -232,6 +232,14 @@ class Feed:
         return cv(b), cv(a_)
 
 
+def thr_for(v, a):
+    """per-venue |f| bar in % (--venue-thr hl=0.1); else --thr."""
+    for kv in (getattr(a, "venue_thr", "") or "").split(","):
+        if "=" in kv and kv.split("=")[0].strip() == v:
+            return float(kv.split("=")[1])
+    return a.thr
+
+
 def vwap(levels, usd):
     """levels [(price, usd)] best first -> VWAP for usd (None if the book is too short)."""
     got = qty = 0.0
@@ -264,7 +272,7 @@ def cmd_probe(a):
     for v in a.venues.split(","):
         try:
             c = sorted(F.candidates(v, a), key=lambda r: -abs(r[1]))
-            print(f"{v}: {F.last_n.get(v, 0)} perps read, {len(c)} candidates |f| >= {a.thr}% "
+            print(f"{v}: {F.last_n.get(v, 0)} perps read, {len(c)} candidates |f| >= {thr_for(v, a)}% "
                   f"(turnover >= ${a.min_turn/1e6:.0f}M)", flush=True)
             for s, f, T, tv in c[:4]:
                 print(f"   {s:<18} f {f*100:+.3f}%  T {time.strftime('%m-%d %H:%M', time.gmtime(T))} UTC "
@@ -462,15 +470,26 @@ def cmd_report(a):
         print(f"T+1 s read landed at T+{stt.median(lag)+1:.2f} s median")
     paidc = [e for e in done.values() if e["f_paid"] is not None]
     if paidc:
-        drop = sum(1 for e in paidc if abs(e["f_paid"]) * 100 < a.thr)
+        drop = sum(1 for e in paidc if abs(e["f_paid"]) * 100 < thr_for(e["v"], a))
         print(f"paid funding known {len(paidc)}/{len(done)}; predicted >= thr but paid < thr: {drop}")
-    for grp in (a.thr, 1.0):
-        evs = [e for e in done.values() if abs(e["f_paid"] if e["f_paid"] is not None else e["f_pred"]) * 100 >= grp]
-        for vs, name in ((VENUES, "all venues"), (ACCOUNTS, "your accounts (" + ",".join(ACCOUNTS) + ")")):
+    fx = lambda e: abs(e["f_paid"] if e["f_paid"] is not None else e["f_pred"]) * 100
+    sets = [(VENUES, "all venues"), (ACCOUNTS, "your accounts (" + ",".join(ACCOUNTS) + ")")]
+    low = sorted({v for v in VENUES if thr_for(v, a) < a.thr})
+    for grp in (a.thr, 1.0, "low"):
+        if grp == "low":  # venues recorded below the main bar (e.g. Hyperliquid hourly): their own rows only
+            if not low:
+                continue
+            evs = [e for e in done.values() if e["v"] in low and thr_for(e["v"], a) <= fx(e) < a.thr]
+            grp_lab = f"{min(thr_for(v, a) for v in low):g}..<{a.thr:g}"
+            gsets = [(low, "measure-only venues below the main bar (" + ",".join(low) + ")")]
+        else:
+            evs = [e for e in done.values() if fx(e) >= grp]
+            gsets, grp_lab = sets, grp
+        for vs, name in gsets:
             sub = [e for e in evs if e["v"] in vs]
             if not sub:
                 continue
-            print(f"\n=== |f| >= {grp}% {name}: {len(sub)} settlements ({len(sub)/days:.1f}/d) ===")
+            print(f"\n=== |f| >= {grp_lab}% {name}: {len(sub)} settlements ({len(sub)/days:.1f}/d) ===")
             rows = {}
             for e in sub:
                 S = snaps.get(e["id"], {})
@@ -516,6 +535,7 @@ def main(argv=None):
     p.add_argument("--dir", default="/tmp/fl")
     p.add_argument("--venues", default=",".join(VENUES))
     p.add_argument("--thr", type=float, default=0.5, help="|funding| %% to record")
+    p.add_argument("--venue-thr", default="hl=0.1", help="per-venue |f|%% bars, e.g. hl=0.1 (HL settles hourly)")
     p.add_argument("--min-turn", type=float, default=2e6)
     p.add_argument("--lead", type=float, default=20, help="schedule a settlement this many minutes ahead")
     p.add_argument("--every", type=float, default=60, help="seconds between funding refreshes per venue")

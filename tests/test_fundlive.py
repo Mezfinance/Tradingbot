@@ -45,3 +45,16 @@ def test_report(tmp_path, capsys):
     assert "win 100%" in both
     bar = [ln for ln in out.splitlines() if "BAR FADE T->+2m" in ln][0]
     assert "win 100%" in bar
+
+
+def test_low_bar_venue(tmp_path, capsys):
+    T = 1796428800
+    eid = f"hl|EVAA|{T}"
+    lines = [_snap(eid, o, T, m) for o, m in {-900: 1.0, -5: 1.004, 1: 1.004, 60: 1.0, 120: 1.0}.items()]
+    lines.append({"k": "done", "id": eid, "v": "hl", "sym": "EVAA", "base": "EVAA", "T": T, "f_pred": -0.002,
+                  "f_paid": -0.002, "found_s": 1200, "bars": []})
+    (tmp_path / "live.jsonl").write_text("\n".join(json.dumps(x) for x in lines) + "\n")
+    fundlive.main(["report", "--dir", str(tmp_path)])
+    out = capsys.readouterr().out
+    assert "|f| >= 0.1..<0.5% measure-only venues below the main bar (hl): 1 settlements" in out
+    assert "|f| >= 0.5% all venues" not in out
