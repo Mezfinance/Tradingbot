@@ -2,6 +2,10 @@
 
 Full dated status history of this repo, moved verbatim out of CLAUDE.md on 2026-11-28 to keep CLAUDE.md small. Newest entries first. Add detailed entries here; keep only a short summary in CLAUDE.md "Current state".
 
+### 2026-12-09 ~08:45 UTC: .dockerignore drops *.npz / *.npy
+
+- Jerome's supermeme `fly deploy` uploaded `table.npz` (~250 MB, research/upmove build_table output left in the checkout). `.dockerignore` now drops `*.npz`, `**/*.npz`, `*.npy`, `**/*.npy` (neither Dockerfile copies them).
+
 ### 2026-12-09 ~07:35 UTC: drift paper books on the Supermeme dashboard
 
 - Jerome 07:18 UTC: "is the paperbook running for fade and Both? If so, add them to the Supermeme Dashboard".

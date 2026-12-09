@@ -25,3 +25,8 @@ Router Data
 research
 .venv*
 .DS_Store
+# 12-09: study tables (research/upmove table.npz ~250 MB, written where the study ran) never go in the image
+*.npz
+**/*.npz
+*.npy
+**/*.npy
