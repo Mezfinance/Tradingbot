@@ -155,3 +155,19 @@ def test_bybit_signing_and_order_shape():
     want = hmac.new(b"s", ("1700000000000" + "k" + "5000" + create[3]).encode(), hashlib.sha256).hexdigest()
     assert h["X-BAPI-SIGN"] == want
     assert o["qty"] == 20
+
+
+def test_mexc_read_signature_and_equity():
+    sent = []
+
+    def http(method, url, headers, body):
+        sent.append((url, headers))
+        return 200, {"success": True, "data": [{"currency": "USDT", "equity": "1000.5"}]}
+
+    ex = tr.MexcRead("ak", "sk", http=http, now=lambda: 1700000000.0)
+    assert ex.equity() == 1000.5
+    import hashlib, hmac
+    url, h = sent[0]
+    assert url.endswith("/api/v1/private/account/assets")
+    assert h["Signature"] == hmac.new(b"sk", b"ak1700000000000", hashlib.sha256).hexdigest()
+    assert tr.read_execs({"MEXC_DRIFT_KEY": "a", "MEXC_DRIFT_SECRET": "b"})["mexc"].live is False

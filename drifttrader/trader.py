@@ -20,7 +20,9 @@ Modes: without DRIFT_LIVE_CONFIRM=I_ACCEPT_TOTAL_LOSS_RISK everything is paper: 
 taker fees, the predicted funding at T, paper equity DRIFT_START_EQ per venue. With it, venues that have a live
 executor AND keys in env trade real orders; the others are skipped (never silently paper-traded in live mode).
 Live executors so far: Bybit (BYBIT_DRIFT_KEY / BYBIT_DRIFT_SECRET; use a SUBACCOUNT so equity and margin are not the
-shortbook's). The rest are added and checked one venue at a time (`check` first).
+shortbook's). The rest are added and checked one venue at a time (`check` first). Key env names: MEXC_DRIFT_KEY /
+MEXC_DRIFT_SECRET (read-only check so far), later OKX_DRIFT_KEY/_SECRET/_PASSPHRASE, GATE_DRIFT_KEY/_SECRET,
+BITGET_DRIFT_KEY/_SECRET/_PASSPHRASE, HL_DRIFT_ADDRESS/_SECRET.
 
   python trader.py run --dir /data/drift          # main loop (nohup ... &)
   python trader.py status|report --dir /data/drift
@@ -324,6 +326,47 @@ class BybitExec:
         return self._req("POST", "/v5/position/trading-stop", {"category": "linear", "symbol": sym, "positionIdx": 0,
                                                                "tpslMode": "Full", "stopLoss": f"{px:.8g}",
                                                                "slTriggerBy": "MarkPrice"}, ok=(0, 34040))
+
+
+class MexcRead:
+    """MEXC contract API, READ-ONLY for now (key check from the static IP). Orders are not built yet: MEXC's futures
+    order endpoint is closed to most accounts, so the venue stays skipped in live mode until a test order passes.
+    Signature = HMAC-SHA256(secret, accessKey + Request-Time(ms) + sorted query string)."""
+    live = False
+    B = "https://contract.mexc.com"
+
+    def __init__(self, key, secret, http=http_json, now=time.time):
+        self.key, self.secret, self.http, self.now = key, secret, http, now
+        self.v = "mexc"
+
+    def _get(self, path, params=None):
+        qs = "&".join(f"{k}={params[k]}" for k in sorted(params or {}))
+        ts = str(int(self.now() * 1000))
+        sign = hmac.new(self.secret.encode(), (self.key + ts + qs).encode(), hashlib.sha256).hexdigest()
+        h = {"ApiKey": self.key, "Request-Time": ts, "Signature": sign, "Content-Type": "application/json",
+             "User-Agent": "mzfq-drift"}
+        code, d = self.http("GET", self.B + path + (f"?{qs}" if qs else ""), h, None)
+        if not d.get("success"):
+            raise LiveError(f"mexc {path}: HTTP {code} {d.get('code')} {d.get('message')}")
+        return d.get("data")
+
+    def equity(self):
+        for a in self._get("/api/v1/private/account/assets") or []:
+            if a.get("currency") == "USDT":
+                return _f(a.get("equity"))
+        return 0.0
+
+    def account(self):
+        pos = self._get("/api/v1/private/position/open_positions") or []
+        return {"marginMode": "n/a", "unifiedMarginStatus": f"{len(pos)} open positions"}
+
+
+def read_execs(env):
+    """Signed read-only clients for `check` (venues whose keys are in env but have no live executor yet)."""
+    out = {}
+    if env.get("MEXC_DRIFT_KEY") and env.get("MEXC_DRIFT_SECRET"):
+        out["mexc"] = MexcRead(env["MEXC_DRIFT_KEY"], env["MEXC_DRIFT_SECRET"])
+    return out
 
 
 def live_execs(env, feed, lev):
@@ -704,7 +747,7 @@ def cmd_check(a):
                   f"({(time.time() - t0) * 1000:.0f} ms)")
         except Exception as e:  # noqa: BLE001
             print(f"  {v:<7} public FAILED: {e}")
-    for v, ex in live_execs(os.environ, feed, cfg.lev).items():
+    for v, ex in {**read_execs(os.environ), **live_execs(os.environ, feed, cfg.lev)}.items():
         try:
             acct = ex.account()
             print(f"  {v:<7} signed ok: equity ${ex.equity():,.2f}, marginMode {acct.get('marginMode')}, "

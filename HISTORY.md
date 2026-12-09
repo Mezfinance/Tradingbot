@@ -2,6 +2,10 @@
 
 Full dated status history of this repo, moved verbatim out of CLAUDE.md on 2026-11-28 to keep CLAUDE.md small. Newest entries first. Add detailed entries here; keep only a short summary in CLAUDE.md "Current state".
 
+### 2026-12-09 ~05:00 UTC: drift trader machine up + MEXC key check
+- Machine e82de00b19e7e8 (mzfq-drift, syd), static egress IPv4 209.71.110.151 confirmed from inside the machine; `check` reached Bybit (854 perps). `check` is slow (OKX funding per coin), so it runs backgrounded.
+- Jerome made a MEXC key (futures view + order placing, IP-locked). trader.py md5 fd166b86 adds `MexcRead` (signed read-only equity/positions for `check`, keys MEXC_DRIFT_KEY/_SECRET); MEXC orders still not built (venue skipped in live mode).
+
 ### 2026-12-09 ~04:45 UTC: funding drift trader, dry-run build (`drifttrader/trader.py`)
 - Jerome: build the funding-settlement drift trader now, dry run, on its own Fly machine with a static egress IP (he makes IP-locked trade-only keys after). Not live until the fundlive 7-day read (~12-16 14:00 Melbourne) and his go.
 - Region: Jerome first asked for an offshore no-tax server (coordinator: server location doesn't set tax; AU residency/control does), then 04:31 UTC 'Sydney is fine'. Singapore/Tokyo were rejected anyway: Bybit restricts Singapore users (MAS alert) and Japan. New app `mzfq-drift` (syd) so exchange keys and the static IP aren't shared with supermeme helpers. Fly app-scoped egress: `fly ips allocate-egress -a APP -r REGION`, $3.60/mo per IPv4, IPv6 also allocated; trader forces IPv4.
