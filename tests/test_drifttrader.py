@@ -861,4 +861,4 @@ def test_dispatch_same_time_entries_biggest_f_first(tmp_path):
     t = T()
     t.dispatch([(1, 1, "a", "enter"), (1, 2, "x", "close"), (1, 3, "b", "enter"), (1, 4, "c", "enter"),
                 (1, 5, "d", "enter")])
-    assert t.order == ["close:x", "b", "c", "a", "d"]
+    assert t.order == ["close:x", "b", "a", "c", "d"]   # shorts (f<0) by |f|, then longs

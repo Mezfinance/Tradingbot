@@ -1012,7 +1012,8 @@ class Trader:
             else:
                 self.pool.submit(getattr(self, what), eid)
         for v, ids in enters.items():
-            ids.sort(key=lambda i: -abs(self.events[i]["f"]))
+            # fade side is against the funding sign: f < 0 -> short. Jerome 12-09: shorts first (biggest |f|), then longs
+            ids.sort(key=lambda i: (self.events[i]["f"] > 0, -abs(self.events[i]["f"])))
             self.pool.submit(self._enter_many, ids)
 
     def _enter_many(self, ids):

@@ -2,6 +2,9 @@
 
 Full dated status history of this repo, moved verbatim out of CLAUDE.md on 2026-11-28 to keep CLAUDE.md small. Newest entries first. Add detailed entries here; keep only a short summary in CLAUDE.md "Current state".
 
+### 2026-12-09 ~23:40 UTC: shorts before longs
+- Jerome: de-prioritise longs (keep trading them). trader md5 5712109a: same-settlement entries per venue sort shorts (f < 0) by |f| desc, then longs by |f|. He also wants all entries sent at once; that needs sizes worked out up front from free margin and concurrent orders, too big to rush before the 00:00 UTC settlement, so entries stay sequential (~0.5 s each) for now.
+
 ### 2026-12-09 ~23:35 UTC: same-settlement entries biggest |f| first
 - Jerome (5 Bitget signals at 00:00 UTC, ~$1,667 margin vs $1,517): how are trades prioritised? Before: entries due at the same second were submitted in discovery order and raced for the venue lock, so not strongest-first. trader md5 602c41eb: `Trader.dispatch` runs entries due together on one venue in ONE task sorted by |f| desc (`_enter_many`, a failed entry doesn't block the rest); the weakest gets the margin shrink (room = 90% free x lev, skip < $200). Test `test_dispatch_same_time_entries_biggest_f_first`.
 - Bitget probe clean 21:30 UTC (hedge_mode, order + cancel 00000, $1,517); live book /data/drift_live armed by Jerome.
