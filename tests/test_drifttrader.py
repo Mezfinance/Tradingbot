@@ -171,3 +171,46 @@ def test_mexc_read_signature_and_equity():
     assert url.endswith("/api/v1/private/account/assets")
     assert h["Signature"] == hmac.new(b"sk", b"ak1700000000000", hashlib.sha256).hexdigest()
     assert tr.read_execs({"MEXC_DRIFT_KEY": "a", "MEXC_DRIFT_SECRET": "b"})["mexc"].live is False
+
+
+def _rec(resp):
+    sent = []
+
+    def http(method, url, headers, body):
+        sent.append((method, url, headers, body))
+        return 200, resp
+    return sent, http
+
+
+def test_read_clients_sign_and_parse():
+    import base64, hashlib, hmac
+    sent, http = _rec({"total": "123.4", "in_dual_mode": False})
+    g = tr.GateRead("k", "s", http=http, now=lambda: 1700000000.0)
+    assert g.equity() == 123.4 and "single" in g.account()["marginMode"]
+    s = "\n".join(["GET", "/api/v4/futures/usdt/accounts", "", hashlib.sha512(b"").hexdigest(), "1700000000"])
+    assert sent[0][2]["SIGN"] == hmac.new(b"s", s.encode(), hashlib.sha512).hexdigest()
+
+    sent, http = _rec({"code": "0", "data": [{"totalEq": "50"}]})
+    o = tr.OkxRead("k", "s", "p", http=http, now=lambda: 1700000000.123)
+    assert o.equity() == 50
+    h = sent[0][2]
+    assert h["OK-ACCESS-TIMESTAMP"] == "2023-11-14T22:13:20.123Z"
+    want = base64.b64encode(hmac.new(b"s", (h["OK-ACCESS-TIMESTAMP"] + "GET/api/v5/account/balance?ccy=USDT").encode(),
+                                     hashlib.sha256).digest()).decode()
+    assert h["OK-ACCESS-SIGN"] == want and h["OK-ACCESS-PASSPHRASE"] == "p"
+
+    sent, http = _rec({"code": "00000", "data": [{"usdtEquity": "7.5", "posMode": "one_way_mode"}]})
+    b = tr.BitgetRead("k", "s", "p", http=http, now=lambda: 1700000000.0)
+    assert b.equity() == 7.5
+    h = sent[0][2]
+    want = base64.b64encode(hmac.new(b"s", b"1700000000000GET/api/v2/mix/account/accounts?productType=USDT-FUTURES",
+                                     hashlib.sha256).digest()).decode()
+    assert h["ACCESS-SIGN"] == want
+
+    sent, http = _rec({"marginSummary": {"accountValue": "9"}, "assetPositions": []})
+    assert tr.HlRead("0xabc", http=http).equity() == 9
+    env = {"GATE_DRIFT_KEY": "a", "GATE_DRIFT_SECRET": "b", "OKX_DRIFT_KEY": "a", "OKX_DRIFT_SECRET": "b",
+           "OKX_DRIFT_PASSPHRASE": "c", "BITGET_DRIFT_KEY": "a", "BITGET_DRIFT_SECRET": "b",
+           "BITGET_DRIFT_PASSPHRASE": "c", "HL_DRIFT_ADDRESS": "0x1"}
+    assert sorted(tr.read_execs(env)) == ["bitget", "gate", "hl", "okx"]
+    assert all(not x.live for x in tr.read_execs(env).values())

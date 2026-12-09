@@ -2,6 +2,10 @@
 
 Full dated status history of this repo, moved verbatim out of CLAUDE.md on 2026-11-28 to keep CLAUDE.md small. Newest entries first. Add detailed entries here; keep only a short summary in CLAUDE.md "Current state".
 
+### 2026-12-09 ~05:15 UTC: drift trader read-only key checks for every venue
+
+- trader.py md5 7456848d: `check` now verifies keys for Gate (`/futures/usdt/accounts`: total, in_dual_mode; must be single mode), OKX (`/api/v5/account/balance` totalEq + `/account/config` posMode/acctLv), Bitget (`/api/v2/mix/account/accounts` usdtEquity/posMode) and Hyperliquid (public clearinghouseState for HL_DRIFT_ADDRESS), beside MEXC. Secrets: GATE_DRIFT_KEY/_SECRET, OKX_DRIFT_KEY/_SECRET/_PASSPHRASE, BITGET_DRIFT_KEY/_SECRET/_PASSPHRASE, HL_DRIFT_ADDRESS. Signed checks run only for venues in DRIFT_VENUES (so `DRIFT_VENUES=okx check` is quick). Read-only: live orders still Bybit only. Test `test_read_clients_sign_and_parse` (10 drift tests pass).
+
 ### 2026-12-09 ~05:05 UTC: drift trader secrets gotcha
 - MEXC_DRIFT_KEY/_SECRET set with `fly secrets set -a mzfq-drift`: flyctl found no app-managed machine to update (machine made by `fly machine run`); `fly machine restart` left both env vars empty; `fly machine update e82de00b19e7e8 -a mzfq-drift -y` loaded them (Jerome 05:02). Use update for every future key.
 

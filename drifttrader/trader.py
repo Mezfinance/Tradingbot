@@ -361,11 +361,128 @@ class MexcRead:
         return {"marginMode": "n/a", "unifiedMarginStatus": f"{len(pos)} open positions"}
 
 
+import base64 as _b64
+import datetime as _dt
+
+
+class GateRead:
+    """Gate v4 futures USDT, read-only key check. Sign = HMAC-SHA512 over method, path, query, sha512(body), ts."""
+    live = False
+    HOST, P = "https://api.gateio.ws", "/api/v4"
+
+    def __init__(self, key, secret, http=http_json, now=time.time):
+        self.key, self.secret, self.http, self.now = key, secret, http, now
+
+    def _get(self, path, query=""):
+        ts = str(int(self.now()))
+        s = "\n".join(["GET", self.P + path, query, hashlib.sha512(b"").hexdigest(), ts])
+        sign = hmac.new(self.secret.encode(), s.encode(), hashlib.sha512).hexdigest()
+        h = {"KEY": self.key, "Timestamp": ts, "SIGN": sign, "Accept": "application/json", "User-Agent": "mzfq-drift"}
+        code, d = self.http("GET", self.HOST + self.P + path + (f"?{query}" if query else ""), h, None)
+        if code >= 300 or not isinstance(d, dict):
+            raise LiveError(f"gate {path}: HTTP {code} {d.get('label') if isinstance(d, dict) else ''}")
+        return d
+
+    def equity(self):
+        return _f(self._get("/futures/usdt/accounts").get("total"))
+
+    def account(self):
+        d = self._get("/futures/usdt/accounts")
+        return {"marginMode": "dual (hedge) - switch to single!" if d.get("in_dual_mode") else "single (one-way) ok",
+                "unifiedMarginStatus": "-"}
+
+
+class OkxRead:
+    """OKX v5, read-only key check. Sign = base64(HMAC-SHA256(ts + method + path + body)), ISO ms timestamp."""
+    live = False
+    B = "https://www.okx.com"
+
+    def __init__(self, key, secret, passphrase, http=http_json, now=time.time):
+        self.key, self.secret, self.pp, self.http, self.now = key, secret, passphrase, http, now
+
+    def _get(self, path):
+        ts = _dt.datetime.fromtimestamp(self.now(), _dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.") + \
+            f"{int(self.now() * 1000) % 1000:03d}Z"
+        sign = _b64.b64encode(hmac.new(self.secret.encode(), (ts + "GET" + path).encode(), hashlib.sha256).digest()).decode()
+        h = {"OK-ACCESS-KEY": self.key, "OK-ACCESS-SIGN": sign, "OK-ACCESS-TIMESTAMP": ts, "OK-ACCESS-PASSPHRASE": self.pp,
+             "Content-Type": "application/json", "User-Agent": "mzfq-drift"}
+        code, d = self.http("GET", self.B + path, h, None)
+        if str(d.get("code")) != "0":
+            raise LiveError(f"okx {path}: HTTP {code} {d.get('code')} {d.get('msg')}")
+        return d.get("data") or []
+
+    def equity(self):
+        return _f((self._get("/api/v5/account/balance?ccy=USDT") or [{}])[0].get("totalEq"))
+
+    def account(self):
+        c = (self._get("/api/v5/account/config") or [{}])[0]
+        return {"marginMode": f"posMode {c.get('posMode')} (net_mode = one-way ok)", "unifiedMarginStatus": f"acctLv {c.get('acctLv')}"}
+
+
+class BitgetRead:
+    """Bitget v2 mix, read-only key check. Sign = base64(HMAC-SHA256(ts_ms + method + path?query + body))."""
+    live = False
+    B = "https://api.bitget.com"
+
+    def __init__(self, key, secret, passphrase, http=http_json, now=time.time):
+        self.key, self.secret, self.pp, self.http, self.now = key, secret, passphrase, http, now
+
+    def _get(self, path):
+        ts = str(int(self.now() * 1000))
+        sign = _b64.b64encode(hmac.new(self.secret.encode(), (ts + "GET" + path).encode(), hashlib.sha256).digest()).decode()
+        h = {"ACCESS-KEY": self.key, "ACCESS-SIGN": sign, "ACCESS-TIMESTAMP": ts, "ACCESS-PASSPHRASE": self.pp,
+             "Content-Type": "application/json", "locale": "en-US", "User-Agent": "mzfq-drift"}
+        code, d = self.http("GET", self.B + path, h, None)
+        if str(d.get("code")) != "00000":
+            raise LiveError(f"bitget {path}: HTTP {code} {d.get('code')} {d.get('msg')}")
+        return d.get("data")
+
+    def equity(self):
+        rows = self._get("/api/v2/mix/account/accounts?productType=USDT-FUTURES") or []
+        return sum(_f(r.get("usdtEquity") or r.get("accountEquity")) for r in rows)
+
+    def account(self):
+        rows = self._get("/api/v2/mix/account/accounts?productType=USDT-FUTURES") or [{}]
+        r = rows[0] if rows else {}
+        return {"marginMode": f"posMode {r.get('posMode')} (one_way_mode ok)", "unifiedMarginStatus": f"marginMode {r.get('marginMode')}"}
+
+
+class HlRead:
+    """Hyperliquid: public account read by address (no key needed to read). HL_DRIFT_ADDRESS = the MAIN account
+    address the API wallet trades for (not the API wallet's own address)."""
+    live = False
+
+    def __init__(self, address, http=http_json):
+        self.addr, self.http = address, http
+
+    def _state(self):
+        code, d = self.http("POST", "https://api.hyperliquid.xyz/info", {"Content-Type": "application/json",
+                                                                         "User-Agent": "mzfq-drift"},
+                            json.dumps({"type": "clearinghouseState", "user": self.addr}))
+        if code != 200 or "marginSummary" not in d:
+            raise LiveError(f"hl clearinghouseState: HTTP {code}")
+        return d
+
+    def equity(self):
+        return _f(self._state()["marginSummary"].get("accountValue"))
+
+    def account(self):
+        return {"marginMode": "n/a", "unifiedMarginStatus": f"{len(self._state().get('assetPositions') or [])} positions"}
+
+
 def read_execs(env):
     """Signed read-only clients for `check` (venues whose keys are in env but have no live executor yet)."""
     out = {}
     if env.get("MEXC_DRIFT_KEY") and env.get("MEXC_DRIFT_SECRET"):
         out["mexc"] = MexcRead(env["MEXC_DRIFT_KEY"], env["MEXC_DRIFT_SECRET"])
+    if env.get("GATE_DRIFT_KEY") and env.get("GATE_DRIFT_SECRET"):
+        out["gate"] = GateRead(env["GATE_DRIFT_KEY"], env["GATE_DRIFT_SECRET"])
+    if env.get("OKX_DRIFT_KEY") and env.get("OKX_DRIFT_SECRET") and env.get("OKX_DRIFT_PASSPHRASE"):
+        out["okx"] = OkxRead(env["OKX_DRIFT_KEY"], env["OKX_DRIFT_SECRET"], env["OKX_DRIFT_PASSPHRASE"])
+    if env.get("BITGET_DRIFT_KEY") and env.get("BITGET_DRIFT_SECRET") and env.get("BITGET_DRIFT_PASSPHRASE"):
+        out["bitget"] = BitgetRead(env["BITGET_DRIFT_KEY"], env["BITGET_DRIFT_SECRET"], env["BITGET_DRIFT_PASSPHRASE"])
+    if env.get("HL_DRIFT_ADDRESS"):
+        out["hl"] = HlRead(env["HL_DRIFT_ADDRESS"])
     return out
 
 
@@ -748,6 +865,8 @@ def cmd_check(a):
         except Exception as e:  # noqa: BLE001
             print(f"  {v:<7} public FAILED: {e}")
     for v, ex in {**read_execs(os.environ), **live_execs(os.environ, feed, cfg.lev)}.items():
+        if v not in cfg.venues:
+            continue
         try:
             acct = ex.account()
             print(f"  {v:<7} signed ok: equity ${ex.equity():,.2f}, marginMode {acct.get('marginMode')}, "
