@@ -45,7 +45,7 @@ VENUES = ["bybit", "binance", "okx", "bitget", "gate", "mexc", "hl"]
 FEES = {"bybit": 0.00055, "binance": 0.0005, "okx": 0.0005, "bitget": 0.0006, "gate": 0.0005, "mexc": 0.0002,
         "hl": 0.00045}
 GAPS = {"bybit": 0.15, "binance": 0.15, "okx": 0.25, "bitget": 0.12, "gate": 0.12, "mexc": 0.25, "hl": 0.3}
-ACCOUNTS = ["bybit", "gate", "mexc", "okx", "hl"]  # Jerome 12-09: tradable perps (no Binance for now)
+ACCOUNTS = ["bybit", "gate", "mexc", "okx", "hl", "bitget"]  # Jerome 12-09: tradable perps (no Binance for now)
 _last, _lock = {}, threading.Lock()
 
 

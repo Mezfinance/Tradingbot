@@ -37,7 +37,7 @@ sys.path.insert(0, HERE)
 import fundxv  # noqa: E402  (universe / funding history / bars adapters, fees)
 
 VENUES = ["bybit", "binance", "okx", "bitget", "gate", "mexc", "hl"]
-ACCOUNTS = ["bybit", "gate", "mexc", "okx", "hl"]  # Jerome 12-09: tradable perps (no Binance for now)
+ACCOUNTS = ["bybit", "gate", "mexc", "okx", "hl", "bitget"]  # Jerome 12-09: tradable perps (no Binance for now)
 OFFSETS = [-900, -300, -60, -5, 1, 2, 5, 10, 30, 60, 120, 300, 900, 3600]
 SIZES = [2000, 10000, 30000]
 ENTS = [1, 2, 5, 10, 30]
