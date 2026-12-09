@@ -696,6 +696,8 @@ class Trader:
         self.heap, self.hlock, self.seq = [], threading.Lock(), itertools.count()
         self.pool = ThreadPoolExecutor(max_workers=16)
         self._idl, self._idl_lock = {}, threading.Lock()
+        self.ahead = {}          # venue -> [(sym, f, T)] next settlements with |f| >= WATCH_NEAR x the bar (watch list)
+        self._depth, self._watching = {}, threading.Lock()
 
     def _lk(self, eid):
         """One lock per trade id: enter / flip / close / stop for the same trade never run at once (12-09: a raced
@@ -762,12 +764,18 @@ class Trader:
         self.push(at, eid, "enter")
 
     def refresher(self, v, stop_evt):
-        a = argparse.Namespace(min_turn=self.cfg.min_turn, thr=self.cfg.thr, venue_thr=self.cfg.venue_thr)
+        # read a lower bar (WATCH_NEAR x) so the watch list also shows coins just under it; trade only the real bar
+        vt = ",".join(f"{k.split('=')[0]}={float(k.split('=')[1]) * WATCH_NEAR:g}"
+                      for k in (self.cfg.venue_thr or "").split(",") if "=" in k)
+        a = argparse.Namespace(min_turn=self.cfg.min_turn, thr=self.cfg.thr * WATCH_NEAR, venue_thr=vt)
         while not stop_evt.is_set():
             t0 = self.now()
             try:
-                for sym, f, T, _tv in self.feed.candidates(v, a):
-                    self.consider(v, sym, f, T)
+                rows = self.feed.candidates(v, a)
+                self.ahead[v] = [(sym, f, T) for sym, f, T, _tv in rows if 0 < T - t0 <= WATCH_AHEAD_S]
+                for sym, f, T, _tv in rows:
+                    if abs(f) * 100 >= self.cfg.thr_for(v):
+                        self.consider(v, sym, f, T)
             except Exception as e:  # noqa: BLE001
                 self.book.log({"k": "warn", "v": v, "msg": f"refresh: {e}"[:200]})
             stop_evt.wait(max(5.0, self.cfg.every - (self.now() - t0)))
@@ -973,6 +981,70 @@ class Trader:
         for pos in list(self.book.open.values()):
             self.close(pos["id"], why="flatten")
 
+    # -- watch list (12-09, Jerome: the report should show the settlements the book is waiting for)
+    def depth_at(self, v, sym, side):
+        """Live book read for the watch list (cached WATCH_DEPTH_TTL_S): entry walk at $1k, flip walk at $2k, and the
+        largest size whose entry + 2x flip walk stays inside the slippage cap (what the book would let us trade)."""
+        hit = self._depth.get((v, sym))
+        now = self.now()
+        if hit and now - hit[0] < WATCH_DEPTH_TTL_S:
+            bk = hit[1]
+        else:
+            try:
+                bk = self.feed.book(v, sym)
+            except Exception:  # noqa: BLE001
+                bk = None
+            self._depth[(v, sym)] = (now, bk)
+        if not bk:
+            return {}
+        w1, w2 = walk_pct(bk, side, 1000.0), walk_pct(bk, -side, 2000.0)
+        return {"walk_1k": None if w1 is None else round(w1, 4), "flip_walk_2k": None if w2 is None else round(w2, 4),
+                "cap_usd": round(depth_cap(bk, side, self.cfg.slip_cap, hi=self.cfg.max_notional * 2), 0)}
+
+    def watch_rows(self, depth=False):
+        """What the book expects at the coming settlements: every settlement it tracks (waiting to enter / open) plus
+        every next settlement within WATCH_AHEAD_S whose |f| is at least WATCH_NEAR x the bar ('under bar' = would be
+        skipped if it stayed there). depth=True adds a live book read for those within WATCH_DEPTH_S."""
+        now, fade = self.now(), self.cfg.mode == "fade"
+        out, open_by_id = {}, {p.get("id"): p for p in list(self.book.open.values())}
+        seen = [(eid, e["v"], e["sym"], e["T"], e.get("f") or 0.0, e) for eid, e in list(self.events.items())]
+        for v, rows in list(self.ahead.items()):
+            seen += [(f"{v}|{sym}|{T}", v, sym, T, f, None) for sym, f, T in rows if T > now]
+        for eid, v, sym, T, f, e in seen:
+            if eid in out or (e is None and eid in self.done):
+                continue
+            run_side = -1 if f > 0 else 1
+            side = -run_side if fade else run_side
+            if self.cfg.mode == "fade" and self.cfg.side != "both" and (side == -1) != (self.cfg.side == "short"):
+                continue
+            pos = open_by_id.get(eid)
+            clears = abs(f) * 100 >= self.cfg.thr_for(v)
+            status = (f"open {pos.get('leg')}" if pos else "entering" if e.get("entered") else "waiting") if e \
+                else ("ahead" if clears else "under bar")
+            r = {"id": eid, "v": v, "sym": sym, "T": T, "f": f, "thr": self.cfg.thr_for(v), "clears": clears,
+                 "side": side, "enter_at": T + self.cfg.flip_s if fade else T - self.cfg.lead_s, "status": status}
+            if depth and not pos and T - now <= WATCH_DEPTH_S:
+                r.update(self.depth_at(v, sym, side))
+            out[eid] = r
+        return sorted(out.values(), key=lambda r: (r["T"], -abs(r["f"]), r["v"], r["sym"]))
+
+    def write_watch_bg(self):
+        if not self._watching.acquire(blocking=False):      # the last one is still reading books
+            return
+        try:
+            self.write_watch(depth=True)
+        finally:
+            self._watching.release()
+
+    def write_watch(self, depth=False):
+        p = os.path.join(self.book.dir, WATCH_FILE)
+        try:
+            with open(p + ".tmp", "w") as fh:
+                json.dump({"ts": self.now(), "thr": self.cfg.thr, "events": self.watch_rows(depth)}, fh)
+            os.replace(p + ".tmp", p)
+        except OSError as e:
+            self.book.log({"k": "warn", "msg": f"watching.json: {e}"[:200]})
+
     # -- loop
     def run(self, hours=1e9):
         self.book.log({"k": "start", "pid": os.getpid(), "mode": self.mode(), "venues": self.cfg.venues,
@@ -987,7 +1059,7 @@ class Trader:
         for v in self.cfg.venues:
             threading.Thread(target=self.refresher, args=(v, stop_evt), daemon=True).start()
         end = self.now() + hours * 3600
-        last_stop = last_beat = last_fund = 0
+        last_stop = last_beat = last_fund = last_watch = 0
         try:
             while self.now() < end:
                 if os.path.exists(os.path.join(self.book.dir, "FLATTEN")):
@@ -1006,6 +1078,9 @@ class Trader:
                 if now - last_fund >= 60 and self.cfg.mode != "fade":
                     self.pool.submit(self.settle_paid)
                     last_fund = now
+                if now - last_watch >= WATCH_EVERY_S:
+                    self.pool.submit(self.write_watch_bg)
+                    last_watch = now
                 if now - last_beat > 600:
                     self.book.log({"k": "beat", "mode": self.mode(), "watching": len(self.events),
                                    "open": len(self.book.open), "eq": self.book.eq, "day": self.book.day,
@@ -1043,6 +1118,22 @@ def load(d, raw=False):
             except ValueError:
                 pass
     return out if raw else dedupe(out)
+
+
+WATCH_FILE, WATCH_EVERY_S, WATCH_STALE_S = "watching.json", 15, 120
+WATCH_NEAR = 0.5            # watch list also shows coins at >= half the bar (would be skipped if they stay under it)
+WATCH_AHEAD_S = 8 * 3600    # next settlements up to 8 h out
+WATCH_DEPTH_S = 3600        # live book read for settlements within 1 h
+WATCH_DEPTH_TTL_S = 120
+
+
+def load_watch(d, now=time.time):
+    """The run process's watch list (watching.json) -> (rows, age_s) or ([], None) when there is none."""
+    try:
+        w = json.load(open(os.path.join(d, WATCH_FILE)))
+    except (OSError, ValueError):
+        return [], None
+    return w.get("events") or [], now() - (w.get("ts") or 0)
 
 
 FEED_ALIVE_S = 900          # the run loop logs a beat every 600 s: older than this = not running
@@ -1131,7 +1222,8 @@ def book_feed(d, now=time.time):
             "skips": dict(sorted(skips.items(), key=lambda x: -x[1])),
             "errors": sum(1 for r in rows if r.get("k") == "error"),
             "stops": sum(1 for r in rows if r.get("k") == "stop"),
-            "settlements_seen": len(closes) + sum(skips.values())}
+            "settlements_seen": len(closes) + sum(skips.values()),
+            "watching": (w := load_watch(d, now))[0], "watch_age_s": None if w[1] is None else round(w[1], 1)}
 
 
 def drift_feed(dirs, now=time.time):
@@ -1234,7 +1326,28 @@ def cmd_serve(a):
     srv.serve_forever()
 
 
+def print_watch(d, now=time.time):
+    ev, age = load_watch(d, now)
+    if age is None:
+        print("watching: no watch list yet (book not running on the 12-09 code)")
+        return
+    stale = f"  ** {age:.0f} s old: book may not be running **" if age > WATCH_STALE_S else ""
+    t0 = now() - age
+    print(f"next settlements: {sum(1 for r in ev if r.get('clears', True))} clear the bar, "
+          f"{sum(1 for r in ev if not r.get('clears', True))} under it (list {age:.0f} s old){stale}")
+    for r in ev:
+        mins = (r["T"] - t0) / 60
+        dep = ""
+        if r.get("walk_1k") is not None:
+            dep = f"  $1k walk {r['walk_1k']:.3f}% flip $2k {r['flip_walk_2k'] if r.get('flip_walk_2k') is not None else float('nan'):.3f}%" \
+                  f"  max ${r.get('cap_usd') or 0:,.0f}"
+        print(f"  {time.strftime('%m-%d %H:%M', time.gmtime(r['T']))} UTC (in {mins:>5.0f} m)  {r['v']:<7} {r['sym']:<16} "
+              f"f {r['f'] * 100:+.3f}% (bar {r.get('thr', 0):g}%)  {'long' if r['side'] > 0 else 'short':<5} "
+              f"enter {time.strftime('%H:%M:%S', time.gmtime(r['enter_at']))}  {r['status']}{dep}")
+
+
 def cmd_report(a):
+    print_watch(a.dir)
     rows = load(a.dir)
     closes = with_paid(rows)
     skips = [r for r in rows if r.get("k") == "skip"]

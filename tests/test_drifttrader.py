@@ -570,3 +570,46 @@ def test_audit_splits_reentry_and_keeps_stop(tmp_path, capsys):
     assert -40 < total < -35
     st = json.load(open(tmp_path / "state.json"))
     assert abs(st["eq"]["bybit"] - (1000 + total)) < 0.01
+
+
+def test_watch_list_in_report_and_feed(tmp_path, capsys):
+    t, c = mk(tmp_path)
+    T = c.t + 900
+    t.consider("bybit", "AUSDT", -0.02, T)
+    t.consider("gate", "BUSDT", 0.015, T + 3600 - 900 + 10)   # outside the entry window: not watched
+    t.consider("gate", "CUSDT", 0.015, T + 60)
+    t.enter(f"bybit|AUSDT|{T}")
+    t.write_watch()
+    ev, age = tr.load_watch(str(tmp_path), c)
+    assert [(r["sym"], r["side"], r["status"]) for r in ev] == [("AUSDT", 1, "open run"), ("CUSDT", -1, "waiting")]
+    assert ev[1]["enter_at"] == T + 60 - t.cfg.lead_s and age == 0
+    tr.main(["report", "--dir", str(tmp_path)])
+    out = capsys.readouterr().out
+    assert "2 clear the bar" in out and "CUSDT" in out and "short" in out
+    fd = tr.book_feed(str(tmp_path), c)
+    assert len(fd["watching"]) == 2 and fd["watch_age_s"] == 0
+    c.t += 600
+    tr.main(["report", "--dir", str(tmp_path)])
+    assert "may not be running" in capsys.readouterr().out
+
+
+def test_watch_list_fade_side(tmp_path):
+    t, c = mk(tmp_path, env={"DRIFT_MODE": "fade", "DRIFT_THR": "0.5"})
+    T = c.t + 300
+    t.consider("bybit", "AUSDT", -0.02, T)
+    r = t.watch_rows()[0]
+    assert r["side"] == -1 and r["enter_at"] == T + t.cfg.flip_s and r["status"] == "waiting"
+
+
+def test_watch_list_shows_coins_ahead_and_under_bar_with_depth(tmp_path, capsys):
+    t, c = mk(tmp_path)
+    T = c.t + 1800
+    t.ahead["bybit"] = [("AUSDT", -0.02, T), ("BUSDT", 0.006, T), ("OLDUSDT", -0.03, c.t - 10)]
+    t.write_watch(depth=True)
+    ev, _ = tr.load_watch(str(tmp_path), c)
+    assert [(r["sym"], r["status"], r["clears"], r["side"]) for r in ev] == \
+        [("AUSDT", "ahead", True, 1), ("BUSDT", "under bar", False, -1)]
+    assert ev[0]["walk_1k"] is not None and ev[0]["cap_usd"] > 0
+    tr.main(["report", "--dir", str(tmp_path)])
+    out = capsys.readouterr().out
+    assert "1 clear the bar, 1 under it" in out and "in    30 m" in out and "$1k walk" in out

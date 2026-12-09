@@ -2,6 +2,10 @@
 
 Full dated status history of this repo, moved verbatim out of CLAUDE.md on 2026-11-28 to keep CLAUDE.md small. Newest entries first. Add detailed entries here; keep only a short summary in CLAUDE.md "Current state".
 
+### 2026-12-09 ~11:00 UTC: next-settlements watch list in the drift report + dashboard
+- Jerome: 'Does the report for the paper books include the coming settlements that the book is watching?' No: report/feed read only trades.jsonl + state.json; the watched settlements lived only in the run process. He wants to know what is likely when trade time hits (a trade every ~4 h).
+- trader md5 5cf4b6a1: run loop writes DIR/watching.json every 15 s: tracked settlements + next settlements within 8 h at >= half the bar (predicted f, bar, clears, side, entry time, status ahead / under bar / waiting / entering / open), live depth within 1 h ($1k entry walk, $2k flip walk, max size in the slip cap, book cached 120 s). `report` prints it first; `book_feed` -> dashboard 'Next settlements' table. Books must be restarted on the new trader to write the file; dashboard needs a supermeme deploy.
+
 ### 2026-12-09 ~09:50 UTC: re-entry after a stop (Bybit ZETA 09:00)
 - Raw rows (Jerome): enter 08:45 at 0.04414, run leg stopped 08:48 (-$86.12, two stop checks raced -> two closes), then the SAME settlement was entered again at 08:49 at 0.04098 (close popped the event, the refresher re-found the settlement still inside the entry window), flipped twice (race), closed twice. The first audit --fix kept only the first close row and rebuilt it with the re-entry's flip: wrong (dropped the -$86).
 - Fix (trader md5 01d56d97): `Trader.done` = settlements already closed (from the log at start + every close); consider/enter skip them. `audit` splits each extra enter of an id into `id#2`.. (stop/flip/close follow, fund follows the instance that flipped), dedupes per instance, rebuilds only instances with raced flips; `--raw FILE` audits the original log (first fix's backup) plus newer rows.
