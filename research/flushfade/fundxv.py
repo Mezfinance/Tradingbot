@@ -19,7 +19,8 @@ T-60/-15 min closed at the T bar open, held through the snapshot so it collects 
 (4 x cost). Cost/side = venue taker fee + half spread floor 0.03% (no books) + 0.10 sqrt(size / (24 x hour
 turnover)); size = min(cap, 2% of the hour's turnover before T-60). COMBINED: all venues' trades for one cell, an
 event = (coin, T): same coin settling at the same minute on several venues counts once (more depth, not more
-events); rows for all venues, without Binance, and Jerome's accounts (bybit, gate, mexc).
+events); rows for all venues, without Binance, and Jerome's accounts (bybit, gate, mexc, okx, hl). ROBUSTNESS: the main
+cells without the top 3 / top 5 coins by $ and the worst leave-one-coin-out.
 """
 import argparse
 import gzip
@@ -44,7 +45,7 @@ VENUES = ["bybit", "binance", "okx", "bitget", "gate", "mexc", "hl"]
 FEES = {"bybit": 0.00055, "binance": 0.0005, "okx": 0.0005, "bitget": 0.0006, "gate": 0.0005, "mexc": 0.0002,
         "hl": 0.00045}
 GAPS = {"bybit": 0.15, "binance": 0.15, "okx": 0.25, "bitget": 0.12, "gate": 0.12, "mexc": 0.25, "hl": 0.3}
-ACCOUNTS = ["bybit", "gate", "mexc"]
+ACCOUNTS = ["bybit", "gate", "mexc", "okx", "hl"]  # Jerome 12-09: tradable perps (no Binance for now)
 _last, _lock = {}, threading.Lock()
 
 
@@ -459,6 +460,30 @@ def lab(k):
     return {"FADE": f"FADE T->+{k[1]}m", "RUN": f"RUN -{k[1]}m->T +fund", "BOTH": "BOTH -15m->T->+2m"}[k[0]]
 
 
+def robust_line(head, rs, days, mid, flush):
+    by = {}
+    for r in rs:
+        by.setdefault(r["base"], []).append(r)
+    order = sorted(by, key=lambda b: -sum(r["usd"] for r in by[b]))
+    s = flush.summary(rs, days)
+    out = [f"{head} all ${s['usd_d']:5.0f}/d {s['mean']*100:+.2f}%"]
+    for n in (3, 5):
+        ex = [r for r in rs if r["base"] not in order[:n]]
+        se = flush.summary(ex, days)
+        if not se:
+            continue
+        h1 = flush.summary([r for r in ex if r["t"] < mid], days / 2)
+        h2 = flush.summary([r for r in ex if r["t"] >= mid], days / 2)
+        hs = "/".join(f"{h['mean']*100:+.2f}" if h else "n/a" for h in (h1, h2))
+        out.append(f"ex-top{n} ${se['usd_d']:5.0f}/d {se['mean']*100:+.2f}% win {se['win']*100:.0f}% "
+                   f"[{se['lo']*100:+.2f},{se['hi']*100:+.2f}] H {hs}")
+    if len(by) > 1:
+        loo = min((flush.summary([r for r in rs if r["base"] != b], days)["mean"], b) for b in order)
+        out.append(f"LOO worst {loo[0]*100:+.2f}% (no {loo[1]})")
+    out.append("top3 " + ",".join(order[:3]))
+    return " | ".join(out)
+
+
 def cmd_study(a):
     sys.path.insert(0, a.dir)
     import flush
@@ -515,6 +540,16 @@ def cmd_study(a):
                 print(f"  |f|>={th:<3g} {lab(k):<20} {name:<16} events {len(uniq) / days:5.1f}/d ({multi} on 2+ venues) "
                       f"trades {flush.fmt(s)} H1 {hh(h1)} H2 {hh(h2)} ${s['usd_d']:6.0f}/d")
             print()
+
+    print("=== ROBUSTNESS: without the top coins by $ (coin = base, all its venues) and leave-one-coin-out ===")
+    for th in a.groups:
+        for k in [("FADE", 1), ("FADE", 2), ("FADE", 60), ("BOTH", 0)]:
+            for name, vs in (("your accounts", ACCOUNTS), ("all venues", VENUES)):
+                rs = [r for r in (trade(e, k, a, ca, flush) for e in evs if e["v"] in vs and abs(e["f"]) * 100 >= th) if r]
+                if len(rs) < 10:
+                    continue
+                print("  " + robust_line(f"|f|>={th:<3g} {lab(k):<20} {name:<14}", rs, days, mid, flush))
+        print()
 
     print("=== TOP COINS, |f| >= 1% FADE T->+2m, all venues ===")
     rs = [r for r in (trade(e, ("FADE", 2), a, ca, flush) for e in evs if abs(e["f"]) * 100 >= 1) if r]

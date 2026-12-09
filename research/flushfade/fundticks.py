@@ -281,12 +281,12 @@ def cmd_report(a):
             rest = [r for r in rs if r["sym"] != sym]
             if rest:
                 loo.append((stt.mean(r["net"] for r in rest), sym))
-        top2 = [k for k, _ in sorted(by.items(), key=lambda kv: -sum(r["usd"] for r in kv[1]))[:2]]
+        top2 = [k for k, _ in sorted(by.items(), key=lambda kv: -sum(r["usd"] for r in kv[1]))[:3]]
         ex2 = [r for r in rs if r["sym"] not in top2]
         s2 = flush.summary(ex2, days)
         lo_m, lo_s = min(loo) if loo else (None, "")
         print(f"  {name} in +{ent}s out +{ext}s: {flush.fmt(s)} ${s['usd_d']:.0f}/d")
-        print(f"     leave-one-coin-out worst mean {pct(lo_m)}% (without {lo_s}); without top-2 by $ "
+        print(f"     leave-one-coin-out worst mean {pct(lo_m)}% (without {lo_s}); without top-3 by $ "
               f"({', '.join(top2)}): {flush.fmt(s2)} ${s2['usd_d'] if s2 else 0:.0f}/d")
         print("     coins: " + ", ".join(f"{k} {len(v)}x ${sum(r['usd'] for r in v):+,.0f}"
                                          for k, v in sorted(by.items(), key=lambda kv: -abs(sum(r['usd'] for r in kv[1])))[:8]))
@@ -348,6 +348,12 @@ def cmd_report(a):
             by.setdefault(c[2]["sym"], 0.0)
             by[c[2]["sym"]] += c[2]["usd"]
         print("  coins: " + ", ".join(f"{s} ${v:+,.0f}" for s, v in sorted(by.items(), key=lambda kv: -abs(kv[1]))[:8]))
+        top3 = [s_ for s_, _ in sorted(by.items(), key=lambda kv: -kv[1])[:3]]
+        ex = flush.summary([c[2] for c in trip if c[2]["sym"] not in top3], days)
+        loo = min(((stt.mean(c[2]["net"] for c in trip if c[2]["sym"] != s_), s_) for s_ in by if len(by) > 1),
+                  default=(None, ""))
+        print(f"  without top-3 by $ ({', '.join(top3)}): {flush.fmt(ex)} ${ex['usd_d'] if ex else 0:.0f}/d; "
+              f"leave-one-coin-out worst mean {pct(loo[0])}% (without {loo[1]})")
 
     print("\n=== D: taker flow after T (USD, median over events) vs the per-second rate in T-120..T-60 ===")
     for name, sub in groups:
