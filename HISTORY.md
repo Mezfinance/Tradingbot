@@ -2,6 +2,12 @@
 
 Full dated status history of this repo, moved verbatim out of CLAUDE.md on 2026-11-28 to keep CLAUDE.md small. Newest entries first. Add detailed entries here; keep only a short summary in CLAUDE.md "Current state".
 
+### 2026-12-09 ~09:12 UTC: fifth drift paper book, short-only 1 min fade
+
+- Jerome 09:09 UTC: also run a 1 minute hold (recorder |f| >= 1% his accounts, 27 settlements: FADE +1s->+60s $2k +0.25% 59% win, the best $2k row; +1s->+120s +0.19%; every $10k fade row up to 5 min negative; BOTH -5s $2k +0.11%).
+- Book /data/drift_short1: DRIFT_MODE=fade DRIFT_SIDE=short DRIFT_EXIT_S=60 DRIFT_THR=0.5 DRIFT_START_EQ=5000 (as short2). trader.py md5 1e0d22cd: serve/books default dirs add /data/drift_short1 (label 'FADE short-only 1 min').
+- Recorder read 09:06 UTC (52 settlements): late entry keeps the funding but the spread x2 and the drop done by T+1 s eat it: RUN -5s->+1s $10k -0.56% incl funding; DRIFT -15m->-1m -0.5/-0.9% (price falls into T on live books; the 1m bar BOTH still reads +1.26%). Paper BOTH (+$115, $1k, predicted f) not reconciled with the recorder's $2k rows.
+
 ### 2026-12-09 ~09:15 UTC: late-entry BOTH (long seconds before T): venue rules, recorder cells, fourth paper book
 
 - Jerome 08:57-08:59 UTC: in the BOTH paper book funding (+$200) beats the run-leg losses (-$170), so take the funding side only seconds before T, flip at T+1s ("if we can grab the funding no matter when we go long").

@@ -1179,7 +1179,7 @@ def cmd_check(a):
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     ap.add_argument("cmd", choices=["run", "status", "report", "stop", "resume", "flatten", "check", "mexc-probe", "serve", "books"])
-    ap.add_argument("--dirs", default="/data/drift,/data/drift_short15,/data/drift_short2,/data/drift_both10s", help="serve/books: book dirs")
+    ap.add_argument("--dirs", default="/data/drift,/data/drift_short15,/data/drift_short2,/data/drift_short1,/data/drift_both10s", help="serve/books: book dirs")
     ap.add_argument("--port", type=int, default=8090, help="serve: port")
     ap.add_argument("--host", default="::", help="serve: bind address (:: = Fly private network)")
     ap.add_argument("--symbol", default="DOGE_USDT", help="mexc-probe contract")
