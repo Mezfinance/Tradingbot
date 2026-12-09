@@ -563,10 +563,137 @@ def cmd_study(a):
     return 0
 
 
+def legs_both(e, size, c):
+    """BOTH split into its two legs, each with its worst adverse move on 1m OPENS (no highs/lows stored, so real
+    wicks are worse: see --wick). RUN = side d from T-15 to the T open, collects |f|; FADE = side -d from T to +2."""
+    d = -1 if e["f"] > 0 else 1
+    out = []
+    for side, a0, a1, fund in ((d, -15, 0, -d * e["f"]), (-d, 0, 2, 0.0)):
+        p0, p1 = px(e, a0), px(e, a1)
+        if not p0 or not p1:
+            return None
+        path = [px(e, m) for m in range(a0, a1 + 1)]
+        mae = max(max(0.0, -side * (p / p0 - 1)) for p in path if p)
+        out.append({"ret": side * (p1 / p0 - 1) + fund - 2 * c, "mae": mae})
+    return out
+
+
+def lev_trades(evs, vs, th, notional, a, ca, flush, one_venue):
+    rs = []
+    for e in evs:
+        if e["v"] not in vs or abs(e["f"]) * 100 < th:
+            continue
+        size = min(notional, a.turn_cap * e["turn60"]) if e["turn60"] > 0 else 0
+        if size < 100:
+            continue
+        ca.fee = FEES[e["v"]]
+        c = flush.cost_side(size, e["turn60"], None, ca)
+        lg = legs_both(e, size, c)
+        if lg:
+            rs.append({"t": e["T"] - 15 * M, "t_out": e["T"] + 2 * M, "T": e["T"], "v": e["v"], "base": e["base"],
+                       "sym": e["sym"], "f": e["f"], "size": size, "turn60": e["turn60"], "legs": lg})
+    if one_venue:  # one venue per (coin, T): the deepest (most turnover before T-60)
+        best = {}
+        for r in rs:
+            k = (r["base"], r["T"])
+            if k not in best or r["turn60"] > best[k]["turn60"]:
+                best[k] = r
+        rs = sorted(best.values(), key=lambda r: r["t"])
+    return rs
+
+
+def leg_net(lg, L, mmr, wick):
+    """Isolated margin at L x: liquidated when the adverse move (x wick stress) reaches 1/L - mmr; then the whole
+    margin (1/L of notional) is lost and the leg collects no funding."""
+    liq = L > 1 and lg["mae"] * wick >= 1.0 / L - mmr
+    return (-1.0 / L if liq else lg["ret"]), liq
+
+
+def cmd_lev(a):
+    sys.path.insert(0, a.dir)
+    import flush
+    ca = SimpleNamespace(fee=0.0, min_half_spread=a.min_half_spread, book_mult=1.0, turn_cap=a.turn_cap)
+    evs, cov = load(a)
+    if not evs:
+        print("no events with bars (run fetch first?)")
+        return 1
+    t0, t1 = evs[0]["T"], evs[-1]["T"]
+    days = max((t1 - t0) / 86400, 1)
+    vs = [v for v in a.accounts.split(",") if v]
+    print(f"FUNDING DRIFT LEVERAGE (BOTH -15m->T->+2m, isolated margin): venues {','.join(vs)}; {days:.0f} d; "
+          f"size = min(notional, {a.turn_cap * 100:g}% of hour turnover); liquidation at adverse move >= 1/L - "
+          f"{a.mmr * 100:g}% on 1m OPENS (wick stress x{a.wick:g} rows multiply the adverse move); a liquidated leg "
+          f"loses its whole margin (1/L of notional) and no funding. Fixed budget, no compounding.")
+    for th in a.groups:
+        for one in (False, True):
+            for N in a.notionals:
+                rs = lev_trades(evs, vs, th, N, a, ca, flush, one)
+                if len(rs) < 5:
+                    continue
+                tag = "one venue per coin" if one else "every venue"
+                print(f"\n=== |f| >= {th:g}%  {tag}  notional ${N:,.0f}/trade: {len(rs)} trades "
+                      f"({len(rs) / days:.1f}/d), median size ${sorted(r['size'] for r in rs)[len(rs) // 2]:,.0f} ===")
+                # concurrency (unlimited budget): notional open at each trade start, per venue and total
+                tot, perv = [], {}
+                opens = sorted(rs, key=lambda r: r["t"])
+                for r in opens:
+                    live = [x for x in opens if x["t"] <= r["t"] < x["t_out"]]
+                    tot.append(sum(x["size"] for x in live))
+                    pv = sum(x["size"] for x in live if x["v"] == r["v"])
+                    perv.setdefault(r["v"], []).append(pv)
+                q = lambda xs, f: sorted(xs)[min(len(xs) - 1, int(f * len(xs)))]
+                print(f"  concurrent notional: total peak ${max(tot):,.0f} p95 ${q(tot, .95):,.0f} | margin needed at "
+                      + " ".join(f"{L:g}x ${max(tot) / L:,.0f} (p95 ${q(tot, .95) / L:,.0f})" for L in a.levs))
+                print("  per venue peak/p95: " + "; ".join(f"{v} ${max(x):,.0f}/${q(x, .95):,.0f}"
+                                                          for v, x in sorted(perv.items())))
+                # liquidation counts
+                for wick in sorted({1.0, a.wick}):
+                    parts = []
+                    for L in a.levs:
+                        nl = sum(1 for r in rs for lg in r["legs"] if leg_net(lg, L, a.mmr, wick)[1])
+                        usd = sum(r["size"] * sum(leg_net(lg, L, a.mmr, wick)[0] for lg in r["legs"]) for r in rs)
+                        parts.append(f"{L:g}x liq legs {nl} -> ${usd / days:,.0f}/d")
+                    print(f"  unlimited budget, wick x{wick:g}: " + " | ".join(parts))
+                worst = sorted(rs, key=lambda r: -max(lg["mae"] for lg in r["legs"]))[:5]
+                print("  worst adverse (opens): " + "; ".join(
+                    f"{time.strftime('%m-%d %H:%M', time.gmtime(r['T']))} {r['v']} {r['sym']} f {r['f'] * 100:+.2f}% "
+                    f"run {r['legs'][0]['mae'] * 100:.1f}% fade {r['legs'][1]['mae'] * 100:.1f}%" for r in worst))
+                # fixed margin budget: skip a trade when its margin doesn't fit (same start: biggest |f| first)
+                for B in a.budgets:
+                    for L in a.levs:
+                        for wick in sorted({1.0, a.wick}):
+                            used, pnl, curve, taken, skipped, nliq = [], 0.0, [], 0, 0, 0
+                            evq = sorted(rs, key=lambda r: (r["t"], -abs(r["f"])))
+                            for r in evq:
+                                used = [x for x in used if x[0] > r["t"]]
+                                need = r["size"] / L
+                                if sum(x[1] for x in used) + need > B:
+                                    skipped += 1
+                                    continue
+                                used.append((r["t_out"], need))
+                                net = 0.0
+                                for lg in r["legs"]:
+                                    n, lq = leg_net(lg, L, a.mmr, wick)
+                                    net += n
+                                    nliq += lq
+                                taken += 1
+                                curve.append((r["t_out"], r["size"] * net))
+                            eq, peak, dd = 0.0, 0.0, 0.0
+                            for _, u in sorted(curve):
+                                eq += u
+                                peak = max(peak, eq)
+                                dd = min(dd, eq - peak)
+                            pnl = eq
+                            print(f"  budget ${B:,.0f} {L:g}x wick x{wick:g}: taken {taken} skipped {skipped} liq legs "
+                                  f"{nliq} | ${pnl / days:,.0f}/d ({pnl / days / B * 100:.2f}%/d of budget) max DD "
+                                  f"${dd:,.0f} ({dd / B * 100:.0f}% of budget)")
+    return 0
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     sp = ap.add_subparsers(dest="cmd", required=True)
-    for name in ("probe", "fetch", "study"):
+    for name in ("probe", "fetch", "study", "lev"):
         p = sp.add_parser(name)
         p.add_argument("--dir", default="/tmp/fx")
         p.add_argument("--venues", default=",".join(VENUES))
@@ -574,13 +701,20 @@ def main(argv=None):
         p.add_argument("--thr", type=float, default=0.5)
         if name == "fetch":
             p.add_argument("--days", type=float, default=90)
-        if name == "study":
+        if name == "lev":
+            p.add_argument("--accounts", default=",".join(ACCOUNTS))
+            p.add_argument("--notionals", type=lambda s: [float(x) for x in s.split(",")], default=[2000, 10000])
+            p.add_argument("--budgets", type=lambda s: [float(x) for x in s.split(",")], default=[6000, 10000])
+            p.add_argument("--levs", type=lambda s: [float(x) for x in s.split(",")], default=[1, 3, 5])
+            p.add_argument("--mmr", type=float, default=0.005)
+            p.add_argument("--wick", type=float, default=1.5)
+        if name in ("study", "lev"):
             p.add_argument("--groups", type=lambda s: [float(x) for x in s.split(",")], default=[0.5, 1.0])
             p.add_argument("--cap", type=float, default=10000)
             p.add_argument("--min-half-spread", type=float, default=0.0003)
             p.add_argument("--turn-cap", type=float, default=0.02)
     a = ap.parse_args(argv)
-    return {"probe": cmd_probe, "fetch": cmd_fetch, "study": cmd_study}[a.cmd](a)
+    return {"probe": cmd_probe, "fetch": cmd_fetch, "study": cmd_study, "lev": cmd_lev}[a.cmd](a)
 
 
 if __name__ == "__main__":
