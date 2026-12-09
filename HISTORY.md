@@ -2,6 +2,13 @@
 
 Full dated status history of this repo, moved verbatim out of CLAUDE.md on 2026-11-28 to keep CLAUDE.md small. Newest entries first. Add detailed entries here; keep only a short summary in CLAUDE.md "Current state".
 
+### 2026-12-09 ~07:35 UTC: drift paper books on the Supermeme dashboard
+
+- Jerome 07:18 UTC: "is the paperbook running for fade and Both? If so, add them to the Supermeme Dashboard".
+- trader.py md5 9ca90ccd: `books` (one line per book: process alive from /proc, last log age, closed trades, open, equity; plus the feed process) and `serve` (read-only GET /api/feed on [::]:8090, Fly private network only, mzfq-drift has no public services; `book_feed` summary per dir, cached 15 s). Defaults cover /data/drift and /data/drift_short15.
+- Dashboard: new top tab 'Funding drift' (`#/drift`), fed by `TB_DRIFT_FEED_URL=http://mzfq-drift.internal:8090/api/feed` (fly.toml). All-books table with running / stopped / not started, Book switch, tiles, per-venue table (funding, run leg, fade leg, fees), equity chart, open and closed trades, skip reasons. Checked in Playwright with mock data (no JS errors). Needs a supermeme deploy; supermeme is shelved for memecoin trading, the canary stays off (TB_LAUNCH_CANARY 0).
+- Tests: `test_book_feed_summarises_a_book_dir_for_the_dashboard`, `test_drift_feed_is_fetched_and_goes_stale_with_last_data`. Full suite: 12 failures all ModuleNotFoundError (sandbox lacks deps), same set before the change.
+
 ### 2026-12-09 ~07:16 UTC: MEXC futures order API works on Jerome's account
 
 - mexc-probe from mzfq-drift: DOGE_USDT apiAllowed true; post-only limit long 1 contract at 0.02434 (last 0.04869), 3x isolated, positionMode 1 = the account is in HEDGE mode -> success, orderId 885544221376286720; cancel success (errorCode 0). So MEXC can get a live executor (built later, one venue at a time). Executor must either send positionMode 1 with hedge-mode side codes (open long 1 / close long 4, open short 3 / close short 2) or Jerome switches MEXC to one-way. Accepted with a ~$0 futures wallet, so margin may be checked only at match time: the live executor must check free margin itself.

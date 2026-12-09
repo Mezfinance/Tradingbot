@@ -29,6 +29,8 @@ BITGET_DRIFT_KEY/_SECRET/_PASSPHRASE, HL_DRIFT_ADDRESS/_SECRET.
   python trader.py status|report --dir /data/drift
   python trader.py stop|resume|flatten --dir /data/drift
   python trader.py check --dir /data/drift        # read-only: public reach per venue, signed balance where keys exist
+  python trader.py books                          # is each paper book running? (+ the feed process)
+  python trader.py serve                          # read-only feed of the books for the dashboard ([::]:8090/api/feed)
 
 Stdlib only (runs on a plain python:3.12-slim machine). All connections are forced to IPv4 so they leave through
 the app's static egress IPv4 (the address the API keys are locked to).
@@ -895,6 +897,165 @@ def load(d):
     return out
 
 
+FEED_ALIVE_S = 900          # the run loop logs a beat every 600 s: older than this = not running
+FEED_CLOSES = 100
+
+
+def _stats(rs):
+    if not rs:
+        return {"n": 0}
+    net = [r.get("net") or 0.0 for r in rs]
+    ret = sorted(r.get("ret_pct") or 0.0 for r in rs)
+    return {"n": len(rs), "net": round(sum(net), 2), "mean_pct": round(sum(ret) / len(ret), 3),
+            "median_pct": round(ret[len(ret) // 2], 3), "win_pct": round(sum(1 for x in net if x > 0) / len(net) * 100, 1),
+            "funding": round(sum(r.get("funding") or 0 for r in rs), 2),
+            "run": round(sum(r.get("run_pnl") or 0 for r in rs), 2),
+            "fade": round(sum(r.get("fade_pnl") or 0 for r in rs), 2),
+            "fees": round(sum(r.get("fees") or 0 for r in rs), 2)}
+
+
+def book_label(cfg):
+    if (cfg or {}).get("mode") == "fade":
+        side = cfg.get("side") or "both"
+        return f"FADE {'short-only ' if side == 'short' else 'long-only ' if side == 'long' else ''}" \
+               f"{(cfg.get('exit_s') or 0) / 60:g} min"
+    return "BOTH"
+
+
+def book_feed(d, now=time.time):
+    """Read-only summary of one book dir (state.json + trades.jsonl) for the Supermeme dashboard."""
+    name = os.path.basename(os.path.normpath(d))
+    if not os.path.exists(os.path.join(d, "trades.jsonl")):
+        return {"name": name, "dir": d, "exists": False}
+    rows = load(d)
+    st = {}
+    try:
+        st = json.load(open(os.path.join(d, "state.json")))
+    except (OSError, ValueError):
+        pass
+    starts = [r for r in rows if r.get("k") == "start"]
+    cfg = (starts[-1].get("cfg") if starts else {}) or {}
+    keep = ("mode", "side", "thr", "venue_thr", "venues", "lead_s", "flip_s", "exit_s", "lev", "size_x",
+            "max_notional", "min_notional", "slip_cap", "stop_pct", "day_loss_pct", "start_eq", "real")
+    cfg = {k: cfg.get(k) for k in keep if k in cfg}
+    venues = cfg.get("venues") or DEFAULT_VENUES
+    eq = st.get("eq") or {}
+    start_eq = cfg.get("start_eq") or 1000
+    closes = [r for r in rows if r.get("k") == "close"]
+    by = {}
+    for r in closes:
+        by.setdefault(r.get("v"), []).append(r)
+    skips = {}
+    for r in rows:
+        if r.get("k") == "skip":
+            w = str(r.get("why", "")).split(" (")[0].split(" $")[0].split(" |f|")[0]
+            if w.startswith("|f|"):
+                w = "|f| fell under the bar"
+            skips[w] = skips.get(w, 0) + 1
+    last_ts = rows[-1].get("t") if rows else None
+    curve, nav = [], start_eq * len(venues)
+    for r in closes:
+        nav += r.get("net") or 0.0
+        curve.append([r.get("t"), round(nav, 2)])
+    enters = {r.get("id"): r for r in rows if r.get("k") == "enter"}
+    out_closes = []
+    for r in closes[-FEED_CLOSES:][::-1]:
+        e = enters.get(r.get("id")) or {}
+        out_closes.append({"t": r.get("t"), "id": r.get("id"), "v": r.get("v"), "sym": r.get("sym"),
+                           "T": e.get("T"), "f": e.get("f"), "side": e.get("side"), "usd": r.get("usd"),
+                           "why": r.get("why"), "net": r.get("net"), "ret_pct": r.get("ret_pct"),
+                           "funding": r.get("funding"), "run_pnl": r.get("run_pnl"), "fade_pnl": r.get("fade_pnl"),
+                           "fees": r.get("fees"), "late_ms": e.get("late_ms"), "walk": e.get("walk")})
+    return {"name": name, "dir": d, "exists": True, "label": book_label(cfg), "cfg": cfg,
+            "mode": "LIVE" if cfg.get("real") else "DRY", "killed": os.path.exists(os.path.join(d, "KILL")),
+            "running": bool(last_ts and now() - last_ts < FEED_ALIVE_S), "last_ts": last_ts,
+            "started_ts": starts[0].get("t") if starts else None, "restarts": max(len(starts) - 1, 0),
+            "start_usd": start_eq * len(venues), "nav_usd": round(sum(eq.get(v, start_eq) for v in venues), 2),
+            "eq": {v: round(eq.get(v, start_eq), 2) for v in venues}, "day": st.get("day"),
+            "open": list((st.get("open") or {}).values()), "stats": {"ALL": _stats(closes),
+            **{v: _stats(rs) for v, rs in sorted(by.items())}}, "closes": out_closes, "equity": curve,
+            "skips": dict(sorted(skips.items(), key=lambda x: -x[1])),
+            "errors": sum(1 for r in rows if r.get("k") == "error"),
+            "stops": sum(1 for r in rows if r.get("k") == "stop"),
+            "settlements_seen": len(closes) + sum(skips.values())}
+
+
+def drift_feed(dirs, now=time.time):
+    return {"built_ts": now(), "books": [book_feed(d, now) for d in dirs]}
+
+
+def trader_procs():
+    """{'run:<dir>' | 'serve': [pid]} for trader.py processes on this machine (helpers have no ps)."""
+    out = {}
+    for pid in os.listdir("/proc"):
+        if not pid.isdigit() or int(pid) == os.getpid():
+            continue
+        try:
+            argv = open(f"/proc/{pid}/cmdline", "rb").read().decode(errors="replace").split("\0")
+        except OSError:
+            continue
+        if not any(x.endswith("trader.py") for x in argv):
+            continue
+        if "run" in argv:
+            d = argv[argv.index("--dir") + 1] if "--dir" in argv and argv.index("--dir") + 1 < len(argv) else "/data/drift"
+            out.setdefault("run:" + os.path.normpath(d), []).append(int(pid))
+        elif "serve" in argv:
+            out.setdefault("serve", []).append(int(pid))
+    return out
+
+
+def cmd_books(a):
+    """One line per paper book: process alive, last log line, closed trades, equity. Plus the dashboard feed process."""
+    procs = trader_procs()
+    for d in [x for x in a.dirs.split(",") if x]:
+        f = book_feed(d)
+        pids = procs.get("run:" + os.path.normpath(d), [])
+        if not f.get("exists"):
+            print(f"{d}: no trades log (not started){'  pid ' + str(pids) if pids else ''}")
+            continue
+        s_ = f["stats"]["ALL"]
+        age = time.time() - f["last_ts"] if f.get("last_ts") else None
+        print(f"{d} [{f['label']}]: {'RUNNING pid ' + str(pids) if pids else 'NOT RUNNING'}, last log {age / 60:.0f} min ago, "
+              f"{s_['n']} closed" + (f" (mean {s_['mean_pct']:+.2f}%, net ${s_['net']:+,.2f})" if s_["n"] else "") +
+              f", {len(f['open'])} open, equity ${f['nav_usd']:,.0f} of ${f['start_usd']:,.0f}")
+    print(f"dashboard feed (serve): {'RUNNING pid ' + str(procs['serve']) if procs.get('serve') else 'NOT RUNNING'}")
+
+
+def cmd_serve(a):
+    """Read-only HTTP feed of the paper books for the Supermeme dashboard, on Fly's private network
+    ([::]:PORT, the app has no public services). GET /api/feed; nothing can be changed through it."""
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    dirs = [x for x in a.dirs.split(",") if x]
+    cache = {"t": 0.0, "body": b""}
+    lock = threading.Lock()
+
+    class H(BaseHTTPRequestHandler):
+        def do_GET(self):  # noqa: N802
+            if self.path.split("?")[0] not in ("/api/feed", "/"):
+                self.send_error(404)
+                return
+            with lock:
+                if time.time() - cache["t"] > 15:
+                    cache["body"] = json.dumps(drift_feed(dirs), separators=(",", ":")).encode()
+                    cache["t"] = time.time()
+                body = cache["body"]
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *args):
+            pass
+
+    class S6(ThreadingHTTPServer):
+        address_family = socket.AF_INET6
+
+    srv = S6((a.host, a.port), H) if ":" in a.host else ThreadingHTTPServer((a.host, a.port), H)
+    print(f"serving {dirs} on {a.host} port {a.port} /api/feed", flush=True)
+    srv.serve_forever()
+
+
 def cmd_report(a):
     rows = load(a.dir)
     closes = [r for r in rows if r.get("k") == "close"]
@@ -992,12 +1153,16 @@ def cmd_check(a):
 
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
-    ap.add_argument("cmd", choices=["run", "status", "report", "stop", "resume", "flatten", "check", "mexc-probe"])
+    ap.add_argument("cmd", choices=["run", "status", "report", "stop", "resume", "flatten", "check", "mexc-probe", "serve", "books"])
+    ap.add_argument("--dirs", default="/data/drift,/data/drift_short15", help="serve/books: book dirs")
+    ap.add_argument("--port", type=int, default=8090, help="serve: port")
+    ap.add_argument("--host", default="::", help="serve: bind address (:: = Fly private network)")
     ap.add_argument("--symbol", default="DOGE_USDT", help="mexc-probe contract")
     ap.add_argument("--dir", default="/data/drift")
     ap.add_argument("--hours", type=float, default=1e9)
     a = ap.parse_args(argv)
-    force_ipv4()
+    if a.cmd != "serve":     # serve binds [::] for Fly's private network; trading sockets stay IPv4
+        force_ipv4()
     if a.cmd == "run":
         Trader(Cfg(), a.dir).run(a.hours)
     else:

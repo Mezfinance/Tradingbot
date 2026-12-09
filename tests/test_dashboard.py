@@ -989,3 +989,17 @@ def test_short_book_extra_feeds_ride_along_and_go_stale_alone(cfg):
     board.fetch_shorts(get=r3_down)
     r3 = board.shorts["extra_books"]["r3"]
     assert board.shorts["stale"] is False and r3["stale"] and r3["nav_usd"] == 9.9e5 and "r3 restarting" in r3["error"]
+
+
+def test_drift_feed_is_fetched_and_goes_stale_with_last_data(cfg):
+    """12-09: the mzfq-drift paper books (trader.py serve) feed the Funding drift tab; a failure keeps the last data."""
+    cfg.drift_feed_url = "http://mzfq-drift.internal:8090/api/feed"
+    board = dash.Dashboard(Journal(":memory:"), cfg)
+    board.fetch_drift(get=lambda url: {"books": [{"name": "drift", "exists": True, "label": "BOTH"}]})
+    assert board.drift["books"][0]["label"] == "BOTH" and board.drift["stale"] is False and board.drift_ver == 1
+
+    def down(url):
+        raise ConnectionError("machine updating")
+    board.fetch_drift(get=down)
+    assert board.drift["stale"] and board.drift["books"][0]["label"] == "BOTH" and "machine updating" in board.drift["error"]
+    assert board.live.snapshot()[1]["drift_enabled"] is True

@@ -331,3 +331,27 @@ def test_mexc_probe_places_unfillable_post_only_and_cancels():
     assert cr[3]["Signature"] == hmac.new(b"s", ("k" + "1000000" + cr[2]).encode(), hashlib.sha256).hexdigest()
     assert json.loads([c for c in calls if "order/cancel" in c[1]][0][2]) == [123]
     assert out["cancel reply"]["success"] is True
+
+
+def test_book_feed_summarises_a_book_dir_for_the_dashboard(tmp_path):
+    import json as _j
+    d = tmp_path / "drift_short15"
+    d.mkdir()
+    now = 1_000_000.0
+    rows = [{"t": now - 5000, "k": "start", "cfg": {"mode": "fade", "side": "short", "exit_s": 900, "start_eq": 5000,
+                                                    "venues": ["bybit", "gate"], "real": False, "alloc": {}}},
+            {"t": now - 4000, "k": "skip", "why": "|f| 0.4% fell under the bar", "v": "gate"},
+            {"t": now - 3000, "k": "enter", "id": "bybit|X|1", "T": now - 3001, "f": -0.012, "side": -1, "late_ms": 900},
+            {"t": now - 2000, "k": "close", "id": "bybit|X|1", "v": "bybit", "sym": "X", "net": 30.0, "ret_pct": 3.0,
+             "usd": 1000, "fees": 1.2, "fade_pnl": 31.2, "why": "exit"},
+            {"t": now - 100, "k": "beat"}]
+    (d / "trades.jsonl").write_text("".join(_j.dumps(r) + "\n" for r in rows))
+    (d / "state.json").write_text(_j.dumps({"eq": {"bybit": 5030.0}, "open": {}, "day": {}}))
+    f = tr.book_feed(str(d), now=lambda: now)
+    assert f["label"] == "FADE short-only 15 min" and f["running"] and f["mode"] == "DRY"
+    assert f["start_usd"] == 10000 and f["nav_usd"] == 10030.0
+    assert f["stats"]["ALL"]["n"] == 1 and f["stats"]["bybit"]["win_pct"] == 100
+    assert f["closes"][0]["f"] == -0.012 and f["closes"][0]["late_ms"] == 900
+    assert f["skips"] == {"|f| fell under the bar": 1} and f["equity"] == [[now - 2000, 10030.0]]
+    assert not tr.book_feed(str(d), now=lambda: now + 2000)["running"]
+    assert tr.book_feed(str(tmp_path / "none"))["exists"] is False

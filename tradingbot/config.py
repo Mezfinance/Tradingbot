@@ -236,6 +236,8 @@ class Config:
     shortbook_feed_url: str = ""  # MZF Short Only on the dashboard: the shortbook app's /api/feed (Fly private network)
     # 12-07: extra shortbook paper books on the same page, "name=url,name=url" (R3: its own feed on port 8081)
     shortbook_extra_feeds: str = ""
+    # 12-09: MZFq funding drift paper books (Fly app mzfq-drift, `trader.py serve`), read-only, own dashboard tab
+    drift_feed_url: str = ""
     # One-off fresh start for some books (comma list): their history is kept as '<book>@<reset_books_id>' and
     # their cash goes back to the starting amount. Runs once per reset_books_id, at engine start.
     reset_books: str = ""
