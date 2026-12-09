@@ -2,6 +2,10 @@
 
 Full dated status history of this repo, moved verbatim out of CLAUDE.md on 2026-11-28 to keep CLAUDE.md small. Newest entries first. Add detailed entries here; keep only a short summary in CLAUDE.md "Current state".
 
+### 2026-12-09 ~13:00 UTC: complete history for the fade books (short-only period + recorder backfill)
+- Jerome: 'do we have a report for the 15 minute fade book's complete results, not just this last period?' and add the first period (recorder 03:00-05:00 UTC, the 15 min fade looked ~+$500 on 8 trades at |f| >= 1%).
+- trader md5 8d9793d5: fade15/fade2/fade1 report + dashboard merge their short-only predecessors (drift_short15/2/1, stopped 09:20 UTC) and DIR/backfill.jsonl, tagged by period. `backfill` prices the book's rule (both sides, its own bar 0.5%, $1k on the recorder's $2k VWAP, T+1 s in, T+exit out, no stop) on recorder settlements before the book's first paper row. Not backfilled: long fades during the short-only period (09:20 onwards only both sides).
+
 ### 2026-12-09 ~11:00 UTC: next-settlements watch list in the drift report + dashboard
 - Jerome: 'Does the report for the paper books include the coming settlements that the book is watching?' No: report/feed read only trades.jsonl + state.json; the watched settlements lived only in the run process. He wants to know what is likely when trade time hits (a trade every ~4 h).
 - trader md5 5cf4b6a1: run loop writes DIR/watching.json every 15 s: tracked settlements + next settlements within 8 h at >= half the bar (predicted f, bar, clears, side, entry time, status ahead / under bar / waiting / entering / open), live depth within 1 h ($1k entry walk, $2k flip walk, max size in the slip cap, book cached 120 s). `report` prints it first; `book_feed` -> dashboard 'Next settlements' table. Books must be restarted on the new trader to write the file; dashboard needs a supermeme deploy.

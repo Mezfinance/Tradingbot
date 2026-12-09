@@ -1120,6 +1120,87 @@ def load(d, raw=False):
     return out if raw else dedupe(out)
 
 
+# 12-09 ~12:50 Jerome: a fade book's complete history = its short-only predecessor (stopped 09:20 UTC 12-09) + itself
+HISTORY_OF = {"drift_fade15": ("drift_short15",), "drift_fade2": ("drift_short2",), "drift_fade1": ("drift_short1",)}
+PERIOD = {"drift_short15": "short-only", "drift_short2": "short-only", "drift_short1": "short-only"}
+
+
+BACKFILL_FILE = "backfill.jsonl"
+BACKFILL_PERIOD = "recorder backfill"
+
+
+def backfill_rows(cfg, live_lines, before):
+    """Fade trades the book would have taken on settlements the fundlive recorder read before the book (and its
+    predecessors) existed: decision on the recorder's predicted f (cfg bar per venue, cfg venues), open the fade side
+    at the T+1 s read, close at the T+exit read, $max_notional priced on the recorder's $2k VWAP (smallest size it
+    reads), taker fee both sides, no funding. No stop (reads are too sparse). -> enter + close rows."""
+    exit_s = int(cfg.get("exit_s") or 120)
+    venues = cfg.get("venues") or DEFAULT_VENUES
+    usd = float(cfg.get("max_notional") or 1000)
+    vthr = {kv.split("=")[0].strip(): float(kv.split("=")[1]) for kv in (cfg.get("venue_thr") or "").split(",") if "=" in kv}
+    snaps, done = {}, {}
+    for ln in live_lines:
+        if '"snap"' not in ln and '"done"' not in ln:
+            continue
+        try:
+            r = json.loads(ln)
+        except ValueError:
+            continue
+        if r.get("k") == "snap" and not r.get("err") and r.get("o") in (1, exit_s):
+            snaps.setdefault(r["id"], {})[r["o"]] = r
+        elif r.get("k") == "done":
+            done[r["id"]] = r
+    out = []
+    for i, e in sorted(done.items(), key=lambda x: x[1]["T"]):
+        v, f, T = e["v"], e.get("f_pred") or 0.0, e["T"]
+        if v not in venues or T + exit_s >= before or abs(f) * 100 < vthr.get(v, cfg.get("thr") or 1.0):
+            continue
+        side = 1 if f > 0 else -1                  # the fade opens against the funding receiver
+        S = snaps.get(i, {})
+        pin, pout = fundlive.price(S.get(1), side, 2000), fundlive.price(S.get(exit_s), -side, 2000)
+        if not pin or not pout:
+            continue
+        fee = fundxv.FEES.get(v, 0.0)
+        qty = usd / pin
+        fade = side * qty * (pout - pin)
+        fees = usd * fee + qty * pout * fee
+        net = fade - fees
+        bid = f"{i}@recorder"
+        out.append({"t": S[1]["t"], "k": "enter", "id": bid, "v": v, "sym": e["sym"], "T": T, "f": f, "side": side,
+                    "usd": usd, "qty": qty, "px": pin, "fees": usd * fee, "leg": "fade", "mode": "BACKFILL"})
+        out.append({"t": S[exit_s]["t"], "k": "close", "id": bid, "v": v, "sym": e["sym"], "why": "exit", "leg": "fade",
+                    "px": pout, "net": net, "ret_pct": net / usd * 100, "usd": usd, "funding": 0.0, "run_pnl": None,
+                    "fade_pnl": fade, "fees": fees, "mode": "BACKFILL"})
+    return out
+
+
+def load_history(d):
+    """Rows of the book's earlier dirs (HISTORY_OF, siblings of d) then its own, every row tagged 'period'
+    (earlier ids get '@<dir>' so they never join the book's own rows). -> (rows, [period names in order])."""
+    name = os.path.basename(os.path.normpath(d))
+    own = "both sides" if name in HISTORY_OF else "paper"
+    out, periods = [], []
+    bf = os.path.join(d, BACKFILL_FILE)
+    if os.path.exists(bf):
+        rs = [json.loads(ln) for ln in open(bf) if ln.strip()]
+        if rs:
+            periods.append(BACKFILL_PERIOD)
+            out += [{**r, "period": BACKFILL_PERIOD} for r in rs]
+    for prev in HISTORY_OF.get(name, ()):
+        pd = os.path.join(os.path.dirname(os.path.normpath(d)), prev)
+        rs = [r for r in load(pd) if r.get("k") != "start"]
+        if not rs:
+            continue
+        per = PERIOD.get(prev, prev)
+        periods.append(per)
+        out += [{**r, "period": per, **({"id": f"{r['id']}@{prev}"} if r.get("id") else {})} for r in rs]
+    rows = load(d)
+    if periods:
+        periods.append(own or "paper")
+        rows = [{**r, "period": own} for r in rows]
+    return out + rows, periods
+
+
 WATCH_FILE, WATCH_EVERY_S, WATCH_STALE_S = "watching.json", 15, 120
 WATCH_NEAR = 0.5            # watch list also shows coins at >= half the bar (would be skipped if they stay under it)
 WATCH_AHEAD_S = 8 * 3600    # next settlements up to 8 h out
@@ -1171,13 +1252,14 @@ def book_feed(d, now=time.time):
     name = os.path.basename(os.path.normpath(d))
     if not os.path.exists(os.path.join(d, "trades.jsonl")):
         return {"name": name, "dir": d, "exists": False}
-    rows = load(d)
+    rows, periods = load_history(d)
+    own_rows = [r for r in rows if r.get("k") == "start"]
     st = {}
     try:
         st = json.load(open(os.path.join(d, "state.json")))
     except (OSError, ValueError):
         pass
-    starts = [r for r in rows if r.get("k") == "start"]
+    starts = own_rows
     cfg = (starts[-1].get("cfg") if starts else {}) or {}
     keep = ("mode", "side", "thr", "venue_thr", "venues", "lead_s", "min_lead_s", "fund_guard_s", "flip_s", "exit_s", "lev", "size_x",
             "max_notional", "min_notional", "slip_cap", "stop_pct", "day_loss_pct", "start_eq", "real")
@@ -1210,11 +1292,20 @@ def book_feed(d, now=time.time):
                            "why": r.get("why"), "net": r.get("net"), "ret_pct": r.get("ret_pct"),
                            "funding": r.get("funding"), "funding_pred": r.get("funding_pred"),
                            "f_paid": r.get("f_paid"), "run_pnl": r.get("run_pnl"), "fade_pnl": r.get("fade_pnl"),
-                           "fees": r.get("fees"), "late_ms": e.get("late_ms"), "walk": e.get("walk")})
-    return {"name": name, "dir": d, "exists": True, "label": book_label(cfg), "cfg": cfg,
+                           "fees": r.get("fees"), "late_ms": e.get("late_ms"), "walk": e.get("walk"),
+                           "period": r.get("period")})
+    if periods:     # paper equity across the whole history: own equity + earlier books' realised P&L per venue
+        eq = dict(eq)
+        for r in closes:
+            if r.get("period") != periods[-1]:
+                eq[r.get("v")] = eq.get(r.get("v"), start_eq) + (r.get("net") or 0.0)
+    first_t = next((r.get("t") for r in rows if r.get("t")), None)
+    return {"name": name, "dir": d, "exists": True, "cfg": cfg,
+            "label": book_label(cfg) + (f" (incl. {', '.join(periods[:-1])})" if periods else ""),
+            "periods": {p: _stats([r for r in closes if r.get("period") == p]) for p in periods},
             "mode": "LIVE" if cfg.get("real") else "DRY", "killed": os.path.exists(os.path.join(d, "KILL")),
             "running": bool(last_ts and now() - last_ts < FEED_ALIVE_S), "last_ts": last_ts,
-            "started_ts": starts[0].get("t") if starts else None, "restarts": max(len(starts) - 1, 0),
+            "started_ts": first_t if periods else (starts[0].get("t") if starts else None), "restarts": max(len(starts) - 1, 0),
             "start_usd": start_eq * len(venues), "nav_usd": round(sum(eq.get(v, start_eq) for v in venues), 2),
             "eq": {v: round(eq.get(v, start_eq), 2) for v in venues}, "day": st.get("day"),
             "open": list((st.get("open") or {}).values()), "stats": {"ALL": _stats(closes),
@@ -1348,8 +1439,24 @@ def print_watch(d, now=time.time):
 
 def cmd_report(a):
     print_watch(a.dir)
-    rows = load(a.dir)
+    rows, periods = load_history(a.dir)
     closes = with_paid(rows)
+    if periods:
+        prev = HISTORY_OF.get(os.path.basename(os.path.normpath(a.dir)), ())
+        print(f"complete history: {' then '.join(periods)}"
+              + (f" (earlier book(s): {', '.join(prev)})" if prev else "")
+              + (f"; '{BACKFILL_PERIOD}' = recorder book reads, not paper fills" if BACKFILL_PERIOD in periods else ""))
+        for p in periods:
+            rs = [r for r in closes if r.get("period") == p]
+            if rs:
+                net = [r["net"] for r in rs]
+                ret = sorted(r["ret_pct"] for r in rs)
+                print(f"  {p:<11} n {len(rs):>4}  net ${sum(net):>9,.2f}  mean {sum(ret) / len(ret):+.3f}%  "
+                      f"median {ret[len(ret) // 2]:+.3f}%  win {sum(1 for x in net if x > 0) / len(net) * 100:.0f}%  "
+                      f"{time.strftime('%m-%d %H:%M', time.gmtime(rs[0]['t']))} .. "
+                      f"{time.strftime('%m-%d %H:%M', time.gmtime(rs[-1]['t']))} UTC")
+            else:
+                print(f"  {p:<11} n    0")
     skips = [r for r in rows if r.get("k") == "skip"]
     fr = [r for r in rows if r.get("k") == "fund"]
     if fr:
@@ -1557,6 +1664,32 @@ def replay_trades(rows, live_lines):
     return out
 
 
+def cmd_backfill(a):
+    """Write DIR/backfill.jsonl: the book's rule on recorder settlements before its paper history starts."""
+    rows = load(a.dir)
+    starts = [r for r in rows if r.get("k") == "start"]
+    cfg = (starts[-1].get("cfg") if starts else {}) or {}
+    if cfg.get("mode") != "fade":
+        sys.exit("backfill is for fade books only (BOTH has the replay command)")
+    hist = [r for r in load_history(a.dir)[0] if r.get("period") != BACKFILL_PERIOD and r.get("t")]
+    before = min(r["t"] for r in hist) if hist else time.time()
+    out = backfill_rows(cfg, _live_lines(a.live), before)
+    p = os.path.join(a.dir, BACKFILL_FILE)
+    with open(p + ".tmp", "w") as fh:
+        for r in out:
+            fh.write(json.dumps(r) + "\n")
+    os.replace(p + ".tmp", p)
+    cl = [r for r in out if r["k"] == "close"]
+    net = sum(r["net"] for r in cl)
+    print(f"{a.dir}: exit +{cfg.get('exit_s')} s, |f| >= {cfg.get('thr')}%, ${cfg.get('max_notional')}/trade; "
+          f"recorder settlements before {time.strftime('%m-%d %H:%M', time.gmtime(before))} UTC -> {len(cl)} trades, "
+          f"net ${net:,.2f}" + (f", mean {sum(r['ret_pct'] for r in cl) / len(cl):+.3f}%, "
+                                 f"win {sum(1 for r in cl if r['net'] > 0) / len(cl) * 100:.0f}%" if cl else ""))
+    for r in cl:
+        print(f"  {r['v']:<7} {r['sym']:<16} {time.strftime('%m-%d %H:%M', time.gmtime(r['t']))}  net ${r['net']:+8.2f}  {r['ret_pct']:+.2f}%")
+    print(f"wrote {p} ({len(out)} rows)")
+
+
 def cmd_replay(a):
     """What BOTH would have made with a later run-leg entry (needs the fundlive recorder's live.jsonl: --live path/url)."""
     res = replay_trades(load(a.dir), _live_lines(a.live))
@@ -1648,7 +1781,7 @@ def cmd_check(a):
 
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
-    ap.add_argument("cmd", choices=["run", "status", "report", "stop", "resume", "flatten", "check", "mexc-probe", "serve", "books", "end", "audit", "replay"])
+    ap.add_argument("cmd", choices=["run", "status", "report", "stop", "resume", "flatten", "check", "mexc-probe", "serve", "books", "end", "audit", "replay", "backfill"])
     ap.add_argument("--dirs", default="/data/drift,/data/drift_both10s,/data/drift_fade1,/data/drift_fade2,/data/drift_fade15", help="serve/books: book dirs")
     ap.add_argument("--port", type=int, default=8090, help="serve: port")
     ap.add_argument("--host", default="::", help="serve: bind address (:: = Fly private network)")
@@ -1659,7 +1792,7 @@ def main(argv=None):
     ap.add_argument("--raw", default=None, help="audit: original log to audit (a trades.jsonl.bak-* file)")
     ap.add_argument("--fix", action="store_true", help="audit: correct the book (book stopped)")
     a = ap.parse_args(argv)
-    if a.cmd not in ("serve", "replay"):     # serve binds [::] and replay reads the recorder over Fly private net (IPv6); trading stays IPv4
+    if a.cmd not in ("serve", "replay", "backfill"):     # serve binds [::] and replay reads the recorder over Fly private net (IPv6); trading stays IPv4
         force_ipv4()
     if a.cmd == "run":
         import fcntl

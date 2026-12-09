@@ -613,3 +613,52 @@ def test_watch_list_shows_coins_ahead_and_under_bar_with_depth(tmp_path, capsys)
     tr.main(["report", "--dir", str(tmp_path)])
     out = capsys.readouterr().out
     assert "1 clear the bar, 1 under it" in out and "in    30 m" in out and "$1k walk" in out
+
+
+def _fade_book(d, name, exit_s, t0, trades):
+    p = d / name
+    p.mkdir()
+    rows = [{"t": t0, "k": "start", "cfg": {"mode": "fade", "exit_s": exit_s, "thr": 0.5, "venues": ["bybit", "gate"],
+                                            "max_notional": 1000, "start_eq": 5000, "flip_s": 1}}]
+    for i, (net, side) in enumerate(trades):
+        eid = f"bybit|C{i}USDT|{t0 + 600 * (i + 1)}"
+        rows += [{"t": t0 + 600 * i + 1, "k": "enter", "id": eid, "v": "bybit", "sym": f"C{i}USDT", "T": t0, "f": 0.01,
+                  "side": side, "usd": 1000, "qty": 10, "px": 100, "fees": 0.55, "leg": "fade"},
+                 {"t": t0 + 600 * i + 2, "k": "close", "id": eid, "v": "bybit", "sym": f"C{i}USDT", "why": "exit",
+                  "leg": "fade", "net": net, "ret_pct": net / 10, "usd": 1000, "funding": 0.0, "fade_pnl": net, "fees": 1.1}]
+    (p / "trades.jsonl").write_text("".join(json.dumps(r) + "\n" for r in rows))
+    return p
+
+
+def test_fade15_history_merges_short_only_and_recorder_backfill(tmp_path, capsys):
+    t0 = 1_000_000.0
+    _fade_book(tmp_path, "drift_short15", 900, t0, [(10.0, -1), (-4.0, -1)])
+    own = _fade_book(tmp_path, "drift_fade15", 900, t0 + 9000, [(7.0, 1)])
+    snap = lambda i, o, t, px: {"k": "snap", "id": i, "o": o, "t": t, "buy": {"2000": px * 1.001}, "sell": {"2000": px * 0.999}}
+    live = []
+    for j, (f, p1, p2, v) in enumerate([(-0.012, 100, 95, "bybit"), (0.02, 50, 51, "gate"), (-0.002, 10, 9, "bybit"),
+                                        (-0.03, 10, 9, "okx")]):
+        T = t0 - 10000 + 3600 * j
+        i = f"{v}|B{j}USDT|{T}"
+        live += [snap(i, 1, T + 1, p1), snap(i, 900, T + 900, p2),
+                 {"k": "done", "id": i, "v": v, "sym": f"B{j}USDT", "T": T, "f_pred": f}]
+    T = t0 + 100                                   # after the paper history started: not backfilled
+    live += [snap("bybit|LATEUSDT|x", 1, T + 1, 1), snap("bybit|LATEUSDT|x", 900, T + 900, 2),
+             {"k": "done", "id": "bybit|LATEUSDT|x", "v": "bybit", "sym": "LATEUSDT", "T": T, "f_pred": -0.05}]
+    lf = tmp_path / "live.jsonl"
+    lf.write_text("".join(json.dumps(r) + "\n" for r in live))
+    tr.main(["backfill", "--dir", str(own), "--live", str(lf)])
+    out = capsys.readouterr().out
+    assert "-> 2 trades" in out                     # under bar (0.2%) and okx (not in venues) and late one left out
+    rows, periods = tr.load_history(str(own))
+    assert periods == ["recorder backfill", "short-only", "both sides"]
+    cl = {r["sym"]: r for r in tr.with_paid(rows)}
+    assert cl["B0USDT"]["net"] > 40 and 10 < cl["B1USDT"]["net"] < 20   # neg f: short fade 100 -> 95; pos f: long fade 50 -> 51
+    assert cl["B0USDT"]["period"] == "recorder backfill" and cl["B1USDT"]["mode"] == "BACKFILL"
+    fd = tr.book_feed(str(own))
+    assert fd["stats"]["ALL"]["n"] == 5 and set(fd["periods"]) == set(periods)
+    assert fd["periods"]["short-only"]["net"] == 6.0 and "incl." in fd["label"]
+    assert {c["period"] for c in fd["closes"]} == set(periods)
+    tr.main(["report", "--dir", str(own)])
+    out = capsys.readouterr().out
+    assert "complete history: recorder backfill then short-only then both sides" in out
