@@ -488,3 +488,34 @@ def test_audit_fixes_the_old_race(tmp_path, capsys):
     assert abs(f["net"] - (f["run_pnl"] + f["funding"] + f["fade_pnl"] - f["fees"])) < 1e-6
     st = json.load(open(os.path.join(tmp_path, "state.json")))
     assert abs(st["eq"]["bybit"] - (1000 + f["net"])) < 1e-6
+
+
+def test_replay_prices_late_run_entry_on_recorder_reads(tmp_path, capsys):
+    t, c = mk(tmp_path)
+    T = c.t + 900
+    t.consider("bybit", "RUSDT", -0.02, T)
+    eid = f"bybit|RUSDT|{T}"
+    t.enter(eid)
+    c.t = T + 1
+    t.flip(eid)
+    c.t = T + 120
+    t.close(eid)
+    rows = tr.load(str(tmp_path))
+    fl = [r for r in rows if r["k"] == "flip"][0]
+    en = [r for r in rows if r["k"] == "enter"][0]
+
+    def snap(o, t_, ask):
+        return json.dumps({"k": "snap", "id": eid, "o": o, "t": t_, "buy": {"2000": ask}, "sell": {"2000": ask * 0.999}})
+    lines = [snap(-10, T - 9.5, fl["px"]), snap(-3, T - 0.2, fl["px"])]   # -3 s read landed too late: skipped
+    res = tr.replay_trades(rows, lines)
+    r = res[0]
+    assert "-10s" in r["alt"] and "-3s" not in r["alt"]
+    close_net = r["net"]
+    # long entered at the flip price: run P&L 0, so alt = net - booked run
+    assert abs(r["alt"]["-10s"] - (close_net - fl["run_pnl"])) < 1e-6
+    p = tmp_path / "live.jsonl"
+    p.write_text("\n".join(lines) + "\n")
+    tr.main(["replay", "--dir", str(tmp_path), "--live", str(p)])
+    out = capsys.readouterr().out
+    assert "1 BOTH trades" in out and "-10s  n   1" in out
+    assert en["side"] == 1

@@ -1354,6 +1354,78 @@ def cmd_audit(a):
     print(f"fixed: backup {bak}; restart the book with its usual run command")
 
 
+REPLAY_LEADS = [(900, "-15m", 840), (300, "-5m", 240), (60, "-1m", 30), (10, "-10s", 1), (5, "-5s", 1), (3, "-3s", 0.5)]
+
+
+def _live_lines(src):
+    if src.startswith("http"):
+        with urllib.request.urlopen(src, timeout=60) as r:
+            for ln in r:
+                yield ln.decode(errors="replace")
+    else:
+        with open(src) as fh:
+            yield from fh
+
+
+def replay_trades(rows, live_lines):
+    """BOTH trades re-run with the run leg entered later, priced on the fundlive recorder's real book read at that lead
+    (VWAP $2k, the recorder's smallest size) for the same venue / contract / settlement. Funding (paid), flip, fade and
+    fees as booked. -> list of {trade fields, alt: {lab: net}}."""
+    closes = {r["id"]: r for r in with_paid(rows)}
+    flips = {r["id"]: r for r in rows if r.get("k") == "flip"}
+    ents = {r["id"]: r for r in rows if r.get("k") == "enter" and r.get("leg") == "run"}
+    ids = {i for i in ents if i in flips and i in closes}
+    snaps = {}
+    for ln in live_lines:
+        if '"snap"' not in ln:
+            continue
+        try:
+            r = json.loads(ln)
+        except ValueError:
+            continue
+        if r.get("k") == "snap" and r.get("id") in ids and not r.get("err"):
+            snaps.setdefault(r["id"], {})[r["o"]] = r
+    out = []
+    for i in sorted(ids, key=lambda x: ents[x]["T"]):
+        e, fl, c = ents[i], flips[i], closes[i]
+        d, qty, T = e["side"], e["qty"], e["T"]
+        S = snaps.get(i, {})
+        alt = {}
+        for lead, lab, late in REPLAY_LEADS:
+            r0 = S.get(-lead)
+            if not r0 or r0["t"] > T - late:
+                continue
+            pa = fundlive.price(r0, d, 2000)
+            if pa:
+                alt[lab] = c["net"] - (fl.get("run_pnl") or 0.0) + d * qty * (fl["px"] - pa)
+        out.append({"id": i, "v": e["v"], "sym": e["sym"], "T": T, "f": c.get("f_paid") or e["f"], "net": c["net"],
+                    "run": fl.get("run_pnl") or 0.0, "funding": c.get("funding") or 0.0, "alt": alt, "reads": len(S)})
+    return out
+
+
+def cmd_replay(a):
+    """What BOTH would have made with a later run-leg entry (needs the fundlive recorder's live.jsonl: --live path/url)."""
+    res = replay_trades(load(a.dir), _live_lines(a.live))
+    labs = [lab for _, lab, _ in REPLAY_LEADS]
+    print(f"{len(res)} BOTH trades in {a.dir}; {sum(1 for r in res if r['reads'])} matched in the recorder. "
+          "Late entry priced on the recorder's real book at that lead ($2k VWAP); funding (paid), flip, fade, fees as booked.")
+    print(f"{'T (UTC)':<12} {'venue':<7} {'contract':<14} {'f %':>7} {'actual':>8} {'run':>8}  " +
+          "  ".join(f"{x:>7}" for x in labs))
+    for r in res:
+        print(f"{time.strftime('%m-%d %H:%M', time.gmtime(r['T'])):<12} {r['v']:<7} {r['sym'][:14]:<14} {r['f'] * 100:>+7.3f} "
+              f"{r['net']:>+8.2f} {r['run']:>+8.2f}  " +
+              "  ".join(f"{r['alt'][x]:>+7.2f}" if x in r["alt"] else f"{'-':>7}" for x in labs))
+    print("\ntotals per entry lead, over the trades that have a recorder read at that lead (actual = same trades as booked):")
+    for x in labs:
+        rs = [r for r in res if x in r["alt"]]
+        if rs:
+            n_alt = [r["alt"][x] for r in rs]
+            print(f"  {x:>5}  n {len(rs):>3}  actual ${sum(r['net'] for r in rs):>+8.2f}  -> ${sum(n_alt):>+8.2f}  "
+                  f"(win {sum(1 for v in n_alt if v > 0) / len(rs) * 100:.0f}%)")
+    print("caveat: at -10/-5/-3 s the funding is kept as paid; Bybit (+-5 s) and MEXC (up to 15 s) may not count a position "
+          "opened that late, so those rows are the best case.")
+
+
 def cmd_status(a):
     st = json.load(open(os.path.join(a.dir, "state.json"))) if os.path.exists(os.path.join(a.dir, "state.json")) else {}
     print(json.dumps({"mode": "LIVE" if Cfg().real else "DRY", "killed": os.path.exists(os.path.join(a.dir, "KILL")),
@@ -1422,16 +1494,17 @@ def cmd_check(a):
 
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
-    ap.add_argument("cmd", choices=["run", "status", "report", "stop", "resume", "flatten", "check", "mexc-probe", "serve", "books", "end", "audit"])
+    ap.add_argument("cmd", choices=["run", "status", "report", "stop", "resume", "flatten", "check", "mexc-probe", "serve", "books", "end", "audit", "replay"])
     ap.add_argument("--dirs", default="/data/drift,/data/drift_both10s,/data/drift_fade1,/data/drift_fade2,/data/drift_fade15", help="serve/books: book dirs")
     ap.add_argument("--port", type=int, default=8090, help="serve: port")
     ap.add_argument("--host", default="::", help="serve: bind address (:: = Fly private network)")
     ap.add_argument("--symbol", default="DOGE_USDT", help="mexc-probe contract")
     ap.add_argument("--dir", default="/data/drift")
     ap.add_argument("--hours", type=float, default=1e9)
+    ap.add_argument("--live", default="/tmp/fl/live.jsonl", help="replay: fundlive live.jsonl path or http url")
     ap.add_argument("--fix", action="store_true", help="audit: correct the book (book stopped)")
     a = ap.parse_args(argv)
-    if a.cmd != "serve":     # serve binds [::] for Fly's private network; trading sockets stay IPv4
+    if a.cmd not in ("serve", "replay"):     # serve binds [::] and replay reads the recorder over Fly private net (IPv6); trading stays IPv4
         force_ipv4()
     if a.cmd == "run":
         import fcntl

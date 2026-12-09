@@ -2,6 +2,10 @@
 
 Full dated status history of this repo, moved verbatim out of CLAUDE.md on 2026-11-28 to keep CLAUDE.md small. Newest entries first. Add detailed entries here; keep only a short summary in CLAUDE.md "Current state".
 
+### 2026-12-09 ~09:45 UTC: BOTH replay with a later run-leg entry
+- After audit --fix BOTH /data/drift = 21 trades +$70.52 (+0.34%, 57% win; funding $279.75 paid, run -$330, fade +$157, fees $36); the 3 removed duplicate rows were all Bybit (ZETA + 2 rows booked ~$78 below their parts).
+- Jerome: 'can we see what would have happened?' -> `trader.py replay` (md5 09e61ab5): each BOTH trade's run leg re-entered at -15m/-5m/-1m/-10s/-5s/-3s on the fundlive recorder's book read for the same settlement (ask/bid VWAP $2k, read must land before T - late), funding (paid), flip, fade and fees as booked. Reads the recorder's live.jsonl over Fly private networking (http.server on helper fundrift). -10/-5/-3 s rows keep the funding = best case (Bybit +-5 s, MEXC up to 15 s).
+
 ### 2026-12-09 ~09:40 UTC: drift trader double-booking fix (ZETA)
 - Jerome: two identical BOTH rows, 12-09 09:02 bybit ZETAUSDT, f -2.0%, long $1k, +$68.67 each, run 0.00, funding 18.70 (pred 20.48), fade +9.07, fees 3.36. Net didn't add up (parts = +$24.41).
 - Cause: enter/flip/close ran in a 16-thread pool with no per-trade lock. The flip ran twice: both read the run leg, the first moved the position to the fade leg, the second priced its 'run' P&L against the first flip's fill on the same cached book (= 0.00) and added the funding again; both pushed a close, and two closes on the same book logged the same row twice and added the net to equity twice. Reproduced offline (tests).
