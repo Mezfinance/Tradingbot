@@ -369,6 +369,29 @@ def side_tables(rows, title, sets, size, mid=None):
                       + (f"  ex-top3 {e3[0] * 100:+6.2f}% ({e3[1]})" if e3 else "  ex-top3 n/a") + hv)
 
 
+def coin_rows(a, rows, label):
+    """--coin X: keep only rows whose coin contains X (AAPL matches AAPL, AAPLX, AAPLUSDT) and print each trade."""
+    if not getattr(a, "coin", ""):
+        return rows
+    c = a.coin.upper()
+    rows = [r for r in rows if c in str(r[1]).upper()]
+    print(f"\n##### {label}: {c} trades ({len(rows)})")
+    for r in sorted(rows, key=lambda r: r[2]):
+        f = r[6] if len(r) > 6 and r[6] is not None else None
+        print(f"    {time.strftime('%Y-%m-%d %H:%M', time.gmtime(r[2]))}  {r[0]:<7} {str(r[1]):<10} "
+              f"f {f * 100:+.3f}%  " if f is not None else
+              f"    {time.strftime('%Y-%m-%d %H:%M', time.gmtime(r[2]))}  {r[0]:<7} {str(r[1]):<10} f   n/a    ",
+              end="")
+        print(f"iv {r[3] or 0:g}h  {r[4]:<5}  net {r[5] * 100:+.2f}%")
+    if rows:
+        xs = [r[5] for r in rows]
+        sh = [r[5] for r in rows if r[4] == "short"]
+        print(f"    all: n {len(xs)} mean {stt.mean(xs) * 100:+.2f}% win {sum(x > 0 for x in xs) / len(xs):.0%}"
+              + (f"   shorts: n {len(sh)} mean {stt.mean(sh) * 100:+.2f}% win {sum(x > 0 for x in sh) / len(sh):.0%}"
+                 if sh else ""))
+    return rows
+
+
 def cmd_sides(a):
     """Fade LONGS (after positive funding) vs SHORTS (after negative funding) by funding interval, at $size, hold
     --exit s: recorder book reads (--live), the drift books' own closes + recorder backfill rows (--dirs) and/or the
@@ -393,7 +416,8 @@ def cmd_sides(a):
             r = fundxv.trade(e, ("FADE", h), na, ca, flush)
             if r:
                 rows.append((e["v"], e["base"], e["T"], interval_at(fund.get(e["v"], {}).get(e["sym"], []), e["T"]),
-                             "long" if e["f"] > 0 else "short", r["net"]))
+                             "long" if e["f"] > 0 else "short", r["net"], e["f"]))
+        rows = coin_rows(a, rows, "BACKTEST")
         if rows:
             rows.sort(key=lambda r: r[2])
             t0, t1 = rows[0][2], rows[-1][2]
@@ -421,7 +445,8 @@ def cmd_sides(a):
             if not (p_in and p_out):
                 continue
             net = -d * (p_out / p_in - 1) - 2 * fundxv.FEES[e["v"]]
-            rows.append((e["v"], e["base"], e["T"], iv.get(e["v"], e["sym"], e["T"]), "long" if f > 0 else "short", net))
+            rows.append((e["v"], e["base"], e["T"], iv.get(e["v"], e["sym"], e["T"]), "long" if f > 0 else "short", net, f))
+        rows = coin_rows(a, rows, "RECORDER")
         if rows:
             t0, t1 = rows[0][2], rows[-1][2]
             side_tables(rows, f"RECORDER: FADE +1s -> +{a.exit // 60}m, ${a.size:,.0f} VWAP on real book reads, "
@@ -452,7 +477,9 @@ def cmd_sides(a):
                 if not T or side is None:
                     continue
                 sd = "long" if (side == 1 or str(side).lower() in ("long", "buy")) else "short"
-                rows.append((c["v"], c["sym"], T, iv.get(c["v"], c["sym"], T), sd, (c.get("ret_pct") or 0) / 100))
+                rows.append((c["v"], c["sym"], T, iv.get(c["v"], c["sym"], T), sd, (c.get("ret_pct") or 0) / 100,
+                             e.get("f")))
+            rows = coin_rows(a, rows, f"{d} {tag}")
             if rows:
                 side_tables(rows, f"{d} {tag}: {len(rows)} closed (net % after fees; $ column = mean x $size x n)",
                             sets, a.size)
@@ -489,6 +516,7 @@ def main(argv=None):
     p.add_argument("--thr", type=float, default=0.5)
     p.add_argument("--exit", type=int, default=900)
     p.add_argument("--size", type=float, default=1000)
+    p.add_argument("--coin", default="", help="only this coin (substring, e.g. AAPL), each trade listed")
     p = sp.add_parser("books")
     p.add_argument("--dirs", default="/data/drift_fade1,/data/drift_fade2,/data/drift_fade15,/data/drift_live")
     a = ap.parse_args(argv)

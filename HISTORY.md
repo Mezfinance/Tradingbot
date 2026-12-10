@@ -2,6 +2,10 @@
 
 Full dated status history of this repo, moved verbatim out of CLAUDE.md on 2026-11-28 to keep CLAUDE.md small. Newest entries first. Add detailed entries here; keep only a short summary in CLAUDE.md "Current state".
 
+### 2026-12-10 ~06:20 UTC: fundiv sides --coin (AAPL 15 min fade)
+
+Jerome: keep commodities / tokenised stocks in the live Bitget book (NATGAS did well); what has AAPL done in the 15 min after funding <= -0.5%, on the recorder and the backtest? `fundiv.py sides --coin AAPL` (md5 90847c53) keeps only rows whose coin contains the string and prints every trade (time, venue, coin, f, interval, side, net) plus n / mean / win for all and shorts, for each source (xv backtest, recorder, book dirs) before the usual tables. Results pending.
+
 ### 2026-12-10 ~03:15 UTC: drift `status` shows the running book's mode
 
 Jerome saw `status` print mode DRY for the live Bitget book while its log beats said LIVE. Cause: `cmd_status` built a Cfg from the shell's env, which has no DRIFT_LIVE_CONFIRM. Now it reads `mode` from the book's last `start` row (`mode_from` says which row). The day record (d 2026-12-09 at 03:06 UTC on 12-10) is not a halt bug: `roll_day` runs at the first entry check of a new UTC day, before `day_halted`, so the halt always tests the current day; status adds a `day_note` while the record is from an earlier day. Entry lag (live late_ms 2.3-3.0 s vs paper ~1.15 s: 1 s is the designed T+1 s, the rest is ~6-8 signed Bitget calls each on a fresh TLS connection) was looked at and dropped for now by Jerome; live order path unchanged. trader md5 2b11d7d3.
