@@ -92,7 +92,17 @@ def _iv_bitget(sym):
     return (ts[-1] - ts[-2]) / 3.6e6 if len(ts) >= 2 and ts[-2] > 0 else 0
 
 
-IV_READERS = {"bitget": _iv_bitget, "hl": lambda s: 1.0}
+def _iv_bybit(sym):
+    """12-10: Bybit instruments-info fundingInterval (minutes) -> hours."""
+    d = fundlive.get(f"https://api.bybit.com/v5/market/instruments-info?category=linear&symbol={sym}") or {}
+    x = ((d.get("result") or {}).get("list") or [{}])[0]
+    try:
+        return float(x.get("fundingInterval") or 0) / 60.0
+    except (TypeError, ValueError):
+        return 0
+
+
+IV_READERS = {"bitget": _iv_bitget, "bybit": _iv_bybit, "hl": lambda s: 1.0}
 
 
 def interval_h(v, sym, ttl=300):
@@ -369,6 +379,67 @@ class BybitExec:
 
     def account(self):
         return self._req("GET", "/v5/account/info")
+
+    def available(self):
+        """12-10: free margin. totalAvailableBalance (cross/portfolio); in ISOLATED_MARGIN Bybit leaves the
+        account-level fields empty, so fall back to the USDT coin row: wallet balance - position IM - order IM."""
+        d = self._req("GET", "/v5/account/wallet-balance", {"accountType": "UNIFIED"})
+        a = (d.get("list") or [{}])[0]
+        if str(a.get("totalAvailableBalance") or "").strip():
+            return _f(a.get("totalAvailableBalance"))
+        for c in a.get("coin") or []:
+            if c.get("coin") == "USDT":
+                return _f(c.get("walletBalance")) - _f(c.get("totalPositionIM")) - _f(c.get("totalOrderIM"))
+        raise LiveError("bybit available: no USDT row")
+
+    def probe_order(self, sym="DOGEUSDT", far=0.85):
+        """12-10 order-permission probe (like bitget-probe): account margin mode + equity + free margin, then ONE
+        post-only limit BUY of the minimum size at `far` x last (15% under market: cannot fill; Bybit rejects limit
+        prices too far from mark), one-way positionIdx 0 (the executor's mode), cancelled at once, then the open-order
+        count. Changes no settings (no leverage / margin-mode call)."""
+        out = []
+        try:
+            acct = self.account()
+            out.append(("account", {k: acct.get(k) for k in ("unifiedMarginStatus", "marginMode", "isMasterTrader")}))
+            ok = acct.get("marginMode") == "ISOLATED_MARGIN"
+            out.append(("margin mode check", "OK (ISOLATED_MARGIN)" if ok else
+                        f"NOT READY: {acct.get('marginMode')} -> set the account to Isolated Margin before live"))
+            out.append(("equity", self.equity()))
+            try:
+                out.append(("available", self.available()))
+            except LiveError as e:
+                out.append(("available", str(e)))
+        except LiveError as e:
+            out.append(("account", str(e)))
+            return out
+        code, tk = self.http("GET", f"{self.B}/v5/market/tickers?category=linear&symbol={sym}", None, None)
+        last = _f((((tk or {}).get("result") or {}).get("list") or [{}])[0].get("lastPrice"))
+        if not last:
+            out.append(("abort", f"no last price (HTTP {code})"))
+            return out
+        step, mn, mnot = self.lot(sym)
+        d = self._req("GET", "/v5/market/instruments-info", {"category": "linear", "symbol": sym})
+        tick = _f((((d.get("list") or [{}])[0]).get("priceFilter") or {}).get("tickSize"), 1e-5)
+        px = math.floor(last * far / tick) * tick
+        qty = max(mn, math.ceil(mnot * 1.1 / px / step) * step) if step else mnot * 1.1 / px
+        link = f"mzfqprobe{int(self.now())}"
+        body = {"category": "linear", "symbol": sym, "side": "Buy", "orderType": "Limit", "qty": f"{qty:.12g}",
+                "price": f"{px:.12g}", "timeInForce": "PostOnly", "orderLinkId": link, "positionIdx": 0}
+        out.append(("order", {"last": last, "price": body["price"], "qty": body["qty"]}))
+        try:
+            r = self._req("POST", "/v5/order/create", body)
+            out.append(("placed", {"orderId": r.get("orderId")}))
+        except LiveError as e:
+            out.append(("placed", f"REJECTED: {e}"))
+            return out
+        try:
+            self._req("POST", "/v5/order/cancel", {"category": "linear", "symbol": sym, "orderLinkId": link})
+            out.append(("cancel", "ok"))
+        except LiveError as e:
+            out.append(("cancel", f"FAILED: {e} -> cancel {sym} by hand in the Bybit app"))
+        d = self._req("GET", "/v5/order/realtime", {"category": "linear", "symbol": sym})
+        out.append(("open orders on " + sym, len(d.get("list") or [])))
+        return out
 
     def book(self, sym):
         return self.feed.book("bybit", sym)
@@ -1853,7 +1924,7 @@ CFG_ENV = {"thr": "DRIFT_THR", "venue_thr": "DRIFT_VENUE_THR", "venues": "DRIFT_
            "max_open": "DRIFT_MAX_OPEN", "min_interval_h": "DRIFT_MIN_INTERVAL_H"}
 
 
-RESTART_OVERRIDE = ("DRIFT_MIN_INTERVAL_H", "DRIFT_MAX_NOTIONAL", "DRIFT_SIZE_X", "DRIFT_THR")   # other stray DRIFT_* in the caller's env are ignored
+RESTART_OVERRIDE = ("DRIFT_MIN_INTERVAL_H", "DRIFT_MAX_NOTIONAL", "DRIFT_SIZE_X", "DRIFT_THR", "DRIFT_VENUES")   # other stray DRIFT_* in the caller's env are ignored
 
 
 def restart_env(cfg, base):
@@ -2322,6 +2393,19 @@ def cmd_mexc_probe(a):
         print(f"{step}: {json.dumps(res)}")
 
 
+def cmd_bybit_probe(a):
+    """12-10 Bybit order-permission probe (BybitExec.probe_order): margin mode, equity, ONE unfillable post-only limit
+    buy cancelled at once. Changes no settings. Needs BYBIT_DRIFT_KEY/_SECRET."""
+    force_ipv4()
+    e = os.environ
+    if not (e.get("BYBIT_DRIFT_KEY") and e.get("BYBIT_DRIFT_SECRET")):
+        print("BYBIT_DRIFT_KEY / BYBIT_DRIFT_SECRET not set")
+        return
+    ex = BybitExec(e["BYBIT_DRIFT_KEY"], e["BYBIT_DRIFT_SECRET"], None, 3)
+    for step, res in ex.probe_order(a.symbol or "DOGEUSDT"):
+        print(f"{step}: {json.dumps(res)}")
+
+
 def cmd_bitget_probe(a):
     """Order-permission probe on Bitget futures: ONE unfillable post-only limit buy (50% under market, minimum size),
     cancelled at once, then the open-order count. Changes no settings. Needs BITGET_DRIFT_KEY/_SECRET/_PASSPHRASE."""
@@ -2366,7 +2450,7 @@ def cmd_check(a):
 
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
-    ap.add_argument("cmd", choices=["run", "status", "report", "stop", "resume", "flatten", "check", "mexc-probe", "bitget-probe", "serve", "books", "end", "restart", "audit", "replay", "backfill"])
+    ap.add_argument("cmd", choices=["run", "status", "report", "stop", "resume", "flatten", "check", "mexc-probe", "bitget-probe", "bybit-probe", "serve", "books", "end", "restart", "audit", "replay", "backfill"])
     ap.add_argument("--dirs", default="/data/drift_live,/data/drift_live_paper,/data/drift,/data/drift_both10s,/data/drift_fade1,/data/drift_fade2,/data/drift_fade15", help="serve/books: book dirs")
     ap.add_argument("--port", type=int, default=8090, help="serve: port")
     ap.add_argument("--host", default="::", help="serve: bind address (:: = Fly private network)")

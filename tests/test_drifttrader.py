@@ -1043,3 +1043,86 @@ def test_status_reads_mode_from_last_start_row(tmp_path, capsys, monkeypatch):
     out = json.loads(capsys.readouterr().out)
     assert out["mode"] == "LIVE" and out["mode_from"].startswith("last start row")
     assert "rolls to" in out["day_note"]
+
+
+class FakeBybit:
+    """12-10: Bybit v5 replies for the probe / available / interval tests."""
+    def __init__(self, margin="ISOLATED_MARGIN", tab=""):
+        self.sent, self.margin, self.tab = [], margin, tab
+
+    def __call__(self, method, url, headers, body):
+        self.sent.append((method, url, headers, body))
+        if "/account/info" in url:
+            return 200, {"retCode": 0, "result": {"unifiedMarginStatus": 5, "marginMode": self.margin}}
+        if "wallet-balance" in url:
+            return 200, {"retCode": 0, "result": {"list": [{"totalEquity": "1500", "totalAvailableBalance": self.tab,
+                                                            "coin": [{"coin": "USDT", "walletBalance": "1500",
+                                                                      "totalPositionIM": "300", "totalOrderIM": "0"}]}]}}
+        if "tickers" in url:
+            return 200, {"retCode": 0, "result": {"list": [{"lastPrice": "0.2"}]}}
+        if "instruments-info" in url:
+            return 200, {"retCode": 0, "result": {"list": [{"lotSizeFilter": {"qtyStep": "1", "minOrderQty": "1",
+                                                                              "minNotionalValue": "5"},
+                                                            "priceFilter": {"tickSize": "0.00001"}}]}}
+        if "/order/realtime" in url:
+            return 200, {"retCode": 0, "result": {"list": []}}
+        return 200, {"retCode": 0, "result": {"orderId": "1"}}
+
+
+def test_bybit_probe_post_only_cancel_no_settings():
+    http = FakeBybit()
+    ex = tr.BybitExec("k", "s", None, 3, http=http, now=lambda: 1700000000.0)
+    out = dict(ex.probe_order("DOGEUSDT"))
+    b = json.loads([x for x in http.sent if x[1].endswith("/order/create")][0][3])
+    assert b["timeInForce"] == "PostOnly" and b["orderType"] == "Limit" and b["side"] == "Buy" and b["positionIdx"] == 0
+    assert float(b["price"]) < 0.2 * 0.9 and float(b["qty"]) * float(b["price"]) >= 5
+    assert out["cancel"] == "ok" and out["open orders on DOGEUSDT"] == 0 and out["margin mode check"].startswith("OK")
+    assert out["available"] == 1200                      # isolated: account field empty -> USDT row
+    assert not [x for x in http.sent if "set-leverage" in x[1] or "set-margin" in x[1]]
+
+
+def test_bybit_probe_flags_cross_margin_and_available_field():
+    http = FakeBybit(margin="REGULAR_MARGIN", tab="900")
+    ex = tr.BybitExec("k", "s", None, 3, http=http, now=lambda: 1700000000.0)
+    out = dict(ex.probe_order("DOGEUSDT"))
+    assert out["margin mode check"].startswith("NOT READY") and out["available"] == 900
+
+
+def test_bybit_interval_and_restart_venues(monkeypatch):
+    import drifttrader.trader as T
+    T._IV.clear()
+    monkeypatch.setattr(T.fundlive, "get", lambda url, *a, **k: {"result": {"list": [{"fundingInterval": 240}]}})
+    assert T.interval_h("bybit", "KATUSDT") == 4.0
+    env = T.restart_env({"thr": 0.45, "venues": ["bitget"]}, {"DRIFT_VENUES": "bitget,bybit"})
+    assert T.Cfg(env).venues == ["bitget", "bybit"]
+
+
+def test_live_fade_bybit_enters_and_closes(tmp_path, monkeypatch):
+    import drifttrader.trader as T
+    T._IV.clear()
+    monkeypatch.setattr(T.fundlive, "get", lambda url, *a, **k: {"result": {"list": [{"fundingInterval": 480}]}})
+    env = {"DRIFT_LIVE_CONFIRM": tr.LIVE_CONFIRM, "DRIFT_MODE": "fade", "DRIFT_EXIT_S": "900", "DRIFT_THR": "0.5",
+           "DRIFT_VENUES": "bybit", "DRIFT_MIN_INTERVAL_H": "4"}
+    cfg = tr.Cfg(env)
+    c = Clock()
+
+    class H(FakeBybit):
+        def __call__(self, method, url, headers, body):
+            if "/order/realtime" in url and "orderLinkId" in url:
+                return 200, {"retCode": 0, "result": {"list": [{"orderStatus": "Filled", "cumExecQty": "10",
+                                                                "avgPrice": "100", "cumExecFee": "0.5"}]}}
+            if "/position/list" in url:
+                return 200, {"retCode": 0, "result": {"list": []}}
+            return super().__call__(method, url, headers, body)
+
+    http = H()
+    ex = tr.BybitExec("k", "s", FakeFeed(), cfg.lev, http=http, now=c)
+    t = tr.Trader(cfg, str(tmp_path), feed=FakeFeed(), execs={"bybit": ex}, env=env, now=c)
+    Tt = c.t + 900
+    t.consider("bybit", "KATUSDT", -0.008, Tt)
+    c.t = Tt + 1
+    t.enter(f"bybit|KATUSDT|{Tt}")
+    assert "bybit|KATUSDT" in t.book.open and t.book.open["bybit|KATUSDT"]["side"] == -1
+    creates = [json.loads(x[3]) for x in http.sent if x[1].endswith("/order/create")]
+    assert creates[0]["side"] == "Sell"
+    assert [x for x in http.sent if x[1].endswith("/trading-stop")]           # exchange stop set
