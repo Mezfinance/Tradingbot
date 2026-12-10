@@ -657,6 +657,9 @@ def cmd_rules(a):
                     for lo, hi in zip(thrs, thrs[1:]):
                         print(f"    {lo:g}% <= |f| < {hi:g}% (added) "
                               + _summ([(r[5], r[1], r[2]) for r in G if lo <= r[4] < hi], days, a.size, mid))
+                    if gname != ">= 4 h" and len(thrs) > 1:
+                        for th in thrs:
+                            _coins([(r[5], r[1]) for r in G if r[4] >= th], f"|f| >= {th:g}%")
         else:
             print("backtest: no events")
     if not a.live:
@@ -701,7 +704,7 @@ def cmd_rules(a):
                     break
         op = {int(t): x for t, x in (e.get("bars") or [])}
         bar = (o * (op[e["T"] + a.exit] / op[e["T"]] - 1) - 2 * fee) if op.get(e["T"]) and op.get(e["T"] + a.exit) else None
-        rows.append((e["v"], e["base"], e["T"], iv.get(e["v"], e["sym"], e["T"]), nets, base, bar, bool(hl)))
+        rows.append((e["v"], e["base"], e["T"], iv.get(e["v"], e["sym"], e["T"]), nets, base, bar, bool(hl), abs(f) * 100))
         if i % 50 == 0:
             print(f"  read {i}/{len(evs)}", flush=True)
             if cache_p:
@@ -716,33 +719,261 @@ def cmd_rules(a):
     nohl = sum(1 for r in rows if not r[7])
     print(f"\n##### (B) RECORDER (real book reads): FADE {'/'.join(sides)} +1s -> +{a.exit // 60}m, ${a.size:,.0f} VWAP, "
           f"{a.venues}, {len(rows)} settlements over {days:.1f} d ({time.strftime('%m-%d %H:%M', time.gmtime(t0))} .. "
-          f"{time.strftime('%m-%d %H:%M', time.gmtime(t1))} UTC). Recorder keeps |f| >= 0.5% only, so no 0.3% rows here.")
+          f"{time.strftime('%m-%d %H:%M', time.gmtime(t1))} UTC). Recorder keeps |f| >= 0.5% only (lower bars show only those).")
     print(f"  Stop = 1m high/low from the venue touches entry x (1 +- stop) -> exit there - {a.slip * 100:.1f}% slip; "
           f"{nohl} settlements had no bars (counted with no stop). Stop 0 = none.")
     for gname, gok in GROUPS_IV:
         for sname, vs in sets.items():
-            G = [r for r in rows if r[0] in vs and gok(r[3])]
-            if not G:
+            G0 = [r for r in rows if r[0] in vs and gok(r[3])]
+            if not G0:
                 continue
             print(f"\n  === {gname}, {sname} ===")
-            for sp in stops:
-                hit = sum(1 for r in G if sp > 0 and r[4][sp] != r[5])
-                print(f"    stop {sp:>3g}%  " + _summ([(r[4][sp], r[1], r[2]) for r in G], days, a.size, mid)
-                      + f"  stopped {hit}")
-            both = [r for r in G if r[6] is not None]
-            if both:
-                print(f"    fills, same {len(both)} settlements: BOOK +1s {stt.mean(r[5] for r in both) * 100:+.2f}% vs "
-                      f"BAR T open {stt.mean(r[6] for r in both) * 100:+.2f}% (bar - book = backtest optimism)")
-            if gname != ">= 4 h":
-                by = {}
-                for r in G:
-                    by.setdefault(r[1], []).append(r)
-                show = [0] + [sp for sp in stops if sp in (4, 8)] or stops[:2]
-                for c in sorted(by, key=lambda c: -len(by[c])):
-                    print(f"      {str(c):<10} n {len(by[c]):3d}  " + "  ".join(
-                        f"stop {sp:g}% {stt.mean(r[4][sp] for r in by[c]) * 100:+6.2f}%" for sp in show if sp in stops))
+            for th in thrs:
+                G = [r for r in G0 if r[8] >= th]
+                if len(thrs) > 1:
+                    print(f"   -- |f| >= {th:g}% --")
+                if not G:
+                    print("    (none)")
+                    continue
+                for sp in stops:
+                    hit = sum(1 for r in G if sp > 0 and r[4][sp] != r[5])
+                    print(f"    stop {sp:>3g}%  " + _summ([(r[4][sp], r[1], r[2]) for r in G], days, a.size, mid)
+                          + f"  stopped {hit}")
+                both = [r for r in G if r[6] is not None]
+                if both:
+                    print(f"    fills, same {len(both)} settlements: BOOK +1s {stt.mean(r[5] for r in both) * 100:+.2f}% vs "
+                          f"BAR T open {stt.mean(r[6] for r in both) * 100:+.2f}% (bar - book = backtest optimism)")
+                if gname != ">= 4 h":
+                    by = {}
+                    for r in G:
+                        by.setdefault(r[1], []).append(r)
+                    show = [sp for sp in stops if sp in (0, 4, 8)] or stops[:2]
+                    for c in sorted(by, key=lambda c: -len(by[c])):
+                        print(f"      {str(c):<10} n {len(by[c]):3d}  " + "  ".join(
+                            f"stop {sp:g}% {stt.mean(r[4][sp] for r in by[c]) * 100:+6.2f}%" for sp in show))
     print("\n  Read with care: few coins and ~2 days; a stop that 'wins' here on one coin (IOTX) is a fit to its two "
           "spikes, not a rule. A rule passes only if it holds in both halves and without the top coin.")
+    return 0
+
+
+def _coins(pairs, label, top=8):
+    """Per-coin n / mean / sum for (net, coin) pairs, biggest n first; the rest folded into one line."""
+    if not pairs:
+        return
+    by = {}
+    for n, c in pairs:
+        by.setdefault(c, []).append(n)
+    order = sorted(by, key=lambda c: (-len(by[c]), c))
+    print(f"      per coin at {label}: " + ", ".join(
+        f"{c} n{len(by[c])} {stt.mean(by[c]) * 100:+.2f}%" for c in order[:top])
+        + (f", others ({len(order) - top} coins) n{sum(len(by[c]) for c in order[top:])} "
+           f"{stt.mean([x for c in order[top:] for x in by[c]]) * 100:+.2f}%" if len(order) > top else ""))
+
+
+# ---------------------------------------------------------------- predict (12-10, Jerome: ZETA / IOTX run or fade?)
+PRED_FEATS = [
+    ("run15", "price run INTO T over the last 15 min, in the funding-pressure direction (+ = ran as usual)"),
+    ("run60", "same over the last 60 min (backtest only; the recorder starts at T-15m)"),
+    ("absf", "|funding| at this settlement, %"),
+    ("df", "|f| now minus |f| at the previous settlement, pts (+ = funding getting more extreme)"),
+    ("prev1", "net of the previous settlement's fade on this coin+venue (closed before T)"),
+    ("prev3", "mean net of the last 3 fades on this coin+venue"),
+]
+HOUR_BINS = [("00-08 UTC", 0, 8), ("08-16 UTC", 8, 16), ("16-24 UTC", 16, 24)]
+
+
+def _add_streaks(R, exit_s):
+    """R rows dicts with v, sym, T, net -> adds prev1 / prev3 from earlier trades on the same coin+venue that
+    closed by T (no look-ahead)."""
+    by = {}
+    for r in sorted(R, key=lambda r: r["T"]):
+        h = by.setdefault((r["v"], r["sym"]), [])
+        done = [x for x in h if x["T"] + exit_s <= r["T"]]
+        r["prev1"] = done[-1]["net"] if done else None
+        r["prev3"] = stt.mean(x["net"] for x in done[-3:]) if len(done) >= 3 else None
+        h.append(r)
+
+
+def _side_stats(xs):
+    return f"n {len(xs):4d} {stt.mean(xs) * 100:+6.2f}%" if xs else "n    0     n/a"
+
+
+def _pred_block(R, title, mid, days, size, coins_loo=True, fixed=None):
+    """One block: every feature split at its HALF-1 median (prev1/prev3 at 0), mean net above / below in each half,
+    walk-forward pick (side with the better half-1 mean) scored on half 2, and leave-one-coin-out on half 2.
+    fixed = {feat: (cut, side)} from another sample (recorder check) instead of learning here."""
+    if not R:
+        return {}
+    H1, H2 = [r for r in R if r["T"] < mid], [r for r in R if r["T"] >= mid]
+    allm = lambda q: stt.mean(r["net"] for r in q) * 100 if q else float("nan")
+    print(f"\n  === {title}: n {len(R)} ({len(R) / days:.1f}/day), all {allm(R):+.2f}%, halves {allm(H1):+.2f}% / {allm(H2):+.2f}% ===")
+    picks = {}
+    for k, _ in PRED_FEATS:
+        have = [r for r in R if r.get(k) is not None]
+        if len(have) < 10:
+            print(f"    {k:<6} too few ({len(have)})")
+            continue
+        h1 = [r for r in have if r["T"] < mid]
+        h2 = [r for r in have if r["T"] >= mid]
+        if fixed is not None:
+            if k not in fixed:
+                continue
+            cut, side = fixed[k]
+        else:
+            if len(h1) < 6:
+                continue
+            cut = 0.0 if k in ("prev1", "prev3") else stt.median(r[k] for r in h1)
+            hi1 = [r["net"] for r in h1 if r[k] > cut]
+            lo1 = [r["net"] for r in h1 if r[k] <= cut]
+            side = "above" if (stt.mean(hi1) if hi1 else -9) >= (stt.mean(lo1) if lo1 else -9) else "below"
+        picks[k] = (cut, side)
+        sel = (lambda r: r[k] > cut) if side == "above" else (lambda r: r[k] <= cut)
+        unit = 100 if k in ("run15", "run60", "prev1", "prev3") else 1
+        parts = []
+        for nm, q in (("H1", h1), ("H2", h2)):
+            parts.append(f"{nm} above {_side_stats([r['net'] for r in q if r[k] > cut])} | below "
+                         f"{_side_stats([r['net'] for r in q if r[k] <= cut])}")
+        take2 = [r["net"] for r in h2 if sel(r)]
+        line = (f"    {k:<6} cut {cut * unit:+.2f}{'%' if unit == 100 else ''}  " + "   ".join(parts)
+                + f"\n           pick '{side}' -> H2 traded {_side_stats(take2)} vs H2 all {_side_stats([r['net'] for r in h2])}")
+        if coins_loo:
+            cs = sorted({r["base"] for r in h2})
+            loo = []
+            for c in cs:
+                q = [r["net"] for r in h2 if sel(r) and r["base"] != c]
+                if q:
+                    loo.append((stt.mean(q) * 100, c))
+            if len(loo) > 1:
+                w = min(loo)
+                line += f", LOO-coin worst {w[0]:+.2f}% (without {w[1]})"
+        print(line)
+    hb = []
+    for nm, lo, hi in HOUR_BINS:
+        f = lambda r: lo <= time.gmtime(r["T"]).tm_hour < hi
+        hb.append(f"{nm}: H1 {_side_stats([r['net'] for r in H1 if f(r)])} H2 {_side_stats([r['net'] for r in H2 if f(r)])}")
+    print("    hour   " + "\n           ".join(hb))
+    return picks
+
+
+def cmd_predict(a):
+    """Jerome 12-10: on single coins (ZETA, IOTX) can a simple observable tell whether a settlement fades or runs?
+    Few candidates on purpose: run-in into T (15 / 60 min), funding level, funding change since the last settlement,
+    the last fade's result (streak), time of day. Each split at its half-1 median, picked on half 1, scored on half 2,
+    leave-one-coin-out; then the backtest's pooled cut + side applied to the recorder's real books."""
+    sides = ("short", "long") if a.side == "both" else (a.side,)
+    vs_ok = set(a.venues.split(","))
+    want = [c.strip().upper() for c in a.coins.split(",") if c.strip()]
+    sys.path.insert(0, a.xv_dir)
+    import flush
+    ca = SimpleNamespace(fee=0.0, min_half_spread=0.0003, book_mult=1.0, turn_cap=0.02)
+    na = SimpleNamespace(dir=a.xv_dir, venues=",".join(v for v in fundxv.VENUES if v in vs_ok), thr=a.thr, cap=a.size,
+                         turn_cap=0.02)
+    evs, _ = fundxv.load(na)
+    fund = {}
+    for v in vs_ok:
+        pth = os.path.join(a.xv_dir, f"xv_{v}.json")
+        if os.path.exists(pth):
+            fund[v] = {k: sorted((int(t), f) for t, f in rr) for k, rr in json.load(open(pth))["funding"].items()}
+    h = max(1, a.exit // 60)
+    R = []
+    for e in evs:
+        sd = "long" if e["f"] > 0 else "short"
+        if sd not in sides:
+            continue
+        r = fundxv.trade(e, ("FADE", h), na, ca, flush)
+        if not r:
+            continue
+        rows = fund.get(e["v"], {}).get(e["sym"], [])
+        s = 1 if e["f"] < 0 else -1                       # pressure direction: f < 0 pushes price up into T
+        op, T = e["p"], e["T"]
+        prev = [f for t, f in rows if t < T]
+        R.append({"v": e["v"], "sym": e["sym"], "base": e["base"], "T": T, "net": r["net"],
+                  "iv": interval_at(rows, T), "absf": abs(e["f"]) * 100,
+                  "run15": s * (op[T] / op[T - 15 * 60] - 1) if op.get(T - 15 * 60) else None,
+                  "run60": s * (op[T] / op[T - 60 * 60] - 1) if op.get(T - 60 * 60) else None,
+                  "df": abs(e["f"]) * 100 - abs(prev[-1]) * 100 if prev else None})
+    _add_streaks(R, a.exit)
+    if not R:
+        print("backtest: no trades")
+        return 0
+    t0, t1 = min(r["T"] for r in R), max(r["T"] for r in R)
+    days, mid = max((t1 - t0) / 86400, 1), t0 + (t1 - t0) / 2
+    print(f"##### PREDICT run-or-fade: 90 d backtest FADE {'/'.join(sides)} T bar open -> +{h}m, |f| >= {a.thr:g}%, "
+          f"{','.join(sorted(vs_ok))}, ${a.size:,.0f}, {days:.0f} d. Net > 0 = it faded (paid), < 0 = it ran on.")
+    print("  Features (all known at T):")
+    for k, d in PRED_FEATS:
+        print(f"    {k:<6} {d}")
+    print("  Each split at its half-1 median (streaks at 0); 'pick' = the better side on half 1, scored on half 2."
+          " A rule counts only if the picked side beats 'H2 all' in H2 and LOO-coin stays positive.")
+    pooled = {}
+    for gname, gok in GROUPS_IV:
+        G = [r for r in R if gok(r["iv"])]
+        pooled[gname] = (_pred_block(G, f"BACKTEST {gname} pooled", mid, days, a.size), G)
+    by = {}
+    for r in R:
+        by.setdefault(r["base"], []).append(r)
+    show = [c for c in want if c in by] + [c for c in sorted(by, key=lambda c: -len(by[c]))
+                                          if c not in want and len(by[c]) >= a.min_n][:a.top]
+    for c in show:
+        G = by[c]
+        ts = sorted(r["T"] for r in G)
+        _pred_block(G, f"BACKTEST coin {c} ({'/'.join(sorted({r['v'] for r in G}))}; iv "
+                       f"{'/'.join(str(x) for x in sorted({r['iv'] for r in G if r['iv']}))} h)",
+                    ts[len(ts) // 2], max((ts[-1] - ts[0]) / 86400, 1), a.size, coins_loo=False)
+    for c in want:
+        if c not in by:
+            print(f"\n  coin {c}: no backtest trades at |f| >= {a.thr:g}%")
+    if not a.live:
+        return 0
+    # ---- recorder check: same features on real book reads; backtest pooled cut + side applied, nothing refit
+    import fundlive
+    snaps, done = fundlive.load(a.live)
+    iv = Intervals()
+    L = []
+    for e in sorted(done.values(), key=lambda e: e["T"]):
+        if e["v"] not in vs_ok:
+            continue
+        f = e["f_paid"] if e.get("f_paid") is not None else e["f_pred"]
+        sd = "long" if f > 0 else "short"
+        if abs(f) * 100 < a.thr or sd not in sides:
+            continue
+        o = 1 if f > 0 else -1
+        S = snaps.get(e["id"], {})
+        p_in, p_out = interp_px(S.get(1), o, a.size), interp_px(S.get(a.exit), -o, a.size)
+        if not (p_in and p_out):
+            continue
+        mid_ = lambda x: (S[x]["bid"] + S[x]["ask"]) / 2 if S.get(x) and S[x].get("bid") and S[x].get("ask") else None
+        m0, m15 = mid_(-3) or mid_(-5), mid_(-900)
+        s = 1 if f < 0 else -1
+        b = iv.get(e["v"], e["sym"], e["T"])
+        hist = getattr(iv, "cache", {}).get((e["v"], e["sym"])) or []
+        prev = [x for t, x in hist if t < e["T"] - 60]
+        L.append({"v": e["v"], "sym": e["sym"], "base": e["base"], "T": e["T"], "iv": b, "absf": abs(f) * 100,
+                  "net": o * (p_out / p_in - 1) - 2 * coin_fee_rec(e["v"]),
+                  "run15": s * (m0 / m15 - 1) if (m0 and m15) else None, "run60": None,
+                  "df": abs(f) * 100 - abs(prev[-1]) * 100 if prev else None})
+    _add_streaks(L, a.exit)
+    if not L:
+        print("\nrecorder: no settlements")
+        return 0
+    t0, t1 = min(r["T"] for r in L), max(r["T"] for r in L)
+    d2, m2 = max((t1 - t0) / 86400, 1 / 24), t0 + (t1 - t0) / 2
+    print(f"\n##### RECORDER CHECK (real books +1s -> +{a.exit // 60}m, {len(L)} settlements, {d2:.1f} d): the backtest's "
+          f"POOLED cut + side per group applied as is (no refit). Streaks need earlier recorder rows, so few early on.")
+    for gname, gok in GROUPS_IV:
+        G = [r for r in L if gok(r["iv"])]
+        _pred_block(G, f"RECORDER {gname}", m2, d2, a.size, fixed=pooled[gname][0] if gname in pooled else {})
+    byl = {}
+    for r in L:
+        byl.setdefault(r["base"], []).append(r)
+    for c in want:
+        G = byl.get(c, [])
+        grp = "1 h" if G and G[0]["iv"] == 1 else ">= 4 h"
+        if G:
+            _pred_block(G, f"RECORDER coin {c} (pooled {grp} backtest cut)", m2, d2, a.size, coins_loo=False,
+                        fixed=pooled.get(grp, ({}, []))[0])
+    print("\n  Read with care: ~6 candidate splits x groups x coins = many looks; expect one or two to 'pass' by chance."
+          " Trust only a rule that passes H2, LOO, and the recorder in the same direction.")
     return 0
 
 
@@ -795,10 +1026,21 @@ def main(argv=None):
     p.add_argument("--stops", type=lambda x: [float(v) for v in x.split(",")], default=[0, 2, 3, 4, 6, 8])
     p.add_argument("--slip", type=float, default=0.002)
     p.add_argument("--bars-cache", default="/tmp/fl/hilo.json")
+    p = sp.add_parser("predict")
+    p.add_argument("--xv-dir", default="/tmp/fx")
+    p.add_argument("--live", default="")
+    p.add_argument("--venues", default="bybit,bitget,gate,mexc")
+    p.add_argument("--side", default="short", choices=["short", "long", "both"])
+    p.add_argument("--thr", type=float, default=0.5)
+    p.add_argument("--exit", type=int, default=900)
+    p.add_argument("--size", type=float, default=1000)
+    p.add_argument("--coins", default="ZETA,IOTX")
+    p.add_argument("--min-n", type=int, default=40)
+    p.add_argument("--top", type=int, default=4)
     p = sp.add_parser("books")
     p.add_argument("--dirs", default="/data/drift_fade1,/data/drift_fade2,/data/drift_fade15,/data/drift_live")
     a = ap.parse_args(argv)
-    return {"xv": cmd_xv, "rec": cmd_rec, "books": cmd_books, "size": cmd_size, "sides": cmd_sides, "rules": cmd_rules}[a.cmd](a)
+    return {"xv": cmd_xv, "rec": cmd_rec, "books": cmd_books, "size": cmd_size, "sides": cmd_sides, "rules": cmd_rules, "predict": cmd_predict}[a.cmd](a)
 
 
 if __name__ == "__main__":

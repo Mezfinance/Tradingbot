@@ -5,6 +5,10 @@ Full dated status history of this repo, moved verbatim out of CLAUDE.md on 2026-
 
 
 
+### 2026-12-10 ~20:00 UTC: fundiv `rules` per-bar recorder rows + `predict` (run or fade per coin)
+- Jerome: would hourly coins work at a HIGHER bar (1 / 1.5 / 2%)? `rules --thrs 0.5,1,1.5,2` already gave backtest rows per bar; the recorder part now prints a block per bar too (was filtered at the lowest only), and both parts list per-coin results per bar for < 4 h coins (`_coins`).
+- Jerome: on single coins (ZETA, IOTX), is there a rule that tells a run from a fade? `fundiv.py predict` (md5 a5f440dd) tests six observables known at T (run into T over 15 / 60 min in the funding-pressure direction, |f|, |f| change since the previous settlement, last fade's net, mean of last 3, plus hour bins). Each split at its half-1 median (streaks at 0), the better side picked on half 1 and scored on half 2 against 'all', with leave-one-coin-out on pooled groups; the recorder check applies the backtest's pooled cut + side without refitting (run15 from the -900 s and -3 s book mids). BTC move not included (no BTC bars in the xv files). Many looks, so only a rule passing H2, LOO and the recorder in the same direction counts.
+- Run on helper fundrift (/tmp/fx): outputs /tmp/fx/rules_hi.txt and /tmp/fx/predict.txt. Results pending.
 ### 2026-12-10 ~19:45 UTC: more drift trades? lower bar + tighter stop checks
 
 - Jerome: the live book trades too rarely; before the cascade study, check (1) whether a simple rule (e.g. a 4% stop instead of 8%) makes the hourly coins pay on the live recorder, and (2) whether a 0.3% funding bar still wins in the 90 d backtest for 4 h+ coins and for hourly coins.
