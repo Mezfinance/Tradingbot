@@ -5,6 +5,11 @@ Full dated status history of this repo, moved verbatim out of CLAUDE.md on 2026-
 
 
 
+### 2026-12-10 ~13:15 UTC: per-coin taker fees and a higher bar for double-fee coins
+
+- Jerome's `bybit-fills --symbol SAPIENUSDT`: Bybit charges SAPIEN 0.11% taker (maker 0.04%), double the standard 0.055% the paper books used, so the round trip cost ~0.22% instead of ~0.11%. Entry fills all at 12:00:03.822 (~3.8 s after T), 21 fills walking 0.03514 -> 0.0351; close 29 fills at 12:15:00.292; position closed (cumRealisedPnl -25.64).
+- Jerome: double-fee coins "should probably need a higher bar". trader.py md5 758ebf94: `coin_fee(v, sym)` reads Bybit /v5/account/fee-rate (all linear symbols, signed, cached 1 h; paper books on mzfq-drift have the keys) and Bitget's public contracts takerFeeRate; unknown = venue standard. Bar per coin = DRIFT_THR + 2 x (coin taker - venue standard) in % (SAPIEN 0.5 -> 0.61%): the extra round-trip fee in the same units as the edge per trade. Standard-fee coins keep 0.5%. Paper fills book the coin's rate. Watch list prints the raised bar and the fee. The fundlive recorder (no keys on the helper) still books the flat venue fee.
+
 ### 2026-12-10 ~13:00 UTC: first live Bybit trades; entry latency work
 
 First Bybit live round 12:00 UTC (3 x $1,387 shorts): UMA +$10.92, LA +$12.75, SAPIEN -$22.27 (fees $3.07 vs ~$1.5 on the others); live late_ms 4,158-4,476 vs paper ~1,570. Cause (code read): at T+1 s the batch did, per coin, a position read, a book read and the first-time leverage set (account read + set-leverage), then equity and free-margin reads in sequence, then the order and fill polls, every signed call on a fresh TCP + TLS connection from syd; late_ms was also stamped after the exchange stop call (tick read + trading-stop), so it overstated the fill time. Fix (trader md5 57f8551d): `prep` 15 s before the entry does all the reads and caches them (60 s), the entry sends orders straight away; executors use kept-alive HTTPS; enter rows log late_ms at fill confirm, ex_ms (venue fill time) and logged_ms; a partial live close now closes the rest; `bybit-fills --symbol S` shows fee rate, executions and position to explain the SAPIEN fee. Paper books on the same 1-machine worker: not the main cause (the delay is round trips), moving live to its own machine left as an option after reading the new timings.

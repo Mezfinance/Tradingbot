@@ -1277,3 +1277,45 @@ def test_http_keep_retries_stale_connection_once(monkeypatch):
     made[0].dead = True
     assert tr.http_keep("GET", "https://h.example.com/a")[1] == {"ok": 1}
     assert len(made) == 2
+
+
+def test_coin_fee_and_extra_bar(monkeypatch):
+    t = tr
+    monkeypatch.setitem(tr.FEE_READERS, "bybit", lambda env: {"SAPIENUSDT": 0.0011, "UMAUSDT": 0.00055})
+    t._FEE.pop("bybit", None)
+    assert t.coin_fee("bybit", "SAPIENUSDT") == 0.0011
+    assert t.coin_fee("bybit", "UMAUSDT") == 0.00055
+    assert t.coin_fee("bybit", "NEWUSDT") == t.fundxv.FEES["bybit"]      # unknown -> standard
+    assert abs(t.fee_extra_bar("bybit", "SAPIENUSDT") - 0.11) < 1e-9     # 2 x (0.11 - 0.055)%
+    assert t.fee_extra_bar("bybit", "UMAUSDT") == 0
+    assert t.fee_extra_bar("mexc", "X") == 0                              # no reader -> standard, no extra
+    t._FEE.pop("bybit", None)
+
+
+def test_coin_fee_keeps_last_table_on_failed_refresh(monkeypatch):
+    t = tr
+    t._FEE["bybit"] = (0, {"SAPIENUSDT": 0.0011})                         # stale
+    def boom(env):
+        raise RuntimeError("down")
+    monkeypatch.setitem(tr.FEE_READERS, "bybit", boom)
+    assert t.coin_fee("bybit", "SAPIENUSDT") == 0.0011
+    t._FEE.pop("bybit", None)
+
+
+def test_paper_fill_books_coin_fee(monkeypatch):
+    t = tr
+    monkeypatch.setitem(tr.FEE_READERS, "bybit", lambda env: {"SAPIENUSDT": 0.0011})
+    t._FEE.pop("bybit", None)
+    ex = t.PaperExec("bybit", None, 1000)
+    bk = ([(1.0, 1e6)], [(1.01, 1e6)])
+    assert abs(ex.market("SAPIENUSDT", -1, 1000, bk)["fee"] - 1.1) < 1e-9
+    t._FEE.pop("bybit", None)
+
+
+@pytest.fixture(autouse=True)
+def _no_fee_network(monkeypatch):
+    """Offline: per-coin fee tables empty unless a test sets one (coin_fee -> venue standard)."""
+    monkeypatch.setattr(tr, "FEE_READERS", {})
+    tr._FEE.clear()
+    yield
+    tr._FEE.clear()

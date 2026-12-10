@@ -123,6 +123,57 @@ def interval_h(v, sym, ttl=300):
     return h or None
 import fundxv  # noqa: E402  (FEES)
 
+
+# ---------------------------------------------------------------- per-coin taker fees (12-10, Jerome)
+# Bybit charges some coins more than its standard taker rate (SAPIEN 0.11% vs 0.055%: the first live SAPIEN round trip
+# paid ~2x the fee the paper books booked). Paper fills book the coin's real rate, and a coin above the venue's standard
+# rate needs a higher funding bar: bar + 2 x (coin taker - standard taker), i.e. the extra round-trip fee in % (Jerome
+# 12-10: "they should probably need a higher bar"; standard-fee coins keep the plain bar).
+FEE_TTL_S = 3600
+_FEE, _FEE_LOCK = {}, threading.Lock()
+
+
+def _fees_bybit(env):
+    k, s = env.get("BYBIT_DRIFT_KEY"), env.get("BYBIT_DRIFT_SECRET")
+    if not (k and s):
+        return {}
+    d = BybitExec(k, s, None, 3)._req("GET", "/v5/account/fee-rate", {"category": "linear"})
+    return {r["symbol"]: _f(r.get("takerFeeRate"), None) for r in d.get("list") or [] if r.get("symbol")}
+
+
+def _fees_bitget(env):
+    _c, d = http_json("GET", "https://api.bitget.com/api/v2/mix/market/contracts?productType=USDT-FUTURES")
+    return {r["symbol"]: _f(r.get("takerFeeRate"), None) for r in (d or {}).get("data") or [] if r.get("symbol")}
+
+
+FEE_READERS = {"bybit": _fees_bybit, "bitget": _fees_bitget}
+
+
+def coin_fee(v, sym, env=None, ttl=FEE_TTL_S):
+    """Taker fee rate (fraction) for one coin; the venue's standard rate when unknown."""
+    std = fundxv.FEES.get(v, 0.0006)
+    fn = FEE_READERS.get(v)
+    if fn is None:
+        return std
+    with _FEE_LOCK:
+        c = _FEE.get(v)
+    if not c or time.time() - c[0] >= ttl:
+        try:
+            m = fn(os.environ if env is None else env)
+        except Exception:  # noqa: BLE001
+            m = None
+        if m or not c:        # keep the last good table when a refresh fails
+            c = (time.time() if m else time.time() - ttl + 300, m or {})
+            with _FEE_LOCK:
+                _FEE[v] = c
+    r = c[1].get(sym)
+    return r if r and r > 0 else std
+
+
+def fee_extra_bar(v, sym):
+    """Extra funding bar in % for a coin whose taker rate is above the venue standard (0 otherwise)."""
+    return max(0.0, 2 * (coin_fee(v, sym) - fundxv.FEES.get(v, 0.0006))) * 100
+
 LIVE_CONFIRM = "I_ACCEPT_TOTAL_LOSS_RISK"
 VENUES = ["bybit", "okx", "gate", "mexc", "bitget", "hl"]
 DEFAULT_VENUES = [v for v in VENUES if v != "okx"]   # Jerome 12-09: OKX left out for now (DRIFT_VENUES adds it back)
@@ -314,7 +365,7 @@ class PaperExec:
         px = vwap(bk[1] if side > 0 else bk[0], usd)
         if px is None:
             raise RuntimeError(f"book too short for ${usd:,.0f}")
-        return {"px": px, "qty": usd / px, "fee": usd * fundxv.FEES[self.v]}
+        return {"px": px, "qty": usd / px, "fee": usd * coin_fee(self.v, sym)}
 
     def set_stop(self, sym, side, px):
         return None
@@ -1312,7 +1363,7 @@ class Trader:
                                                              f"{','.join(miss[:8])}"[:200]})
                 self.ahead[v] = [(sym, f, T) for sym, f, T, _tv in rows if 0 < T - t0 <= WATCH_AHEAD_S]
                 for sym, f, T, _tv in rows:
-                    if abs(f) * 100 >= self.cfg.thr_for(v):
+                    if abs(f) * 100 >= self.cfg.thr_for(v) + fee_extra_bar(v, sym):
                         self.consider(v, sym, f, T)
             except Exception as e:  # noqa: BLE001
                 self.book.log({"k": "warn", "v": v, "msg": f"refresh: {e}"[:200]})
@@ -1420,8 +1471,10 @@ class Trader:
                 skip(eid, common)
             elif key in self.book.open:
                 skip(eid, "already open")
-            elif abs(e["f"]) * 100 < self.cfg.thr_for(v):
-                skip(eid, f"|f| {abs(e['f']) * 100:.3f}% fell under the bar")
+            elif abs(e["f"]) * 100 < self.cfg.thr_for(v) + fee_extra_bar(v, e["sym"]):
+                xb = fee_extra_bar(v, e["sym"])
+                skip(eid, f"|f| {abs(e['f']) * 100:.3f}% fell under the bar" + (
+                    f" ({self.cfg.thr_for(v):g}% + {xb:.3f}% coin fee)" if xb > 0 else ""))
             elif self.cfg.min_interval_h > 0 and (interval_h(v, e["sym"]) or 0) < self.cfg.min_interval_h - 0.01:
                 iv = interval_h(v, e["sym"])
                 skip(eid, f"funding interval {iv:g} h < {self.cfg.min_interval_h:g} h" if iv else
@@ -1704,14 +1757,15 @@ class Trader:
             if self.cfg.mode == "fade" and self.cfg.side != "both" and (side == -1) != (self.cfg.side == "short"):
                 continue
             pos = open_by_id.get(eid)
-            clears = abs(f) * 100 >= self.cfg.thr_for(v)
+            bar = self.cfg.thr_for(v) + fee_extra_bar(v, sym)
+            clears = abs(f) * 100 >= bar
             status = (f"open {pos.get('leg')}" if pos else "entering" if e.get("entered") else "waiting") if e \
                 else ("ahead" if clears else "under bar")
             if not pos and not (e and e.get("entered")) and self.cfg.min_interval_h > 0:
                 iv = interval_h(v, sym)          # same check _plan makes at entry (cached 300 s)
                 if (iv or 0) < self.cfg.min_interval_h - 0.01:
                     clears, status = False, (f"skipped: {iv:g}h funding" if iv else "skipped: interval unknown")
-            r = {"id": eid, "v": v, "sym": sym, "T": T, "f": f, "thr": self.cfg.thr_for(v), "clears": clears,
+            r = {"id": eid, "v": v, "sym": sym, "T": T, "f": f, "thr": round(bar, 4), "fee": coin_fee(v, sym), "clears": clears,
                  "side": side, "enter_at": T + self.cfg.flip_s if fade else T - self.cfg.lead_s, "status": status}
             if depth and not pos and T - now <= WATCH_DEPTH_S:
                 r.update(self.depth_at(v, sym, side))
@@ -2209,7 +2263,9 @@ def print_watch(d, now=time.time):
             dep = f"  $1k walk {r['walk_1k']:.3f}% flip $2k {r['flip_walk_2k'] if r.get('flip_walk_2k') is not None else float('nan'):.3f}%" \
                   f"  max ${r.get('cap_usd') or 0:,.0f}"
         print(f"  {time.strftime('%m-%d %H:%M', time.gmtime(r['T']))} UTC (in {mins:>5.0f} m)  {r['v']:<7} {r['sym']:<16} "
-              f"f {r['f'] * 100:+.3f}% (bar {r.get('thr', 0):g}%)  {'long' if r['side'] > 0 else 'short':<5} "
+              f"f {r['f'] * 100:+.3f}% (bar {r.get('thr', 0):g}%"
+              f"{'' if not r.get('fee') or r['fee'] <= fundxv.FEES.get(r['v'], 1) else ', fee ' + format(r['fee'] * 100, '.3f') + '%'})  "
+              f"{'long' if r['side'] > 0 else 'short':<5} "
               f"enter {time.strftime('%H:%M:%S', time.gmtime(r['enter_at']))}  {r['status']}{dep}")
 
 
