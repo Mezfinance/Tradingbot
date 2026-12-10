@@ -1126,3 +1126,32 @@ def test_live_fade_bybit_enters_and_closes(tmp_path, monkeypatch):
     creates = [json.loads(x[3]) for x in http.sent if x[1].endswith("/order/create")]
     assert creates[0]["side"] == "Sell"
     assert [x for x in http.sent if x[1].endswith("/trading-stop")]           # exchange stop set
+
+
+def test_bybit_order_read_sends_symbol():
+    """12-10: /v5/order/realtime needs symbol (or settleCoin) for linear; a read without it errors after the market
+    order was placed and the position would go untracked."""
+    class H(FakeBybit):
+        def __call__(self, method, url, headers, body):
+            if "/order/realtime" in url or "/order/history" in url:
+                self.sent.append((method, url, headers, body))
+                if "symbol=" not in url and "settleCoin=" not in url:
+                    return 200, {"retCode": 10001, "retMsg": "symbol or settleCoin required"}
+                return 200, {"retCode": 0, "result": {"list": [{"orderStatus": "Filled", "cumExecQty": "100",
+                                                                "avgPrice": "0.2", "cumExecFee": "0.01"}]}}
+            return super().__call__(method, url, headers, body)
+    http = H()
+    ex = tr.BybitExec("k", "s", None, 3, http=http, now=lambda: 1700000000.0)
+    bk = ([[0.1999, 1e6]], [[0.2001, 1e6]])
+    o = ex.market("LAUSDT", -1, 20, bk=bk)
+    assert o["status"] == "Filled" and o["qty"] == 100
+    reads = [x[1] for x in http.sent if "/order/realtime" in x[1]]
+    assert reads and all("symbol=LAUSDT" in u for u in reads)
+
+
+def test_bybit_stop_on_tick_grid():
+    http = FakeBybit()
+    ex = tr.BybitExec("k", "s", None, 3, http=http, now=lambda: 1700000000.0)
+    ex.set_stop("LAUSDT", -1, 0.2 * 1.08 + 0.0000033)
+    b = json.loads([x for x in http.sent if "trading-stop" in x[1]][0][3])
+    assert b["stopLoss"] == "0.216" and b["slTriggerBy"] == "MarkPrice" and b["positionIdx"] == 0

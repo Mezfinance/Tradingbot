@@ -5,6 +5,10 @@ Full dated status history of this repo, moved verbatim out of CLAUDE.md on 2026-
 
 
 
+### 2026-12-10 ~09:30 UTC: Bybit live path fixes before the first Bybit trade
+
+Jerome asked for a final check before the 12:00 UTC Bybit trades (LA, AXIS; capital moved Bitget -> Bybit). Code read of BybitExec found: (1) `_order` read the fill back from /v5/order/realtime with only orderLinkId; Bybit's docs require symbol, baseCoin or settleCoin for linear, so the read would have errored right after the market order was placed and `_fire` would have dropped the trade: a live short with no exchange stop and no 15 min close. Fixed: the read sends the symbol (settleCoin=USDT if none); regression test fails on the old code. (2) the trading-stop price is now rounded to the symbol's tickSize. Checked OK: leverage set per symbol (110043 = already set), qty floored to qtyStep with min qty/notional check, close = reduceOnly market for the booked qty, day-loss halt counts only realised closes (moving capital between venues is not a loss; base = day-start equity ~$1,517, so one 8% stop on two ~$2.3k trades halts the day). trader.py md5 bb918b54.
+
 ### 2026-12-10 ~09:00 UTC: fundiv sides Bybit set + ALL intervals group
 
 Jerome (opening Bybit live): check on the backtest and live whether 4 h / 8 h settlements beat all settlements on Bybit. The `sides` outputs only had Bitget / accounts / all venues and no all-intervals row. `research/flushfade/fundiv.py` (md5 d7b28ed2): `sides` adds venue set 'bybit' and group 'ALL intervals (incl. 1/2 h, unknown)'; the '>= 4 h' and '< 4 h' tests treat an unknown interval as 0. Run on fundrift (`--xv-dir /tmp/fx --live /tmp/fl/live.jsonl` -> /tmp/fx/bybit_iv.txt) and mzfq-drift (`--dirs /data/drift_fade15` -> /data/bybit_iv.txt), read the '=== ..., bybit ===' blocks' short rows. Results pending.

@@ -470,9 +470,16 @@ class BybitExec:
             q += _f(p.get("size")) * (1 if p.get("side") == "Buy" else -1 if p.get("side") == "Sell" else 0)
         return q
 
-    def _order(self, link):
+    def _order(self, link, sym=None):
+        # 12-10: Bybit's open-order endpoint needs symbol (or baseCoin/settleCoin) for linear; without it the
+        # read errors AFTER the market order was placed -> untracked position. Always send the symbol.
+        q = {"category": "linear", "orderLinkId": link}
+        if sym:
+            q["symbol"] = sym
+        else:
+            q["settleCoin"] = "USDT"
         for path in ("/v5/order/realtime", "/v5/order/history"):
-            d = self._req("GET", path, {"category": "linear", "orderLinkId": link})
+            d = self._req("GET", path, q)
             if d.get("list"):
                 o = d["list"][0]
                 return {"status": o.get("orderStatus"), "qty": _f(o.get("cumExecQty")), "px": _f(o.get("avgPrice")),
@@ -499,11 +506,11 @@ class BybitExec:
         try:
             self._req("POST", "/v5/order/create", p)
         except LiveError:
-            if not self._order(link):
+            if not self._order(link, sym):
                 raise
         t0 = self.now()
         while True:
-            o = self._order(link)
+            o = self._order(link, sym)
             if o and o["status"] in ("Filled", "PartiallyFilledCanceled", "Cancelled", "Rejected", "Deactivated"):
                 break
             if self.now() - t0 > 5:
@@ -513,9 +520,19 @@ class BybitExec:
             raise LiveError(f"bybit {sym}: order {link} not filled ({o})")
         return o
 
+    def tick(self, sym):
+        k = "tick|" + sym
+        if k not in self._lot:
+            d = self._req("GET", "/v5/market/instruments-info", {"category": "linear", "symbol": sym})
+            self._lot[k] = _f((((d.get("list") or [{}])[0]).get("priceFilter") or {}).get("tickSize"))
+        return self._lot[k]
+
     def set_stop(self, sym, side, px):
+        t = self.tick(sym)                       # 12-10: stop price on the symbol's tick grid
+        if t:
+            px = round(round(px / t) * t, 12)
         return self._req("POST", "/v5/position/trading-stop", {"category": "linear", "symbol": sym, "positionIdx": 0,
-                                                               "tpslMode": "Full", "stopLoss": f"{px:.8g}",
+                                                               "tpslMode": "Full", "stopLoss": f"{px:.10g}",
                                                                "slTriggerBy": "MarkPrice"}, ok=(0, 34040))
 
 
