@@ -985,3 +985,16 @@ def test_restart_env_rebuilds_config_and_guards_live():
     live = json.loads(json.dumps(vars(tr.Cfg({**env, "DRIFT_LIVE_CONFIRM": tr.LIVE_CONFIRM}))))
     assert tr.restart_env(live, {}) is None                             # live needs the confirm on the command
     assert tr.Cfg(tr.restart_env(live, {"DRIFT_LIVE_CONFIRM": tr.LIVE_CONFIRM})).real
+
+
+def test_min_interval_filter_and_restart_override(monkeypatch):
+    import drifttrader.trader as T
+    T._IV.clear()
+    monkeypatch.setitem(T.IV_READERS, "bitget", lambda s: {"IOTXUSDT": 1.0, "KATUSDT": 4.0}.get(s, 0))
+    assert T.interval_h("bitget", "IOTXUSDT") == 1.0
+    assert T.interval_h("bitget", "KATUSDT") == 4.0
+    assert T.interval_h("bitget", "XUSDT") is None          # unknown -> filter skips it
+    cfg = T.Cfg({"DRIFT_MIN_INTERVAL_H": "4"})
+    assert cfg.min_interval_h == 4
+    env = T.restart_env({"thr": 0.5, "min_interval_h": 0.0}, {"DRIFT_MIN_INTERVAL_H": "4", "PATH": "x"})
+    assert env["DRIFT_MIN_INTERVAL_H"] == "4" and env["DRIFT_THR"] == "0.5"

@@ -70,6 +70,47 @@ for p in (HERE, os.path.join(HERE, "..", "research", "flushfade")):
     if os.path.isdir(p) and p not in sys.path:
         sys.path.insert(0, p)
 import fundlive  # noqa: E402  (Feed: funding candidates + books on every venue)
+
+_IV = {}            # (venue, sym) -> (read time, hours)
+_IV_LOCK = threading.Lock()
+
+
+def _iv_bitget(sym):
+    d = fundlive.get(f"https://api.bitget.com/api/v2/mix/market/current-fund-rate?symbol={sym}"
+                     f"&productType=USDT-FUTURES") or {}
+    x = (d.get("data") or [{}])[0]
+    try:
+        h = float(x.get("fundingRateInterval") or 0)
+    except (TypeError, ValueError):
+        h = 0
+    if h > 0:
+        return h
+    # fallback: gap between the two latest settlements
+    d = fundlive.get(f"https://api.bitget.com/api/v2/mix/market/history-fund-rate?symbol={sym}"
+                     f"&productType=USDT-FUTURES&pageSize=2") or {}
+    ts = sorted(int(float(r.get("fundingTime") or 0)) for r in d.get("data") or [])
+    return (ts[-1] - ts[-2]) / 3.6e6 if len(ts) >= 2 and ts[-2] > 0 else 0
+
+
+IV_READERS = {"bitget": _iv_bitget, "hl": lambda s: 1.0}
+
+
+def interval_h(v, sym, ttl=300):
+    """Funding interval in hours for a coin (0/None = unknown). 12-10: DRIFT_MIN_INTERVAL_H filter."""
+    fn = IV_READERS.get(v)
+    if fn is None:
+        return None
+    with _IV_LOCK:
+        c = _IV.get((v, sym))
+    if c and time.time() - c[0] < ttl and c[1] > 0:
+        return c[1]
+    try:
+        h = fn(sym)
+    except Exception:  # noqa: BLE001
+        h = 0
+    with _IV_LOCK:
+        _IV[(v, sym)] = (time.time(), h)
+    return h or None
 import fundxv  # noqa: E402  (FEES)
 
 LIVE_CONFIRM = "I_ACCEPT_TOTAL_LOSS_RISK"
@@ -137,6 +178,10 @@ class Cfg:
         # Bitget in the 15 min fade book at 3x -> 2 trades of $1k. When more settle at the same time than slots are
         # free, the biggest |f| wins (the rest are skipped 'max open').
         self.max_open = int(env_f(env, "DRIFT_MAX_OPEN", 0))
+        # DRIFT_MIN_INTERVAL_H: trade only coins whose funding interval is at least this many hours (0 = all).
+        # 12-10 Jerome: stop 1 h funding coins trading live (IOTX hourly lost, KAT 4 h won) -> live + twin run 4.
+        # Interval unknown -> skipped (fails closed). Read per coin from the venue (interval_h), cached 300 s.
+        self.min_interval_h = env_f(env, "DRIFT_MIN_INTERVAL_H", 0)
         # DRIFT_ALLOC "gate=300,okx=1000": live equity this book may use per venue (start value; realised drift P&L
         # is added, so it compounds). For accounts shared with other books (Jerome 12-09: Gate main account also
         # holds the shortbook's fallback money): sizing and the day-loss base never see the rest of the account.
@@ -1130,6 +1175,10 @@ class Trader:
                 skip(eid, "already open")
             elif abs(e["f"]) * 100 < self.cfg.thr_for(v):
                 skip(eid, f"|f| {abs(e['f']) * 100:.3f}% fell under the bar")
+            elif self.cfg.min_interval_h > 0 and (interval_h(v, e["sym"]) or 0) < self.cfg.min_interval_h - 0.01:
+                iv = interval_h(v, e["sym"])
+                skip(eid, f"funding interval {iv:g} h < {self.cfg.min_interval_h:g} h" if iv else
+                     "funding interval unknown (DRIFT_MIN_INTERVAL_H set)")
             else:
                 todo.append(eid)
         if todo:
@@ -1763,7 +1812,10 @@ CFG_ENV = {"thr": "DRIFT_THR", "venue_thr": "DRIFT_VENUE_THR", "venues": "DRIFT_
            "min_notional": "DRIFT_MIN_NOTIONAL", "slip_cap": "DRIFT_SLIP_CAP", "stop_pct": "DRIFT_STOP_PCT",
            "stop_poll_s": "DRIFT_STOP_POLL_S", "day_loss_pct": "DRIFT_DAY_LOSS_PCT", "start_eq": "DRIFT_START_EQ",
            "min_turn": "DRIFT_MIN_TURN", "every": "DRIFT_REFRESH_S", "fund_guard_s": "DRIFT_FUND_GUARD_S",
-           "max_open": "DRIFT_MAX_OPEN"}
+           "max_open": "DRIFT_MAX_OPEN", "min_interval_h": "DRIFT_MIN_INTERVAL_H"}
+
+
+RESTART_OVERRIDE = ("DRIFT_MIN_INTERVAL_H",)   # other stray DRIFT_* in the caller's env are ignored
 
 
 def restart_env(cfg, base):
@@ -1774,6 +1826,9 @@ def restart_env(cfg, base):
             continue
         v = cfg[k]
         env[name] = ",".join(v) if isinstance(v, list) else (f"{v:g}" if isinstance(v, float) else str(v))
+    for name in RESTART_OVERRIDE:     # 12-10: these, given on the restart command, override the last start
+        if name in base:
+            env[name] = base[name]
     if cfg.get("alloc"):
         env["DRIFT_ALLOC"] = ",".join(f"{k}={v:g}" for k, v in cfg["alloc"].items())
     if cfg.get("real"):
