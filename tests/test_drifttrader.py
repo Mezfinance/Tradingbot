@@ -1427,3 +1427,21 @@ def test_run_loop_survives_tick_error(tmp_path):
     src = open(tr.__file__).read()
     assert "def _tick(" in src and '"step": "loop"' in src
     t.dispatch([(1, 1, "gone", "enter")])            # unknown event id: no KeyError in the loop
+
+
+def test_ledger_rebuilds_live_pnl_and_day_from_log(tmp_path):
+    import json as _j
+    import time
+    d = tmp_path / "b"
+    d.mkdir()
+    rows = [{"t": 1796932802, "k": "enter", "id": "x", "v": "bitget"},
+            {"t": 1796933724, "k": "close", "id": "x", "v": "bitget", "net": 10.5853, "mode": "LIVE", "manual": True},
+            {"t": 1796900000, "k": "close", "id": "y", "v": "bybit", "net": -4.7, "mode": "LIVE"},
+            {"t": 1796933800, "k": "close", "id": "z", "v": "bitget", "net": 5.0, "mode": "PAPER"}]
+    (d / "trades.jsonl").write_text("\n".join(_j.dumps(r) for r in rows) + "\n")
+    day = time.strftime("%Y-%m-%d", time.gmtime(1796933724))
+    (d / "state.json").write_text(_j.dumps({"live_pnl": {"bitget": 3.9}, "day": {"d": day, "start": 1500, "pnl": 1.0}}))
+    b = tr.Book(str(d), tr.Cfg({}))
+    assert round(b.live_pnl["bitget"], 4) == 10.5853 and round(b.live_pnl["bybit"], 2) == -4.7
+    exp = sum(r["net"] for r in rows[1:] if time.strftime("%Y-%m-%d", time.gmtime(r["t"])) == day)
+    assert abs(b.day["pnl"] - exp) < 1e-9

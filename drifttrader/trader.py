@@ -1169,6 +1169,13 @@ class Book:
         self.open = st.get("open") or {}                                  # key v|sym -> position dict
         self.day = st.get("day") or {"d": "", "start": 0.0, "pnl": 0.0}
         self.live_pnl = st.get("live_pnl") or {}                          # realised LIVE net per venue (DRIFT_ALLOC)
+        # 12-10: trades.jsonl is the ledger (fixclose.py corrects close rows there): rebuild realised LIVE net per venue
+        # and today's day P&L from the close rows on every start, so a corrected row reaches the halt and status
+        lp, dp = ledger(load(d), self.day.get("d"))
+        if lp or self.live_pnl:
+            self.live_pnl = lp
+        if self.day.get("d"):
+            self.day["pnl"] = dp
 
     def save(self):
         with self.lock:
@@ -1955,6 +1962,23 @@ def dedupe(rows):
     return out
 
 
+def ledger(rows, day):
+    """(realised LIVE net per venue, net of every close on UTC date `day`) from a book's rows."""
+    lp, dp = {}, 0.0
+    for r in rows:
+        if r.get("k") == "fund" and r.get("adj") is not None:      # paid-funding correction (paper BOTH books)
+            if day and time.strftime("%Y-%m-%d", time.gmtime(r.get("t", 0))) == day:
+                dp += r["adj"]
+            continue
+        if r.get("k") != "close" or r.get("net") is None:
+            continue
+        if r.get("mode") == "LIVE":
+            lp[r["v"]] = lp.get(r["v"], 0.0) + r["net"]
+        if day and time.strftime("%Y-%m-%d", time.gmtime(r.get("t", 0))) == day:
+            dp += r["net"]
+    return lp, dp
+
+
 def load(d, raw=False):
     out = []
     p = os.path.join(d, "trades.jsonl")
@@ -2661,6 +2685,14 @@ def cmd_status(a):
     note = None
     if day.get("d") and day["d"] != today:
         note = f"day record is {day['d']}: it rolls to {today} at the first entry check of the new UTC day"
+    rows = load(a.dir)
+    lp, dp = ledger(rows, day.get("d"))
+    if mode == "LIVE":
+        st.pop("eq", None)       # paper equity placeholders: a live book sizes from the venue's real equity
+    st["live_pnl"] = {v: round(x, 4) for v, x in lp.items()} or st.get("live_pnl")
+    st["live_pnl_total"] = round(sum(lp.values()), 4) if lp else None
+    if day.get("d"):
+        st["day"] = {**day, "pnl": round(dp, 4)}
     print(json.dumps({"mode": mode, "mode_from": f"last start row {since}" if since else "this shell's env (no start row)",
                       "killed": os.path.exists(os.path.join(a.dir, "KILL")), **st,
                       **({"day_note": note} if note else {})}, indent=1))
