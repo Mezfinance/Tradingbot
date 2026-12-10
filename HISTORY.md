@@ -5,6 +5,10 @@ Full dated status history of this repo, moved verbatim out of CLAUDE.md on 2026-
 
 
 
+### 2026-12-10 ~09:00 UTC: fundiv sides Bybit set + ALL intervals group
+
+Jerome (opening Bybit live): check on the backtest and live whether 4 h / 8 h settlements beat all settlements on Bybit. The `sides` outputs only had Bitget / accounts / all venues and no all-intervals row. `research/flushfade/fundiv.py` (md5 d7b28ed2): `sides` adds venue set 'bybit' and group 'ALL intervals (incl. 1/2 h, unknown)'; the '>= 4 h' and '< 4 h' tests treat an unknown interval as 0. Run on fundrift (`--xv-dir /tmp/fx --live /tmp/fl/live.jsonl` -> /tmp/fx/bybit_iv.txt) and mzfq-drift (`--dirs /data/drift_fade15` -> /data/bybit_iv.txt), read the '=== ..., bybit ===' blocks' short rows. Results pending.
+
 ### 2026-12-10 ~08:45 UTC: Bybit as a second live venue (bybit-probe, interval, available)
 
 Jerome 08:29 UTC: the next settlement round on Bitget has only positive-funding (long) signals, so open Bybit as another live venue and move capital there; same rule (fade 15 m, thr as running (0.45 since 07:45), 4 h+ funding interval, $5k cap, even split). Gaps found in the 12-09 BybitExec (never traded live): (1) no Bybit funding-interval reader, so with DRIFT_MIN_INTERVAL_H=4 every Bybit coin would have been skipped as 'interval unknown' -> `_iv_bybit` (public instruments-info fundingInterval, minutes); (2) no `available()` -> added (isolated margin leaves totalAvailableBalance empty, so the USDT row: wallet - position IM - order IM); (3) no order-permission probe -> `bybit-probe` (marginMode must read ISOLATED_MARGIN: the 12-09 key check showed REGULAR_MARGIN = cross, and `prepare` refuses to trade unless isolated; equity; one post-only limit buy at 0.85 x last, positionIdx 0, cancelled; changes no settings); (4) DRIFT_VENUES added to RESTART_OVERRIDE. Tests: probe shape / cross-margin flag / available fallback / interval / restart venues / a live fade entry on Bybit (sell, trading-stop set). trader md5 d4466c27. Jerome by hand: set the Bybit drift subaccount to Isolated Margin, fund it, then probe, then restart drift_live with DRIFT_VENUES=bitget,bybit.

@@ -342,8 +342,8 @@ def cmd_size(a):
 def side_tables(rows, title, sets, size, mid=None, names=None):
     """rows = [(venue, coin, T, interval, side 'long'|'short', net frac)] -> tables per interval group x venue set.
     mid = split time for a halves column (first half / second half mean)."""
-    groups = [("4 h", lambda b: b == 4), ("8 h", lambda b: b == 8), (">= 4 h (4 + 8)", lambda b: b >= 4),
-              ("< 4 h (reference)", lambda b: 0 < b < 4)]
+    groups = [("4 h", lambda b: b == 4), ("8 h", lambda b: b == 8), (">= 4 h (4 + 8)", lambda b: (b or 0) >= 4),
+              ("< 4 h (reference)", lambda b: 0 < (b or 0) < 4), ("ALL intervals (incl. 1/2 h, unknown)", lambda b: True)]
     print(f"\n##### {title}")
     for gname, gok in groups:
         for sname, vs in sets.items():
@@ -415,7 +415,7 @@ def cmd_sides(a):
     """Fade LONGS (after positive funding) vs SHORTS (after negative funding) by funding interval, at $size, hold
     --exit s: recorder book reads (--live), the drift books' own closes + recorder backfill rows (--dirs) and/or the
     90 d xv backtest bars (--xv-dir, 1m bar opens: optimistic fills)."""
-    sets = {"bitget": {"bitget"}, "accounts": set(fundxv.ACCOUNTS), "all venues": set(fundxv.VENUES)}
+    sets = {"bitget": {"bitget"}, "bybit": {"bybit"}, "accounts": set(fundxv.ACCOUNTS), "all venues": set(fundxv.VENUES)}
     if a.xv_dir:
         sys.path.insert(0, a.xv_dir)
         import flush
