@@ -2,6 +2,10 @@
 
 Full dated status history of this repo, moved verbatim out of CLAUDE.md on 2026-11-28 to keep CLAUDE.md small. Newest entries first. Add detailed entries here; keep only a short summary in CLAUDE.md "Current state".
 
+### 2026-12-10 ~01:30 UTC: watch list shows 1 h coins as skipped
+
+Jerome saw IOTX (1 h funding) still listed for the live 15 min book. The watch list (`watch_rows`) didn't apply `DRIFT_MIN_INTERVAL_H`; the entry check in `_plan` does (fade entries are planned at T+1 s, so the event sat as 'waiting' until then and would be skipped there). trader.py md5 b6669467: rows under the interval show 'skipped: 1h funding' (or 'skipped: interval unknown'), clears false (muted on the dashboard). Needs push + `restart --dirs /data/drift_live,/data/drift_live_paper` with the confirm and DRIFT_MIN_INTERVAL_H=4 on the command. Test `test_watch_list_marks_short_interval_coins_skipped`.
+
 ### 2026-12-10 ~01:30 UTC: fundiv sides on the 90 d backtest (xv bars)
 
 Jerome: 'did you do it on the backtest data too?' (4 h / 8 h coins, 15 min fade, longs vs shorts). `fundiv.py sides --xv-dir /tmp/fx` (md5 65bdea37) runs the same split on fundxv's 90 d events: interval from the xv funding rows (`interval_at`), FADE from the T bar open -> +exit/60 min via `fundxv.trade` at $size (fees + spread + impact as fundxv), long = after positive funding; tables 4 h / 8 h / >= 4 h / < 4 h x Bitget / accounts / all venues, with a halves column (split at the middle date). Caveat printed in the title: the T bar open is the first trade after T, an optimistic fill; the recorder's real +1 s books were worse. Runs on helper fundrift -> /tmp/fx/fundiv_sides_xv.txt. Results pending.

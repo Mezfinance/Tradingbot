@@ -1458,6 +1458,10 @@ class Trader:
             clears = abs(f) * 100 >= self.cfg.thr_for(v)
             status = (f"open {pos.get('leg')}" if pos else "entering" if e.get("entered") else "waiting") if e \
                 else ("ahead" if clears else "under bar")
+            if not pos and not (e and e.get("entered")) and self.cfg.min_interval_h > 0:
+                iv = interval_h(v, sym)          # same check _plan makes at entry (cached 300 s)
+                if (iv or 0) < self.cfg.min_interval_h - 0.01:
+                    clears, status = False, (f"skipped: {iv:g}h funding" if iv else "skipped: interval unknown")
             r = {"id": eid, "v": v, "sym": sym, "T": T, "f": f, "thr": self.cfg.thr_for(v), "clears": clears,
                  "side": side, "enter_at": T + self.cfg.flip_s if fade else T - self.cfg.lead_s, "status": status}
             if depth and not pos and T - now <= WATCH_DEPTH_S:

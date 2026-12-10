@@ -998,3 +998,17 @@ def test_min_interval_filter_and_restart_override(monkeypatch):
     assert cfg.min_interval_h == 4
     env = T.restart_env({"thr": 0.5, "min_interval_h": 0.0}, {"DRIFT_MIN_INTERVAL_H": "4", "PATH": "x"})
     assert env["DRIFT_MIN_INTERVAL_H"] == "4" and env["DRIFT_THR"] == "0.5"
+
+
+def test_watch_list_marks_short_interval_coins_skipped(tmp_path, monkeypatch):
+    tr._IV.clear()
+    monkeypatch.setitem(tr.IV_READERS, "bybit", lambda s: {"IOTXUSDT": 1.0, "KATUSDT": 4.0}.get(s, 0))
+    t, c = mk(tmp_path, env={"DRIFT_MODE": "fade", "DRIFT_THR": "0.5", "DRIFT_MIN_INTERVAL_H": "4"})
+    T = c.t + 300
+    t.consider("bybit", "IOTXUSDT", -0.02, T)
+    t.ahead["bybit"] = [("KATUSDT", -0.02, T + 3600), ("XUSDT", -0.02, T + 3600)]
+    rows = {r["sym"]: r for r in t.watch_rows()}
+    assert rows["IOTXUSDT"]["status"] == "skipped: 1h funding" and rows["IOTXUSDT"]["clears"] is False
+    assert rows["KATUSDT"]["status"] == "ahead"
+    assert rows["XUSDT"]["status"] == "skipped: interval unknown"
+    tr._IV.clear()
