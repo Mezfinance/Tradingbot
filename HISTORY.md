@@ -5,6 +5,10 @@ Full dated status history of this repo, moved verbatim out of CLAUDE.md on 2026-
 
 
 
+### 2026-12-10 ~21:20 UTC: drift_live hand closes booked at Bitget's real fills (fixclose.py md5 98537911)
+
+Jerome closed the 20:00 UTC Bitget shorts by hand at 20:15 (Melbourne 07:15) after the machine froze; the hardened trader booked them at 20:38 as `external` at mid (est): UMA +$3.92, NATGAS -$8.90. Bitget position history: UMA short 7,973.3 @ 0.2575 -> 0.2559 closed 20:15:24 UTC, position PnL +10.5853; NATGAS short 584.4 @ 3.525 -> 3.535 closed 20:15:34 UTC, -7.8465. Bitget's position PnL is net of open + close fees (price P&L +12.757 / -5.844, gaps ~2.0-2.2 = fees). `drifttrader/fixclose.py --dir D --id ID --px P --t UNIX --net N [--apply]` rewrites the one close row (px, t, net, ret_pct, fade_pnl from the entry px, fees = fade_pnl - net, why 'manual', manual true, est dropped, old values under 'was'), backup trades.jsonl.bak-fix-<time>, temp + os.replace, aborts unless exactly one row matches or if the row changed; second run = 'already fixed'. Book total +$7.72 (UMA +6.67, NATGAS +1.06). state.json live_pnl/day pnl stay at the est values (only used for DRIFT_ALLOC, unset on Bitget, and today's halt; the day rolls at 00:00 UTC).
+
 ### 2026-12-10 ~20:20 UTC: drift trader missed closes, hardening (trader md5 f1555cbf)
 
 Jerome: the two live shorts from the 20:00 UTC settlement did not close at 20:15 (first round on md5 758ebf94); he closed them by hand. CAUSE (confirmed 20:40 UTC from the log): the mzfq-drift machine (shared-cpu-1x, 512 MB, 8 Python processes: live, twin, five paper books, serve) froze from memory starvation; the live book logged its two Bitget entries (NATGAS, UMA, 20:00:02-03) and then nothing until the reboot, and `fly machine exec` timed out. Fix: machine resized to 2 CPUs / 2 GB, only drift_live + drift_live_paper + drift_fade15 + serve restarted (BOTH, both10s, fade1, fade2 retired). On restart the new code re-queued both closes, Bitget answered 22002 'No position to close', and both were booked `external` at mid (est: UMA +$3.92, NATGAS -$8.90; Jerome's real hand-close prices differ). Hardening pushed regardless of cause:
