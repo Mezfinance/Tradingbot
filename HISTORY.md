@@ -2,6 +2,10 @@
 
 Full dated status history of this repo, moved verbatim out of CLAUDE.md on 2026-11-28 to keep CLAUDE.md small. Newest entries first. Add detailed entries here; keep only a short summary in CLAUDE.md "Current state".
 
+### 2026-12-10 ~02:30 UTC: live fade book: $5k max, even split across same-settlement entries
+
+Jerome: 'size up entries to a max of 3k', then 'up to 5k'; with several trades at one settlement, split the sizing to use the capital without putting all eggs in one basket. trader.py md5 3d836044: `split_sizes` water-fills the usable notional (free margin x 0.9 x 3x) evenly over the entries that pass every check (each capped by min(DRIFT_MAX_NOTIONAL, DRIFT_SIZE_X x equity, depth cap)); a capped trade's leftover is re-shared; if a share falls under $200 the weakest (last in priority: shorts by |f|, then longs) is dropped and the split redone. One signal takes the whole room up to the cap. With $1,517 the room is ~$4.1k, so a lone trade is ~$4.1k until equity grows (needs DRIFT_SIZE_X=3, default 2 would cap at 2x equity = ~$3k). Restart: live + paper twin with DRIFT_MAX_NOTIONAL=5000 DRIFT_SIZE_X=3 (RESTART_OVERRIDE extended to both). Tests `test_split_sizes_even_with_caps_and_min`, batch test updated (4 x $607.5).
+
 ### 2026-12-10 ~01:30 UTC: watch list shows 1 h coins as skipped
 
 Jerome saw IOTX (1 h funding) still listed for the live 15 min book. The watch list (`watch_rows`) didn't apply `DRIFT_MIN_INTERVAL_H`; the entry check in `_plan` does (fade entries are planned at T+1 s, so the event sat as 'waiting' until then and would be skipped there). trader.py md5 b6669467: rows under the interval show 'skipped: 1h funding' (or 'skipped: interval unknown'), clears false (muted on the dashboard). Needs push + `restart --dirs /data/drift_live,/data/drift_live_paper` with the confirm and DRIFT_MIN_INTERVAL_H=4 on the command. Test `test_watch_list_marks_short_interval_coins_skipped`.

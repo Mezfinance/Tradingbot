@@ -246,6 +246,32 @@ def size_trade(cfg, equity, free, bk, side):
     return n, ""
 
 
+def split_sizes(caps, room, min_n):
+    """12-10 Jerome: several entries at one settlement share the usable notional EVENLY (spread the risk, use the
+    capital) instead of filling by priority. caps = per-trade ceilings (max notional, size_x x equity, depth cap) in
+    priority order; room = usable notional (free margin x MARGIN_USE x lev). Water-fill: equal shares, a trade capped
+    below its share keeps its cap and the rest is shared again. If a share is under min_n, the weakest (last) trade is
+    dropped and the split redone. -> list of notionals (0 = dropped), same order."""
+    k = len(caps)
+    while k:
+        live, left, out = list(range(k)), max(room, 0.0), [0.0] * len(caps)
+        while live:
+            share = left / len(live)
+            small = [i for i in live if caps[i] <= share]
+            if not small:
+                for i in live:
+                    out[i] = share
+                break
+            for i in small:
+                out[i] = caps[i]
+                left -= caps[i]
+            live = [i for i in live if i not in small]
+        if min(out[:k]) >= min_n:
+            return out
+        k -= 1
+    return [0.0] * len(caps)
+
+
 _OID = itertools.count()
 FIRE_MAX = 10         # entries sent at once per settlement batch (Bitget place-order limit is 10/s per account)
 MARGIN_USE = 0.9      # use at most 90% of the free margin for a new trade (fees, rounding, exchange margin buffer)
@@ -1226,18 +1252,26 @@ class Trader:
                     free = min(free, ex.available())
                 except Exception as e2:  # noqa: BLE001
                     self.book.log({"k": "warn", "v": v, "msg": f"available read failed: {e2}"[:200]})
+            cand = []                    # (eid, side, bk, cap) that pass every check, in priority order
             for eid, (bk, why) in zip(todo, reads):
                 e = self.events[eid]
                 if why is None:
-                    why = self._slot_skip(eid, v, e["T"], planned=len(plans))
+                    why = self._slot_skip(eid, v, e["T"], planned=len(cand))
                 if why is None:
                     side = side_of(eid)
-                    n, why = size_trade(self.cfg, eq, free, bk, side)
+                    n, why = size_trade(self.cfg, eq, 1e18, bk, side)      # ceiling only (margin shared below)
                     if not why:
-                        free -= n / self.cfg.lev / MARGIN_USE
-                        plans.append({"eid": eid, "ex": ex, "side": side, "n": n, "bk": bk})
+                        cand.append((eid, side, bk, n))
                         continue
                 skip(eid, why)
+            room = max(free, 0.0) * MARGIN_USE * self.cfg.lev
+            sizes = split_sizes([c[3] for c in cand], room, self.cfg.min_notional)
+            for (eid, side, bk, cap), n in zip(cand, sizes):
+                if n <= 0:
+                    skip(eid, f"margin split: ${room:,.0f} usable over {len(cand)} entries leaves < "
+                              f"${self.cfg.min_notional:,.0f} (weakest dropped)")
+                    continue
+                plans.append({"eid": eid, "ex": ex, "side": side, "n": n, "bk": bk})
         for eid, why in skips:
             e = self.events.get(eid) or {}
             self.book.log({"k": "skip", "id": eid, "v": v, "sym": e.get("sym"), "f": e.get("f"), "T": e.get("T"),
@@ -1819,7 +1853,7 @@ CFG_ENV = {"thr": "DRIFT_THR", "venue_thr": "DRIFT_VENUE_THR", "venues": "DRIFT_
            "max_open": "DRIFT_MAX_OPEN", "min_interval_h": "DRIFT_MIN_INTERVAL_H"}
 
 
-RESTART_OVERRIDE = ("DRIFT_MIN_INTERVAL_H",)   # other stray DRIFT_* in the caller's env are ignored
+RESTART_OVERRIDE = ("DRIFT_MIN_INTERVAL_H", "DRIFT_MAX_NOTIONAL", "DRIFT_SIZE_X")   # other stray DRIFT_* in the caller's env are ignored
 
 
 def restart_env(cfg, base):

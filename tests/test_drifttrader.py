@@ -873,7 +873,7 @@ def test_batch_entries_sized_up_front_then_sent_at_once(tmp_path):
     cfg = tr.Cfg(env)
     c = Clock()
     fake = FakeBitget()
-    gate = threading.Barrier(3, timeout=3)         # all three entry orders must be in flight together
+    gate = threading.Barrier(4, timeout=3)         # all four entry orders must be in flight together
 
     def http(method, url, headers=None, body=None):
         if "place-order" in url:
@@ -892,13 +892,12 @@ def test_batch_entries_sized_up_front_then_sent_at_once(tmp_path):
     rows = [json.loads(x) for x in open(tmp_path / "trades.jsonl")]
     assert not [r for r in rows if r["k"] == "error"], rows
     usd = {r["sym"]: r["usd"] for r in rows if r["k"] == "enter"}
-    assert usd["BUSDT"] == 1000 and usd["CUSDT"] == 1000      # shorts first, full size
-    assert abs(usd["AUSDT"] - 430) < 1e-6                     # biggest long gets what is left
-    sk = [r for r in rows if r["k"] == "skip"]
-    assert [r["sym"] for r in sk] == ["DUSDT"] and sk[0]["why"].startswith("margin full")
+    # 12-10 Jerome: entries at one settlement split the usable notional evenly ($2,430 / 4), not by priority
+    assert all(abs(usd[s] - 607.5) < 1e-6 for s in ("AUSDT", "BUSDT", "CUSDT", "DUSDT")), usd
+    assert not [r for r in rows if r["k"] == "skip"]
     coids = [json.loads(x[3])["clientOid"] for x in fake.sent if "place-order" in x[1]]
-    assert len(coids) == 3 and len(set(coids)) == 3            # same millisecond, still unique order ids
-    assert sorted(t.book.open) == ["bitget|AUSDT", "bitget|BUSDT", "bitget|CUSDT"]
+    assert len(coids) == 4 and len(set(coids)) == 4            # same millisecond, still unique order ids
+    assert sorted(t.book.open) == ["bitget|AUSDT", "bitget|BUSDT", "bitget|CUSDT", "bitget|DUSDT"]
 
 
 def test_bitget_unconfirmed_fill_booked_from_position():
@@ -1012,3 +1011,20 @@ def test_watch_list_marks_short_interval_coins_skipped(tmp_path, monkeypatch):
     assert rows["KATUSDT"]["status"] == "ahead"
     assert rows["XUSDT"]["status"] == "skipped: interval unknown"
     tr._IV.clear()
+
+
+def test_split_sizes_even_with_caps_and_min():
+    # one signal takes the whole room up to its cap; several share evenly; a capped one frees room for the rest
+    assert tr.split_sizes([5000], 4096, 200) == [4096]
+    assert tr.split_sizes([5000], 9000, 200) == [5000]
+    assert tr.split_sizes([5000, 5000], 4000, 200) == [2000, 2000]
+    assert tr.split_sizes([5000, 500, 5000], 4500, 200) == [2000, 500, 2000]
+    # a share under the $200 minimum drops the weakest (last) entry and re-splits
+    assert tr.split_sizes([5000, 5000, 5000], 500, 200) == [250, 250, 0.0]
+    assert tr.split_sizes([5000], 100, 200) == [0.0]
+
+
+def test_restart_override_sizing():
+    env = tr.restart_env({"thr": 0.5, "max_notional": 1000.0, "size_x": 2.0},
+                         {"DRIFT_MAX_NOTIONAL": "5000", "DRIFT_SIZE_X": "3", "DRIFT_THR": "9"})
+    assert env["DRIFT_MAX_NOTIONAL"] == "5000" and env["DRIFT_SIZE_X"] == "3" and env["DRIFT_THR"] == "0.5"
