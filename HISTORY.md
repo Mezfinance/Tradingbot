@@ -2,6 +2,10 @@
 
 Full dated status history of this repo, moved verbatim out of CLAUDE.md on 2026-11-28 to keep CLAUDE.md small. Newest entries first. Add detailed entries here; keep only a short summary in CLAUDE.md "Current state".
 
+### 2026-12-10 ~06:25 UTC: coinfade.py (AAPL had no rows in the recorder or backtest)
+
+`fundiv.py sides --coin AAPL` came back empty on both sources. Both universes keep only coins with >= $2M 24 h turnover at the time they ran (fundxv built 12-09; fundlive since 12-09 ~02:40 and only settlements with |f| >= 0.5%), so a thin or recently extreme tokenised-stock contract can be missing from both. `research/flushfade/coinfade.py COIN [--thr 0.5] [--hold 15]` (stdlib, Python 3.8+, public Bitget API, runs on the Mac): matching contracts (turnover, funding now), the full Bitget funding history (min/median/max, count >= thr), and for each |f| >= thr settlement the fade from the first 1m bar open after T to the open +hold min later, minus 2 x 0.06% taker; summary all / shorts / longs. Bar opens = optimistic fills.
+
 ### 2026-12-10 ~06:20 UTC: fundiv sides --coin (AAPL 15 min fade)
 
 Jerome: keep commodities / tokenised stocks in the live Bitget book (NATGAS did well); what has AAPL done in the 15 min after funding <= -0.5%, on the recorder and the backtest? `fundiv.py sides --coin AAPL` (md5 90847c53) keeps only rows whose coin contains the string and prints every trade (time, venue, coin, f, interval, side, net) plus n / mean / win for all and shorts, for each source (xv backtest, recorder, book dirs) before the usual tables. Results pending.
