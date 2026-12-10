@@ -5,6 +5,11 @@ Full dated status history of this repo, moved verbatim out of CLAUDE.md on 2026-
 
 
 
+### 2026-12-10 ~19:45 UTC: more drift trades? lower bar + tighter stop checks
+
+- Jerome: the live book trades too rarely; before the cascade study, check (1) whether a simple rule (e.g. a 4% stop instead of 8%) makes the hourly coins pay on the live recorder, and (2) whether a 0.3% funding bar still wins in the 90 d backtest for 4 h+ coins and for hourly coins.
+- `fundiv.py rules` (md5 9ccd4b35). (A) backtest: short fades T bar open -> +15 m at $1k by interval group (>= 4 h, 1 h, < 4 h) x Bitget+Bybit / accounts, rows |f| >= 0.3 / 0.4 / 0.5% and the added bands 0.3-0.4 / 0.4-0.5 alone, with trades/day, $/day, ex-top3, halves; a coverage line, because fundxv fetched 1m bars only for |f| >= 0.5% (the lower bands need `fundxv.py fetch --thr 0.3` first, resumable, only missing windows). (B) recorder: short fades +1 s -> +15 m on real $1k VWAPs, stops 0/2/3/4/6/8% (path = mid of the +2/5/10/30 s book reads, then each venue's 1m high/low from T+60 s; the T bar is skipped because it holds the pre-entry run-up; exit at -stop - 0.2% slip - fees), BOOK vs BAR fill gap on the same settlements, per-coin rows for hourly coins. Recorder keeps |f| >= 0.5% only, so 0.3% is backtest-only. Results pending Jerome's run.
+
 ### 2026-12-10 ~19:10 UTC: hourly coins back in? IOTX per-coin check
 
 - Jerome: 4 h+ coins are sparse; put the hourly coins (IOTX) back in the live book? Coordinator answered from his pasted fade15 table: Bybit IOTX 12-09 16:15 .. 12-10 17:15 about -24% summed over 25 trades with two 8-10% stops (03:07 and 09:09 UTC, all three venues stopped together); without the two stops the rows from 00:15 on sum to about +4%, so the coin is a coin-flip whose tail days are stop-sized. Recommendation kept: hourly coins stay out (DRIFT_MIN_INTERVAL_H=4).

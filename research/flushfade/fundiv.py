@@ -554,6 +554,202 @@ def cmd_sides(a):
     return 0
 
 
+# ---------------------------------------------------------------- rules (12-10: more trades? stops + lower bar)
+def _hi_lo(v, sym, a, b):
+    """1m bars [a, b) from the venue's public API -> {t: (high, low)}. Bybit/Bitget/Gate/MEXC only."""
+    out = {}
+    try:
+        if v == "bybit":
+            j = fundxv.http(f"https://api.bybit.com/v5/market/kline?category=linear&symbol={sym}&interval=1"
+                            f"&start={a * 1000}&end={(b - 1) * 1000}&limit=200", gap=fundxv.GAPS[v]) or {}
+            for r in (j.get("result") or {}).get("list") or []:
+                out[int(r[0]) // 1000] = (float(r[2]), float(r[3]))
+        elif v == "bitget":
+            j = fundxv.http(f"https://api.bitget.com/api/v2/mix/market/history-candles?symbol={sym}"
+                            f"&productType=USDT-FUTURES&granularity=1m&startTime={a * 1000}&endTime={b * 1000}&limit=200",
+                            gap=fundxv.GAPS[v]) or {}
+            for r in j.get("data") or []:
+                out[int(r[0]) // 1000] = (float(r[2]), float(r[3]))
+        elif v == "gate":
+            j = fundxv.http(f"https://api.gateio.ws/api/v4/futures/usdt/candlesticks?contract={sym}&interval=1m"
+                            f"&from={a}&to={b - 60}", gap=fundxv.GAPS[v]) or []
+            for r in j if isinstance(j, list) else []:
+                out[int(r["t"])] = (float(r["h"]), float(r["l"]))
+        elif v == "mexc":
+            j = fundxv.http(f"https://contract.mexc.com/api/v1/contract/kline/{sym}?interval=Min1&start={a}&end={b - 60}",
+                            gap=fundxv.GAPS[v]) or {}
+            d = j.get("data") or {}
+            for t, h, l in zip(d.get("time") or [], d.get("high") or [], d.get("low") or []):
+                out[int(t)] = (float(h), float(l))
+    except Exception as e:  # noqa: BLE001
+        print(f"  bars {v} {sym}: {e}"[:160], flush=True)
+    return {t: x for t, x in out.items() if a <= t < b}
+
+
+def _summ(rows, days, size, mid=None):
+    """rows = [(net, coin, T)] -> one line: n, n/day, mean, med, win, $/day, ex-top3, halves."""
+    if not rows:
+        return "n    0"
+    xs = [x for x, _, _ in rows]
+    st = stats(xs)
+    line = f"{fmt(st)}  {len(rows) / days:5.1f}/day  ${st['mean'] * size * len(rows) / days:+7.1f}/day at ${size:,.0f}"
+    e3 = ex_top3([(x, c) for x, c, _ in rows])
+    line += f"  ex-top3 {e3[0] * 100:+.2f}% ({e3[1]})" if e3 else "  ex-top3 n/a"
+    if mid is not None:
+        h = [[x for x, _, t in rows if t < mid], [x for x, _, t in rows if t >= mid]]
+        line += "  halves " + " / ".join(f"{stt.mean(q) * 100:+.2f}%" if q else "n/a" for q in h)
+    return line
+
+
+GROUPS_IV = [(">= 4 h", lambda b: (b or 0) >= 4), ("1 h", lambda b: b == 1), ("< 4 h (1 + 2 h)", lambda b: 0 < (b or 0) < 4)]
+
+
+def cmd_rules(a):
+    """Jerome 12-10: the live book trades too rarely. (A) 90 d backtest: does a lower funding bar (0.3 / 0.4 %) still
+    win, for 4 h+ coins and for hourly coins? (B) live recorder, real books: would a tighter stop (4 % vs 8 %) have
+    made the hourly coins pay? Short fades by default (the live book's side)."""
+    sides = ("short", "long") if a.side == "both" else (a.side,)
+    sets = {"bitget+bybit": {"bitget", "bybit"}, "accounts": set(fundxv.ACCOUNTS)}
+    thrs = sorted(a.thrs)
+    if a.xv_dir:
+        sys.path.insert(0, a.xv_dir)
+        import flush
+        ca = SimpleNamespace(fee=0.0, min_half_spread=0.0003, book_mult=1.0, turn_cap=0.02)
+        na = SimpleNamespace(dir=a.xv_dir, venues=",".join(fundxv.VENUES), thr=min(thrs), cap=a.size, turn_cap=0.02)
+        evs, _ = fundxv.load(na)
+        fund = {}
+        for v in fundxv.VENUES:
+            pth = os.path.join(a.xv_dir, f"xv_{v}.json")
+            if os.path.exists(pth):
+                fund[v] = {k: sorted((int(t), f) for t, f in rr) for k, rr in json.load(open(pth))["funding"].items()}
+        h = max(1, a.exit // 60)
+        have = {}
+        for e in evs:
+            for th in thrs:
+                if abs(e["f"]) * 100 >= th:
+                    have[th] = have.get(th, 0) + 1
+        tot = {th: sum(1 for v in fund for rr in fund[v].values() for _, f in rr if abs(f) * 100 >= th) for th in thrs}
+        print("BACKTEST coverage (settlements with 1m bars / in the funding files): "
+              + ", ".join(f"|f| >= {th:g}%: {have.get(th, 0)}/{tot[th]}" for th in thrs)
+              + "  <- if the lower bars are far below 100%, run fundxv.py fetch --thr <lowest> first")
+        R = []
+        for e in evs:
+            sd = "long" if e["f"] > 0 else "short"
+            if sd not in sides:
+                continue
+            r = fundxv.trade(e, ("FADE", h), na, ca, flush)
+            if r:
+                R.append((e["v"], e["base"], e["T"], interval_at(fund.get(e["v"], {}).get(e["sym"], []), e["T"]),
+                          abs(e["f"]) * 100, r["net"]))
+        if R:
+            t0, t1 = min(r[2] for r in R), max(r[2] for r in R)
+            days, mid = max((t1 - t0) / 86400, 1), t0 + (t1 - t0) / 2
+            print(f"\n##### (A) BACKTEST 90 d (xv 1m bars): FADE {'/'.join(sides)} T bar open -> +{h}m, ${a.size:,.0f} "
+                  f"net of fees + spread + impact, {days:.0f} d. T bar open = OPTIMISTIC fill (see (B) BOOK vs BAR)")
+            for gname, gok in GROUPS_IV:
+                for sname, vs in sets.items():
+                    G = [r for r in R if r[0] in vs and gok(r[3])]
+                    if not G:
+                        continue
+                    print(f"\n  === {gname}, {sname} ===")
+                    for th in thrs:
+                        print(f"    |f| >= {th:<4g}%      " + _summ([(r[5], r[1], r[2]) for r in G if r[4] >= th], days, a.size, mid))
+                    for lo, hi in zip(thrs, thrs[1:]):
+                        print(f"    {lo:g}% <= |f| < {hi:g}% (added) "
+                              + _summ([(r[5], r[1], r[2]) for r in G if lo <= r[4] < hi], days, a.size, mid))
+        else:
+            print("backtest: no events")
+    if not a.live:
+        return 0
+    import fundlive
+    snaps, done = fundlive.load(a.live)
+    iv = Intervals()
+    cache_p = a.bars_cache
+    cache = json.load(open(cache_p)) if cache_p and os.path.exists(cache_p) else {}
+    stops = sorted(a.stops)
+    rows = []          # (v, coin, T, iv, {stop: net}, book_net, bar_net)
+    evs = [e for e in sorted(done.values(), key=lambda e: e["T"]) if e["v"] in a.venues.split(",")]
+    for i, e in enumerate(evs, 1):
+        f = e["f_paid"] if e.get("f_paid") is not None else e["f_pred"]
+        sd = "long" if f > 0 else "short"
+        if abs(f) * 100 < min(thrs) or sd not in sides:
+            continue
+        o = 1 if f > 0 else -1            # fade: long after positive funding, short after negative
+        S = snaps.get(e["id"], {})
+        p_in, p_out = interp_px(S.get(1), o, a.size), interp_px(S.get(a.exit), -o, a.size)
+        if not (p_in and p_out):
+            continue
+        k = f"{e['v']}|{e['sym']}|{e['T']}"
+        if k not in cache:
+            cache[k] = {str(t): x for t, x in _hi_lo(e["v"], e["sym"], e["T"], e["T"] + a.exit).items()}
+        hl = {int(t): x for t, x in cache[k].items()}
+        fee = coin_fee_rec(e["v"])
+        base = o * (p_out / p_in - 1) - 2 * fee
+        nets = {}
+        for sp in stops:
+            nets[sp] = base
+            if sp <= 0 or not hl:
+                continue
+            lvl = p_in * (1 - o * sp / 100)                  # short: price up sp %; long: price down sp %
+            # first minute: the T bar also holds the pre-entry run-up, so use the book reads at +2..+30 s there,
+            # then the 1m bars that start at T+60 s or later
+            path = [((S[x]["bid"] + S[x]["ask"]) / 2,) * 2 for x in (2, 5, 10, 30) if S.get(x)]
+            path += [hl[t] for t in sorted(hl) if t >= e["T"] + 60]
+            for hi_, lo_ in path:
+                if (o < 0 and hi_ >= lvl) or (o > 0 and lo_ <= lvl):
+                    nets[sp] = -sp / 100 - a.slip - 2 * fee
+                    break
+        op = {int(t): x for t, x in (e.get("bars") or [])}
+        bar = (o * (op[e["T"] + a.exit] / op[e["T"]] - 1) - 2 * fee) if op.get(e["T"]) and op.get(e["T"] + a.exit) else None
+        rows.append((e["v"], e["base"], e["T"], iv.get(e["v"], e["sym"], e["T"]), nets, base, bar, bool(hl)))
+        if i % 50 == 0:
+            print(f"  read {i}/{len(evs)}", flush=True)
+            if cache_p:
+                json.dump(cache, open(cache_p, "w"))
+    if cache_p:
+        json.dump(cache, open(cache_p, "w"))
+    if not rows:
+        print("recorder: no settlements")
+        return 0
+    t0, t1 = min(r[2] for r in rows), max(r[2] for r in rows)
+    days, mid = max((t1 - t0) / 86400, 1 / 24), t0 + (t1 - t0) / 2
+    nohl = sum(1 for r in rows if not r[7])
+    print(f"\n##### (B) RECORDER (real book reads): FADE {'/'.join(sides)} +1s -> +{a.exit // 60}m, ${a.size:,.0f} VWAP, "
+          f"{a.venues}, {len(rows)} settlements over {days:.1f} d ({time.strftime('%m-%d %H:%M', time.gmtime(t0))} .. "
+          f"{time.strftime('%m-%d %H:%M', time.gmtime(t1))} UTC). Recorder keeps |f| >= 0.5% only, so no 0.3% rows here.")
+    print(f"  Stop = 1m high/low from the venue touches entry x (1 +- stop) -> exit there - {a.slip * 100:.1f}% slip; "
+          f"{nohl} settlements had no bars (counted with no stop). Stop 0 = none.")
+    for gname, gok in GROUPS_IV:
+        for sname, vs in sets.items():
+            G = [r for r in rows if r[0] in vs and gok(r[3])]
+            if not G:
+                continue
+            print(f"\n  === {gname}, {sname} ===")
+            for sp in stops:
+                hit = sum(1 for r in G if sp > 0 and r[4][sp] != r[5])
+                print(f"    stop {sp:>3g}%  " + _summ([(r[4][sp], r[1], r[2]) for r in G], days, a.size, mid)
+                      + f"  stopped {hit}")
+            both = [r for r in G if r[6] is not None]
+            if both:
+                print(f"    fills, same {len(both)} settlements: BOOK +1s {stt.mean(r[5] for r in both) * 100:+.2f}% vs "
+                      f"BAR T open {stt.mean(r[6] for r in both) * 100:+.2f}% (bar - book = backtest optimism)")
+            if gname != ">= 4 h":
+                by = {}
+                for r in G:
+                    by.setdefault(r[1], []).append(r)
+                show = [0] + [sp for sp in stops if sp in (4, 8)] or stops[:2]
+                for c in sorted(by, key=lambda c: -len(by[c])):
+                    print(f"      {str(c):<10} n {len(by[c]):3d}  " + "  ".join(
+                        f"stop {sp:g}% {stt.mean(r[4][sp] for r in by[c]) * 100:+6.2f}%" for sp in show if sp in stops))
+    print("\n  Read with care: few coins and ~2 days; a stop that 'wins' here on one coin (IOTX) is a fit to its two "
+          "spikes, not a rule. A rule passes only if it holds in both halves and without the top coin.")
+    return 0
+
+
+def coin_fee_rec(v):
+    return fundxv.FEES.get(v, 0.0006)
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     sp = ap.add_subparsers(dest="cmd", required=True)
@@ -588,10 +784,21 @@ def main(argv=None):
     p.add_argument("--by-coin", action="store_true", help="per-coin < 4 h vs >= 4 h shorts + trades/day (12-10)")
     p.add_argument("--flip-pos", action="store_true",
                    help="SHORT after positive funding too (instead of the long fade); --dirs rows re-scored approx")
+    p = sp.add_parser("rules")
+    p.add_argument("--live", default="")
+    p.add_argument("--xv-dir", default="")
+    p.add_argument("--venues", default="bybit,bitget,gate,mexc")
+    p.add_argument("--side", default="short", choices=["short", "long", "both"])
+    p.add_argument("--exit", type=int, default=900)
+    p.add_argument("--size", type=float, default=1000)
+    p.add_argument("--thrs", type=lambda x: [float(v) for v in x.split(",")], default=[0.3, 0.4, 0.5])
+    p.add_argument("--stops", type=lambda x: [float(v) for v in x.split(",")], default=[0, 2, 3, 4, 6, 8])
+    p.add_argument("--slip", type=float, default=0.002)
+    p.add_argument("--bars-cache", default="/tmp/fl/hilo.json")
     p = sp.add_parser("books")
     p.add_argument("--dirs", default="/data/drift_fade1,/data/drift_fade2,/data/drift_fade15,/data/drift_live")
     a = ap.parse_args(argv)
-    return {"xv": cmd_xv, "rec": cmd_rec, "books": cmd_books, "size": cmd_size, "sides": cmd_sides}[a.cmd](a)
+    return {"xv": cmd_xv, "rec": cmd_rec, "books": cmd_books, "size": cmd_size, "sides": cmd_sides, "rules": cmd_rules}[a.cmd](a)
 
 
 if __name__ == "__main__":
