@@ -8,6 +8,7 @@ settlement: Bitget moved IOTX 8 h -> 1 h on 12-09, so one coin can sit in two bu
   python fundiv.py rec   --live /tmp/fl/live.jsonl  # live recorder: real book reads (+1 s .. +1 h) + 1m bars to +61 m
   python fundiv.py books --dirs /data/drift_fade1,/data/drift_fade2,/data/drift_fade15,/data/drift_live
                                                    # the drift books' own closed trades, tagged by interval
+  python fundiv.py size  --live /tmp/fl/live.jsonl  # 12-10 size sweep: FADE +1 s -> +15 m VWAP $500..$30k, >= 4 h vs all
 Read-only everywhere (rec/books only call the venues' public funding-history endpoints). Stdlib.
 FADE = enter against the funding receiver at T (+1 s), close after the hold; |f| >= --thr; net of taker fees
 (xv also spread/impact from fundxv's cost model at --cap). Splits: n, mean, median, win %, halves, without top-3 coins.
@@ -259,6 +260,82 @@ def cmd_books(a):
     return 0
 
 
+# ---------------------------------------------------------------- size (size sweep on recorder books)
+def interp_px(sn, side, usd):
+    """VWAP for usd from one recorder book read: touch (size 0) + the recorded $2k/$10k/$30k VWAPs, linear in size
+    between them (the recorder keeps only those points). None past $30k or past where the book ran out."""
+    if not sn:
+        return None
+    import fundlive
+    pts = [(0, sn["ask"] if side > 0 else sn["bid"])]
+    for z in fundlive.SIZES:
+        px = fundlive.price(sn, side, z)
+        if px is None:
+            break
+        pts.append((z, px))
+    for (z0, p0), (z1, p1) in zip(pts, pts[1:]):
+        if z0 <= usd <= z1:
+            return p0 + (p1 - p0) * (usd - z0) / (z1 - z0)
+    return None
+
+
+def cmd_size(a):
+    """Largest size that keeps the full mean edge: FADE +1 s -> +exit on the recorder's real book reads, VWAP at each
+    size, by interval group (>= --min-iv h vs all) and venue set. 'same trades' = mean on the settlements that fill at
+    every size up to that one, so the drop is size cost, not a different sample."""
+    import fundlive
+    snaps, done = fundlive.load(a.live)
+    iv = Intervals()
+    sets = {"bitget": {"bitget"}, "accounts": set(fundxv.ACCOUNTS), "all venues": set(fundxv.VENUES)}
+    evs = sorted(done.values(), key=lambda e: e["T"])
+    rows = []           # (venue, base, T, interval, {size: net or None})
+    for i, e in enumerate(evs, 1):
+        f = e["f_paid"] if e.get("f_paid") is not None else e["f_pred"]
+        if abs(f) * 100 < a.thr:
+            continue
+        b = iv.get(e["v"], e["sym"], e["T"])
+        d = -1 if f > 0 else 1
+        fee = fundxv.FEES[e["v"]]
+        S = snaps.get(e["id"], {})
+        nets = {}
+        for z in a.sizes:
+            p_in, p_out = interp_px(S.get(1), -d, z), interp_px(S.get(a.exit), d, z)
+            nets[z] = (-d * (p_out / p_in - 1) - 2 * fee) if p_in and p_out else None
+        rows.append((e["v"], e["base"], e["T"], b, nets))
+        if i % 50 == 0:
+            print(f"  tagged {i}/{len(evs)}", flush=True)
+    if not rows:
+        print("no settlements")
+        return 1
+    t0, t1 = rows[0][2], rows[-1][2]
+    print(f"SIZE SWEEP, FADE +1s -> +{a.exit // 60}m on recorder books: {len(rows)} settlements |f| >= {a.thr}%, "
+          f"{time.strftime('%m-%d %H:%M', time.gmtime(t0))} .. {time.strftime('%m-%d %H:%M', time.gmtime(t1))} UTC")
+    print("VWAP between the recorded points (touch, $2k, $10k, $30k) is interpolated linearly; nothing above $30k. "
+          "Taker fees both sides, no funding. Interval = gap to the coin's previous settlement.")
+    groups = [(f">= {a.min_iv:g} h funding", lambda b: b >= a.min_iv), ("all intervals", lambda b: True),
+              (f"< {a.min_iv:g} h funding", lambda b: 0 < b < a.min_iv)]
+    for gname, gok in groups:
+        for sname, vs in sets.items():
+            R = [r for r in rows if r[0] in vs and gok(r[3])]
+            if not R:
+                continue
+            print(f"\n=== {gname}, {sname}: {len(R)} settlements ({len({r[1] for r in R})} coins) ===")
+            print("    size    filled  mean     med    win   $/trade  $ total   ex-top3   same-trades mean")
+            for k, z in enumerate(a.sizes):
+                xs = [(r[4][z], r[1]) for r in R if r[4][z] is not None]
+                st = stats([x for x, _ in xs])
+                same = [r[4][z] for r in R if all(r[4][y] is not None for y in a.sizes[:k + 1])]
+                e3 = ex_top3(xs)
+                if not st:
+                    print(f"  ${z:>7,}  {0:3d}/{len(R):<3d}  (no fills)")
+                    continue
+                print(f"  ${z:>7,}  {st['n']:3d}/{len(R):<3d} {st['mean'] * 100:+6.2f}% {st['med'] * 100:+6.2f}% "
+                      f"{st['win'] * 100:3.0f}%  {st['mean'] * z:+7.2f} {st['mean'] * z * st['n']:+9.0f}  "
+                      + (f"{e3[0] * 100:+6.2f}%" if e3 else "   n/a ")
+                      + (f"   {stt.mean(same) * 100:+6.2f}% (n {len(same)})" if same else ""))
+    return 0
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     sp = ap.add_subparsers(dest="cmd", required=True)
@@ -275,10 +352,17 @@ def main(argv=None):
     p.add_argument("--venues", default=",".join(fundxv.ACCOUNTS))
     p.add_argument("--thr", type=float, default=0.5)
     p.add_argument("--size", type=int, default=2000, choices=[2000, 10000, 30000])
+    p = sp.add_parser("size")
+    p.add_argument("--live", default="/tmp/fl/live.jsonl")
+    p.add_argument("--thr", type=float, default=0.5)
+    p.add_argument("--exit", type=int, default=900)
+    p.add_argument("--min-iv", type=float, default=4)
+    p.add_argument("--sizes", type=lambda x: [int(float(v)) for v in x.split(",")],
+                   default=[500, 1000, 2000, 3000, 5000, 10000, 20000, 30000])
     p = sp.add_parser("books")
     p.add_argument("--dirs", default="/data/drift_fade1,/data/drift_fade2,/data/drift_fade15,/data/drift_live")
     a = ap.parse_args(argv)
-    return {"xv": cmd_xv, "rec": cmd_rec, "books": cmd_books}[a.cmd](a)
+    return {"xv": cmd_xv, "rec": cmd_rec, "books": cmd_books, "size": cmd_size}[a.cmd](a)
 
 
 if __name__ == "__main__":

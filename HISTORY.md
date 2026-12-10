@@ -2,6 +2,10 @@
 
 Full dated status history of this repo, moved verbatim out of CLAUDE.md on 2026-11-28 to keep CLAUDE.md small. Newest entries first. Add detailed entries here; keep only a short summary in CLAUDE.md "Current state".
 
+### 2026-12-10 ~01:00 UTC: size sweep for the 15 min fade on 4 h+ funding coins
+
+Jerome 00:53 UTC: largest size that keeps the full edge on 4 h and longer funding? `research/flushfade/fundiv.py size` (md5 1efcfd65): on the fundlive recorder (helper fundrift /tmp/fl/live.jsonl) FADE at the T+1 s read -> T+15 m read, VWAP at $500/$1k/$2k/$3k/$5k/$10k/$20k/$30k (the recorder stores only touch, $2k, $10k, $30k VWAPs; sizes between are linear interpolation; none above $30k), taker fees, by interval group (>= 4 h / all / < 4 h) x Bitget / accounts / all venues: filled count, mean/med/win, $/trade, $ total, ex-top3 and the same-trades mean (settlements that fill at every size up to that one). Results pending.
+
 ### 2026-12-10 ~00:45 UTC: live book stops trading 1 h funding coins
 
 Jerome 00:40 UTC: "stop the 1 hr coins trading live" (IOTX, hourly on Bitget, lost; KAT, 4 h, won). `drifttrader/trader.py` (md5 04a08c72) adds `DRIFT_MIN_INTERVAL_H` (default 0 = off): an entry is skipped ("funding interval X h < N h") unless the coin's funding interval is at least N hours. Interval per coin from `interval_h(v, sym)`: Bitget v2 current-fund-rate `fundingRateInterval`, fallback = gap between the two latest settlements in history-fund-rate; Hyperliquid = 1 h; other venues unknown; cached 300 s; unknown = skipped (fails closed). `restart` keeps it from the last start row, and `DRIFT_MIN_INTERVAL_H` given on the restart command overrides the last start (`RESTART_OVERRIDE`; other stray DRIFT_* still ignored). Live /data/drift_live and paper twin /data/drift_live_paper restarted with DRIFT_MIN_INTERVAL_H=4 (2 h coins out too); other paper books unchanged. Field name unverified from the sandbox: if Bitget doesn't return it and the history fallback fails, every entry is skipped as "funding interval unknown" (visible in the log). Test `test_min_interval_filter_and_restart_override`.
