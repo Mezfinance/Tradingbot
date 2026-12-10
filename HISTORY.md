@@ -5,6 +5,10 @@ Full dated status history of this repo, moved verbatim out of CLAUDE.md on 2026-
 
 
 
+### 2026-12-10 ~22:55 UTC: hold-10 measure running; dipsum by hold
+
+Measure run started on the box (first fire ijEqNdMQ 27.8% down, act10 9, mid_net +0.14% at hold 10; slipcal n 1: rise +1.7% to end N+1, +3.2% to N+2). mid_net in dip_mid is the trigger's own hold (--dip-hold 10), so dipsum's old 'fixed hold 3' row was mislabelled; dipsum now prints hold 2/3/5/8 (net_hK) and the run's hold (mid_net), TP rows fall back to the run's hold.
+
 ### 2026-12-10 ~22:50 UTC: start_dip10.sh (box dip runner start with both env files)
 
 First measure start failed: '--arm needs $HELIUS_API_KEY (research key)': on the box HELIUS_API_KEY sits only in ~/.bashrc (not read by non-interactive ssh), ~/.shredenv has RPC / WS_ENDPOINT / SHRED_* / API_KEY. `deploy/box-patches/start_dip10.sh` sources ~/.shredenv, evals only the HELIUS_API_KEY line of ~/.bashrc, refuses if a runner is already up, moves old dip logs aside, starts the hold-10 measure run (extra args pass through, e.g. --fire for the arm step) and prints RUNNING/FAIL + the log tail after 30 s. nojito_patch takes the send key from the executor's RPC url (no HELIUS_MAIN_KEY on the box).
