@@ -1,0 +1,285 @@
+"""Fade results by the coin's FUNDING INTERVAL (1 h / 2 h / 4 h / 8 h) and hold (12-10, Jerome: IOTX (1 h coin) does
+badly, KAT (4 h coin) did well; do 4 h coins beat 1 h ones, or is there a better hold for 1 h coins?).
+
+The interval of a settlement = time since the coin's previous settlement on that venue (the interval in force at that
+settlement: Bitget moved IOTX 8 h -> 1 h on 12-09, so one coin can sit in two buckets).
+
+  python fundiv.py xv    --dir /tmp/fx            # 90 d backtest: fundxv xv_*.json (1m bar opens), needs flush.py there
+  python fundiv.py rec   --live /tmp/fl/live.jsonl  # live recorder: real book reads (+1 s .. +1 h) + 1m bars to +61 m
+  python fundiv.py books --dirs /data/drift_fade1,/data/drift_fade2,/data/drift_fade15,/data/drift_live
+                                                   # the drift books' own closed trades, tagged by interval
+Read-only everywhere (rec/books only call the venues' public funding-history endpoints). Stdlib.
+FADE = enter against the funding receiver at T (+1 s), close after the hold; |f| >= --thr; net of taker fees
+(xv also spread/impact from fundxv's cost model at --cap). Splits: n, mean, median, win %, halves, without top-3 coins.
+"""
+import argparse
+import json
+import os
+import statistics as stt
+import sys
+import time
+from types import SimpleNamespace
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+for p in (HERE, os.path.join(HERE, "..", "..", "research", "flushfade"), "/data/drift", "/tmp/fl", "/tmp/fx"):
+    if os.path.isdir(p) and p not in sys.path:
+        sys.path.append(p)
+import fundxv  # noqa: E402
+
+BUCKETS = (1, 2, 4, 8)
+HOLDS_M = [1, 2, 5, 10, 15, 20, 30, 45, 60]
+
+
+def bucket(gap_s):
+    """Seconds since the previous settlement -> 1/2/4/8 (hours) or 0 = unknown/other."""
+    if not gap_s or gap_s <= 0:
+        return 0
+    h = gap_s / 3600
+    for b in BUCKETS:
+        if abs(h - b) <= max(0.1, b * 0.1):
+            return b
+    return 0
+
+
+def interval_at(rows, T):
+    """rows = sorted [(t, f)] settlements of one coin; interval (h bucket) in force at settlement T."""
+    prev = [t for t, _ in rows if t < T - 60]
+    if prev:
+        return bucket(T - max(prev))
+    nxt = [t for t, _ in rows if t > T + 60]
+    return bucket(min(nxt) - T) if nxt else 0
+
+
+def lab(b):
+    return f"{b}h" if b else "?"
+
+
+def stats(xs):
+    if not xs:
+        return None
+    s = sorted(xs)
+    return {"n": len(xs), "mean": stt.mean(xs), "med": s[len(s) // 2], "win": sum(1 for x in xs if x > 0) / len(xs)}
+
+
+def fmt(s):
+    if not s:
+        return "n    0"
+    return (f"n {s['n']:4d} mean {s['mean'] * 100:+6.2f}% med {s['med'] * 100:+6.2f}% win {s['win'] * 100:3.0f}%")
+
+
+def ex_top3(rows):
+    """rows = [(net, coin)] -> mean without the 3 coins with the most summed net."""
+    by = {}
+    for x, c in rows:
+        by[c] = by.get(c, 0.0) + x
+    if len(by) < 5:
+        return None
+    top = sorted(by, key=lambda c: -by[c])[:3]
+    ex = [x for x, c in rows if c not in top]
+    return (stt.mean(ex), ",".join(top)) if ex else None
+
+
+def table(title, cells, mid=None):
+    """cells = {(bucket, hold_label): [(net, coin, t)]}"""
+    print(f"\n=== {title} ===")
+    holds = []
+    for _, h in cells:
+        if h not in holds:
+            holds.append(h)
+    for b in sorted({b for b, _ in cells}, key=lambda x: (x == 0, x)):
+        coins = {c for (bb, _), rs in cells.items() if bb == b for _, c, _ in rs}
+        print(f"  interval {lab(b)} ({len(coins)} coins)")
+        for h in holds:
+            rs = cells.get((b, h)) or []
+            if not rs:
+                continue
+            xs = [x for x, _, _ in rs]
+            line = f"    {h:<14} {fmt(stats(xs))}"
+            if mid is not None:
+                h1 = stats([x for x, _, t in rs if t < mid])
+                h2 = stats([x for x, _, t in rs if t >= mid])
+                line += f"  H1 {h1['mean'] * 100:+6.2f}%" if h1 else "  H1    n/a "
+                line += f" H2 {h2['mean'] * 100:+6.2f}%" if h2 else " H2    n/a"
+            e = ex_top3([(x, c) for x, c, _ in rs])
+            if e:
+                line += f"  ex-top3 {e[0] * 100:+6.2f}% ({e[1]})"
+            print(line)
+
+
+# ---------------------------------------------------------------- xv (90 d backtest)
+def cmd_xv(a):
+    sys.path.insert(0, a.dir)
+    import flush
+    ca = SimpleNamespace(fee=0.0, min_half_spread=a.min_half_spread, book_mult=1.0, turn_cap=a.turn_cap)
+    na = SimpleNamespace(dir=a.dir, venues=a.venues, thr=a.thr, cap=a.cap, turn_cap=a.turn_cap)
+    evs, cov = fundxv.load(na)
+    fund = {}
+    for v in a.venues.split(","):
+        p = os.path.join(a.dir, f"xv_{v}.json")
+        if os.path.exists(p):
+            fund[v] = {s: sorted((int(t), f) for t, f in rows) for s, rows in json.load(open(p))["funding"].items()}
+    if not evs:
+        print("no events with bars")
+        return 1
+    t0, t1 = evs[0]["T"], evs[-1]["T"]
+    mid = t0 + (t1 - t0) / 2
+    for e in evs:
+        e["iv"] = interval_at(fund.get(e["v"], {}).get(e["sym"], []), e["T"])
+    days = max((t1 - t0) / 86400, 1)
+    print(f"FUNDING INTERVAL x HOLD, BACKTEST: {len(evs)} settlements |f| >= {a.thr}% with bars, "
+          f"{time.strftime('%Y-%m-%d', time.gmtime(t0))} .. {time.strftime('%Y-%m-%d', time.gmtime(t1))} ({days:.0f} d), "
+          f"${a.cap:,.0f}/trade, FADE from the T bar open, net of fees + spread + impact")
+    cnt = {}
+    for e in evs:
+        cnt[(e["v"], e["iv"])] = cnt.get((e["v"], e["iv"]), 0) + 1
+    print("settlements by venue x interval: " + "; ".join(
+        f"{v} " + " ".join(f"{lab(b)} {cnt[(v, b)]}" for b in (1, 2, 4, 8, 0) if (v, b) in cnt)
+        for v in a.venues.split(",") if any(k[0] == v for k in cnt)))
+    for th in a.groups:
+        for name, vs in (("your accounts", fundxv.ACCOUNTS), ("all venues", fundxv.VENUES)):
+            cells = {}
+            for e in evs:
+                if e["v"] not in vs or abs(e["f"]) * 100 < th:
+                    continue
+                for h in HOLDS_M:
+                    r = fundxv.trade(e, ("FADE", h), na, ca, flush)
+                    if r:
+                        cells.setdefault((e["iv"], f"FADE T->+{h}m"), []).append((r["net"], e["base"], e["T"]))
+            table(f"|f| >= {th:g}% {name}", cells, mid)
+    print("\nNote: 1m bar opens (T bar open = first trade after T, optimistic); halves split at the middle date.")
+    return 0
+
+
+# ---------------------------------------------------------------- shared: interval lookup from the venue APIs
+class Intervals:
+    def __init__(self, days=3):
+        self.cache, self.days = {}, days
+
+    def get(self, v, sym, T):
+        k = (v, sym)
+        if k not in self.cache or (self.cache[k] and max(t for t, _ in self.cache[k]) < T - 60):
+            rows = []
+            try:
+                A = fundxv.ADAPT[v]()
+                rows = A.funding(sym, int(T - self.days * 86400))
+            except Exception as e:  # noqa: BLE001
+                print(f"  funding history {v} {sym}: {e}"[:160], flush=True)
+            if v == "hl" and not rows:
+                rows = [(T - 3600, 0.0), (T, 0.0)]       # Hyperliquid funds every hour
+            self.cache[k] = sorted(rows)
+        return interval_at(self.cache[k], T)
+
+
+# ---------------------------------------------------------------- rec (live recorder)
+def cmd_rec(a):
+    import fundlive
+    snaps, done = fundlive.load(a.live)
+    if not done:
+        print("no finished settlements")
+        return 1
+    iv = Intervals()
+    cells = {}
+    n_tag = {}
+    evs = sorted(done.values(), key=lambda e: e["T"])
+    for i, e in enumerate(evs, 1):
+        f = e["f_paid"] if e.get("f_paid") is not None else e["f_pred"]
+        if abs(f) * 100 < a.thr or e["v"] not in a.venues.split(","):
+            continue
+        b = iv.get(e["v"], e["sym"], e["T"])
+        n_tag[b] = n_tag.get(b, 0) + 1
+        d = -1 if f > 0 else 1
+        fee = fundxv.FEES[e["v"]]
+        S = snaps.get(e["id"], {})
+        p_in = fundlive.price(S.get(1), -d, a.size)
+        if p_in:
+            for x in (60, 120, 300, 900, 3600):
+                p_out = fundlive.price(S.get(x), d, a.size)
+                if p_out:
+                    net = -d * (p_out / p_in - 1) - 2 * fee
+                    cells.setdefault((b, f"BOOK +1s->+{x // 60}m"), []).append((net, e["base"], e["T"]))
+        op = {int(t): o for t, o in (e.get("bars") or [])}
+        p0 = op.get(e["T"])
+        if p0:
+            for h in HOLDS_M:
+                p1 = op.get(e["T"] + h * 60)
+                if p1:
+                    net = -d * (p1 / p0 - 1) - 2 * fee
+                    cells.setdefault((b, f"BAR T->+{h}m"), []).append((net, e["base"], e["T"]))
+        if i % 50 == 0:
+            print(f"  tagged {i}/{len(evs)}", flush=True)
+    t0, t1 = evs[0]["T"], evs[-1]["T"]
+    print(f"FUNDING INTERVAL x HOLD, LIVE RECORDER: {sum(n_tag.values())} settlements |f| >= {a.thr}% on "
+          f"{a.venues}, {time.strftime('%m-%d %H:%M', time.gmtime(t0))} .. {time.strftime('%m-%d %H:%M', time.gmtime(t1))} "
+          f"UTC; by interval: " + ", ".join(f"{lab(b)} {n}" for b, n in sorted(n_tag.items())))
+    print(f"BOOK rows = ${a.size:,.0f} VWAP on the real book read at T+1 s and at the exit read; BAR rows = 1m bar opens; "
+          f"taker fees both sides, no funding (fade enters after T).")
+    print("Caveat: before the 12-10 feed fix the recorder cached Bitget/MEXC next times, so coins that moved to 1 h "
+          "funding mid-run are under-sampled.")
+    table(f"|f| >= {a.thr:g}% recorder", cells, t0 + (t1 - t0) / 2)
+    return 0
+
+
+# ---------------------------------------------------------------- books (drift paper/live books)
+def cmd_books(a):
+    iv = Intervals()
+    for d in [x for x in a.dirs.split(",") if x]:
+        p = os.path.join(d, "trades.jsonl")
+        if not os.path.exists(p):
+            print(f"\n{d}: no trades")
+            continue
+        rows = []
+        for ln in open(p):
+            try:
+                rows.append(json.loads(ln))
+            except ValueError:
+                pass
+        enters = {r["id"]: r for r in rows if r.get("k") == "enter"}
+        seen, closes = set(), []
+        for r in rows:
+            if r.get("k") == "close" and r.get("id") not in seen:
+                seen.add(r.get("id"))
+                closes.append(r)
+        start = [r for r in rows if r.get("k") == "start"]
+        cfg = (start[-1].get("cfg") if start else {}) or {}
+        cells, byv = {}, {}
+        for c in closes:
+            e = enters.get(c["id"]) or {}
+            T = e.get("T") or c.get("T")
+            if not T:
+                continue
+            b = iv.get(c["v"], c["sym"], T)
+            hold = f"{cfg.get('mode', '?')} {int((cfg.get('exit_s') or 0) // 60)}m"
+            x = (c.get("ret_pct") or 0) / 100
+            cells.setdefault((b, hold), []).append((x, c["sym"], T))
+            byv.setdefault((b, c["v"]), []).append((x, c.get("net") or 0.0))
+        print(f"\n{d} ({'LIVE' if cfg.get('real') else 'paper'}, {len(closes)} closed; net % per trade after fees)")
+        table(f"{os.path.basename(d)} by interval", cells)
+        for (b, v), xs in sorted(byv.items()):
+            print(f"      {lab(b):>3} {v:<7} {fmt(stats([x for x, _ in xs]))}  net ${sum(n for _, n in xs):+,.2f}")
+    return 0
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
+    sp = ap.add_subparsers(dest="cmd", required=True)
+    p = sp.add_parser("xv")
+    p.add_argument("--dir", default="/tmp/fx")
+    p.add_argument("--venues", default=",".join(fundxv.VENUES))
+    p.add_argument("--thr", type=float, default=0.5)
+    p.add_argument("--groups", type=lambda s: [float(x) for x in s.split(",")], default=[0.5, 1.0])
+    p.add_argument("--cap", type=float, default=1000)
+    p.add_argument("--min-half-spread", type=float, default=0.0003)
+    p.add_argument("--turn-cap", type=float, default=0.02)
+    p = sp.add_parser("rec")
+    p.add_argument("--live", default="/tmp/fl/live.jsonl")
+    p.add_argument("--venues", default=",".join(fundxv.ACCOUNTS))
+    p.add_argument("--thr", type=float, default=0.5)
+    p.add_argument("--size", type=int, default=2000, choices=[2000, 10000, 30000])
+    p = sp.add_parser("books")
+    p.add_argument("--dirs", default="/data/drift_fade1,/data/drift_fade2,/data/drift_fade15,/data/drift_live")
+    a = ap.parse_args(argv)
+    return {"xv": cmd_xv, "rec": cmd_rec, "books": cmd_books}[a.cmd](a)
+
+
+if __name__ == "__main__":
+    sys.exit(main())
