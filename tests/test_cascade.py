@@ -54,3 +54,9 @@ def test_cascade(tmp_path, capsys):
     row = [l for l in out.split("=== GRID")[1].split("D 3% B 40%")[1].splitlines() if "DUMPED  hold  60m" in l][0]
     assert "n   3" in row and "win 100%" in row, row
     assert "=== CAPACITY" in out and "your accounts" in out
+    # `all` chains every stage; with every file already there nothing is fetched
+    assert C.main(["all", "--dir", str(d), "--ff", str(ff), "--days", "30"]) == 0
+    out = capsys.readouterr().out
+    assert "== study" in out and "all done" in out, out
+    assert "=== GRID" in open(d / "cascade.txt").read()
+    assert "events done" in open(d / "events.txt").read()

@@ -13,6 +13,7 @@ HTTP pacing, 1m klines, costs and bootstrap.
   python cascade.py events --dir /tmp/cs                  # 5m breadth -> dump windows (windows.json) + counts
   python cascade.py win    --dir /tmp/cs                  # 1m bars of every coin around each window (resumable)
   python cascade.py study  --dir /tmp/cs --ff /tmp/ff > cascade.txt
+  python cascade.py all    --dir /tmp/cs --ff /tmp/ff     # bars5 -> events (events.txt) -> win -> study (cascade.txt)
 
 Costs per coin and side: taker 0.055% + half spread (books.json, x --spread-mult on the entry side: spreads widen
 in a dump) + linear book walk 0.25% x size / depth within 0.5% (beyond the depth: 0.10 sqrt(extra / 24 x hour
@@ -470,7 +471,7 @@ def cmd_study(a):
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     sp = ap.add_subparsers(dest="cmd", required=True)
-    for name in ("probe", "bars5", "events", "win", "study"):
+    for name in ("probe", "bars5", "events", "win", "study", "all"):
         p = sp.add_parser(name)
         p.add_argument("--dir", default="/tmp/cs")
         p.add_argument("--ff", default="/tmp/ff")
@@ -485,7 +486,28 @@ def main(argv=None):
         p.add_argument("--spread-mult", type=float, default=2.0)
         p.add_argument("--dump-mult", type=float, default=0.0, help="0 = measured from live.jsonl (capped at 1)")
     a = ap.parse_args(argv)
+    if a.cmd == "all":
+        return cmd_all(a)
     return {"probe": cmd_probe, "bars5": cmd_bars5, "events": cmd_events, "win": cmd_win, "study": cmd_study}[a.cmd](a)
+
+
+def cmd_all(a):
+    """bars5 -> events (DIR/events.txt) -> win -> study (DIR/cascade.txt); progress stays on stdout. Resumable."""
+    import contextlib
+    os.makedirs(a.dir, exist_ok=True)
+    for name, fn, out in (("bars5", cmd_bars5, None), ("events", cmd_events, "events.txt"),
+                          ("win", cmd_win, None), ("study", cmd_study, "cascade.txt")):
+        print(f"== {name} {time.strftime('%H:%M:%S', time.gmtime())} UTC", flush=True)
+        if out:
+            with open(os.path.join(a.dir, out), "w") as f, contextlib.redirect_stdout(f):
+                rc = fn(a)
+        else:
+            rc = fn(a)
+        if rc:
+            print(f"{name} failed ({rc})", flush=True)
+            return rc
+    print(f"all done {time.strftime('%H:%M:%S', time.gmtime())} UTC", flush=True)
+    return 0
 
 
 if __name__ == "__main__":
