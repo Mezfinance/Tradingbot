@@ -977,6 +977,185 @@ def cmd_predict(a):
     return 0
 
 
+# ---------------------------------------------------------------- sizing (12-10, Jerome: bigger trades on big |f|?)
+def _wsplit(caps, ws, room, min_n):
+    """trader.split_sizes with weights: shares proportional to w, a trade capped below its share keeps its cap and
+    the rest is shared again; weakest (last) dropped while a share is under min_n."""
+    k = len(caps)
+    while k:
+        live, left, out = list(range(k)), max(room, 0.0), [0.0] * len(caps)
+        while live:
+            W = sum(ws[i] for i in live)
+            small = [i for i in live if caps[i] <= left * ws[i] / W]
+            if not small:
+                for i in live:
+                    out[i] = left * ws[i] / W
+                break
+            for i in small:
+                out[i] = caps[i]
+                left -= caps[i]
+            live = [i for i in live if i not in small]
+        if min(out[:k]) >= min_n:
+            return out
+        k -= 1
+    return [0.0] * len(caps)
+
+
+def _simulate(evs, start, cap, lev, bthr, mult, cap_mult, exit_s, min_n=200.0, halt=0.10, use=0.9):
+    """evs = [{T, absf, depth, price(size) -> net or None}] -> one book: same-T entries sized from one free-margin
+    read (free x use x lev), weighted even split (weight mult when |f| >= bthr), per-trade cap = min(cap (x mult if
+    cap_mult), depth cap), close at T + exit_s, compounding, 10% day-loss halt. One pooled account."""
+    eq, peak, dd = start, start, 0.0
+    opn, trades, halted, day, day0, day_pnl = [], [], set(), None, start, 0.0
+    byT = {}
+    for e in evs:
+        byT.setdefault(e["T"], []).append(e)
+    for T in sorted(byT):
+        for o in sorted([o for o in opn if o[0] <= T]):
+            eq += o[2]
+            day_pnl += o[2]
+            peak = max(peak, eq)
+            dd = min(dd, eq / peak - 1)
+        opn = [o for o in opn if o[0] > T]
+        d = time.strftime("%Y-%m-%d", time.gmtime(T))
+        if d != day:
+            day, day0, day_pnl = d, eq, 0.0
+        if day_pnl <= -halt * day0:
+            halted.add(d)
+            continue
+        free = eq - sum(o[1] for o in opn)
+        sig = sorted(byT[T], key=lambda e: -e["absf"])
+        ws = [mult if e["absf"] >= bthr else 1.0 for e in sig]
+        caps = [min(cap * (w if cap_mult else 1.0), e["depth"]) for e, w in zip(sig, ws)]
+        sizes = _wsplit(caps, ws, free * use * lev, min_n)
+        for e, w, z in zip(sig, ws, sizes):
+            if z < min_n:
+                continue
+            net = e["price"](z)
+            if net is None:
+                continue
+            opn.append((T + exit_s, z / lev, z * net))
+            trades.append((T, net, z, w > 1))
+    for o in sorted(opn):
+        eq += o[2]
+        peak = max(peak, eq)
+        dd = min(dd, eq / peak - 1)
+    return eq, dd, trades, halted
+
+
+def _sizing_table(evs, a, title):
+    if not evs:
+        print(f"\n  {title}: no events")
+        return
+    t0, t1 = min(e["T"] for e in evs), max(e["T"] for e in evs)
+    days, mid = max((t1 - t0) / 86400, 1 / 24), t0 + (t1 - t0) / 2
+    print(f"\n  === {title}: {len(evs)} signals, {days:.1f} d, {len(evs) / days:.1f}/day "
+          f"(|f| >= {min(a.bthrs):g}%: {sum(1 for e in evs if e['absf'] >= min(a.bthrs))}) ===")
+    hdr = (f"    {'rule':<26} {'n':>4} {'boost':>5} {'mean':>7} {'avg $sz':>8} {'P&L $':>9} {'$/day':>8} {'final eq':>9} "
+           f"{'maxDD':>7} {'H1 $':>8} {'H2 $':>8} halts")
+    for st in a.start_eqs:
+        print(f"   start equity ${st:,.0f}, cap ${a.cap:,.0f}, {a.lev:g}x, use 90% free margin, even split, 10% day halt")
+        print(hdr)
+        rules = [("flat", 99.0, 1.0, False)]
+        for bt in a.bthrs:
+            for m in a.mults:
+                rules.append((f"x{m:g} at |f|>={bt:g}", bt, m, False))
+                if a.cap_mult:
+                    rules.append((f"x{m:g} at |f|>={bt:g} cap x{m:g}", bt, m, True))
+        for name, bt, m, cm in rules:
+            eq, dd, tr, hl = _simulate(evs, st, a.cap, a.lev, bt, m, cm, a.exit)
+            if not tr:
+                print(f"    {name:<26} no trades")
+                continue
+            pnl = [z * n for _, n, z, _ in tr]
+            h1 = sum(z * n for t, n, z, _ in tr if t < mid)
+            print(f"    {name:<26} {len(tr):4d} {sum(1 for x in tr if x[3]):5d} {stt.mean(n for _, n, _, _ in tr) * 100:+6.2f}% "
+                  f"{stt.mean(z for _, _, z, _ in tr):8,.0f} {sum(pnl):+9,.0f} {sum(pnl) / days:+8.1f} {eq:9,.0f} "
+                  f"{dd * 100:6.1f}% {h1:+8,.0f} {sum(pnl) - h1:+8,.0f} {len(hl)}")
+
+
+def _depth_rec(S1, o, mid, slip):
+    """largest $ (grid) whose entry VWAP is within slip % of mid on the +1 s read; 0 if even $200 isn't."""
+    best = 0.0
+    for z in [200, 500, 1000, 1500, 2000, 3000, 4000, 5000, 7500, 10000, 15000, 20000, 30000]:
+        p = interp_px(S1, o, z)
+        if p is None or abs(p / mid - 1) * 100 > slip:
+            break
+        best = float(z)
+    return best
+
+
+def cmd_sizing(a):
+    """Jerome 12-10: keep entry at 0.5% but trade bigger when |f| is big (predict: |f| >= ~0.8% passed H2, LOO and
+    the recorder). Replays the live book's sizing (cap, leverage, 90% free margin, even split, day halt, compounding)
+    flat vs x1.5 / x2 / x3 when |f| >= 0.8 / 1%, on the 90 d backtest and the recorder. Short fades, >= 4 h coins."""
+    vs_ok = set(a.venues.split(","))
+    sides = ("short", "long") if a.side == "both" else (a.side,)
+    ivok = lambda b: (b or 0) >= a.min_iv
+    print(f"##### SIZING: FADE {'/'.join(sides)} +{a.exit // 60}m, |f| >= {a.thr:g}%, interval >= {a.min_iv:g} h, "
+          f"{','.join(sorted(vs_ok))} as ONE pooled account (live has one account per venue). 'boost' = trades sized up; "
+          f"'mean' = mean net % per trade at its size; maxDD on closed-trade equity. No 8% stop modelled (none hit at 8% "
+          f"in the recorder's 4 h+ rows).")
+    if a.xv_dir:
+        sys.path.insert(0, a.xv_dir)
+        import flush
+        na = SimpleNamespace(dir=a.xv_dir, venues=",".join(v for v in fundxv.VENUES if v in vs_ok), thr=a.thr, cap=a.cap,
+                             turn_cap=0.02)
+        evs, _ = fundxv.load(na)
+        fund = {}
+        for v in vs_ok:
+            pth = os.path.join(a.xv_dir, f"xv_{v}.json")
+            if os.path.exists(pth):
+                fund[v] = {k: sorted((int(t), f) for t, f in rr) for k, rr in json.load(open(pth))["funding"].items()}
+        h = max(1, a.exit // 60)
+        X = []
+        for e in evs:
+            sd = "long" if e["f"] > 0 else "short"
+            if sd not in sides or not ivok(interval_at(fund.get(e["v"], {}).get(e["sym"], []), e["T"])):
+                continue
+            p0, p1 = e["p"].get(e["T"]), e["p"].get(e["T"] + h * 60)
+            if not (p0 and p1) or e["turn60"] <= 0:
+                continue
+            d = -1 if e["f"] > 0 else 1
+            ca = SimpleNamespace(fee=fundxv.FEES[e["v"]], min_half_spread=0.0003, book_mult=1.0, turn_cap=0.02)
+            gross = -d * (p1 / p0 - 1)
+            X.append({"T": e["T"], "absf": abs(e["f"]) * 100, "depth": 0.02 * e["turn60"],
+                      "price": (lambda g, t60, c: lambda z: g - 2 * flush.cost_side(z, t60, None, c))(gross, e["turn60"], ca)})
+        print("\n##### (A) BACKTEST 90 d: T bar open -> +exit, cost = fee + spread + sqrt impact on turnover at the size, "
+              "depth cap 2% of the last hour's turnover. Bar fills are OPTIMISTIC (~0.7-1 pt/trade vs books).")
+        _sizing_table(X, a, "BACKTEST")
+    if a.live:
+        import fundlive
+        snaps, done = fundlive.load(a.live)
+        iv = Intervals()
+        L = []
+        for e in sorted(done.values(), key=lambda e: e["T"]):
+            if e["v"] not in vs_ok:
+                continue
+            f = e["f_paid"] if e.get("f_paid") is not None else e["f_pred"]
+            sd = "long" if f > 0 else "short"
+            if abs(f) * 100 < a.thr or sd not in sides or not ivok(iv.get(e["v"], e["sym"], e["T"])):
+                continue
+            o = 1 if f > 0 else -1
+            S = snaps.get(e["id"], {})
+            S1, SX = S.get(1), S.get(a.exit)
+            if not (S1 and SX and S1.get("bid") and S1.get("ask")):
+                continue
+            fee = coin_fee_rec(e["v"])
+            dep = _depth_rec(S1, o, (S1["bid"] + S1["ask"]) / 2, a.slip_cap)
+
+            def price(z, S1=S1, SX=SX, o=o, fee=fee):
+                pi, po = interp_px(S1, o, z), interp_px(SX, -o, z)
+                return o * (po / pi - 1) - 2 * fee if (pi and po) else None
+            L.append({"T": e["T"], "absf": abs(f) * 100, "depth": dep, "price": price})
+        print(f"\n##### (B) RECORDER real books: +1 s -> +exit VWAP at the trade's size (touch/$2k/$10k/$30k reads), "
+              f"depth cap = entry walk <= {a.slip_cap:g}% of mid (live DRIFT_SLIP_CAP)")
+        _sizing_table(L, a, "RECORDER")
+    print("\n  Read with care: a boost only changes anything when the cap or a shared settlement leaves room; at small "
+          "equity one signal already takes all usable margin. Trust it only if H1 and H2 both improve.")
+    return 0
+
+
 def coin_fee_rec(v):
     return fundxv.FEES.get(v, 0.0006)
 
@@ -1037,10 +1216,25 @@ def main(argv=None):
     p.add_argument("--coins", default="ZETA,IOTX")
     p.add_argument("--min-n", type=int, default=40)
     p.add_argument("--top", type=int, default=4)
+    p = sp.add_parser("sizing")
+    p.add_argument("--xv-dir", default="")
+    p.add_argument("--live", default="")
+    p.add_argument("--venues", default="bybit,bitget")
+    p.add_argument("--side", default="short", choices=["short", "long", "both"])
+    p.add_argument("--thr", type=float, default=0.5)
+    p.add_argument("--min-iv", type=float, default=4)
+    p.add_argument("--exit", type=int, default=900)
+    p.add_argument("--cap", type=float, default=5000)
+    p.add_argument("--lev", type=float, default=3)
+    p.add_argument("--slip-cap", type=float, default=0.25)
+    p.add_argument("--start-eqs", type=lambda x: [float(v) for v in x.split(",")], default=[1542, 5000, 15000])
+    p.add_argument("--bthrs", type=lambda x: [float(v) for v in x.split(",")], default=[0.8, 1.0])
+    p.add_argument("--mults", type=lambda x: [float(v) for v in x.split(",")], default=[1.5, 2, 3])
+    p.add_argument("--cap-mult", action="store_true", help="also rows where the boosted trade's $ cap is x mult too")
     p = sp.add_parser("books")
     p.add_argument("--dirs", default="/data/drift_fade1,/data/drift_fade2,/data/drift_fade15,/data/drift_live")
     a = ap.parse_args(argv)
-    return {"xv": cmd_xv, "rec": cmd_rec, "books": cmd_books, "size": cmd_size, "sides": cmd_sides, "rules": cmd_rules, "predict": cmd_predict}[a.cmd](a)
+    return {"xv": cmd_xv, "rec": cmd_rec, "books": cmd_books, "size": cmd_size, "sides": cmd_sides, "rules": cmd_rules, "predict": cmd_predict, "sizing": cmd_sizing}[a.cmd](a)
 
 
 if __name__ == "__main__":
