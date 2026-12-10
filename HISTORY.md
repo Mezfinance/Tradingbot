@@ -5,6 +5,11 @@ Full dated status history of this repo, moved verbatim out of CLAUDE.md on 2026-
 
 
 
+### 2026-12-10 ~19:10 UTC: hourly coins back in? IOTX per-coin check
+
+- Jerome: 4 h+ coins are sparse; put the hourly coins (IOTX) back in the live book? Coordinator answered from his pasted fade15 table: Bybit IOTX 12-09 16:15 .. 12-10 17:15 about -24% summed over 25 trades with two 8-10% stops (03:07 and 09:09 UTC, all three venues stopped together); without the two stops the rows from 00:15 on sum to about +4%, so the coin is a coin-flip whose tail days are stop-sized. Recommendation kept: hourly coins stay out (DRIFT_MIN_INTERVAL_H=4).
+- `fundiv.py sides --by-coin` (md5 1194cb79) prints the short fades per coin for < 4 h vs >= 4 h on Bitget+Bybit and all accounts with trades/day, for the recorder, the xv backtest and book dirs; not run yet (for a later check if Jerome reopens it).
+
 ### 2026-12-10 ~13:15 UTC: per-coin taker fees and a higher bar for double-fee coins
 
 - Jerome's `bybit-fills --symbol SAPIENUSDT`: Bybit charges SAPIEN 0.11% taker (maker 0.04%), double the standard 0.055% the paper books used, so the round trip cost ~0.22% instead of ~0.11%. Entry fills all at 12:00:03.822 (~3.8 s after T), 21 fills walking 0.03514 -> 0.0351; close 29 fills at 12:15:00.292; position closed (cumRealisedPnl -25.64).
