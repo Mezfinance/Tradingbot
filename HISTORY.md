@@ -3,6 +3,10 @@
 Full dated status history of this repo, moved verbatim out of CLAUDE.md on 2026-11-28 to keep CLAUDE.md small. Newest entries first. Add detailed entries here; keep only a short summary in CLAUDE.md "Current state".
 
 
+
+### 2026-12-10 ~08:35 UTC: fundiv sides --flip-pos (short after positive funding too?)
+
+Jerome: every long fade he has watched lost (another just now), so should the book SHORT for 15 min after extreme POSITIVE funding as well (shorts on both sides of funding)? `fundiv.py sides --flip-pos` (md5 6f4cfa3a) reprices every positive-funding settlement as a short with the same entry/exit and costs: 90 d xv backtest (T bar open -> +15m, `flip_xv`), recorder ($1k VWAP, +1 s on the bid -> +15 m on the ask), and the drift books' own long fades re-scored as -net - 4 x taker fee (approx, spread counted once). Row 'pos>S' = the flipped trades, 'short' = the usual negative-funding fades, 'both' = the all-short rule; 4 h / 8 h / >= 4 h / < 4 h split as before. Rough expectation: a flipped trade nets about minus the long's net minus one extra round-trip cost, so it only pays if longs lose by more than ~0.2-0.3%. Results pending Jerome's run.
 ### 2026-12-10 ~07:50 UTC: restart takes DRIFT_THR
 
 Jerome wanted Bitget KAT (funding -0.49%) to trade at the 08:00 UTC settlement, so the coordinator gave him a restart of /data/drift_live with DRIFT_THR=0.45. `restart` ignored it: `RESTART_OVERRIDE` only carried DRIFT_MIN_INTERVAL_H, DRIFT_MAX_NOTIONAL and DRIFT_SIZE_X, and the live start row at 07:45 still showed thr 0.5. The coordinator gave him a sed adding "DRIFT_THR" to that tuple in /data/drift/trader.py on the box. Same one-line change committed here (trader md5 b6a3f4e6); tests now use DRIFT_EXIT_S as the ignored stray var and check DRIFT_THR overrides. 0.45 applies to every coin on the live book; whether to go back to 0.5 after this settlement is Jerome's call (not yet made).

@@ -339,7 +339,7 @@ def cmd_size(a):
 
 
 # ---------------------------------------------------------------- sides (fade longs vs shorts by interval)
-def side_tables(rows, title, sets, size, mid=None):
+def side_tables(rows, title, sets, size, mid=None, names=None):
     """rows = [(venue, coin, T, interval, side 'long'|'short', net frac)] -> tables per interval group x venue set.
     mid = split time for a halves column (first half / second half mean)."""
     groups = [("4 h", lambda b: b == 4), ("8 h", lambda b: b == 8), (">= 4 h (4 + 8)", lambda b: b >= 4),
@@ -352,10 +352,11 @@ def side_tables(rows, title, sets, size, mid=None):
                 continue
             print(f"\n  === {gname}, {sname} ===")
             for side in ("long", "short", "both"):
+                nm = (names or {}).get(side, side)
                 xs = [(r[5], r[1]) for r in R if side == "both" or r[4] == side]
                 st = stats([x for x, _ in xs])
                 if not st:
-                    print(f"    {side:<5}  n    0")
+                    print(f"    {nm:<5}  n    0")
                     continue
                 e3 = ex_top3(xs)
                 coins = len({c for _, c in xs})
@@ -365,7 +366,7 @@ def side_tables(rows, title, sets, size, mid=None):
                     h2 = [r[5] for r in R if (side == "both" or r[4] == side) and r[2] >= mid]
                     hv = "  halves " + " / ".join(f"{stt.mean(h) * 100:+.2f}% (n {len(h)})" if h else "n/a"
                                                   for h in (h1, h2))
-                print(f"    {side:<5}  {fmt(st)}  ${st['mean'] * size * st['n']:+8.0f} at ${size:,.0f} ({coins} coins)"
+                print(f"    {nm:<5}  {fmt(st)}  ${st['mean'] * size * st['n']:+8.0f} at ${size:,.0f} ({coins} coins)"
                       + (f"  ex-top3 {e3[0] * 100:+6.2f}% ({e3[1]})" if e3 else "  ex-top3 n/a") + hv)
 
 
@@ -392,6 +393,24 @@ def coin_rows(a, rows, label):
     return rows
 
 
+FLIP_NOTE = ("\n  --flip-pos: after POSITIVE funding the trade is a SHORT (row 'pos>S'), after negative funding the usual "
+             "fade short (row 'short'); 'both' = short after every extreme settlement")
+FLIP_NAMES = {"long": "pos>S"}
+
+
+def flip_xv(e, h, na, ca, flush):
+    """xv trade SHORT after positive funding (same entry T bar open, exit +h m, same costs as fundxv.trade)."""
+    size = min(na.cap, na.turn_cap * e["turn60"]) if e["turn60"] > 0 else 0
+    if size < 100:
+        return None
+    ca.fee = fundxv.FEES[e["v"]]
+    c = flush.cost_side(size, e["turn60"], None, ca)
+    p0, p1 = fundxv.px(e, 0), fundxv.px(e, h)
+    if not p0 or not p1:
+        return None
+    return {"net": -(p1 / p0 - 1) - 2 * c}
+
+
 def cmd_sides(a):
     """Fade LONGS (after positive funding) vs SHORTS (after negative funding) by funding interval, at $size, hold
     --exit s: recorder book reads (--live), the drift books' own closes + recorder backfill rows (--dirs) and/or the
@@ -414,6 +433,8 @@ def cmd_sides(a):
             if abs(e["f"]) * 100 < a.thr:
                 continue
             r = fundxv.trade(e, ("FADE", h), na, ca, flush)
+            if r and a.flip_pos and e["f"] > 0:
+                r = flip_xv(e, h, na, ca, flush)
             if r:
                 rows.append((e["v"], e["base"], e["T"], interval_at(fund.get(e["v"], {}).get(e["sym"], []), e["T"]),
                              "long" if e["f"] > 0 else "short", r["net"], e["f"]))
@@ -425,7 +446,8 @@ def cmd_sides(a):
                               f"spread + impact, |f| >= {a.thr}%, {len(rows)} settlements "
                               f"{time.strftime('%Y-%m-%d', time.gmtime(t0))} .. {time.strftime('%Y-%m-%d', time.gmtime(t1))}"
                               f" (long = after positive funding). T bar open = first trade after T: OPTIMISTIC fill, "
-                              f"real books at +1 s were worse on the recorder", sets, a.size, mid=t0 + (t1 - t0) / 2)
+                              f"real books at +1 s were worse on the recorder" + FLIP_NOTE * a.flip_pos, sets, a.size,
+                        mid=t0 + (t1 - t0) / 2, names=FLIP_NAMES if a.flip_pos else None)
         else:
             print("backtest: no events with bars")
     if not (a.live or a.dirs):
@@ -441,18 +463,19 @@ def cmd_sides(a):
                 continue
             d = -1 if f > 0 else 1                 # funding receiver; the fade opens the other way
             S = snaps.get(e["id"], {})
-            p_in, p_out = interp_px(S.get(1), -d, a.size), interp_px(S.get(a.exit), d, a.size)
+            o = d if (a.flip_pos and f > 0) else -d    # open side: fade = -d; --flip-pos shorts after f > 0 too
+            p_in, p_out = interp_px(S.get(1), o, a.size), interp_px(S.get(a.exit), -o, a.size)
             if not (p_in and p_out):
                 continue
-            net = -d * (p_out / p_in - 1) - 2 * fundxv.FEES[e["v"]]
+            net = o * (p_out / p_in - 1) - 2 * fundxv.FEES[e["v"]]
             rows.append((e["v"], e["base"], e["T"], iv.get(e["v"], e["sym"], e["T"]), "long" if f > 0 else "short", net, f))
         rows = coin_rows(a, rows, "RECORDER")
         if rows:
             t0, t1 = rows[0][2], rows[-1][2]
             side_tables(rows, f"RECORDER: FADE +1s -> +{a.exit // 60}m, ${a.size:,.0f} VWAP on real book reads, "
                               f"|f| >= {a.thr}%, {len(rows)} settlements {time.strftime('%m-%d %H:%M', time.gmtime(t0))}"
-                              f" .. {time.strftime('%m-%d %H:%M', time.gmtime(t1))} UTC (long = after positive funding)",
-                        sets, a.size)
+                              f" .. {time.strftime('%m-%d %H:%M', time.gmtime(t1))} UTC (long = after positive funding)"
+                        + FLIP_NOTE * a.flip_pos, sets, a.size, names=FLIP_NAMES if a.flip_pos else None)
         else:
             print("recorder: no settlements")
     for d in [x for x in (a.dirs or "").split(",") if x]:
@@ -477,12 +500,16 @@ def cmd_sides(a):
                 if not T or side is None:
                     continue
                 sd = "long" if (side == 1 or str(side).lower() in ("long", "buy")) else "short"
-                rows.append((c["v"], c["sym"], T, iv.get(c["v"], c["sym"], T), sd, (c.get("ret_pct") or 0) / 100,
-                             e.get("f")))
+                net = (c.get("ret_pct") or 0) / 100
+                if a.flip_pos and sd == "long":    # approx: the same move shorted, fees paid twice more; the book's
+                    net = -net - 4 * fundxv.FEES.get(c["v"], 0.0006)   # spread is counted once (gets a bit flattering)
+                rows.append((c["v"], c["sym"], T, iv.get(c["v"], c["sym"], T), sd, net, e.get("f")))
             rows = coin_rows(a, rows, f"{d} {tag}")
             if rows:
-                side_tables(rows, f"{d} {tag}: {len(rows)} closed (net % after fees; $ column = mean x $size x n)",
-                            sets, a.size)
+                side_tables(rows, f"{d} {tag}: {len(rows)} closed (net % after fees; $ column = mean x $size x n)"
+                            + ("\n  --flip-pos: 'pos>S' = the book's long fades re-scored as shorts on the same move "
+                               "(-net - 4 x taker fee; spread counted once, so a little flattering)") * a.flip_pos,
+                            sets, a.size, names=FLIP_NAMES if a.flip_pos else None)
     return 0
 
 
@@ -517,6 +544,8 @@ def main(argv=None):
     p.add_argument("--exit", type=int, default=900)
     p.add_argument("--size", type=float, default=1000)
     p.add_argument("--coin", default="", help="only this coin (substring, e.g. AAPL), each trade listed")
+    p.add_argument("--flip-pos", action="store_true",
+                   help="SHORT after positive funding too (instead of the long fade); --dirs rows re-scored approx")
     p = sp.add_parser("books")
     p.add_argument("--dirs", default="/data/drift_fade1,/data/drift_fade2,/data/drift_fade15,/data/drift_live")
     a = ap.parse_args(argv)
