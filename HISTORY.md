@@ -542,6 +542,11 @@ Jerome reopened clock buys (memecoin work otherwise shelved). Recap of what we h
 - 19:31 UTC Jerome CLOSED cross-venue arb ('not chasing that'; wants the token unlock work). Windowed reads not run; capture stopped and helper `cexarb` to be destroyed. Fix pushed anyway for any future rerun.
 
 
+
+## 2026-12-10 ~19:30 UTC: market-wide cascade fade study built (research/flushfade/cascade.py)
+
+Jerome said yes to the market-wide cascade study (study2's only survivor: market-wide dumps n 28 in 90 d, +3.88% mean, 82% win; single-coin flush fades failed) and asked whether market-wide dumps can take big trades. `cascade.py` (md5 219bd79f, stdlib, imports flush.py): a dump = the minute >= B% of Bybit USDT perps (>= $2M/day) are down >= D% over 15 min (first crossing). Stage 1 `bars5` = 365 d of 5m bars per coin; `events` = breadth grid (D 3/5 x B 25/40/60) and dump windows; `win` = 1m bars of every coin around each window; `study` = buy BTC / ETH / the dumped coins / all coins (split by depth) at +1/3/5 min, hold 15/60/240 min, net of taker + doubled entry spread + book walk, with 90% bootstrap, halves, BTC <= -2% split and a CAPACITY block ($10k..$1M on dump-time depth = normal depth x the live recorder's measured dump ratio x xbooks venue multiple; sets Bybit only / Jerome's accounts / all perps). Runs on helper `flush` (/tmp/cs). Offline test on synthetic dumps passes. Results pending.
+
 ## 2026-12-07 13:35 UTC: CEX-DEX gap logger smoke OK; 24 h run at 80 coins; report groups
 
 Smoke on helper `cexdex` (syd): paid Jupiter at 8 rps, tokens/v2/search shape as expected, 40 coins matched, ~30 s rounds, ~1 Jupiter error per round. The top-40-by-Solana-liquidity map is crowded by bridged majors (ETH, WBTC, DOGE, AVAX, LINK, UNI, ARB, INJ, PEPE) whose gap is a bridge premium, plus xStocks (NVDAX, TSLAX, CRCLX, HOODX, COINX, SPCXX). 24 h run started with `--max-tokens 80`. `gaplog.py --summarize` now tags each coin native / bridged / stock (heuristic symbol lists `STOCKS`, `BRIDGED`) and splits the $/day total by group. Parallel: fresh 1,000-block solarb scan on helper `solarb2` (iad).
