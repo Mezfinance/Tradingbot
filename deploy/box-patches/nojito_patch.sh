@@ -4,7 +4,8 @@
 #   - Helius staked sendTransaction (mainnet.helius-rpc.com, main key, no tip, priority fee only) and
 #   - Helius Sender SWQoS-only (beta.helius-rpc.com/fast?swqos_only=true, 5,000-lamport tip to a Sender tip account),
 # so it lands at most once and pays at most the 0.000005 SOL tip. Nothing goes to Jito (no tip ix, no bundle).
-# Key: HELIUS_MAIN_KEY from the env (~/.shredenv); the executor refuses to start without it (fail closed).
+# Key: HELIUS_MAIN_KEY if set, else the api-key in the executor's own RPC url (sandwich RPC from ~/.shredenv);
+# the executor refuses to start without one (fail closed).
 # Also (12-10): DIP_MAX_TRADES (stop trading after N filled trades) and DIP_MAX_LOSS_SOL (stop once the summed
 # wallet delta of filled trades is down this much), and one JSON row per trade/drop in $NOJITO_LOG
 # (default /root/ls/prev2/nojito-trades.jsonl): quote, min_out, tokens received, slippage used vs SLIP_BPS,
@@ -50,9 +51,12 @@ R.append(("        self.bh = {\"v\": S.blockhash()}\n",
         self.max_loss_lam = int(float(os.environ.get("DIP_MAX_LOSS_SOL", "0") or 0) * 1e9)
         self.nj_log = os.environ.get("NOJITO_LOG", "/root/ls/prev2/nojito-trades.jsonl")
         if self.nojito:
-            _k = os.environ.get("HELIUS_MAIN_KEY")
+            _k = os.environ.get("HELIUS_MAIN_KEY")             # else the key inside the executor's own RPC url
             if not _k:
-                raise RuntimeError("NOJITO: HELIUS_MAIN_KEY missing from the env (~/.shredenv); not starting")
+                import urllib.parse as _njup
+                _k = (_njup.parse_qs(_njup.urlparse(str(getattr(S, "RPC", "") or "")).query).get("api-key") or [None])[0]
+            if not _k:
+                raise RuntimeError("NOJITO: no Helius key (HELIUS_MAIN_KEY or api-key= in RPC); not starting")
             self.staked_url = "https://mainnet.helius-rpc.com/?api-key=" + _k
             self.swqos_url = "https://beta.helius-rpc.com/fast?api-key=%s&swqos_only=true" % _k
             self.sender_tip = int(os.environ.get("SENDER_TIP_LAMPORTS", "5000"))
