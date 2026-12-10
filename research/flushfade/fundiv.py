@@ -8,6 +8,7 @@ settlement: Bitget moved IOTX 8 h -> 1 h on 12-09, so one coin can sit in two bu
   python fundiv.py rec   --live /tmp/fl/live.jsonl  # live recorder: real book reads (+1 s .. +1 h) + 1m bars to +61 m
   python fundiv.py books --dirs /data/drift_fade1,/data/drift_fade2,/data/drift_fade15,/data/drift_live
                                                    # the drift books' own closed trades, tagged by interval
+  python fundiv.py sides --live /tmp/fl/live.jsonl | --dirs /data/drift_fade15  # 12-10 fade longs vs shorts, 4 h / 8 h
   python fundiv.py size  --live /tmp/fl/live.jsonl  # 12-10 size sweep: FADE +1 s -> +15 m VWAP $500..$30k, >= 4 h vs all
 Read-only everywhere (rec/books only call the venues' public funding-history endpoints). Stdlib.
 FADE = enter against the funding receiver at T (+1 s), close after the hold; |f| >= --thr; net of taker fees
@@ -336,6 +337,87 @@ def cmd_size(a):
     return 0
 
 
+# ---------------------------------------------------------------- sides (fade longs vs shorts by interval)
+def side_tables(rows, title, sets, size):
+    """rows = [(venue, coin, T, interval, side 'long'|'short', net frac)] -> tables per interval group x venue set."""
+    groups = [("4 h", lambda b: b == 4), ("8 h", lambda b: b == 8), (">= 4 h (4 + 8)", lambda b: b >= 4),
+              ("< 4 h (reference)", lambda b: 0 < b < 4)]
+    print(f"\n##### {title}")
+    for gname, gok in groups:
+        for sname, vs in sets.items():
+            R = [r for r in rows if r[0] in vs and gok(r[3])]
+            if not R:
+                continue
+            print(f"\n  === {gname}, {sname} ===")
+            for side in ("long", "short", "both"):
+                xs = [(r[5], r[1]) for r in R if side == "both" or r[4] == side]
+                st = stats([x for x, _ in xs])
+                if not st:
+                    print(f"    {side:<5}  n    0")
+                    continue
+                e3 = ex_top3(xs)
+                coins = len({c for _, c in xs})
+                print(f"    {side:<5}  {fmt(st)}  ${st['mean'] * size * st['n']:+8.0f} at ${size:,.0f} ({coins} coins)"
+                      + (f"  ex-top3 {e3[0] * 100:+6.2f}% ({e3[1]})" if e3 else "  ex-top3 n/a"))
+
+
+def cmd_sides(a):
+    """Fade LONGS (after positive funding) vs SHORTS (after negative funding) by funding interval, at $size, hold
+    --exit s: recorder book reads (--live) and/or the drift books' own closes + recorder backfill rows (--dirs)."""
+    iv = Intervals()
+    sets = {"bitget": {"bitget"}, "accounts": set(fundxv.ACCOUNTS), "all venues": set(fundxv.VENUES)}
+    if a.live:
+        import fundlive
+        snaps, done = fundlive.load(a.live)
+        rows = []
+        for e in sorted(done.values(), key=lambda e: e["T"]):
+            f = e["f_paid"] if e.get("f_paid") is not None else e["f_pred"]
+            if abs(f) * 100 < a.thr:
+                continue
+            d = -1 if f > 0 else 1                 # funding receiver; the fade opens the other way
+            S = snaps.get(e["id"], {})
+            p_in, p_out = interp_px(S.get(1), -d, a.size), interp_px(S.get(a.exit), d, a.size)
+            if not (p_in and p_out):
+                continue
+            net = -d * (p_out / p_in - 1) - 2 * fundxv.FEES[e["v"]]
+            rows.append((e["v"], e["base"], e["T"], iv.get(e["v"], e["sym"], e["T"]), "long" if f > 0 else "short", net))
+        if rows:
+            t0, t1 = rows[0][2], rows[-1][2]
+            side_tables(rows, f"RECORDER: FADE +1s -> +{a.exit // 60}m, ${a.size:,.0f} VWAP on real book reads, "
+                              f"|f| >= {a.thr}%, {len(rows)} settlements {time.strftime('%m-%d %H:%M', time.gmtime(t0))}"
+                              f" .. {time.strftime('%m-%d %H:%M', time.gmtime(t1))} UTC (long = after positive funding)",
+                        sets, a.size)
+        else:
+            print("recorder: no settlements")
+    for d in [x for x in (a.dirs or "").split(",") if x]:
+        for fn, tag in (("backfill.jsonl", "recorder backfill"), ("trades.jsonl", "paper/live trades")):
+            p = os.path.join(d, fn)
+            if not os.path.exists(p):
+                continue
+            recs = []
+            for ln in open(p):
+                try:
+                    recs.append(json.loads(ln))
+                except ValueError:
+                    pass
+            enters = {r["id"]: r for r in recs if r.get("k") == "enter"}
+            seen, rows = set(), []
+            for c in recs:
+                if c.get("k") != "close" or c.get("id") in seen:
+                    continue
+                seen.add(c["id"])
+                e = enters.get(c["id"]) or {}
+                T, side = e.get("T") or c.get("T"), e.get("side")
+                if not T or side is None:
+                    continue
+                sd = "long" if (side == 1 or str(side).lower() in ("long", "buy")) else "short"
+                rows.append((c["v"], c["sym"], T, iv.get(c["v"], c["sym"], T), sd, (c.get("ret_pct") or 0) / 100))
+            if rows:
+                side_tables(rows, f"{d} {tag}: {len(rows)} closed (net % after fees; $ column = mean x $size x n)",
+                            sets, a.size)
+    return 0
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     sp = ap.add_subparsers(dest="cmd", required=True)
@@ -359,10 +441,16 @@ def main(argv=None):
     p.add_argument("--min-iv", type=float, default=4)
     p.add_argument("--sizes", type=lambda x: [int(float(v)) for v in x.split(",")],
                    default=[500, 1000, 2000, 3000, 5000, 10000, 20000, 30000])
+    p = sp.add_parser("sides")
+    p.add_argument("--live", default="")
+    p.add_argument("--dirs", default="")
+    p.add_argument("--thr", type=float, default=0.5)
+    p.add_argument("--exit", type=int, default=900)
+    p.add_argument("--size", type=float, default=1000)
     p = sp.add_parser("books")
     p.add_argument("--dirs", default="/data/drift_fade1,/data/drift_fade2,/data/drift_fade15,/data/drift_live")
     a = ap.parse_args(argv)
-    return {"xv": cmd_xv, "rec": cmd_rec, "books": cmd_books, "size": cmd_size}[a.cmd](a)
+    return {"xv": cmd_xv, "rec": cmd_rec, "books": cmd_books, "size": cmd_size, "sides": cmd_sides}[a.cmd](a)
 
 
 if __name__ == "__main__":

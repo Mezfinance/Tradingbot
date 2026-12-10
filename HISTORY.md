@@ -2,6 +2,10 @@
 
 Full dated status history of this repo, moved verbatim out of CLAUDE.md on 2026-11-28 to keep CLAUDE.md small. Newest entries first. Add detailed entries here; keep only a short summary in CLAUDE.md "Current state".
 
+### 2026-12-10 ~01:15 UTC: 15 min fade longs vs shorts on 4 h / 8 h coins
+
+Jerome 01:11 UTC: look at 4 h and 8 h 15 m hold LONGS on the recorder and backfill. `research/flushfade/fundiv.py sides` (md5 cab80896): recorder (fundrift /tmp/fl/live.jsonl) FADE +1 s -> +15 m at $1k (interpolated VWAP), long = after positive funding, short = after negative; and the drift books' own closes (DIR/backfill.jsonl = recorder backfill, DIR/trades.jsonl = paper/live), side from the enter row. Per interval group (4 h, 8 h, >= 4 h, < 4 h reference) x Bitget / accounts / all venues: n, mean, median, win, $ at $1k, coins, ex-top3. Results pending.
+
 ### 2026-12-10 ~01:00 UTC: size sweep for the 15 min fade on 4 h+ funding coins
 
 Jerome 00:53 UTC: largest size that keeps the full edge on 4 h and longer funding? `research/flushfade/fundiv.py size` (md5 1efcfd65): on the fundlive recorder (helper fundrift /tmp/fl/live.jsonl) FADE at the T+1 s read -> T+15 m read, VWAP at $500/$1k/$2k/$3k/$5k/$10k/$20k/$30k (the recorder stores only touch, $2k, $10k, $30k VWAPs; sizes between are linear interpolation; none above $30k), taker fees, by interval group (>= 4 h / all / < 4 h) x Bitget / accounts / all venues: filled count, mean/med/win, $/trade, $ total, ex-top3 and the same-trades mean (settlements that fill at every size up to that one). Results pending.
