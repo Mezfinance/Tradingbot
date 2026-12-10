@@ -2,6 +2,10 @@
 
 Full dated status history of this repo, moved verbatim out of CLAUDE.md on 2026-11-28 to keep CLAUDE.md small. Newest entries first. Add detailed entries here; keep only a short summary in CLAUDE.md "Current state".
 
+### 2026-12-10 ~03:15 UTC: drift `status` shows the running book's mode
+
+Jerome saw `status` print mode DRY for the live Bitget book while its log beats said LIVE. Cause: `cmd_status` built a Cfg from the shell's env, which has no DRIFT_LIVE_CONFIRM. Now it reads `mode` from the book's last `start` row (`mode_from` says which row). The day record (d 2026-12-09 at 03:06 UTC on 12-10) is not a halt bug: `roll_day` runs at the first entry check of a new UTC day, before `day_halted`, so the halt always tests the current day; status adds a `day_note` while the record is from an earlier day. Entry lag (live late_ms 2.3-3.0 s vs paper ~1.15 s: 1 s is the designed T+1 s, the rest is ~6-8 signed Bitget calls each on a fresh TLS connection) was looked at and dropped for now by Jerome; live order path unchanged. trader md5 2b11d7d3.
+
 ### 2026-12-10 ~02:30 UTC: live fade book: $5k max, even split across same-settlement entries
 
 Jerome: 'size up entries to a max of 3k', then 'up to 5k'; with several trades at one settlement, split the sizing to use the capital without putting all eggs in one basket. trader.py md5 3d836044: `split_sizes` water-fills the usable notional (free margin x 0.9 x 3x) evenly over the entries that pass every check (each capped by min(DRIFT_MAX_NOTIONAL, DRIFT_SIZE_X x equity, depth cap)); a capped trade's leftover is re-shared; if a share falls under $200 the weakest (last in priority: shorts by |f|, then longs) is dropped and the split redone. One signal takes the whole room up to the cap. With $1,517 the room is ~$4.1k, so a lone trade is ~$4.1k until equity grows (needs DRIFT_SIZE_X=3, default 2 would cap at 2x equity = ~$3k). Restart: live + paper twin with DRIFT_MAX_NOTIONAL=5000 DRIFT_SIZE_X=3 (RESTART_OVERRIDE extended to both). Tests `test_split_sizes_even_with_caps_and_min`, batch test updated (4 x $607.5).

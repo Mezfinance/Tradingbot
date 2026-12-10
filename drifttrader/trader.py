@@ -2275,9 +2275,20 @@ def cmd_replay(a):
 
 
 def cmd_status(a):
+    """State of the book in --dir. `mode` is the RUNNING book's mode, read from its last start row (12-10: status used
+    the caller's env, so a live book showed DRY when status ran without DRIFT_LIVE_CONFIRM)."""
     st = json.load(open(os.path.join(a.dir, "state.json"))) if os.path.exists(os.path.join(a.dir, "state.json")) else {}
-    print(json.dumps({"mode": "LIVE" if Cfg().real else "DRY", "killed": os.path.exists(os.path.join(a.dir, "KILL")),
-                      **st}, indent=1))
+    start = next((r for r in reversed(load(a.dir)) if r.get("k") == "start"), None)
+    mode = start.get("mode") if start else ("LIVE" if Cfg().real else "DRY")
+    since = time.strftime("%Y-%m-%d %H:%M UTC", time.gmtime(start["t"])) if start and start.get("t") else None
+    today = time.strftime("%Y-%m-%d", time.gmtime())
+    day = st.get("day") or {}
+    note = None
+    if day.get("d") and day["d"] != today:
+        note = f"day record is {day['d']}: it rolls to {today} at the first entry check of the new UTC day"
+    print(json.dumps({"mode": mode, "mode_from": f"last start row {since}" if since else "this shell's env (no start row)",
+                      "killed": os.path.exists(os.path.join(a.dir, "KILL")), **st,
+                      **({"day_note": note} if note else {})}, indent=1))
 
 
 def cmd_stop(a):

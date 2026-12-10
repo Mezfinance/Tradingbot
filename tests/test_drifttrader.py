@@ -1028,3 +1028,17 @@ def test_restart_override_sizing():
     env = tr.restart_env({"thr": 0.5, "max_notional": 1000.0, "size_x": 2.0},
                          {"DRIFT_MAX_NOTIONAL": "5000", "DRIFT_SIZE_X": "3", "DRIFT_THR": "9"})
     assert env["DRIFT_MAX_NOTIONAL"] == "5000" and env["DRIFT_SIZE_X"] == "3" and env["DRIFT_THR"] == "0.5"
+
+
+def test_status_reads_mode_from_last_start_row(tmp_path, capsys, monkeypatch):
+    monkeypatch.delenv("DRIFT_LIVE_CONFIRM", raising=False)
+    d = tmp_path / "b"
+    d.mkdir()
+    rows = [{"t": 1700000000.0, "k": "start", "mode": "DRY"}, {"t": 1700000100.0, "k": "start", "mode": "LIVE"}]
+    (d / "trades.jsonl").write_text("\n".join(json.dumps(r) for r in rows) + "\n")
+    (d / "state.json").write_text(json.dumps({"day": {"d": "2000-01-01", "start": 1.0, "pnl": 0.0}}))
+    import argparse
+    tr.cmd_status(argparse.Namespace(dir=str(d)))
+    out = json.loads(capsys.readouterr().out)
+    assert out["mode"] == "LIVE" and out["mode_from"].startswith("last start row")
+    assert "rolls to" in out["day_note"]
