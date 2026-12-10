@@ -5,6 +5,10 @@ Full dated status history of this repo, moved verbatim out of CLAUDE.md on 2026-
 
 
 
+### 2026-12-10 ~23:00 UTC: Jerome: hold 10 NEVER, max 2-4 slots
+
+Jerome 22:51 UTC: 'hold 10 never', the dip test is a 2-4 slot hold maximum. sellbuy.py default holds now 2,3,4 (rerun on the Mac pending: does 20%+ busy pass at 2-4 slots?); start_dip10.sh runs --dip-hold ${DIP_HOLD:-4} (measure logs holds 1-3 as net_h and 4 as mid_net); dipsum prints holds 2/3/4 + the run's hold. Measure restarted at hold 4. Armed GAP_DELAY_S must match a 2-4 slot hold (0.8 s was hold 3 on 12-05).
+
 ### 2026-12-10 ~22:55 UTC: hold-10 measure running; dipsum by hold
 
 Measure run started on the box (first fire ijEqNdMQ 27.8% down, act10 9, mid_net +0.14% at hold 10; slipcal n 1: rise +1.7% to end N+1, +3.2% to N+2). mid_net in dip_mid is the trigger's own hold (--dip-hold 10), so dipsum's old 'fixed hold 3' row was mislabelled; dipsum now prints hold 2/3/5/8 (net_hK) and the run's hold (mid_net), TP rows fall back to the run's hold.

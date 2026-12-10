@@ -62,7 +62,7 @@ tp_rows = [m for m in mids.values() if "net_h1" in m]             # 12-05: early
 if tp_rows:
     H = max(int(m.get("hold") or 3) for m in tp_rows)               # 12-10: the run's hold (3, or 10 for the hold-10 test)
     print("by hold (mid-to-mid after 1%% cost, same fires; hold %d = mid_net%% above)" % H)
-    for h in sorted({2, 3, 5, 8} | {H}):
+    for h in sorted({2, 3, 4} | {H}):
         if h > H:
             continue
         agg([m["mid_net"] if h == int(m.get("hold") or 3) else m["net_h%d" % h]

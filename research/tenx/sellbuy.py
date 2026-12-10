@@ -341,7 +341,7 @@ def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     ap.add_argument("--flows", nargs="+", required=True, help="flows files (first file wins on a shared pool)")
     ap.add_argument("--pulled", help="json {pool: pulled_ts or 0} (scorer pulls, step 17a/19a)")
-    ap.add_argument("--holds", default="5,6,8,10", help="hold slots (2-4 s = 5-10 slots)")
+    ap.add_argument("--holds", default="2,3,4", help="hold slots (Jerome 12-10: max 2-4 slots, hold 10 never)")
     ap.add_argument("--fracs", default="0.002,0.005,0.01,0.02", help="buy size as a fraction of the pool's SOL at N")
     ap.add_argument("--min-sol-res", type=float, default=20.0)
     ap.add_argument("--cost-pct", type=float, default=fl.DEFAULT_COST_PCT)
