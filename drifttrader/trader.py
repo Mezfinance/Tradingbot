@@ -1853,7 +1853,7 @@ CFG_ENV = {"thr": "DRIFT_THR", "venue_thr": "DRIFT_VENUE_THR", "venues": "DRIFT_
            "max_open": "DRIFT_MAX_OPEN", "min_interval_h": "DRIFT_MIN_INTERVAL_H"}
 
 
-RESTART_OVERRIDE = ("DRIFT_MIN_INTERVAL_H", "DRIFT_MAX_NOTIONAL", "DRIFT_SIZE_X")   # other stray DRIFT_* in the caller's env are ignored
+RESTART_OVERRIDE = ("DRIFT_MIN_INTERVAL_H", "DRIFT_MAX_NOTIONAL", "DRIFT_SIZE_X", "DRIFT_THR")   # other stray DRIFT_* in the caller's env are ignored
 
 
 def restart_env(cfg, base):

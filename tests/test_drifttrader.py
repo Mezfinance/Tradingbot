@@ -978,12 +978,13 @@ def test_restart_env_rebuilds_config_and_guards_live():
     env = {"DRIFT_MODE": "fade", "DRIFT_EXIT_S": "900", "DRIFT_THR": "0.5", "DRIFT_START_EQ": "5000",
            "DRIFT_VENUES": "bybit,bitget", "DRIFT_LEAD_S": "10"}
     cfg = json.loads(json.dumps(vars(tr.Cfg(env))))
-    out = tr.restart_env(cfg, {"PATH": "/bin", "DRIFT_THR": "9"})
+    out = tr.restart_env(cfg, {"PATH": "/bin", "DRIFT_EXIT_S": "9"})
     assert out["PATH"] == "/bin"
     assert json.loads(json.dumps(vars(tr.Cfg(out)))) == cfg            # same config back, stray DRIFT_* dropped
     live = json.loads(json.dumps(vars(tr.Cfg({**env, "DRIFT_LIVE_CONFIRM": tr.LIVE_CONFIRM}))))
     assert tr.restart_env(live, {}) is None                             # live needs the confirm on the command
     assert tr.Cfg(tr.restart_env(live, {"DRIFT_LIVE_CONFIRM": tr.LIVE_CONFIRM})).real
+    assert tr.Cfg(tr.restart_env(cfg, {"DRIFT_THR": "0.45"})).thr == 0.45   # 12-10: DRIFT_THR overrides on restart
 
 
 def test_min_interval_filter_and_restart_override(monkeypatch):
@@ -1026,8 +1027,8 @@ def test_split_sizes_even_with_caps_and_min():
 
 def test_restart_override_sizing():
     env = tr.restart_env({"thr": 0.5, "max_notional": 1000.0, "size_x": 2.0},
-                         {"DRIFT_MAX_NOTIONAL": "5000", "DRIFT_SIZE_X": "3", "DRIFT_THR": "9"})
-    assert env["DRIFT_MAX_NOTIONAL"] == "5000" and env["DRIFT_SIZE_X"] == "3" and env["DRIFT_THR"] == "0.5"
+                         {"DRIFT_MAX_NOTIONAL": "5000", "DRIFT_SIZE_X": "3", "DRIFT_EXIT_S": "9"})
+    assert env["DRIFT_MAX_NOTIONAL"] == "5000" and env["DRIFT_SIZE_X"] == "3" and "DRIFT_EXIT_S" not in env
 
 
 def test_status_reads_mode_from_last_start_row(tmp_path, capsys, monkeypatch):

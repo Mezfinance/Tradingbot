@@ -2,6 +2,10 @@
 
 Full dated status history of this repo, moved verbatim out of CLAUDE.md on 2026-11-28 to keep CLAUDE.md small. Newest entries first. Add detailed entries here; keep only a short summary in CLAUDE.md "Current state".
 
+
+### 2026-12-10 ~07:50 UTC: restart takes DRIFT_THR
+
+Jerome wanted Bitget KAT (funding -0.49%) to trade at the 08:00 UTC settlement, so the coordinator gave him a restart of /data/drift_live with DRIFT_THR=0.45. `restart` ignored it: `RESTART_OVERRIDE` only carried DRIFT_MIN_INTERVAL_H, DRIFT_MAX_NOTIONAL and DRIFT_SIZE_X, and the live start row at 07:45 still showed thr 0.5. The coordinator gave him a sed adding "DRIFT_THR" to that tuple in /data/drift/trader.py on the box. Same one-line change committed here (trader md5 b6a3f4e6); tests now use DRIFT_EXIT_S as the ignored stray var and check DRIFT_THR overrides. 0.45 applies to every coin on the live book; whether to go back to 0.5 after this settlement is Jerome's call (not yet made).
 ### 2026-12-10 ~06:25 UTC: coinfade.py (AAPL had no rows in the recorder or backtest)
 
 `fundiv.py sides --coin AAPL` came back empty on both sources. Both universes keep only coins with >= $2M 24 h turnover at the time they ran (fundxv built 12-09; fundlive since 12-09 ~02:40 and only settlements with |f| >= 0.5%), so a thin or recently extreme tokenised-stock contract can be missing from both. `research/flushfade/coinfade.py COIN [--thr 0.5] [--hold 15]` (stdlib, Python 3.8+, public Bitget API, runs on the Mac): matching contracts (turnover, funding now), the full Bitget funding history (min/median/max, count >= thr), and for each |f| >= thr settlement the fade from the first 1m bar open after T to the open +hold min later, minus 2 x 0.06% taker; summary all / shorts / longs. Bar opens = optimistic fills.
