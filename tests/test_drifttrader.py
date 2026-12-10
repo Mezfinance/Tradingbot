@@ -848,10 +848,15 @@ def test_dispatch_same_time_entries_biggest_f_first(tmp_path):
                            "c": {"v": "bitget", "f": 0.93}, "d": {"v": "bybit", "f": -2.0}}
             self.order = []
 
+            class F:
+                def add_done_callback(_, cb):
+                    pass
+
             class P:
                 def submit(_, fn, *a):
                     fn(*a)
-            self.pool = P()
+                    return F()
+            self.pool = self.exit_pool = P()
 
         def _enter_many(self, ids):
             self.order.extend(ids)
@@ -1319,3 +1324,106 @@ def _no_fee_network(monkeypatch):
     tr._FEE.clear()
     yield
     tr._FEE.clear()
+
+
+class GoneLive(FakeLive):
+    """Live stand-in whose position can vanish (closed by hand) and whose reduce-only close then fails."""
+
+    def __init__(self):
+        super().__init__()
+        self.held = 0.0
+
+    def position(self, sym):
+        return self.held
+
+    def market(self, sym, side, usd, bk=None, qty=None, reduce=False):
+        if reduce and abs(self.held) < 1e-12:
+            raise tr.LiveError("reduce-only rejected: no position")
+        f = super().market(sym, side, usd, bk=bk, qty=qty, reduce=reduce)
+        self.held += side * f["qty"]
+        return f
+
+
+def _live_fade(tmp_path, ex):
+    env = {"DRIFT_LIVE_CONFIRM": tr.LIVE_CONFIRM, "DRIFT_MODE": "fade", "DRIFT_EXIT_S": "900", "DRIFT_THR": "0.5",
+           "DRIFT_VENUES": "gate"}
+    c = Clock()
+    t = tr.Trader(tr.Cfg(env), str(tmp_path), feed=FakeFeed(), execs={"gate": ex}, env=env, now=c)
+    T = c.t + 900
+    t.consider("gate", "ZETAUSDT", -0.01, T)
+    c.t = T + 1
+    eid = f"gate|ZETAUSDT|{T}"
+    t.enter(eid)
+    return t, c, T, eid
+
+
+def test_close_of_position_closed_by_hand_is_booked_external(tmp_path):
+    # 12-10: Jerome closed two live shorts by hand; the book must drop them (est close) instead of retrying forever
+    ex = GoneLive()
+    t, c, T, eid = _live_fade(tmp_path, ex)
+    assert "gate|ZETAUSDT" in t.book.open and ex.held < 0
+    ex.held = 0.0                                    # closed on the exchange by hand
+    c.t = T + 900
+    t.close(eid)
+    assert "gate|ZETAUSDT" not in t.book.open
+    rows = tr.load(str(tmp_path))
+    cl = [r for r in rows if r.get("k") == "close"]
+    assert len(cl) == 1 and cl[0]["est"] is True and cl[0]["why"] == "external"
+    assert [r for r in rows if r.get("k") == "closing"]
+    assert len(ex.orders) == 1                       # no order sent for the vanished position
+
+
+def test_close_error_with_position_still_held_retries(tmp_path):
+    ex = GoneLive()
+    t, c, T, eid = _live_fade(tmp_path, ex)
+
+    def boom(*a, **k):
+        raise tr.LiveError("timeout")
+    ex.market = boom
+    c.t = T + 900
+    t.close(eid)
+    assert "gate|ZETAUSDT" in t.book.open            # still held on the exchange -> kept, retry queued
+    assert any(x[3] == "close" and x[2] == eid for x in t.heap)
+
+
+def test_overdue_watchdog_requeues_lost_close(tmp_path):
+    ex = GoneLive()
+    t, c, T, eid = _live_fade(tmp_path, ex)
+    t.heap.clear()                                   # the timed close got lost somehow
+    ran = []
+    t.submit = lambda pool, fn, *a: ran.append((fn.__name__, a))
+    c.t = T + 900 + 5
+    t.overdue()
+    assert ran == []                                 # inside the grace period
+    c.t = T + 900 + tr.EXIT_GRACE_S + 1
+    t.overdue()
+    assert ran == [("close", (eid,))]
+    t.overdue()
+    assert len(ran) == 1                             # rate-limited per trade
+    assert any("overdue close" in (r.get("msg") or "") for r in tr.load(str(tmp_path)))
+
+
+def test_fire_queues_close_even_if_bookkeeping_fails(tmp_path):
+    ex = GoneLive()
+    env = {"DRIFT_LIVE_CONFIRM": tr.LIVE_CONFIRM, "DRIFT_MODE": "fade", "DRIFT_EXIT_S": "900", "DRIFT_THR": "0.5",
+           "DRIFT_VENUES": "gate"}
+    c = Clock()
+    t = tr.Trader(tr.Cfg(env), str(tmp_path), feed=FakeFeed(), execs={"gate": ex}, env=env, now=c)
+    T = c.t + 900
+    t.consider("gate", "ZETAUSDT", -0.01, T)
+    c.t = T + 1
+    eid = f"gate|ZETAUSDT|{T}"
+
+    def bad_stop(*a):
+        raise RuntimeError("stop bookkeeping broke")
+    t._stop_on_exchange = bad_stop
+    t.enter(eid)
+    assert ex.held < 0
+    assert any(x[3] == "close" and x[2] == eid for x in t.heap)
+
+
+def test_run_loop_survives_tick_error(tmp_path):
+    t, c = mk(tmp_path)
+    src = open(tr.__file__).read()
+    assert "def _tick(" in src and '"step": "loop"' in src
+    t.dispatch([(1, 1, "gone", "enter")])            # unknown event id: no KeyError in the loop

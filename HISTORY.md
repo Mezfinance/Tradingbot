@@ -5,6 +5,16 @@ Full dated status history of this repo, moved verbatim out of CLAUDE.md on 2026-
 
 
 
+### 2026-12-10 ~20:20 UTC: drift trader missed closes, hardening (trader md5 f1555cbf)
+
+Jerome: the two live shorts from the 20:00 UTC settlement did not close at 20:15 (first round on md5 758ebf94); he closed them by hand. Cause pending his diagnostics (/tmp/diag.txt: status, books, last 40 rows, error lines, log tail). Hardening pushed regardless of cause:
+- Flips/closes run on a dedicated `exit_pool`, so they cannot queue behind book reads; `check_stops` no longer stacks (it was submitted every 2 s even while the last one was still reading).
+- `overdue()` watchdog (every 5 s): any open position 20 s past its flip/close time gets the action re-queued (warn 'overdue close'), at most every 15 s per trade; closes stay idempotent under the per-trade lock.
+- `_fire`: the timed close is queued and the position is in the book before the exchange stop and log rows, so a later failure can't leave an untracked filled position; single entries also go through `_fire_safe`.
+- Task exceptions are logged (`submit`), the run loop body (`_tick`) is guarded, `Book.log` ignores a broken stdout.
+- Live `_close` logs a `closing` row; a failed live close that finds no position on the exchange books the trade closed at mid (why external, est true, no order), so stale positions closed by hand stop holding margin and stop retrying.
+Tests: 5 new (external close, retry while held, watchdog, close queued despite stop failure, loop guard).
+
 ### 2026-12-10 ~20:15 UTC: fundiv `sizing` (bigger trades when |f| is big)
 - predict.txt (Jerome's run): on >= 4 h coins |f| >= ~0.8% passed H2 (+1.57% vs +0.89%), leave-one-coin-out (+0.90%) and the recorder (+1.13% vs +0.28%, LOO +0.80%). Jerome said yes to testing a SIZING rule: keep entry at 0.5%, size x1.5 / x2 / x3 when |f| >= 0.8% (and 1%).
 - `fundiv.py sizing` replays the live book's sizing as one pooled account (same-T signals share free margin x 0.9 x 3 by a weighted even split, $5k cap, depth cap, 10% day halt, compounding) and prices each trade at its size (backtest: sqrt impact on turnover; recorder: book VWAP). Rows: flat vs each boost, with and without raising the $ cap for boosted trades (`--cap-mult`), at start equity $1,542 / $5k / $15k. Without a cap raise a boost only moves money between signals that share a settlement, since at ~$1.5k one signal already takes all usable margin.

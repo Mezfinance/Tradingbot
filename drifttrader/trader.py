@@ -337,6 +337,8 @@ _OID = itertools.count()
 FIRE_MAX = 10         # entries sent at once per settlement batch (Bitget place-order limit is 10/s per account)
 PREP_S = 15.0        # 12-10: pre-T reads this long before the T+1 s entry (live fade)
 PREP_MAX_AGE_S = 60.0  # a prep read older than this is redone on the entry path
+EXIT_GRACE_S = 20.0    # 12-10 watchdog: an open position this long past its flip/close time gets the action re-queued
+EXIT_RETRY_S = 15.0    # ... at most once per this many seconds per trade
 MARGIN_USE = 0.9      # use at most 90% of the free margin for a new trade (fees, rounding, exchange margin buffer)
 
 
@@ -1178,7 +1180,10 @@ class Book:
         rec = {"t": round(self.now(), 3), **rec}
         with self.lock, open(self.log_path, "a") as fh:
             fh.write(json.dumps(rec, separators=(",", ":")) + "\n")
-        print(json.dumps(rec, separators=(",", ":")), flush=True)
+        try:      # 12-10: a closed/broken stdout must never stop the trade path (the row is already in trades.jsonl)
+            print(json.dumps(rec, separators=(",", ":")), flush=True)
+        except Exception:  # noqa: BLE001
+            pass
 
     def killed(self):
         return os.path.exists(os.path.join(self.dir, "KILL"))
@@ -1210,6 +1215,10 @@ class Trader:
         self.done = {r["id"] for r in load(d) if r.get("k") == "close" and r.get("id")}
         self.heap, self.hlock, self.seq = [], threading.Lock(), itertools.count()
         self.pool = ThreadPoolExecutor(max_workers=16)
+        # 12-10 (Jerome: two live shorts not closed at T+15m): flips/closes run on their own workers so they can
+        # never queue behind book reads (stop checks, watch list, preps)
+        self.exit_pool = ThreadPoolExecutor(max_workers=8)
+        self._stopping, self._overdue = threading.Lock(), {}
         self.fire_pool = ThreadPoolExecutor(max_workers=FIRE_MAX)   # concurrent entry orders + their pre-reads
         self._idl, self._idl_lock = {}, threading.Lock()
         self.ahead = {}          # venue -> [(sym, f, T)] next settlements with |f| >= WATCH_NEAR x the bar (watch list)
@@ -1379,11 +1388,43 @@ class Trader:
             if e:
                 enters.setdefault(e["v"], []).append(eid)
             else:
-                self.pool.submit(getattr(self, what), eid)
+                self.submit(self.exit_pool if what in ("close", "flip") else self.pool, getattr(self, what), eid)
         for v, ids in enters.items():
             # fade side is against the funding sign: f < 0 -> short. Jerome 12-09: shorts first (biggest |f|), then longs
-            ids.sort(key=lambda i: (self.events[i]["f"] > 0, -abs(self.events[i]["f"])))
-            self.pool.submit(self._enter_many, ids)
+            fs = {i: (self.events.get(i) or {}).get("f") or 0.0 for i in ids}
+            ids.sort(key=lambda i: (fs[i] > 0, -abs(fs[i])))
+            self.submit(self.pool, self._enter_many, ids)
+
+    def submit(self, pool, fn, *a):
+        """pool.submit, but an exception inside the task is logged (it used to vanish with the future)."""
+        def done(fu):
+            ex = fu.exception()
+            if ex is not None:
+                try:
+                    self.book.log({"k": "error", "step": "task", "msg": f"{getattr(fn, '__name__', fn)}{a}: {ex!r}"[:300]})
+                except Exception:  # noqa: BLE001
+                    pass
+        fu = pool.submit(fn, *a)
+        fu.add_done_callback(done)
+        return fu
+
+    def overdue(self):
+        """12-10 watchdog: every open position past its flip/close time + EXIT_GRACE_S gets the action queued again
+        (whatever lost it: an exception before the close was queued, a stuck worker, a restart race). Closes are
+        idempotent under the per-trade lock: a second one finds the position gone and does nothing."""
+        now = self.now()
+        for pos in list(self.book.open.values()):
+            fade = pos.get("leg") == "fade"
+            due = pos["T"] + (self.cfg.exit_s if fade else self.cfg.flip_s)
+            eid = pos["id"]
+            if now < due + EXIT_GRACE_S or now - self._overdue.get(eid, 0) < EXIT_RETRY_S:
+                continue
+            self._overdue[eid] = now
+            if eid not in self.events:
+                self.events[eid] = {"v": pos["v"], "sym": pos["sym"], "T": pos["T"], "f": pos["f"], "entered": True}
+            what = "close" if fade or now >= pos["T"] + self.cfg.exit_s else "flip"
+            self.book.log({"k": "warn", "id": eid, "msg": f"overdue {what}: {now - due:.0f} s past due, re-queued"})
+            self.submit(self.exit_pool, getattr(self, what), eid)
 
     def _enter_many(self, ids):
         """All entries due together on one venue (12-09, Jerome: 'all at once so we don't miss a move'): claim them,
@@ -1444,7 +1485,7 @@ class Trader:
 
     def _enter_locked(self, eid):
         for p in self._plan(self.events[eid]["v"], [eid]) if eid in self.events else []:
-            self._fire(p)
+            self._fire_safe(p)
 
     def _plan(self, v, ids):
         """Checks + sizes for entries on venue v, in the given (priority) order -> plans ready to send. Skips are
@@ -1543,7 +1584,8 @@ class Trader:
                 self._fire(plan)
         except Exception as ex:  # noqa: BLE001
             self.book.log({"k": "error", "id": plan["eid"], "step": "enter", "msg": f"fire: {ex}"[:200]})
-            self.events.pop(plan["eid"], None)
+            if not any(p.get("id") == plan["eid"] for p in list(self.book.open.values())):
+                self.events.pop(plan["eid"], None)
 
     def _fire(self, plan):
         eid, ex, side, n, bk = plan["eid"], plan["ex"], plan["side"], plan["n"], plan["bk"]
@@ -1563,20 +1605,21 @@ class Trader:
             self.book.log({"k": "error", "id": eid, "v": v, "sym": sym, "step": "enter", "msg": str(e)[:200]})
             self.events.pop(eid, None)
             return
+        # 12-10: queue the flip/close FIRST, so nothing below can leave a filled position without its timed exit
+        self.push(T + (self.cfg.exit_s if fade else self.cfg.flip_s), eid, "close" if fade else "flip")
         pos = {"id": eid, "v": v, "sym": sym, "T": T, "f": f, "side": side, "usd": n, "qty": fill["qty"],
                "px": fill["px"], "fees": fill["fee"], "pnl": 0.0, "leg": "fade" if fade else "run", "mode": self.mode(),
                "stop": stop_px(fill["px"], side, self.cfg.stop_pct),
                "in_by_s": None if fade else round(T - self.now(), 3)}   # run leg filled this long before T
-        self._stop_on_exchange(ex, pos)
-        with self.book.lock:
+        with self.book.lock:       # 12-10: in the book before anything else can fail (the queued close needs it)
             self.book.open[key] = pos
         self.book.save()
+        self._stop_on_exchange(ex, pos)
         t_ex = fill.get("t_ex")
         self.book.log({"k": "enter", **pos, "mid": mid_of(bk), "walk": walk_pct(bk, side, n),
                        "late_ms": round((t_fill - T) * 1000) if fade else None,     # fill confirmed (before the stop)
                        "ex_ms": round((t_ex - T) * 1000) if fade and t_ex else None,  # venue's own fill time
                        "logged_ms": round((self.now() - T) * 1000) if fade else None})
-        self.push(T + (self.cfg.exit_s if fade else self.cfg.flip_s), eid, "close" if fade else "flip")
 
     def _stop_on_exchange(self, ex, pos):
         try:
@@ -1634,6 +1677,13 @@ class Trader:
             return
         ex = self.ex(pos["v"]) or (self.live.get(pos["v"]) if pos.get("mode") == "LIVE" else
                                    PaperExec(pos["v"], self.feed, 0))
+        if ex is None:
+            self.book.log({"k": "error", "id": eid, "step": "close", "msg": f"no executor for {pos['v']} (mode {pos.get('mode')})"})
+            self.push(self.now() + 30, eid, "close")
+            return
+        if ex.live:
+            self.book.log({"k": "closing", "id": eid, "v": pos["v"], "sym": pos["sym"], "why": why, "qty": pos["qty"],
+                           "late_ms": round((self.now() - pos["T"] - self.cfg.exit_s) * 1000)})
         try:
             bk = ex.book(pos["sym"])
             if ex.live:
@@ -1649,8 +1699,38 @@ class Trader:
                 fill = {"px": fill["px"], "qty": pos["qty"], "fee": fill["fee"]}
         except Exception as e2:  # noqa: BLE001
             self.book.log({"k": "error", "id": eid, "step": "close", "msg": str(e2)[:200]})
+            if ex.live and self._gone(ex, pos):      # 12-10: closed outside the book -> book it, stop retrying
+                try:
+                    bk = ex.book(pos["sym"])
+                except Exception:  # noqa: BLE001
+                    bk = None
+                return self._close_external(eid, key, pos, bk, why)
             self.push(self.now() + 2, eid, "close")   # retry in 2 s; the exchange stop stays as the backstop
             return
+        self._book_close(eid, key, pos, fill, why)
+
+    def _gone(self, ex, pos):
+        """True when the exchange no longer holds this position (closed by hand, by the exchange stop or by a
+        liquidation): nothing left on the contract, or a position on the other side. A failed read = not gone."""
+        if not hasattr(ex, "position"):
+            return False
+        try:
+            q = ex.position(pos["sym"])
+        except Exception:  # noqa: BLE001
+            return False
+        return abs(q) <= pos["qty"] * 1e-6 or (q > 0) != (pos["side"] > 0)
+
+    def _close_external(self, eid, key, pos, bk, why):
+        """12-10: the position was closed outside the book (Jerome closed two shorts by hand). Book it closed at the
+        current mid (an ESTIMATE, flagged est=True; the real exit price is on the exchange) so the book stops
+        holding its margin, and send no order."""
+        m = mid_of(bk) if bk else pos["px"]
+        fill = {"px": m, "qty": pos["qty"], "fee": abs(pos["qty"] * m) * coin_fee(pos["v"], pos["sym"])}
+        self.book.log({"k": "warn", "id": eid, "msg": f"{pos['v']} {pos['sym']}: no position on the exchange, "
+                                                       f"booked closed outside the book at mid {m:g} (estimate)"})
+        self._book_close(eid, key, pos, fill, "external" if why == "exit" else f"external/{why}", est=True)
+
+    def _book_close(self, eid, key, pos, fill, why, est=False):
         leg = self._close_leg(pos, fill)
         net = pos["pnl"] + leg - pos["fees"] - fill["fee"]
         self.done.add(eid)
@@ -1665,7 +1745,8 @@ class Trader:
         self.book.log({"k": "close", "id": eid, "v": pos["v"], "sym": pos["sym"], "why": why, "leg": pos["leg"],
                        "px": fill["px"], "net": net, "ret_pct": net / pos["usd"] * 100, "usd": pos["usd"],
                        "funding": pos.get("funding", 0.0), "run_pnl": pos.get("run_pnl"), "fade_pnl": leg
-                       if pos["leg"] == "fade" else None, "fees": pos["fees"] + fill["fee"], "mode": pos.get("mode")})
+                       if pos["leg"] == "fade" else None, "fees": pos["fees"] + fill["fee"], "mode": pos.get("mode"),
+                       **({"est": True} if est else {})})
         self.events.pop(eid, None)
 
     def settle_paid(self):
@@ -1704,6 +1785,14 @@ class Trader:
                            "adj": round(adj, 4), "missed": d["missed"]})
 
     def check_stops(self):
+        if not self._stopping.acquire(blocking=False):     # 12-10: the last check is still reading books
+            return
+        try:
+            self._check_stops()
+        finally:
+            self._stopping.release()
+
+    def _check_stops(self):
         for key, pos in list(self.book.open.items()):
             try:
                 bk = self.feed.book(pos["v"], pos["sym"])
@@ -1803,35 +1892,50 @@ class Trader:
         for v in self.cfg.venues:
             threading.Thread(target=self.refresher, args=(v, stop_evt), daemon=True).start()
         end = self.now() + hours * 3600
-        last_stop = last_beat = last_fund = last_watch = 0
+        last_stop = last_beat = last_fund = last_watch = last_due = 0
         try:
             while self.now() < end:
-                if os.path.exists(os.path.join(self.book.dir, "FLATTEN")):
-                    os.remove(os.path.join(self.book.dir, "FLATTEN"))
-                    self.flatten()
-                now = self.now()
-                due = []
-                with self.hlock:
-                    while self.heap and self.heap[0][0] <= now:
-                        due.append(heapq.heappop(self.heap))
-                self.dispatch(due)
-                if now - last_stop >= self.cfg.stop_poll_s and self.book.open:
-                    self.pool.submit(self.check_stops)
-                    last_stop = now
-                if now - last_fund >= 60 and self.cfg.mode != "fade":
-                    self.pool.submit(self.settle_paid)
-                    last_fund = now
-                if now - last_watch >= WATCH_EVERY_S:
-                    self.pool.submit(self.write_watch_bg)
-                    last_watch = now
-                if now - last_beat > 600:
-                    self.book.log({"k": "beat", "mode": self.mode(), "watching": len(self.events),
-                                   "open": len(self.book.open), "eq": self.book.eq, "day": self.book.day,
-                                   "killed": self.book.killed()})
-                    last_beat = now
+                try:
+                    last_stop, last_beat, last_fund, last_watch, last_due = self._tick(
+                        last_stop, last_beat, last_fund, last_watch, last_due)
+                except Exception as ex:  # noqa: BLE001   (12-10: the loop must never die; log and keep going)
+                    try:
+                        self.book.log({"k": "error", "step": "loop", "msg": repr(ex)[:300]})
+                    except Exception:  # noqa: BLE001
+                        pass
+                    time.sleep(1)
                 time.sleep(0.02)
         finally:
             stop_evt.set()
+
+    def _tick(self, last_stop, last_beat, last_fund, last_watch, last_due):
+        if os.path.exists(os.path.join(self.book.dir, "FLATTEN")):
+            os.remove(os.path.join(self.book.dir, "FLATTEN"))
+            self.flatten()
+        now = self.now()
+        due = []
+        with self.hlock:
+            while self.heap and self.heap[0][0] <= now:
+                due.append(heapq.heappop(self.heap))
+        self.dispatch(due)
+        if now - last_stop >= self.cfg.stop_poll_s and self.book.open:
+            self.submit(self.pool, self.check_stops)
+            last_stop = now
+        if now - last_due >= 5 and self.book.open:
+            self.overdue()
+            last_due = now
+        if now - last_fund >= 60 and self.cfg.mode != "fade":
+            self.submit(self.pool, self.settle_paid)
+            last_fund = now
+        if now - last_watch >= WATCH_EVERY_S:
+            self.submit(self.pool, self.write_watch_bg)
+            last_watch = now
+        if now - last_beat > 600:
+            self.book.log({"k": "beat", "mode": self.mode(), "watching": len(self.events),
+                           "open": len(self.book.open), "eq": self.book.eq, "day": self.book.day,
+                           "killed": self.book.killed()})
+            last_beat = now
+        return last_stop, last_beat, last_fund, last_watch, last_due
 
 
 # ---------------------------------------------------------------- reports + commands
