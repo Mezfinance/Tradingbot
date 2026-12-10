@@ -8,7 +8,8 @@ settlement: Bitget moved IOTX 8 h -> 1 h on 12-09, so one coin can sit in two bu
   python fundiv.py rec   --live /tmp/fl/live.jsonl  # live recorder: real book reads (+1 s .. +1 h) + 1m bars to +61 m
   python fundiv.py books --dirs /data/drift_fade1,/data/drift_fade2,/data/drift_fade15,/data/drift_live
                                                    # the drift books' own closed trades, tagged by interval
-  python fundiv.py sides --live /tmp/fl/live.jsonl | --dirs /data/drift_fade15  # 12-10 fade longs vs shorts, 4 h / 8 h
+  python fundiv.py sides --live /tmp/fl/live.jsonl | --dirs /data/drift_fade15 | --xv-dir /tmp/fx
+                                                   # 12-10 fade longs vs shorts, 4 h / 8 h (xv = 90 d bars, optimistic)
   python fundiv.py size  --live /tmp/fl/live.jsonl  # 12-10 size sweep: FADE +1 s -> +15 m VWAP $500..$30k, >= 4 h vs all
 Read-only everywhere (rec/books only call the venues' public funding-history endpoints). Stdlib.
 FADE = enter against the funding receiver at T (+1 s), close after the hold; |f| >= --thr; net of taker fees
@@ -338,8 +339,9 @@ def cmd_size(a):
 
 
 # ---------------------------------------------------------------- sides (fade longs vs shorts by interval)
-def side_tables(rows, title, sets, size):
-    """rows = [(venue, coin, T, interval, side 'long'|'short', net frac)] -> tables per interval group x venue set."""
+def side_tables(rows, title, sets, size, mid=None):
+    """rows = [(venue, coin, T, interval, side 'long'|'short', net frac)] -> tables per interval group x venue set.
+    mid = split time for a halves column (first half / second half mean)."""
     groups = [("4 h", lambda b: b == 4), ("8 h", lambda b: b == 8), (">= 4 h (4 + 8)", lambda b: b >= 4),
               ("< 4 h (reference)", lambda b: 0 < b < 4)]
     print(f"\n##### {title}")
@@ -357,15 +359,54 @@ def side_tables(rows, title, sets, size):
                     continue
                 e3 = ex_top3(xs)
                 coins = len({c for _, c in xs})
+                hv = ""
+                if mid is not None:
+                    h1 = [r[5] for r in R if (side == "both" or r[4] == side) and r[2] < mid]
+                    h2 = [r[5] for r in R if (side == "both" or r[4] == side) and r[2] >= mid]
+                    hv = "  halves " + " / ".join(f"{stt.mean(h) * 100:+.2f}% (n {len(h)})" if h else "n/a"
+                                                  for h in (h1, h2))
                 print(f"    {side:<5}  {fmt(st)}  ${st['mean'] * size * st['n']:+8.0f} at ${size:,.0f} ({coins} coins)"
-                      + (f"  ex-top3 {e3[0] * 100:+6.2f}% ({e3[1]})" if e3 else "  ex-top3 n/a"))
+                      + (f"  ex-top3 {e3[0] * 100:+6.2f}% ({e3[1]})" if e3 else "  ex-top3 n/a") + hv)
 
 
 def cmd_sides(a):
     """Fade LONGS (after positive funding) vs SHORTS (after negative funding) by funding interval, at $size, hold
-    --exit s: recorder book reads (--live) and/or the drift books' own closes + recorder backfill rows (--dirs)."""
-    iv = Intervals()
+    --exit s: recorder book reads (--live), the drift books' own closes + recorder backfill rows (--dirs) and/or the
+    90 d xv backtest bars (--xv-dir, 1m bar opens: optimistic fills)."""
     sets = {"bitget": {"bitget"}, "accounts": set(fundxv.ACCOUNTS), "all venues": set(fundxv.VENUES)}
+    if a.xv_dir:
+        sys.path.insert(0, a.xv_dir)
+        import flush
+        ca = SimpleNamespace(fee=0.0, min_half_spread=0.0003, book_mult=1.0, turn_cap=0.02)
+        na = SimpleNamespace(dir=a.xv_dir, venues=",".join(fundxv.VENUES), thr=a.thr, cap=a.size, turn_cap=0.02)
+        evs, _ = fundxv.load(na)
+        fund = {}
+        for v in fundxv.VENUES:
+            p = os.path.join(a.xv_dir, f"xv_{v}.json")
+            if os.path.exists(p):
+                fund[v] = {s: sorted((int(t), f) for t, f in rr) for s, rr in json.load(open(p))["funding"].items()}
+        h = max(1, a.exit // 60)
+        rows = []
+        for e in evs:
+            if abs(e["f"]) * 100 < a.thr:
+                continue
+            r = fundxv.trade(e, ("FADE", h), na, ca, flush)
+            if r:
+                rows.append((e["v"], e["base"], e["T"], interval_at(fund.get(e["v"], {}).get(e["sym"], []), e["T"]),
+                             "long" if e["f"] > 0 else "short", r["net"]))
+        if rows:
+            rows.sort(key=lambda r: r[2])
+            t0, t1 = rows[0][2], rows[-1][2]
+            side_tables(rows, f"BACKTEST (xv 1m bars): FADE T bar open -> +{h}m, ${a.size:,.0f}/trade net of fees + "
+                              f"spread + impact, |f| >= {a.thr}%, {len(rows)} settlements "
+                              f"{time.strftime('%Y-%m-%d', time.gmtime(t0))} .. {time.strftime('%Y-%m-%d', time.gmtime(t1))}"
+                              f" (long = after positive funding). T bar open = first trade after T: OPTIMISTIC fill, "
+                              f"real books at +1 s were worse on the recorder", sets, a.size, mid=t0 + (t1 - t0) / 2)
+        else:
+            print("backtest: no events with bars")
+    if not (a.live or a.dirs):
+        return 0
+    iv = Intervals()
     if a.live:
         import fundlive
         snaps, done = fundlive.load(a.live)
@@ -444,6 +485,7 @@ def main(argv=None):
     p = sp.add_parser("sides")
     p.add_argument("--live", default="")
     p.add_argument("--dirs", default="")
+    p.add_argument("--xv-dir", default="")
     p.add_argument("--thr", type=float, default=0.5)
     p.add_argument("--exit", type=int, default=900)
     p.add_argument("--size", type=float, default=1000)

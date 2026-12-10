@@ -2,6 +2,10 @@
 
 Full dated status history of this repo, moved verbatim out of CLAUDE.md on 2026-11-28 to keep CLAUDE.md small. Newest entries first. Add detailed entries here; keep only a short summary in CLAUDE.md "Current state".
 
+### 2026-12-10 ~01:30 UTC: fundiv sides on the 90 d backtest (xv bars)
+
+Jerome: 'did you do it on the backtest data too?' (4 h / 8 h coins, 15 min fade, longs vs shorts). `fundiv.py sides --xv-dir /tmp/fx` (md5 65bdea37) runs the same split on fundxv's 90 d events: interval from the xv funding rows (`interval_at`), FADE from the T bar open -> +exit/60 min via `fundxv.trade` at $size (fees + spread + impact as fundxv), long = after positive funding; tables 4 h / 8 h / >= 4 h / < 4 h x Bitget / accounts / all venues, with a halves column (split at the middle date). Caveat printed in the title: the T bar open is the first trade after T, an optimistic fill; the recorder's real +1 s books were worse. Runs on helper fundrift -> /tmp/fx/fundiv_sides_xv.txt. Results pending.
+
 ### 2026-12-10 ~01:15 UTC: 15 min fade longs vs shorts on 4 h / 8 h coins
 
 Jerome 01:11 UTC: look at 4 h and 8 h 15 m hold LONGS on the recorder and backfill. `research/flushfade/fundiv.py sides` (md5 cab80896): recorder (fundrift /tmp/fl/live.jsonl) FADE +1 s -> +15 m at $1k (interpolated VWAP), long = after positive funding, short = after negative; and the drift books' own closes (DIR/backfill.jsonl = recorder backfill, DIR/trades.jsonl = paper/live), side from the enter row. Per interval group (4 h, 8 h, >= 4 h, < 4 h reference) x Bitget / accounts / all venues: n, mean, median, win, $ at $1k, coins, ex-top3. Results pending.
@@ -477,6 +481,7 @@ Jerome reopened clock buys (memecoin work otherwise shelved). Recap of what we h
 - Jerome's 9 h arb2 interim report: coverage 1,710 rounds, 19 markets ~100% answered. TICKER vs BOOK: spot gaps confirmed in the books (gate->kucoin +5.1%, htx->gate +6.8%, gate->binance +7.1%, 98-99% book net > 0; bithumb->upbit +0.78%); perp reads with a Gate leg now 98% book-confirmed (book med +1.23%, n 829) unlike the 3.7 h old-file read (45%). Scan 214,184 spot episodes, 55,515 perp trades, peak 446 MB; it stopped at the --max-mb 450 cap in section 1 (6,835 episodes left out as likely different coins; contracts same 23,485 / different 1,393 / unknown 189,306).
 - report.py md5 1e912de2: `load()` applies --from-h/--to-h while reading (before, every round/depth read and every transfer snapshot of the whole file stayed in memory and was filtered afterwards); transfer snapshots share identical entries; the REALISTIC table uses `EpR` slotted views instead of dict copies. Synthetic log: identical output (full and 1 h window), 348 -> 283 MB full, 214 -> 152 MB for a 1 h window.
 - 19:31 UTC Jerome CLOSED cross-venue arb ('not chasing that'; wants the token unlock work). Windowed reads not run; capture stopped and helper `cexarb` to be destroyed. Fix pushed anyway for any future rerun.
+
 
 ## 2026-12-07 13:35 UTC: CEX-DEX gap logger smoke OK; 24 h run at 80 coins; report groups
 
