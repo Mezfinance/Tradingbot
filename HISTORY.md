@@ -5,6 +5,10 @@ Full dated status history of this repo, moved verbatim out of CLAUDE.md on 2026-
 
 
 
+### 2026-12-10 ~22:30 UTC: buy after a wash-bot sell leg (research/tenx/sellbuy.py md5 2e8032c0)
+
+Jerome: 'let's look at buying after a washbot sell leg', 2-4 s hold (5-10 slots), entry N+1, rugs -100%, no Jito: cost the Helius send (staked sendTransaction, priority fee only) and the fast Helius Sender (swqos_only, 0.000005 SOL tip; Sender Max needs 0.001 SOL and routes via Jito, so it is out). Fixed cost per round trip 0.0005 SOL for both (2 x (5,000 lamports + ~0.0002 SOL priority)), 0.0025 kept as a stress row. The 12-04 wash_rhythm 'ctrl sell' / 'alt4' rules were tested at holds 2-3 only (median -1.0). New study splits by sell-leg size and busyness, checks time halves, leave-one-pool-out (20 best pools) and per file, and prints $/day at 958 pools/day. Run on the Mac on flows-hist.jsonl + flows-cache.jsonl (+ pulled_all.json). Results pending.
+
 ### 2026-12-10 ~21:10 UTC: drift_live status read the ledger from trades.jsonl (trader md5 9821330a); hourly coins back on
 
 Jerome: 'the bitget figure is wrong'. `status` printed state.json: live_pnl bitget +18.74 / bybit -4.70 (= +14.04) and eq $1,000 per venue. The live_pnl was the running process's in-memory sum with the two hand closes at their est mid values; fixclose.py corrected only trades.jsonl, and the process rewrites state.json on every save. eq = paper-equity placeholders, never used by a LIVE book (sizes from real venue equity). Fix: `ledger(rows, day)` rebuilds live_pnl per venue (LIVE close rows) and the day P&L (closes + fund adj on that UTC date) from the log on every Book start; `status` prints them from the log plus live_pnl_total and drops eq for a LIVE book. Expected after fixclose + restart: bitget ~+26.46, total ~+21.76. Same turn: Jerome turned 1 h funding coins back ON for drift_live + drift_live_paper (DRIFT_MIN_INTERVAL_H=0; backtest/recorder had hourly coins at a coin flip or worse vs 4h/8h ~+1.1%/trade); restarted 21:00 UTC.
