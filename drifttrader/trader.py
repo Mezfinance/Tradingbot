@@ -284,6 +284,8 @@ def split_sizes(caps, room, min_n):
 
 _OID = itertools.count()
 FIRE_MAX = 10         # entries sent at once per settlement batch (Bitget place-order limit is 10/s per account)
+PREP_S = 15.0        # 12-10: pre-T reads this long before the T+1 s entry (live fade)
+PREP_MAX_AGE_S = 60.0  # a prep read older than this is redone on the entry path
 MARGIN_USE = 0.9      # use at most 90% of the free margin for a new trade (fees, rounding, exchange margin buffer)
 
 
@@ -344,13 +346,75 @@ def http_json(method, url, headers=None, body=None, timeout=8):
         return 0, {"_err": str(e)[:120]}
 
 
+import http.client as _hc  # noqa: E402
+import urllib.parse as _up  # noqa: E402
+
+_KEEP, _KEEP_LOCK, KEEP_IDLE_S = {}, threading.Lock(), 25.0
+
+
+def _keep_take(host):
+    with _KEEP_LOCK:
+        lst = _KEEP.get(host) or []
+        while lst:
+            conn, last = lst.pop()
+            if time.time() - last < KEEP_IDLE_S:
+                return conn
+            try:
+                conn.close()
+            except Exception:  # noqa: BLE001
+                pass
+    return None
+
+
+def _keep_give(host, conn):
+    with _KEEP_LOCK:
+        _KEEP.setdefault(host, []).append((conn, time.time()))
+
+
+def http_keep(method, url, headers=None, body=None, timeout=8):
+    """12-10 (Jerome: entries faster): like http_json but reuses kept-alive HTTPS connections per host, so a signed call
+    costs one round trip instead of a fresh TCP + TLS handshake (~3-4 round trips, syd -> exchange). A reused
+    connection that fails is retried ONCE on a fresh one: safe for order POSTs too, because every order carries a unique
+    client order id (orderLinkId / clientOid) and the venue rejects a duplicate."""
+    u = _up.urlsplit(url)
+    path = u.path + (f"?{u.query}" if u.query else "")
+    data = body.encode() if body else None
+    hdr = headers or {"User-Agent": "mzfq-drift"}
+    for attempt in (0, 1):
+        conn = _keep_take(u.netloc) if attempt == 0 else None
+        reused = conn is not None
+        conn = conn or _hc.HTTPSConnection(u.netloc, timeout=timeout)
+        try:
+            conn.request(method, path, body=data, headers=hdr)
+            r = conn.getresponse()
+            raw = r.read()
+            status = r.status
+        except Exception as e:  # noqa: BLE001
+            try:
+                conn.close()
+            except Exception:  # noqa: BLE001
+                pass
+            if reused:
+                continue
+            return 0, {"_err": str(e)[:120]}
+        if r.will_close:
+            conn.close()
+        else:
+            _keep_give(u.netloc, conn)
+        try:
+            return status, json.loads(raw.decode() or "{}")
+        except ValueError:
+            return status, {}
+    return 0, {"_err": "keep-alive retry failed"}
+
+
 class BybitExec:
     """Bybit v5 linear, one-way mode (positionIdx 0), isolated DRIFT_LEV x. REAL MONEY."""
     live = True
     B = "https://api.bybit.com"
     RECV = "5000"
 
-    def __init__(self, key, secret, feed, lev, http=http_json, now=time.time):
+    def __init__(self, key, secret, feed, lev, http=http_keep, now=time.time):
         self.key, self.secret, self.feed, self.lev = key, secret, feed, lev
         self.http, self.now = http, now
         self.v = "bybit"
@@ -483,7 +547,7 @@ class BybitExec:
             if d.get("list"):
                 o = d["list"][0]
                 return {"status": o.get("orderStatus"), "qty": _f(o.get("cumExecQty")), "px": _f(o.get("avgPrice")),
-                        "fee": _f(o.get("cumExecFee"))}
+                        "fee": _f(o.get("cumExecFee")), "t_ex": _f(o.get("updatedTime")) / 1000 or None}
         return None
 
     def market(self, sym, side, usd, bk=None, qty=None, reduce=False, link=None):
@@ -515,7 +579,7 @@ class BybitExec:
                 break
             if self.now() - t0 > 5:
                 break
-            time.sleep(0.1)
+            time.sleep(0.05)
         if not o or o["qty"] <= 0:
             raise LiveError(f"bybit {sym}: order {link} not filled ({o})")
         return o
@@ -711,7 +775,7 @@ class BitgetExec(BitgetRead):
     preset_stop = True
     PT, MC = "USDT-FUTURES", "USDT"
 
-    def __init__(self, key, secret, passphrase, feed, lev, http=http_json, now=time.time, sleep=time.sleep):
+    def __init__(self, key, secret, passphrase, feed, lev, http=http_keep, now=time.time, sleep=time.sleep):
         super().__init__(key, secret, passphrase, http=http, now=now)
         self.feed, self.lev, self.sleep, self.v = feed, lev, sleep, "bitget"
         self._spec, self._ready, self._pos_mode = {}, set(), None
@@ -1099,6 +1163,7 @@ class Trader:
         self._idl, self._idl_lock = {}, threading.Lock()
         self.ahead = {}          # venue -> [(sym, f, T)] next settlements with |f| >= WATCH_NEAR x the bar (watch list)
         self._depth, self._watching = {}, threading.Lock()
+        self._prepped, self._vmargin = {}, {}     # 12-10 pre-T reads: eid -> (t, (book, why)); venue -> (t, eq, avail)
 
     def _lk(self, eid):
         """One lock per trade id: enter / flip / close / stop for the same trade never run at once (12-09: a raced
@@ -1162,7 +1227,75 @@ class Trader:
                 return
         self.events[eid] = {"v": v, "sym": sym, "T": T, "f": f}
         at = T + self.cfg.flip_s if self.cfg.mode == "fade" else max(T - self.cfg.lead_s, self.now())
+        if self.cfg.real and self.cfg.mode == "fade" and at - PREP_S > self.now():
+            self.push(at - PREP_S, eid, "prep")     # 12-10: every read done before T, only the order at T+1 s
         self.push(at, eid, "enter")
+
+    def prep(self, eid):
+        """12-10 (Jerome: first Bybit fills landed ~4 s after T): at T+1s-PREP_S do every read the entry needs
+        (outside-position check, order book, margin mode + leverage, lot/tick, equity + free margin) so that at
+        T+1 s the batch only sends the orders. Also warms the kept-alive connections. Cached reads count for
+        PREP_MAX_AGE_S; a missing or failed prep just means the entry does the reads itself, as before."""
+        e = self.events.get(eid)
+        if not e or e.get("entered"):
+            return
+        v, sym = e["v"], e["sym"]
+        ex = self.ex(v)
+        if ex is None:
+            return
+        t0 = self.now()
+        try:
+            res = self._read_entry(ex, sym)
+            if hasattr(ex, "tick"):
+                ex.tick(sym)
+            if hasattr(ex, "lot"):
+                ex.lot(sym)
+        except Exception as e2:  # noqa: BLE001
+            res = (None, f"prep: {e2}"[:120])
+        with self._idl_lock:
+            self._prepped[eid] = (self.now(), res)
+        for x in self.cfg.venues:            # day-halt total reads every venue's equity: cache them all
+            if self.ex(x) is not None:
+                self._venue_margin(x, self.ex(x), max_age=5.0)
+        self.book.log({"k": "prep", "id": eid, "v": v, "sym": sym, "ms": round((self.now() - t0) * 1000),
+                       "ok": res[1] is None, "why": res[1]})
+
+    def _read_entry(self, ex, sym):
+        """Outside position + book + margin/leverage setup for one entry -> (book, None) or (None, why)."""
+        if self.cfg.real and hasattr(ex, "position"):
+            # one-way mode nets positions per contract, and setting leverage would change it for everyone: never
+            # trade a contract where the account already holds a position this book didn't open
+            try:
+                if abs(ex.position(sym)) > 0:
+                    return None, "outside position on this contract (another book's?)"
+            except Exception as e:  # noqa: BLE001
+                return None, f"position read failed: {e}"[:120]
+        bk = ex.book(sym)
+        if not bk:
+            return None, "no book"
+        if self.cfg.real and hasattr(ex, "prepare"):    # margin mode + leverage now, not on the order path
+            try:
+                ex.prepare(sym)
+            except Exception as e:  # noqa: BLE001
+                return None, f"margin/leverage setup failed: {e}"[:160]
+        return bk, None
+
+    def _venue_margin(self, v, ex, max_age=PREP_MAX_AGE_S):
+        """(equity, exchange free margin or None), cached per venue for max_age s."""
+        with self._idl_lock:
+            c = self._vmargin.get(v)
+        if c and self.now() - c[0] <= max_age:
+            return c[1], c[2]
+        eq = self.equity(v, ex)
+        avail = None
+        if self.cfg.real and hasattr(ex, "available"):
+            try:
+                avail = ex.available()
+            except Exception as e2:  # noqa: BLE001
+                self.book.log({"k": "warn", "v": v, "msg": f"available read failed: {e2}"[:200]})
+        with self._idl_lock:
+            self._vmargin[v] = (self.now(), eq, avail)
+        return eq, avail
 
     def refresher(self, v, stop_evt):
         # read a lower bar (WATCH_NEAR x) so the watch list also shows coins just under it; trade only the real bar
@@ -1296,7 +1429,7 @@ class Trader:
             else:
                 todo.append(eid)
         if todo:
-            total = sum(self.equity(x, self.ex(x)) for x in self.cfg.venues if self.ex(x) is not None)
+            total = sum(self._venue_margin(x, self.ex(x))[0] for x in self.cfg.venues if self.ex(x) is not None)
             self.book.roll_day(total)
             if self.book.day_halted():
                 for eid in todo:
@@ -1308,24 +1441,11 @@ class Trader:
             return -s if fade else s                       # fade mode opens straight on the fade side after T
 
         def read(eid):
-            sym = self.events[eid]["sym"]
-            if self.cfg.real and hasattr(ex, "position"):
-                # one-way mode nets positions per contract, and setting leverage would change it for everyone: never
-                # trade a contract where the account already holds a position this book didn't open
-                try:
-                    if abs(ex.position(sym)) > 0:
-                        return None, "outside position on this contract (another book's?)"
-                except Exception as e:  # noqa: BLE001
-                    return None, f"position read failed: {e}"[:120]
-            bk = ex.book(sym)
-            if not bk:
-                return None, "no book"
-            if self.cfg.real and hasattr(ex, "prepare"):    # margin mode + leverage now, not on the order path
-                try:
-                    ex.prepare(sym)
-                except Exception as e:  # noqa: BLE001
-                    return None, f"margin/leverage setup failed: {e}"[:160]
-            return bk, None
+            with self._idl_lock:
+                c = self._prepped.pop(eid, None)
+            if c and c[1][1] is None and self.now() - c[0] <= PREP_MAX_AGE_S:
+                return c[1]                       # pre-T read (prep): no network on the entry path
+            return self._read_entry(ex, self.events[eid]["sym"])
 
         if len(todo) > 1:
             reads = list(self.fire_pool.map(read, todo))
@@ -1333,13 +1453,10 @@ class Trader:
             reads = [read(eid) for eid in todo]
         plans = []
         if todo:
-            eq = self.equity(v, ex)
+            eq, avail = self._venue_margin(v, ex)
             free = eq - self.book.margin_used(v)
-            if self.cfg.real and hasattr(ex, "available"):     # the exchange's own free margin, if lower
-                try:
-                    free = min(free, ex.available())
-                except Exception as e2:  # noqa: BLE001
-                    self.book.log({"k": "warn", "v": v, "msg": f"available read failed: {e2}"[:200]})
+            if avail is not None:                 # the exchange's own free margin, if lower
+                free = min(free, avail)
             cand = []                    # (eid, side, bk, cap) that pass every check, in priority order
             for eid, (bk, why) in zip(todo, reads):
                 e = self.events[eid]
@@ -1388,6 +1505,7 @@ class Trader:
                 fill = ex.market(sym, side, n, bk=bk, stop=stop_px(mid_of(bk), side, self.cfg.stop_pct))
             else:
                 fill = ex.market(sym, side, n, bk=bk)
+            t_fill = self.now()
         except Exception as e:  # noqa: BLE001
             self.book.log({"k": "error", "id": eid, "v": v, "sym": sym, "step": "enter", "msg": str(e)[:200]})
             self.events.pop(eid, None)
@@ -1400,8 +1518,11 @@ class Trader:
         with self.book.lock:
             self.book.open[key] = pos
         self.book.save()
+        t_ex = fill.get("t_ex")
         self.book.log({"k": "enter", **pos, "mid": mid_of(bk), "walk": walk_pct(bk, side, n),
-                       "late_ms": round((self.now() - T) * 1000) if fade else None})
+                       "late_ms": round((t_fill - T) * 1000) if fade else None,     # fill confirmed (before the stop)
+                       "ex_ms": round((t_ex - T) * 1000) if fade and t_ex else None,  # venue's own fill time
+                       "logged_ms": round((self.now() - T) * 1000) if fade else None})
         self.push(T + (self.cfg.exit_s if fade else self.cfg.flip_s), eid, "close" if fade else "flip")
 
     def _stop_on_exchange(self, ex, pos):
@@ -1464,6 +1585,12 @@ class Trader:
             bk = ex.book(pos["sym"])
             if ex.live:
                 fill = ex.market(pos["sym"], -pos["side"], 0, bk=bk, qty=pos["qty"], reduce=True)
+                left = pos["qty"] - fill["qty"]
+                if left > pos["qty"] * 1e-6:        # 12-10: partial close -> close the rest (never leave a remainder)
+                    f2 = ex.market(pos["sym"], -pos["side"], 0, bk=None, qty=left, reduce=True)
+                    q = fill["qty"] + f2["qty"]
+                    fill = {"px": (fill["px"] * fill["qty"] + f2["px"] * f2["qty"]) / q, "qty": q,
+                            "fee": fill["fee"] + f2["fee"]}
             else:
                 fill = ex.market(pos["sym"], -pos["side"], pos["qty"] * mid_of(bk), bk=bk)
                 fill = {"px": fill["px"], "qty": pos["qty"], "fee": fill["fee"]}
@@ -2423,6 +2550,34 @@ def cmd_bybit_probe(a):
         print(f"{step}: {json.dumps(res)}")
 
 
+def cmd_bybit_fills(a):
+    """12-10 read-only: Bybit fee rate + recent executions + open position for one symbol (Jerome: SAPIEN paid ~2x the
+    fees of LA/UMA). Prints each fill (time, side, qty, price, fee, fee rate, maker/taker, order link id)."""
+    force_ipv4()
+    e = os.environ
+    if not (e.get("BYBIT_DRIFT_KEY") and e.get("BYBIT_DRIFT_SECRET")):
+        print("BYBIT_DRIFT_KEY / BYBIT_DRIFT_SECRET not set")
+        return
+    ex = BybitExec(e["BYBIT_DRIFT_KEY"], e["BYBIT_DRIFT_SECRET"], None, 3)
+    sym = a.symbol or "SAPIENUSDT"
+    for path, q in (("/v5/account/fee-rate", {"category": "linear", "symbol": sym}),
+                    ("/v5/position/list", {"category": "linear", "symbol": sym})):
+        try:
+            print(path, json.dumps((ex._req("GET", path, q).get("list") or [])[:3]))
+        except LiveError as e2:
+            print(path, "ERROR", e2)
+    try:
+        rows = ex._req("GET", "/v5/execution/list", {"category": "linear", "symbol": sym, "limit": 50}).get("list") or []
+    except LiveError as e2:
+        print("/v5/execution/list ERROR", e2)
+        return
+    for r in reversed(rows):
+        t = time.strftime("%m-%d %H:%M:%S", time.gmtime(_f(r.get("execTime")) / 1000))
+        print(f"{t}.{int(_f(r.get('execTime'))) % 1000:03d}  {r.get('side'):4s} qty {r.get('execQty'):>10s} "
+              f"px {r.get('execPrice'):>12s}  fee {r.get('execFee'):>8s} rate {r.get('feeRate')} "
+              f"{'maker' if r.get('isMaker') else 'taker'}  {r.get('execType')}  link {r.get('orderLinkId')}")
+
+
 def cmd_bitget_probe(a):
     """Order-permission probe on Bitget futures: ONE unfillable post-only limit buy (50% under market, minimum size),
     cancelled at once, then the open-order count. Changes no settings. Needs BITGET_DRIFT_KEY/_SECRET/_PASSPHRASE."""
@@ -2467,7 +2622,7 @@ def cmd_check(a):
 
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
-    ap.add_argument("cmd", choices=["run", "status", "report", "stop", "resume", "flatten", "check", "mexc-probe", "bitget-probe", "bybit-probe", "serve", "books", "end", "restart", "audit", "replay", "backfill"])
+    ap.add_argument("cmd", choices=["run", "status", "report", "stop", "resume", "flatten", "check", "mexc-probe", "bitget-probe", "bybit-probe", "bybit-fills", "serve", "books", "end", "restart", "audit", "replay", "backfill"])
     ap.add_argument("--dirs", default="/data/drift_live,/data/drift_live_paper,/data/drift,/data/drift_both10s,/data/drift_fade1,/data/drift_fade2,/data/drift_fade15", help="serve/books: book dirs")
     ap.add_argument("--port", type=int, default=8090, help="serve: port")
     ap.add_argument("--host", default="::", help="serve: bind address (:: = Fly private network)")
