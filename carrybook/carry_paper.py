@@ -261,7 +261,7 @@ class Book:
         if self.c["VIP"] != "auto":
             want, name = level_num(self.c["VIP"]) or 0, self.c["VIP"]
         else:
-            want = tier_from(self.c["CAPITAL"] + self.realized(), sv, pv)
+            want = tier_from(max(self.c["CAPITAL"], self.c["CAPITAL"] + self.realized()), sv, pv)   # 12-11: never below the capital tier
             have = sorted((n, k) for k in self.levels for n in [level_num(k)] if n is not None and n <= want)
             name = have[-1][1] if have else None
         if name in self.levels and self.levels[name] is not self.borrow_map:
@@ -424,8 +424,8 @@ class Book:
     def report(self):
         e = self.db.execute("SELECT * FROM equity ORDER BY ts DESC LIMIT 1").fetchone()
         first = self.db.execute("SELECT MIN(ts) FROM equity").fetchone()[0]
-        print(f"MZFq funding carry (paper), capital ${self.c['CAPITAL']:,.0f}, entry <= -{self.c['ENTRY']}%/d, "
-              f"exit above -{self.c['ENTRY']*self.c['EXIT_FRAC']}%/d, max ${self.c['MAX_USD']:,.0f}/event")
+        print(f"MZFq funding carry (paper), capital ${self.c['CAPITAL']:,.0f}, entry: settled 24 h funding sum >= {self.c['ENTRY']}%, "
+              f"exit < {self.c['ENTRY']*self.c['EXIT_FRAC']}%, max ${self.c['MAX_USD']:,.0f}/event")
         sv, pv = self.volume30(time.time())
         nav_r = self.c["CAPITAL"] + self.realized()
         t = tier_from(nav_r, sv, pv) if self.c["VIP"] == "auto" else self.c["VIP"]

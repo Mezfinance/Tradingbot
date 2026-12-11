@@ -8,6 +8,24 @@ Full dated status history of this repo, moved verbatim out of CLAUDE.md on 2026-
 ### 2026-12-11 ~10:30 UTC: dip size sweep at hold 4; sizing by dip outflow (sellbuy.py md5 86c4185b)
 
 Jerome: max SOL per trade at hold 4, then 'is pool % the best metric?' -> yes to a dip-outflow sizing alternative. `research/tenx/sellbuy.py --fracs` now takes size specs: `0.01` = 1% of the pool's SOL at N (as before), `out0.10c0.01` = 10% of the SOL the dip took out of the pool at N (SOL at the previous slot end minus SOL at N), capped at 1% of pool SOL. PART 1 prints each size's mean stake in SOL (`~x.xx SOL`). Dip-book row = 'any sell' 20%+ busy. Runs on the Mac (flows-hist + flows-cache, no pulled_all.json there, so later LP pulls are under-counted). Live armed run at the time: 4 trades +0.0101 SOL at 0.3 SOL cap; Jerome moves to hold 4 after 20 trades. Results pending.
+### 2026-12-11 ~09:40 UTC: Dip book section on the dashboard (box fires + trades shipped to Fly)
+
+- Jerome: stream the Hetzner box dip runner's log to Fly and show it on the dashboard; own section 'Dip book' (Jerome + coordinator, 09:17 UTC), not under Supermeme.
+- Push, not pull: `deploy/box-patches/dipship.py` (box, stdlib, read-only, niced, one copy via flock /tmp/dipship.lock, md5 d901aedf) tails `/root/ls/prev2/dip-fires.jsonl` (+ `dip-fires-old-*.jsonl` the server already holds part of, all with `--backfill`), `nojito-trades.jsonl` and `dip-measure.log` (first ship = last 256 KB) every 5 s and POSTs complete lines (<= 256 KB per POST) to `https://supermeme.fly.dev/api/boxdip/ingest` with header X-Box-Token (token from `$DIPSHIP_TOKEN` or `~/.dipship_token`). Heartbeat carries the `run_localshred.py` command lines (flags only) so the page shows running / measure / ARMED. Never touches the runner.
+- Server `tradingbot/boxdip.py`: `ingest` (Fly secret `TB_BOXDIP_TOKEN`, 404 when unset, 401 bad token, idempotent per (stream, ident = inode + hash of the first line): repeat ignored, overlap trimmed, gap 409 with the offset; the shipper keeps no state and resumes from the server's offsets; a file moved aside by start_dip10.sh = new segment, history kept); rows stamped `_rx`/`_run`; files `/data/boxdip/{fires,trades}.jsonl`, `log.txt` (trimmed to ~1 MB), `meta.json`. `feed()` = fires joined to their dip_mid results (fire time estimated from the slot, anchored on each run's newest fire receive time, 0.4 s/slot), mid-to-mid stats all / busy (dipsum's filter) / last 24 h, real trades (landed, dropped, wallet SOL sum), log tail, last-heard age. Route in health.py before the dashboard sign-in check (own token).
+- Dashboard: `Dashboard.fetch_boxdip` (thread `dashboard-boxdip`, every 3 s, rebuilt only when the files change or every 30 s), SSE event `boxdip`; top tab 'Dip book' `#/dipbook` (`renderBoxdip`): tiles (runner state, fires, busy mid net, real trades, wallet change), mid-to-mid by group, real trades, recent fires (holds 1-3 + run hold, trap), log tail; note when the token is unset, nothing received, or the box is silent > 60 s. Checked in Playwright with mock data at 1440 / 390 (no JS errors, no overflow).
+- Needs: `fly secrets set TB_BOXDIP_TOKEN=...` + a supermeme deploy (restarts the supermeme machine; canary stays off), then the shipper started on the box. Tests `tests/test_boxdip.py` (5).
+
+### 2026-12-11 ~08:50 UTC: hourly coins at 0.3% vs 0.5%, per coin (fundiv rules --coin-table)
+
+- Jerome: pull the hourly-coin data at the 0.3% bar, backtest too, side by side with 0.5%. He is not worried if the upside comes from a few trending coins (trending coins are where the money is).
+- `fundiv.py rules --coin-table` (md5 787bb1fd) adds a full per-coin table (n, win%, mean, total $ at $1k, ALL line) for the 1 h and < 4 h groups at every bar, in the 90 d backtest (xv 1m bars, T bar open = optimistic) and the recorder (real books, no-stop column). The xv files only hold bars for |f| >= 0.5%, so `fundxv.py fetch --thr 0.3 --venues bybit,bitget` fills the 0.3-0.5% windows first (resumable). The recorder only logs |f| >= 0.5%, so the 0.3% live row equals 0.5% until the recorder runs with --thr 0.3. Run on helper fundrift -> /tmp/fx/hourly03.txt. Results pending.
+
+### 2026-12-11 ~06:20 UTC: manual IOTX trade added to the live ledger; hourly coins get a 0.3% bar
+
+- Jerome shorted Bitget IOTXUSDT by hand at the 06:00 UTC settlement (-0.35% funding, under the 0.5% bar): 822,009 IOTX, 3x isolated, entry 0.003603 at 06:00:17, exit 0.003500 at 06:15:02, venue P&L +81.975 USDT (+8.30% ROI; price P&L 84.667, fees ~2.69, no funding since he entered after T). He asked for it in the ledger.
+- `drifttrader/addtrade.py` (md5 baff9ef8): appends one enter + one close row to a book's trades.jsonl, id `bitget|IOTXUSDT|1796968800#manual`, both tagged `manual: true`, mode LIVE, so live_pnl / day P&L / dashboard count it and it stays told apart from the bot's trades. Dry run unless --apply, backup kept, refuses a duplicate id. The running book reads it at its next restart.
+- Jerome: hourly coins should have a lower bar than 4 h coins (0.3% vs 0.5%). trader.py md5 4536874a: `DRIFT_HOURLY_THR` (0 = off) applies to coins whose funding interval is <= 1 h; 4 h+ and unknown intervals keep DRIFT_THR. The interval is read only when |f| is between the two bars. Restart takes it from the command (RESTART_OVERRIDE) and keeps it after. Applies to drift_live and drift_live_paper on restart with DRIFT_HOURLY_THR=0.3. Test `test_hourly_bar_lower_than_4h_bar`, `test_addtrade_manual_rows_counted_in_ledger`; drift + fundxv tests 68 passed.
 
 ### 2026-12-11 ~06:00 UTC: re-armed dip run, 0 fires in 2 h; skiplog_patch.sh built (not applied)
 
@@ -609,6 +627,10 @@ Jerome reopened clock buys (memecoin work otherwise shelved). Recap of what we h
 - 19:31 UTC Jerome CLOSED cross-venue arb ('not chasing that'; wants the token unlock work). Windowed reads not run; capture stopped and helper `cexarb` to be destroyed. Fix pushed anyway for any future rerun.
 
 
+
+## 2026-12-11 09:15 UTC: carry paper VIP tier floor + header label
+
+Jerome saw 'assumed VIP tier 0' at NAV $100,000. Same code as 12-06 (md5 ceacbd1d): tier = tier_from(CAPITAL + realized), and realized was -$0.3 after the MEME close, so NAV $99,999.70 fell under the $100k VIP 1 line. Now the balance tier uses max(CAPITAL, CAPITAL + realized), so the assumed $100k account is always VIP 1. Report header now reads 'entry: settled 24 h funding sum >= 2%, exit < 1%'. New md5 3d932b09493238967eed26a18adeacd6, 18 tests. Also: the loop went silent 12-09 07:19:28 UTC with no error in paper.log (last lines normal passes); cause not found. Upload = step 19c (4 parts).
 
 ## 2026-12-11 ~01:05 UTC dip arm: live SOL price for MAX_LOSS_USD
 

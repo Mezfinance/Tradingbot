@@ -253,6 +253,16 @@ def start_health_server(journal: Journal, cfg: Config, dashboard=None) -> Thread
         def do_POST(self):  # noqa: N802 (http.server API) -- the dashboard's canary kill-switch buttons
             url = urlsplit(self.path)
             path, query = url.path.rstrip("/") or "/", parse_qs(url.query)
+            if path == "/api/boxdip/ingest":  # 12-11: the Hetzner box's dip-runner files (dipship.py), own token
+                from tradingbot import boxdip
+                length = int(self.headers.get("Content-Length") or 0)
+                if length > boxdip.MAX_BODY:
+                    self._send(413, b'{"error":"too large"}', "application/json")
+                    return
+                body = self.rfile.read(length) if length else b""
+                code, reply = boxdip.ingest(boxdip.data_dir(cfg), self.headers.get("X-Box-Token"), body)
+                self._send(code, json.dumps(reply).encode(), "application/json")
+                return
             from tradingbot import dashboard as dash
             from tradingbot import dashpasskey
             host = self.headers.get("Host")

@@ -243,6 +243,10 @@ class Cfg:
         # 12-10 Jerome: stop 1 h funding coins trading live (IOTX hourly lost, KAT 4 h won) -> live + twin run 4.
         # Interval unknown -> skipped (fails closed). Read per coin from the venue (interval_h), cached 300 s.
         self.min_interval_h = env_f(env, "DRIFT_MIN_INTERVAL_H", 0)
+        # DRIFT_HOURLY_THR (%, 0 = off): entry bar for coins whose funding settles every hour (interval <= 1 h);
+        # every other coin keeps DRIFT_THR / DRIFT_VENUE_THR. 12-11 Jerome: hourly bar 0.3%, 4 h+ stays 0.5%.
+        # Interval unknown -> the normal bar.
+        self.hourly_thr = env_f(env, "DRIFT_HOURLY_THR", 0)
         # DRIFT_ALLOC "gate=300,okx=1000": live equity this book may use per venue (start value; realised drift P&L
         # is added, so it compounds). For accounts shared with other books (Jerome 12-09: Gate main account also
         # holds the shortbook's fallback money): sizing and the day-loss base never see the rest of the account.
@@ -256,6 +260,19 @@ class Cfg:
             if "=" in kv and kv.split("=")[0].strip() == v:
                 return float(kv.split("=")[1])
         return self.thr
+
+    def base_bar(self, v, sym, f=None):
+        """Entry bar in % before the coin-fee extra: DRIFT_HOURLY_THR for hourly coins (12-11), else thr_for(v).
+        With f given, the interval is read only when it can change the answer (|f| between the two bars)."""
+        b = self.thr_for(v)
+        if self.hourly_thr <= 0 or self.hourly_thr == b:
+            return b
+        if f is not None and abs(f) * 100 >= max(b, self.hourly_thr):
+            return min(b, self.hourly_thr)          # clears both bars: no interval read needed
+        if f is not None and abs(f) * 100 < min(b, self.hourly_thr):
+            return min(b, self.hourly_thr)          # under both bars
+        iv = interval_h(v, sym)
+        return self.hourly_thr if iv and iv <= 1.01 else b
 
 
 # ---------------------------------------------------------------- book maths
@@ -1368,7 +1385,8 @@ class Trader:
         # read a lower bar (WATCH_NEAR x) so the watch list also shows coins just under it; trade only the real bar
         vt = ",".join(f"{k.split('=')[0]}={float(k.split('=')[1]) * WATCH_NEAR:g}"
                       for k in (self.cfg.venue_thr or "").split(",") if "=" in k)
-        a = argparse.Namespace(min_turn=self.cfg.min_turn, thr=self.cfg.thr * WATCH_NEAR, venue_thr=vt)
+        low = min(self.cfg.thr, self.cfg.hourly_thr) if self.cfg.hourly_thr > 0 else self.cfg.thr
+        a = argparse.Namespace(min_turn=self.cfg.min_turn, thr=low * WATCH_NEAR, venue_thr=vt)
         while not stop_evt.is_set():
             t0 = self.now()
             try:
@@ -1379,7 +1397,7 @@ class Trader:
                                                              f"{','.join(miss[:8])}"[:200]})
                 self.ahead[v] = [(sym, f, T) for sym, f, T, _tv in rows if 0 < T - t0 <= WATCH_AHEAD_S]
                 for sym, f, T, _tv in rows:
-                    if abs(f) * 100 >= self.cfg.thr_for(v) + fee_extra_bar(v, sym):
+                    if abs(f) * 100 >= self.cfg.base_bar(v, sym, f) + fee_extra_bar(v, sym):
                         self.consider(v, sym, f, T)
             except Exception as e:  # noqa: BLE001
                 self.book.log({"k": "warn", "v": v, "msg": f"refresh: {e}"[:200]})
@@ -1519,10 +1537,10 @@ class Trader:
                 skip(eid, common)
             elif key in self.book.open:
                 skip(eid, "already open")
-            elif abs(e["f"]) * 100 < self.cfg.thr_for(v) + fee_extra_bar(v, e["sym"]):
+            elif abs(e["f"]) * 100 < self.cfg.base_bar(v, e["sym"], e["f"]) + fee_extra_bar(v, e["sym"]):
                 xb = fee_extra_bar(v, e["sym"])
                 skip(eid, f"|f| {abs(e['f']) * 100:.3f}% fell under the bar" + (
-                    f" ({self.cfg.thr_for(v):g}% + {xb:.3f}% coin fee)" if xb > 0 else ""))
+                    f" ({self.cfg.base_bar(v, e['sym'], e['f']):g}% + {xb:.3f}% coin fee)" if xb > 0 else ""))
             elif self.cfg.min_interval_h > 0 and (interval_h(v, e["sym"]) or 0) < self.cfg.min_interval_h - 0.01:
                 iv = interval_h(v, e["sym"])
                 skip(eid, f"funding interval {iv:g} h < {self.cfg.min_interval_h:g} h" if iv else
@@ -1853,7 +1871,7 @@ class Trader:
             if self.cfg.mode == "fade" and self.cfg.side != "both" and (side == -1) != (self.cfg.side == "short"):
                 continue
             pos = open_by_id.get(eid)
-            bar = self.cfg.thr_for(v) + fee_extra_bar(v, sym)
+            bar = self.cfg.base_bar(v, sym) + fee_extra_bar(v, sym)
             clears = abs(f) * 100 >= bar
             status = (f"open {pos.get('leg')}" if pos else "entering" if e.get("entered") else "waiting") if e \
                 else ("ahead" if clears else "under bar")
@@ -2134,7 +2152,7 @@ def book_feed(d, now=time.time):
         pass
     starts = own_rows
     cfg = (starts[-1].get("cfg") if starts else {}) or {}
-    keep = ("mode", "side", "thr", "venue_thr", "venues", "lead_s", "min_lead_s", "fund_guard_s", "flip_s", "exit_s", "lev", "size_x",
+    keep = ("mode", "side", "thr", "hourly_thr", "venue_thr", "venues", "lead_s", "min_lead_s", "fund_guard_s", "flip_s", "exit_s", "lev", "size_x",
             "max_notional", "min_notional", "slip_cap", "stop_pct", "day_loss_pct", "start_eq", "real")
     cfg = {k: cfg.get(k) for k in keep if k in cfg}
     venues = cfg.get("venues") or DEFAULT_VENUES
@@ -2247,10 +2265,12 @@ CFG_ENV = {"thr": "DRIFT_THR", "venue_thr": "DRIFT_VENUE_THR", "venues": "DRIFT_
            "min_notional": "DRIFT_MIN_NOTIONAL", "slip_cap": "DRIFT_SLIP_CAP", "stop_pct": "DRIFT_STOP_PCT",
            "stop_poll_s": "DRIFT_STOP_POLL_S", "day_loss_pct": "DRIFT_DAY_LOSS_PCT", "start_eq": "DRIFT_START_EQ",
            "min_turn": "DRIFT_MIN_TURN", "every": "DRIFT_REFRESH_S", "fund_guard_s": "DRIFT_FUND_GUARD_S",
-           "max_open": "DRIFT_MAX_OPEN", "min_interval_h": "DRIFT_MIN_INTERVAL_H"}
+           "max_open": "DRIFT_MAX_OPEN", "min_interval_h": "DRIFT_MIN_INTERVAL_H",
+           "hourly_thr": "DRIFT_HOURLY_THR"}
 
 
-RESTART_OVERRIDE = ("DRIFT_MIN_INTERVAL_H", "DRIFT_MAX_NOTIONAL", "DRIFT_SIZE_X", "DRIFT_THR", "DRIFT_VENUES")   # other stray DRIFT_* in the caller's env are ignored
+RESTART_OVERRIDE = ("DRIFT_MIN_INTERVAL_H", "DRIFT_MAX_NOTIONAL", "DRIFT_SIZE_X", "DRIFT_THR", "DRIFT_VENUES",
+                    "DRIFT_HOURLY_THR")   # other stray DRIFT_* in the caller's env are ignored
 
 
 def restart_env(cfg, base):

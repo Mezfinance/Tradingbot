@@ -660,6 +660,9 @@ def cmd_rules(a):
                     if gname != ">= 4 h" and len(thrs) > 1:
                         for th in thrs:
                             _coins([(r[5], r[1]) for r in G if r[4] >= th], f"|f| >= {th:g}%")
+                    if gname != ">= 4 h" and a.coin_table:
+                        for th in thrs:
+                            _coin_table([(r[5], r[1]) for r in G if r[4] >= th], f"{gname}, {sname}, |f| >= {th:g}%", a.size)
         else:
             print("backtest: no events")
     if not a.live:
@@ -743,6 +746,8 @@ def cmd_rules(a):
                 if both:
                     print(f"    fills, same {len(both)} settlements: BOOK +1s {stt.mean(r[5] for r in both) * 100:+.2f}% vs "
                           f"BAR T open {stt.mean(r[6] for r in both) * 100:+.2f}% (bar - book = backtest optimism)")
+                if gname != ">= 4 h" and a.coin_table:
+                    _coin_table([(r[4][0] if 0 in r[4] else r[5], r[1]) for r in G], f"{gname}, {sname}, |f| >= {th:g}%, no stop", a.size)
                 if gname != ">= 4 h":
                     by = {}
                     for r in G:
@@ -754,6 +759,25 @@ def cmd_rules(a):
     print("\n  Read with care: few coins and ~2 days; a stop that 'wins' here on one coin (IOTX) is a fit to its two "
           "spikes, not a rule. A rule passes only if it holds in both halves and without the top coin.")
     return 0
+
+
+def _coin_table(pairs, label, size):
+    """12-11 (Jerome: hourly coins at 0.3%, trending coins make the money): every coin, n / win% / mean / total $ at
+    `size`, biggest total first, then the overall line."""
+    if not pairs:
+        return
+    by = {}
+    for n, c in pairs:
+        by.setdefault(c, []).append(n)
+    print(f"\n    PER COIN ({label}), ${size:,.0f}/trade, net after fees:")
+    print(f"      {'coin':<12} {'n':>5} {'win%':>6} {'mean':>8} {'total $':>10}")
+    for c in sorted(by, key=lambda c: -sum(by[c])):
+        xs = by[c]
+        print(f"      {str(c):<12} {len(xs):5d} {sum(1 for x in xs if x > 0) / len(xs) * 100:5.0f}% "
+              f"{stt.mean(xs) * 100:+7.2f}% {sum(xs) * size:+10.0f}")
+    xs = [n for n, _ in pairs]
+    print(f"      {'ALL (' + str(len(by)) + ' coins)':<12} {len(xs):5d} {sum(1 for x in xs if x > 0) / len(xs) * 100:5.0f}% "
+          f"{stt.mean(xs) * 100:+7.2f}% {sum(xs) * size:+10.0f}")
 
 
 def _coins(pairs, label, top=8):
@@ -1205,6 +1229,7 @@ def main(argv=None):
     p.add_argument("--stops", type=lambda x: [float(v) for v in x.split(",")], default=[0, 2, 3, 4, 6, 8])
     p.add_argument("--slip", type=float, default=0.002)
     p.add_argument("--bars-cache", default="/tmp/fl/hilo.json")
+    p.add_argument("--coin-table", action="store_true", help="full per-coin table (n, win%%, mean, total $) for < 4 h groups (12-11)")
     p = sp.add_parser("predict")
     p.add_argument("--xv-dir", default="/tmp/fx")
     p.add_argument("--live", default="")
