@@ -5,6 +5,14 @@ Full dated status history of this repo, moved verbatim out of CLAUDE.md on 2026-
 
 
 
+### 2026-12-11 ~09:40 UTC: Dip book section on the dashboard (box fires + trades shipped to Fly)
+
+- Jerome: stream the Hetzner box dip runner's log to Fly and show it on the dashboard; own section 'Dip book' (Jerome + coordinator, 09:17 UTC), not under Supermeme.
+- Push, not pull: `deploy/box-patches/dipship.py` (box, stdlib, read-only, niced, one copy via flock /tmp/dipship.lock, md5 d901aedf) tails `/root/ls/prev2/dip-fires.jsonl` (+ `dip-fires-old-*.jsonl` the server already holds part of, all with `--backfill`), `nojito-trades.jsonl` and `dip-measure.log` (first ship = last 256 KB) every 5 s and POSTs complete lines (<= 256 KB per POST) to `https://supermeme.fly.dev/api/boxdip/ingest` with header X-Box-Token (token from `$DIPSHIP_TOKEN` or `~/.dipship_token`). Heartbeat carries the `run_localshred.py` command lines (flags only) so the page shows running / measure / ARMED. Never touches the runner.
+- Server `tradingbot/boxdip.py`: `ingest` (Fly secret `TB_BOXDIP_TOKEN`, 404 when unset, 401 bad token, idempotent per (stream, ident = inode + hash of the first line): repeat ignored, overlap trimmed, gap 409 with the offset; the shipper keeps no state and resumes from the server's offsets; a file moved aside by start_dip10.sh = new segment, history kept); rows stamped `_rx`/`_run`; files `/data/boxdip/{fires,trades}.jsonl`, `log.txt` (trimmed to ~1 MB), `meta.json`. `feed()` = fires joined to their dip_mid results (fire time estimated from the slot, anchored on each run's newest fire receive time, 0.4 s/slot), mid-to-mid stats all / busy (dipsum's filter) / last 24 h, real trades (landed, dropped, wallet SOL sum), log tail, last-heard age. Route in health.py before the dashboard sign-in check (own token).
+- Dashboard: `Dashboard.fetch_boxdip` (thread `dashboard-boxdip`, every 3 s, rebuilt only when the files change or every 30 s), SSE event `boxdip`; top tab 'Dip book' `#/dipbook` (`renderBoxdip`): tiles (runner state, fires, busy mid net, real trades, wallet change), mid-to-mid by group, real trades, recent fires (holds 1-3 + run hold, trap), log tail; note when the token is unset, nothing received, or the box is silent > 60 s. Checked in Playwright with mock data at 1440 / 390 (no JS errors, no overflow).
+- Needs: `fly secrets set TB_BOXDIP_TOKEN=...` + a supermeme deploy (restarts the supermeme machine; canary stays off), then the shipper started on the box. Tests `tests/test_boxdip.py` (5).
+
 ### 2026-12-11 ~08:50 UTC: hourly coins at 0.3% vs 0.5%, per coin (fundiv rules --coin-table)
 
 - Jerome: pull the hourly-coin data at the 0.3% bar, backtest too, side by side with 0.5%. He is not worried if the upside comes from a few trending coins (trending coins are where the money is).

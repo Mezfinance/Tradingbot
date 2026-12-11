@@ -33,6 +33,8 @@ log = logging.getLogger(__name__)
 
 POLL_S = 2.0  # new fills are looked for this often
 SUMMARY_S = 300  # the tables are rebuilt this often
+BOXDIP_POLL_S = 3  # box dip files checked this often (rebuilt only when they changed)
+BOXDIP_REFRESH_S = 30
 CHILD_TIMEOUT_S = 240
 SUMMARY_FILE = "dashboard-summary.json"
 KEEPALIVE_S = 15
@@ -840,6 +842,9 @@ class Dashboard:
         self.shorts_ver = 0
         self.drift: dict | None = None  # 12-09 MZFq funding drift paper books (mzfq-drift app feed)
         self.drift_ver = 0
+        self.boxdip: dict | None = None  # 12-11 Hetzner box dip runner (shipped in by dipship.py, boxdip.feed)
+        self.boxdip_ver = 0
+        self._boxdip_sig = None
         self.market: dict | None = None  # the meme market monitor (market_monitor.payload), every MARKET_POLL_S
         self.market_ver = 0
         self.wallets: dict | None = None  # the canary wallets with chain balances, every WALLETS_POLL_S
@@ -952,6 +957,13 @@ class Dashboard:
             while not self._stop.is_set():
                 self.fetch_drift()
                 self._stop.wait(SHORTS_POLL_S)
+        def boxdip_loop():
+            while not self._stop.is_set():
+                try:
+                    self.fetch_boxdip()
+                except Exception as exc:  # noqa: BLE001 (display only: never take the dashboard down)
+                    log.warning("dashboard: box dip feed failed: %s", exc)
+                self._stop.wait(BOXDIP_POLL_S)
         def market_loop():
             while not self._stop.is_set():
                 self.fetch_market()
@@ -976,7 +988,27 @@ class Dashboard:
             threading.Thread(target=shorts_loop, name="dashboard-shorts", daemon=True).start()
         if self.cfg.drift_feed_url:
             threading.Thread(target=drift_loop, name="dashboard-drift", daemon=True).start()
+        threading.Thread(target=boxdip_loop, name="dashboard-boxdip", daemon=True).start()
         return self
+
+    def fetch_boxdip(self, now: float | None = None) -> None:
+        """12-11 box dip runner: rebuild the payload from <db dir>/boxdip/ when the shipped files changed, and at
+        least every BOXDIP_REFRESH_S so the page's 'last heard from the box' age keeps moving."""
+        from tradingbot import boxdip
+        d = boxdip.data_dir(self.cfg)
+        sig = []
+        for f in ("fires.jsonl", "trades.jsonl", "log.txt", "meta.json"):
+            try:
+                st = os.stat(os.path.join(d, f))
+                sig.append((st.st_size, st.st_mtime))
+            except OSError:
+                sig.append(None)
+        now = time.time() if now is None else now
+        if sig == self._boxdip_sig and self.boxdip is not None and now - self.boxdip.get("built_ts", 0) < BOXDIP_REFRESH_S:
+            return
+        data = {**boxdip.feed(d, now=now), "enabled": bool(boxdip.token())}
+        with self._lock:
+            self.boxdip, self.boxdip_ver, self._boxdip_sig = data, self.boxdip_ver + 1, sig
 
     def fetch_drift(self, get=None) -> None:
         """MZFq funding drift paper books: the mzfq-drift app's read-only feed (`trader.py serve`) over Fly's private
@@ -1206,6 +1238,10 @@ class Dashboard:
         if self.drift is not None:
             send("drift", self.drift)
             drift_ver = self.drift_ver
+        boxdip_ver = 0
+        if self.boxdip is not None:
+            send("boxdip", self.boxdip)
+            boxdip_ver = self.boxdip_ver
         market_ver = 0
         if self.market is not None:
             send("market", self.market)
@@ -1249,6 +1285,10 @@ class Dashboard:
             if self.drift_ver != drift_ver and self.drift is not None:
                 send("drift", self.drift)
                 drift_ver = self.drift_ver
+                sent = True
+            if self.boxdip_ver != boxdip_ver and self.boxdip is not None:
+                send("boxdip", self.boxdip)
+                boxdip_ver = self.boxdip_ver
                 sent = True
             if self.market_ver != market_ver and self.market is not None:
                 send("market", self.market)
@@ -1637,7 +1677,7 @@ th.l,td.l{text-align:left}.stat .v.nm{font-size:26px;letter-spacing:-.02em}.tag.
 <span id="built" class="label muted"></span>
 <button id="signout" onclick="signOut()" title="Sign out of this device" style="padding:4px 10px;border:2px solid var(--rule);background:var(--surface);color:var(--ink);cursor:pointer;font:inherit;font-weight:700;font-size:12px">Sign out</button></div>
 </header>
-<nav class="tabs" aria-label="Programs"><a href="#/" data-v="programs">MZFq</a><a href="#/supermeme" data-v="supermeme" id="tab-meme">Supermeme</a><a href="#/shorts" data-v="shorts">MZF Short Only</a><a href="#/drift" data-v="drift">Funding drift</a></nav>
+<nav class="tabs" aria-label="Programs"><a href="#/" data-v="programs">MZFq</a><a href="#/supermeme" data-v="supermeme" id="tab-meme">Supermeme</a><a href="#/shorts" data-v="shorts">MZF Short Only</a><a href="#/drift" data-v="drift">Funding drift</a><a href="#/dipbook" data-v="boxdip">Dip book</a></nav>
 <nav class="tabs sub" id="subtabs" aria-label="Supermeme"><a href="#/supermeme" data-v="overview">Overview</a><a href="#/ledger" data-v="ledger">Trade ledger</a><a href="#/books" data-v="books">Books &amp; families</a><a href="#/market" data-v="market">Market</a><a href="#/wallets" data-v="wallets">Wallets</a><a href="#/pools" data-v="pools">Pool tracker</a><a href="#/settings" data-v="settings">Canary</a></nav>
 <main id="v-programs" hidden>
 <div><p class="label eyebrow">Quant programs · paper trading</p><h1>MZFq</h1>
@@ -1674,6 +1714,16 @@ th.l,td.l{text-align:left}.stat .v.nm{font-size:26px;letter-spacing:-.02em}.tag.
 <section class="card"><p class="label eyebrow">Positions</p><h2>Open trades</h2><div class="scroll"><table id="dr-open"></table></div></section>
 <section class="card"><p class="label eyebrow">Positions</p><h2>Closed trades</h2><p class="sub">Newest first, last 100.</p><div class="scroll"><table id="dr-closed"></table></div></section>
 <section class="card"><p class="label eyebrow">Skips</p><h2>Settlements not traded</h2><div class="scroll"><table id="dr-skips"></table></div></section>
+</main>
+<main id="v-boxdip" hidden>
+<div><p class="label eyebrow"><a class="lk" href="#/">MZFq</a> · program · Hetzner box dip runner · real money only when armed</p><h1>Dip book</h1>
+<p class="lead">Fires and trades from the box's dip runner, shipped to this page by <span class="mono">dipship.py</span> every few seconds. Fire = a single-slot drop of 20%+ in a hand-made pumpswap pool; mid net = the pool mid-to-mid over the hold after a 1% cost (-100% on a pull); trades = real fills (wallet change). Times are UTC; fire times are estimated from the slot (≈).</p></div>
+<div id="bd-note"></div>
+<div class="stats" id="bd-stats"></div>
+<section class="card"><p class="label eyebrow">Fires</p><h2>Mid-to-mid by group</h2><div class="scroll"><table id="bd-groups"></table></div></section>
+<section class="card"><p class="label eyebrow">Trades</p><h2>Real trades</h2><p class="sub" id="bd-tsub"></p><div class="scroll"><table id="bd-trades"></table></div></section>
+<section class="card"><p class="label eyebrow">Fires</p><h2>Recent fires</h2><p class="sub">Newest first, last 300. Busy = act10 ≥ 6 with a full 10-slot window and the runner's trade filter passed (the fires an armed run trades).</p><div class="scroll"><table id="bd-fires"></table></div></section>
+<section class="card"><p class="label eyebrow">Log</p><h2>Runner log (tail)</h2><pre id="bd-log" style="white-space:pre-wrap;word-break:break-word;background:var(--sunken);border:2px solid var(--rule-soft);padding:10px;max-height:420px;overflow:auto;font:500 12px/1.5 var(--mono);margin:0"></pre></section>
 </main>
 <main id="v-overview">
 <div><p class="label eyebrow"><a class="lk" href="#/">MZFq</a> · Supermeme · paper books on Solana launches, simulated fills on live Jupiter quotes</p><h1>Supermeme</h1>
@@ -2072,6 +2122,24 @@ const t=now();$("dr-open").innerHTML=(b.open||[]).length?"<tr><th class=\"l\">Ve
 const hp=pe.length>0;$("dr-closed").innerHTML=(b.closes||[]).length?"<tr>"+(hp?"<th class=\"l\">Period</th>":"")+"<th class=\"l\">Closed (UTC)</th><th class=\"l\">Venue</th><th class=\"l\">Contract</th><th>Funding pred</th><th>Funding paid</th><th class=\"l\">Side</th><th>Size $</th><th>Net $</th><th>Net</th><th>Funding $</th><th>Run $</th><th>Fade $</th><th>Fees $</th><th>Late ms</th><th class=\"l\">Exit</th></tr>"+
 b.closes.map(r=>`<tr>${hp?`<td class="l"><span class="tag sm ${r.period==="recorder backfill"?"warn":""}">${esc(r.period||"")}</span></td>`:""}<td class="l mono">${when(r.t)}</td><td class="l">${esc(r.v)}</td><td class="l book">${esc(r.sym)}</td><td>${r.f==null?"-":sgn(r.f*100,3)}</td><td>${c.mode==="fade"?"-":r.f_paid==null?'<span class="muted">pending</span>':sgn(r.f_paid*100,3)}</td><td class="l">${drSide(r.side)}</td><td>${fmt(r.usd,0)}</td><td class="${cls(r.net)}">${sgn(r.net,2,"")}</td><td class="${cls(r.ret_pct)}">${sgn(r.ret_pct,2)}</td><td>${fmt(r.funding,2)}${r.funding_pred!=null&&Math.abs(r.funding_pred-r.funding)>0.005?` <span class="muted">(pred ${fmt(r.funding_pred,2)})</span>`:""}</td><td>${r.run_pnl==null?"-":sgn(r.run_pnl,2,"")}</td><td>${r.fade_pnl==null?"-":sgn(r.fade_pnl,2,"")}</td><td>${fmt(r.fees,2)}</td><td>${r.late_ms==null?"-":fmt(r.late_ms,0)}</td><td class="l">${esc(r.why||"")}</td></tr>`).join(""):'<tr><td class="muted">No closed trades yet.</td></tr>';
 const sk=Object.entries(b.skips||{});$("dr-skips").innerHTML=sk.length?"<tr><th class=\"l\">Reason</th><th>Count</th></tr>"+sk.map(([k,v])=>`<tr><td class="l">${esc(k)}</td><td>${v}</td></tr>`).join("")+`<tr><td class="l muted">errors / stops</td><td>${b.errors||0} / ${b.stops||0}</td></tr>`:'<tr><td class="muted">No skips.</td></tr>'}
+/* 12-11 Hetzner box dip runner (boxdip.feed) */
+function renderBoxdip(){const B=S.boxdip;
+if(!B){$("bd-note").innerHTML='<p class="note">Waiting for the first box dip update.</p>';["bd-stats","bd-groups","bd-trades","bd-fires","bd-log"].forEach(i=>$(i).innerHTML="");return}
+const age=B.age_s==null?null:B.age_s+Math.max(0,Date.now()/1000-(S.boxdipAt||Date.now()/1000)),st=B.status||{},procs=st.procs||[];
+$("bd-note").innerHTML=!B.enabled?'<p class="note">Box ingest is off: set the TB_BOXDIP_TOKEN secret on the Supermeme app.</p>':B.last_seen==null?'<p class="note">Nothing received from the box yet: start dipship.py on the box.</p>':age>60?`<p class="note">Last heard from the box ${agoStr(Math.round(age))} ago (${when(B.last_seen)} UTC): the shipper may be down; the runner itself may still be running.</p>`:"";
+const armed=procs.some(c=>/--fire/.test(c)),run=procs.length>0,a=B.stats.all||{},b=B.stats.busy||{},d=B.stats.last_24h||{},T=B.trade_stats||{};
+tiles("bd-stats",[["Runner",st._rx==null?"-":run?(armed?"ARMED":"measure"):"stopped",st._rx==null?"no status yet":run?`${procs.length} process${procs.length>1?"es":""} · shipper ${age==null?"-":agoStr(Math.round(age))} ago`:"no run_localshred.py on the box",armed],
+["Fires",fmt(B.n_fires,0),`${fmt(B.fires_24h,0)} in the last 24 h`],
+["Busy fires, mid net",b.n?sgn(b.mean_pct,2):"-",b.n?`mean · median ${sgn(b.median_pct,2)} · win ${fmt(b.win_pct,0,"%")} · n ${b.n}`:"no results yet"],
+["Real trades",fmt(T.landed||0,0),`${T.dropped||0} dropped · net ${T.n?sgn(T.mean_pct,2):"-"} mean`],
+["Wallet change",`<span class="${cls(T.wallet_sol)}">${sgn(T.wallet_sol,4," SOL")}</span>`,"sum over landed trades"]]);
+const grow=(l,x)=>`<tr><td class="l">${l}</td><td>${x.n||0}</td><td class="${cls(x.mean_pct)}">${x.n?sgn(x.mean_pct,2):"-"}</td><td class="${cls(x.median_pct)}">${x.n?sgn(x.median_pct,2):"-"}</td><td>${x.n?fmt(x.win_pct,0,"%"):"-"}</td><td>${x.n?x.traps:"-"}</td></tr>`;
+$("bd-groups").innerHTML="<tr><th class=\"l\">Group</th><th>n</th><th>Mean</th><th>Median</th><th>Win</th><th>Traps</th></tr>"+grow("All fires with a result",a)+grow("Busy (trade filter)",b)+grow("All, last 24 h",d);
+const tr=[...(B.trades||[])].reverse();$("bd-tsub").textContent=tr.length?"Newest first. Net = the executor's true net on the trade's size; wallet = SOL change of the box wallet over the trade (fees and tips included).":"";
+$("bd-trades").innerHTML=tr.length?"<tr><th class=\"l\">Time (UTC)</th><th class=\"l\">Pool</th><th class=\"l\">Result</th><th>Net</th><th>Wallet SOL</th><th>Run SOL</th><th>Slip used</th><th>Land slots</th><th>Hold slots</th><th class=\"l\">Send</th></tr>"+tr.map(t=>`<tr${t.landed?"":' class="muted"'}><td class="l mono">${t.ts?when(t.ts):"-"}</td><td class="l mono" title="${esc(t.pool)}">${esc((t.pool||"").slice(0,8))}</td><td class="l">${t.landed?"landed":`dropped${t.why?` <span class="muted">${esc(String(t.why).slice(0,60))}</span>`:""}`}</td><td class="${cls(t.true_net)}">${t.true_net==null?"-":sgn(100*t.true_net,2)}</td><td class="${cls(t.bal_delta_lam)}">${t.bal_delta_lam==null?"-":sgn(t.bal_delta_lam/1e9,5,"")}</td><td class="${cls(t.net_sol_run)}">${t.net_sol_run==null?"-":sgn(t.net_sol_run,4,"")}</td><td>${t.slip_used==null?"-":fmt(1e4*t.slip_used,0," bps")}</td><td>${t.land_slots??"-"}</td><td>${t.hold_slots??"-"}</td><td class="l">${esc(t.send||"")}</td></tr>`).join(""):'<tr><td class="muted">No real trades shipped yet.</td></tr>';
+const fs=[...(B.fires||[])].reverse(),hs=[1,2,3];
+$("bd-fires").innerHTML=fs.length?"<tr><th class=\"l\">≈ Time (UTC)</th><th class=\"l\">Pool</th><th>Drop</th><th>Pool SOL</th><th>Size SOL</th><th>act10</th><th>Age s</th><th class=\"l\">Traded?</th>"+hs.map(h=>`<th>Hold ${h}</th>`).join("")+"<th>Mid net</th><th class=\"l\">Trap</th></tr>"+fs.map(f=>`<tr${f.busy?"":' class="muted"'}><td class="l mono">${f.t?when(f.t):"-"}</td><td class="l mono" title="${esc(f.pool)}">${esc((f.pool||"").slice(0,8))}</td><td>${sgn(100*f.move,1)}</td><td>${fmt(f.sol,1)}</td><td>${fmt(f.size_sol,4)}</td><td>${f.act10??"-"}</td><td>${f.age_s==null?"-":fmt(f.age_s,0)}</td><td class="l">${f.busy?"busy":esc(f.skip_why||(f.trade_ok?"quiet":"no"))}</td>`+hs.map(h=>{const v=(f.net_h||{})["net_h"+h];return`<td class="${cls(v)}">${v==null?"-":sgn(100*v,2)}</td>`}).join("")+`<td class="${cls(f.mid_net)}">${f.mid_net==null?'<span class="muted">pending</span>':sgn(100*f.mid_net,2)}${f.hold?` <span class="muted">h${f.hold}</span>`:""}</td><td class="l">${f.trap?'<span class="neg">pull</span>':""}</td></tr>`).join(""):'<tr><td class="muted">No fires shipped yet.</td></tr>';
+const lg=$("bd-log"),atEnd=lg.scrollTop+lg.clientHeight>=lg.scrollHeight-8;lg.textContent=(B.log||[]).join("\n")||"(no log yet)";if(atEnd)lg.scrollTop=lg.scrollHeight}
 function shortBooks(){const x=(S.shorts&&S.shorts.extra_books)||{};return[["main","Main book (live-mirrored)"],...Object.keys(x).map(k=>[k,k.toUpperCase()+" paper book"])]}
 function renderShorts(){const bs=shortBooks();if(!bs.some(b=>b[0]===S.shBook))S.shBook="main";
 $("sh-books").hidden=bs.length<2;$("sh-books").innerHTML=bs.length>1?'<span class="label">Book</span>'+bs.map(([k,l])=>`<button class="${k===S.shBook?"on":""}" onclick="S.shBook='${k}';renderShorts()">${esc(l)}</button>`).join(" "):"";
@@ -2161,7 +2229,7 @@ $("mk-hours").innerHTML="<tr><th>Hour</th>"+HC.map(([,l])=>`<th>${l}</th>`).join
 const imp=m.impaired||[];$("mk-imp").innerHTML=imp.length?`<p class="note">Greyed hours (!) are left out of the comparison, the flags, the band totals and the charts: the scorer itself was impaired, so their pools are a biased subset. `+imp.map(x=>`${when(x.hour).slice(0,8)}h: ${esc(x.why||"")}`).join(" · ")+"</p>":""}
 /* router */
 function route(){const h=decodeURIComponent(location.hash.replace(/^#\/?/,"")),[v,...rest]=h.split("/");const arg=rest.join("/");
-R.v=({supermeme:"overview",ledger:"ledger",books:"books",book:"book",family:"family",shorts:"shorts",drift:"drift",market:"market",wallets:"wallets",pools:"pools",settings:"settings"})[v]||"programs";R.arg=arg||null;LIM.b=LIM.f=200;
+R.v=({dipbook:"boxdip",boxdip:"boxdip",supermeme:"overview",ledger:"ledger",books:"books",book:"book",family:"family",shorts:"shorts",drift:"drift",market:"market",wallets:"wallets",pools:"pools",settings:"settings"})[v]||"programs";R.arg=arg||null;LIM.b=LIM.f=200;
 for(const m of document.querySelectorAll("main"))m.hidden=m.id!=="v-"+R.v;
 const meme=["overview","ledger","books","book","family","market","wallets","pools","settings"].includes(R.v);$("subtabs").hidden=!meme;
 document.querySelectorAll(".tabs:not(.sub) a").forEach(a=>a.classList.toggle("on",a.dataset.v===(meme?"supermeme":R.v)));
@@ -2468,7 +2536,7 @@ function render(){renderHealth();renderFeints();
 // The pool tracker / wallets / market / shorts / canary settings views do NOT depend on the books list, so they
 // must render even before (or without) books -- gating them on S.books left the Pools tab blank when books were
 // empty while the probe card (its own poller) still showed. Only the book-heavy views wait for books.
-if(R.v==="pools")renderPools();else if(R.v==="wallets")renderWallets();else if(R.v==="market")renderMarket();else if(R.v==="shorts")renderShorts();else if(R.v==="drift")renderDrift();else if(R.v==="settings")renderSettings();
+if(R.v==="pools")renderPools();else if(R.v==="wallets")renderWallets();else if(R.v==="market")renderMarket();else if(R.v==="shorts")renderShorts();else if(R.v==="drift")renderDrift();else if(R.v==="boxdip")renderBoxdip();else if(R.v==="settings")renderSettings();
 else if(!S.books.length){$("built").textContent="Updated "+new Date().toLocaleTimeString([],{hour12:false});return}
 else if(R.v==="programs")renderPrograms();else if(R.v==="ledger")renderLedger();else if(R.v==="books")renderFams();else if(R.v==="book")renderBook(R.arg);else if(R.v==="family")renderFamily(R.arg);else renderOverview();
 $("built").textContent="Updated "+new Date().toLocaleTimeString([],{hour12:false})}
@@ -2494,6 +2562,7 @@ es.addEventListener("init",e=>{const d=JSON.parse(e.data);S.books=d.books;S.fams
 S.shortsEnabled=!!d.shorts_enabled;S.driftEnabled=!!d.drift_enabled;S.marketEnabled=!!d.market_enabled;S.canary=!!d.canary;S.canaryHalted=!!d.canary_halted;S.pos.clear();S.launch.clear();S.health=d.health;merge(d);fillSelects();render()});
 es.addEventListener("shorts",e=>{S.shorts=JSON.parse(e.data);schedule()});
 es.addEventListener("drift",e=>{S.drift=JSON.parse(e.data);schedule()});
+es.addEventListener("boxdip",e=>{S.boxdip=JSON.parse(e.data);S.boxdipAt=Date.now()/1000;schedule()});
 es.addEventListener("market",e=>{S.market=JSON.parse(e.data);schedule()});
 es.addEventListener("wallets",e=>{S.wallets=JSON.parse(e.data);schedule()});
 es.addEventListener("pools",e=>{S.pools=JSON.parse(e.data);S.poolsAt=Date.now()/1000;schedule()});
