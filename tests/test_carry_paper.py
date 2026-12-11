@@ -216,3 +216,11 @@ def test_close_fills_at_the_book_vwap_for_the_held_quantities(tmp_path):
     c = b.db.execute("SELECT * FROM positions").fetchone()
     assert c["status"] == "closed" and c["exit_perp_px"] == 1.0 and c["exit_spot_px"] == 1.0
     assert abs(c["spot_qty"] - p["spot_qty"]) < 1e-9
+
+
+def test_capital_tier_holds_when_realized_dips_below_zero(tmp_path):
+    b, api = make(tmp_path)
+    b.db.execute("INSERT INTO positions (base, perp, opened, size_usd, status, closed, pnl_usd) VALUES "
+                 "('Z','ZUSDT',?,500,'closed',?,-0.3)", (api.t - 7200, api.t - 3600))
+    b.set_tier(api.t)
+    assert b.tier == 1                                  # $100k capital = VIP 1 even at NAV $99,999.70

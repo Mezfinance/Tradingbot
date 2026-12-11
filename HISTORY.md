@@ -617,6 +617,10 @@ Jerome reopened clock buys (memecoin work otherwise shelved). Recap of what we h
 
 
 
+## 2026-12-11 09:15 UTC: carry paper VIP tier floor + header label
+
+Jerome saw 'assumed VIP tier 0' at NAV $100,000. Same code as 12-06 (md5 ceacbd1d): tier = tier_from(CAPITAL + realized), and realized was -$0.3 after the MEME close, so NAV $99,999.70 fell under the $100k VIP 1 line. Now the balance tier uses max(CAPITAL, CAPITAL + realized), so the assumed $100k account is always VIP 1. Report header now reads 'entry: settled 24 h funding sum >= 2%, exit < 1%'. New md5 3d932b09493238967eed26a18adeacd6, 18 tests. Also: the loop went silent 12-09 07:19:28 UTC with no error in paper.log (last lines normal passes); cause not found. Upload = step 19c (4 parts).
+
 ## 2026-12-11 ~01:05 UTC dip arm: live SOL price for MAX_LOSS_USD
 
 - First arm attempt (00:56 UTC, GAP_DELAY_S 0.6, hold 4) exited: async_trade_patch's MAX_LOSS_USD needs a fixed SOL_USD. Jerome: pull the SOL price live. New `deploy/box-patches/livepx_patch.sh` (runner, after async_trade_patch): MAX_LOSS_USD converted with the executor's live `_sol_usd()` (Coinbase/Binance, 60 s cache), re-read before every max-loss check; SOL_USD env only a fallback. Tested on a simulated runner (price 58.48 -> 80 moved the limit 0.342 -> 0.25 SOL; idempotent). The startup log had no `[probe] NOJITO:` line, so nojito_patch.sh was most likely not applied yet; the arm sequence applies it first (idempotent).
