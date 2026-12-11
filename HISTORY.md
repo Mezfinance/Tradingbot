@@ -5,6 +5,11 @@ Full dated status history of this repo, moved verbatim out of CLAUDE.md on 2026-
 
 
 
+### 2026-12-11 ~08:50 UTC: hourly coins at 0.3% vs 0.5%, per coin (fundiv rules --coin-table)
+
+- Jerome: pull the hourly-coin data at the 0.3% bar, backtest too, side by side with 0.5%. He is not worried if the upside comes from a few trending coins (trending coins are where the money is).
+- `fundiv.py rules --coin-table` (md5 787bb1fd) adds a full per-coin table (n, win%, mean, total $ at $1k, ALL line) for the 1 h and < 4 h groups at every bar, in the 90 d backtest (xv 1m bars, T bar open = optimistic) and the recorder (real books, no-stop column). The xv files only hold bars for |f| >= 0.5%, so `fundxv.py fetch --thr 0.3 --venues bybit,bitget` fills the 0.3-0.5% windows first (resumable). The recorder only logs |f| >= 0.5%, so the 0.3% live row equals 0.5% until the recorder runs with --thr 0.3. Run on helper fundrift -> /tmp/fx/hourly03.txt. Results pending.
+
 ### 2026-12-11 ~06:20 UTC: manual IOTX trade added to the live ledger; hourly coins get a 0.3% bar
 
 - Jerome shorted Bitget IOTXUSDT by hand at the 06:00 UTC settlement (-0.35% funding, under the 0.5% bar): 822,009 IOTX, 3x isolated, entry 0.003603 at 06:00:17, exit 0.003500 at 06:15:02, venue P&L +81.975 USDT (+8.30% ROI; price P&L 84.667, fees ~2.69, no funding since he entered after T). He asked for it in the ledger.
