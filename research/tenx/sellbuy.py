@@ -153,6 +153,33 @@ def sized_sol(ret, leg, sol, cost, fr, fixed_sol):
     return stake * r - fixed_sol
 
 
+def parse_sizes(txt):
+    """--fracs entries (12-11, Jerome: is % of pool the best size metric?): '0.01' = 1% of the pool's SOL at N;
+    'out0.10c0.01' = 10% of the SOL that left the pool in the dip at N (SOL at the previous slot end minus SOL at N),
+    capped at 1% of the pool's SOL. Returns [(label, kind, x, cap)]."""
+    out = []
+    for t in txt.split(","):
+        t = t.strip()
+        if t.startswith("out"):
+            k, c = t[3:].split("c")
+            out.append((f"{float(k) * 100:g}%out<={float(c) * 100:g}%", "out", float(k), float(c)))
+        else:
+            out.append((f"{float(t) * 100:g}%", "pool", float(t), None))
+    return out
+
+
+def size_frac(spec, ser, n, sol):
+    """Buy size as a fraction of the pool's SOL at N for one size spec (None = no trade at this size)."""
+    _, kind, x, cap = spec
+    if kind == "pool":
+        return x
+    i = ser._i(n)
+    prev = ser.sol[i - 1] if i >= 1 else None
+    if prev is None or not sol or prev <= sol:
+        return None
+    return min(x * (prev - sol) / sol, cap)
+
+
 TOPK = 20                                               # pools kept per cell for the leave-one-pool-out check
 
 
@@ -160,7 +187,7 @@ class Acc:
     """Running totals for one cell (kind, band, busy, hold): rets for the mid stats, and per (size, send path) the
     SOL P&L sums overall / per time half / per file plus the TOPK pools by summed SOL (leave-one-pool-out)."""
 
-    __slots__ = ("rets", "traps", "nxt", "pools", "by")
+    __slots__ = ("rets", "traps", "nxt", "pools", "by", "stake")
 
     def __init__(self):
         self.rets = array("d")
@@ -168,6 +195,7 @@ class Acc:
         self.nxt = [0, 0, 0]
         self.pools = 0
         self.by = {}                                     # (fi, ci) -> [sum, n, sumA, nA, sumB, nB, {file: [s, n]}, heap]
+        self.stake = {}                                  # fi -> [sum of stake SOL, n]
 
 
 def collect(comb, holds, cost, pulled, fracs, costs):
@@ -212,18 +240,25 @@ def collect(comb, holds, cost, pulled, fracs, costs):
                             cache[n] = None
                         else:
                             sol = ser.sol_at(n)
-                            q = [[sized_sol(t[0], t[1], sol, cost, fr, c) if sol else None for _, c in costs]
-                                 for fr in fracs]
-                            cache[n] = (t[0], wr.next_leg_sign(ser, n, h), q)
+                            frs = [size_frac(sp, ser, n, sol) if sol else None for sp in fracs]
+                            q = [[sized_sol(t[0], t[1], sol, cost, fr, c) if fr else None for _, c in costs]
+                                 for fr in frs]
+                            stakes = [fr * sol if fr else None for fr in frs]
+                            cache[n] = (t[0], wr.next_leg_sign(ser, n, h), q, stakes)
                     if cache[n] is None:
                         break
-                    ret, nxt, q = cache[n]
+                    ret, nxt, q, stakes = cache[n]
                     busy_until[k] = n + h
                     cell = k + (h,)
                     acc = accs[cell]
                     acc.rets.append(ret)
                     acc.traps += ret <= -0.999
                     acc.nxt[0 if nxt > 0 else (1 if nxt < 0 else 2)] += 1
+                    for fi, st in enumerate(stakes):
+                        if st:
+                            z = acc.stake.setdefault(fi, [0.0, 0])
+                            z[0] += st
+                            z[1] += 1
                     loc = local[cell]
                     for fi, row in enumerate(q):
                         for ci, v in enumerate(row):
@@ -305,8 +340,10 @@ def report(accs, n_pools, per_file, t_mid, holds, fracs, cost, costs, pools_day,
                             if s is None:
                                 continue
                             if ci == 0:
-                                line += (f"  | {fr * 100:g}%: {s['mean']:+.4f} [{s['A']:+.4f}/{s['B']:+.4f}/"
-                                         f"{s['lopo']:+.4f}]")
+                                z = acc.stake.get(fi)
+                                line += (f"  | {fr[0]}"
+                                         + (f" (~{z[0] / z[1]:.2f} SOL)" if z and z[1] else "")
+                                         + f": {s['mean']:+.4f} [{s['A']:+.4f}/{s['B']:+.4f}/{s['lopo']:+.4f}]")
                             if (s["n"] >= min_n and acc.pools >= min_pools and s["mean"] > 0 and s["A"] > 0
                                     and s["B"] > 0 and s["lopo"] > 0):
                                 passes.append((cname, kind, b, bz, h, fr, s, acc.pools))
@@ -328,7 +365,7 @@ def report(accs, n_pools, per_file, t_mid, holds, fracs, cost, costs, pools_day,
         ranked.sort(key=lambda x: -x[0])
         for usd, kind, b, bz, h, fr, s, pools, per_pool in ranked[:30]:
             out.append(f"  ${usd:8.2f}/day  {kind:11} {('all sizes' if b == 'all' else band_lab(b)):>9} {bz:>5} "
-                       f"hold {h:2d} size {fr * 100:g}%  n {s['n']} pools {pools}  SOL/trade {s['mean']:+.4f}  "
+                       f"hold {h:2d} size {fr[0]}  n {s['n']} pools {pools}  SOL/trade {s['mean']:+.4f}  "
                        f"A {s['A']:+.4f} (n{s['nA']}) B {s['B']:+.4f} (n{s['nB']})  LOPO {s['lopo']:+.4f}  "
                        f"fires/pool {per_pool:.3f} -> {per_pool * pools_day:.0f}/day market")
             out.append("      by file: " + "  ".join(
@@ -342,7 +379,8 @@ def main(argv=None):
     ap.add_argument("--flows", nargs="+", required=True, help="flows files (first file wins on a shared pool)")
     ap.add_argument("--pulled", help="json {pool: pulled_ts or 0} (scorer pulls, step 17a/19a)")
     ap.add_argument("--holds", default="2,3,4", help="hold slots (Jerome 12-10: max 2-4 slots, hold 10 never)")
-    ap.add_argument("--fracs", default="0.002,0.005,0.01,0.02", help="buy size as a fraction of the pool's SOL at N")
+    ap.add_argument("--fracs", default="0.002,0.005,0.01,0.02", help="sizes: 0.01 = 1%% of the pool's SOL at N; out0.10c0.01 = 10%% of the SOL the dip took out of the "
+                         "pool at N, capped at 1%% of pool SOL")
     ap.add_argument("--min-sol-res", type=float, default=20.0)
     ap.add_argument("--cost-pct", type=float, default=fl.DEFAULT_COST_PCT)
     ap.add_argument("--send-costs", default="helius_send=0.0005,sender_swqos=0.0005,stress=0.0025",
@@ -353,7 +391,7 @@ def main(argv=None):
     ap.add_argument("--min-pools", type=int, default=10)
     a = ap.parse_args(argv)
     holds = [int(x) for x in a.holds.split(",")]
-    fracs = [float(x) for x in a.fracs.split(",")]
+    fracs = parse_sizes(a.fracs)
     pulled = json.load(open(a.pulled)) if a.pulled else {}
     costs = [(k, float(v)) for k, v in (x.split("=") for x in a.send_costs.split(","))]
     saved = (fl.PULL_GUARD, fl.DROP_ARTIFACTS, fl.MIN_SOL_RES)

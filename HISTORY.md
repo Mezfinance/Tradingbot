@@ -5,6 +5,10 @@ Full dated status history of this repo, moved verbatim out of CLAUDE.md on 2026-
 
 
 
+### 2026-12-11 ~10:30 UTC: dip size sweep at hold 4; sizing by dip outflow (sellbuy.py md5 86c4185b)
+
+Jerome: max SOL per trade at hold 4, then 'is pool % the best metric?' -> yes to a dip-outflow sizing alternative. `research/tenx/sellbuy.py --fracs` now takes size specs: `0.01` = 1% of the pool's SOL at N (as before), `out0.10c0.01` = 10% of the SOL the dip took out of the pool at N (SOL at the previous slot end minus SOL at N), capped at 1% of pool SOL. PART 1 prints each size's mean stake in SOL (`~x.xx SOL`). Dip-book row = 'any sell' 20%+ busy. Runs on the Mac (flows-hist + flows-cache, no pulled_all.json there, so later LP pulls are under-counted). Live armed run at the time: 4 trades +0.0101 SOL at 0.3 SOL cap; Jerome moves to hold 4 after 20 trades. Results pending.
+
 ### 2026-12-11 ~06:00 UTC: re-armed dip run, 0 fires in 2 h; skiplog_patch.sh built (not applied)
 
 Re-armed 03:42 UTC (fullsell, GAP_DELAY_S 0.7). By 05:50 UTC: feed healthy (221k pushes, ~400 pools, 0 reconnects), fires=0, skipped pull 355 / torn 402 / min_sol 36. Note: dip_trigger counts torn and pull_k on ANY push whose k moved > 5% (checked before the band), so these are not in-band drop counts. Earlier runs: 00:55 measure 30 fires (pull 574 / torn 643, 342k pushes), 01:31 run 0, armed run 3. Fires by UTC hour over 178 fires (12-04..12-11, slot-estimated): 02-08 UTC quiet (~1-2/h), 17-21 UTC busiest (3-5/h on 4 days), 10-11 UTC next. Verdict: time of day (Melbourne afternoon); revisit if still 0 by ~12 UTC. `deploy/box-patches/skiplog_patch.sh` (measure only, one JSON line per candidate push: torn / pull_k / below_lo (>= DIP_SKIP_MIN 0.10) / above_hi / pull / artifact / min_sol / fire with move, dsol, dtok, dk, act10 -> DIP_SKIP_LOG) built and tested on a repo copy; needs a runner restart, so Jerome left the run as is.

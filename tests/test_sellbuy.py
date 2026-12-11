@@ -47,3 +47,26 @@ def test_pulled_ts_traps_and_end_of_record_drops():
     assert r is not None and r[0] > 0
     # SOL P&L: fixed cost is charged and a trap loses the stake
     assert abs(sb.sized_sol(-1.0, None, 100.0, 0.01, 0.01, 0.0025) - (-1.0025)) < 1e-9
+
+
+def test_outflow_sizes_follow_the_dip_and_cap(tmp_path):
+    # 12-11 (Jerome): size as a share of the SOL the dip took out, capped at a pool fraction
+    assert sb.parse_sizes("0.01,out0.10c0.01")[1] == ("10%out<=1%", "out", 0.10, 0.01)
+    rec = _wash_rec()
+    ser = _guard(lambda: wr.Series(fl.slot_flow(rec)))
+    sells = [n for n, k, _, _ in _guard(lambda: sb.pool_events(ser, fl.slot_flow(rec), rec)) if k == "any sell"]
+    n = sells[0]
+    sol = ser.sol_at(n)
+    i = ser._i(n)
+    out = ser.sol[i - 1] - sol
+    assert out > 0
+    big, small = ("x", "out", 1.0, 0.5), ("x", "out", 0.10, 0.5)
+    assert abs(sb.size_frac(small, ser, n, sol) - 0.10 * out / sol) < 1e-12
+    assert sb.size_frac(("x", "out", 1e6, 0.01), ser, n, sol) == 0.01          # capped
+    assert sb.size_frac(big, ser, n, sol) <= 0.5
+    p = tmp_path / "flows.jsonl"
+    p.write_text("".join(json.dumps({"pool": "P%d" % i, "token_mint": "M%d" % i, "create_ts": 1000.0 + i,
+                                     "rec": _wash_rec(n_legs=60)}) + "\n" for i in range(12)))
+    text = sb.main(["--flows", str(p), "--holds", "5", "--min-n", "10", "--min-pools", "5",
+                    "--fracs", "0.01,out0.10c0.01"])
+    assert "10%out<=1% (~" in text and "| 1% (~" in text
