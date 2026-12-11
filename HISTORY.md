@@ -635,6 +635,11 @@ Jerome reopened clock buys (memecoin work otherwise shelved). Recap of what we h
 
 
 
+
+## 2026-12-11 ~23:15 UTC: cascade.py meme perps below the $2M filter
+
+Jerome's probe listed only 8 meme perps (1000PEPE, DOGE, FARTCOIN, PENGU, SHIB1000, TRUMP, USELESS, WIF): the name matching was fine (1000BONK, POPCAT, MEW, BRETT, GOAT, MOODENG, PNUT, 1000FLOKI, SPX, AI16Z all match), they were just under today's $2M/24h turnover filter. cascade.py md5 0afe5dbe: meme perps kept down to `--meme-min-turn` $200k as extras (universe.json `core` false), traded only in MEMES / MEMEDUMP; breadth, DUMPED and ALL use core coins only (`triggers(..., core)`, events on core 5m series); probe always rewrites universe.json; PUMPFUN added to the meme list. Survivorship caveat: the universe is today's listings and turnover.
+
 ## 2026-12-11 ~14:05 UTC: cascade.py meme baskets; first run never reported
 
 Jerome asked for the market-wide cascade result (12-10 commands); /tmp/cs/cascade.txt was not on helper `flush`, cause unknown from here (never started, died, or /tmp wiped on a helper restart). cascade.py (md5 4a587342) adds MEMES (every established meme perp at the trigger) and MEMEDUMP (memes that dumped themselves) baskets to GRID, ENTRY LAG and CAPACITY; probe lists the meme perps in the universe and writes universe.json to --dir (and to --ff if missing, for flush.py books / multi.py xbooks after a wiped /tmp). Diagnostic + rerun commands sent in the thread.
