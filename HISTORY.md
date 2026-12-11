@@ -589,6 +589,10 @@ Jerome reopened clock buys (memecoin work otherwise shelved). Recap of what we h
 
 
 
+## 2026-12-11 ~01:05 UTC dip arm: live SOL price for MAX_LOSS_USD
+
+- First arm attempt (00:56 UTC, GAP_DELAY_S 0.6, hold 4) exited: async_trade_patch's MAX_LOSS_USD needs a fixed SOL_USD. Jerome: pull the SOL price live. New `deploy/box-patches/livepx_patch.sh` (runner, after async_trade_patch): MAX_LOSS_USD converted with the executor's live `_sol_usd()` (Coinbase/Binance, 60 s cache), re-read before every max-loss check; SOL_USD env only a fallback. Tested on a simulated runner (price 58.48 -> 80 moved the limit 0.342 -> 0.25 SOL; idempotent). The startup log had no `[probe] NOJITO:` line, so nojito_patch.sh was most likely not applied yet; the arm sequence applies it first (idempotent).
+
 ## 2026-12-11 ~00:55 UTC dipsum by-hold split all / busy
 
 - `deploy/box-patches/dipsum.py`: the by-hold block prints holds 2/3/4 + the run's hold for 'all fires' and 'passes trade filter (busy)' (trade_ok, act10 >= 6, watched >= 10; matched to mids by pool+slot). Jerome's 3.3 h read (hold-10 measure, old dipsum): 30 fires, busy n 21 hold 10 +2.82/+3.55 86% win (outside his 4-slot max), all-fire hold 2 +0.38/+0.61 70% win; repeat dips n 9 +5.54% 100% win (fires come in pairs per pool ~24-32 slots apart); slipcal: 500 bps fills 95% at N+1. Busy holds 2-4 need the new dipsum copied to the box.
