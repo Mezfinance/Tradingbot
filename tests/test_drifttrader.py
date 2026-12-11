@@ -1445,3 +1445,45 @@ def test_ledger_rebuilds_live_pnl_and_day_from_log(tmp_path):
     assert round(b.live_pnl["bitget"], 4) == 10.5853 and round(b.live_pnl["bybit"], 2) == -4.7
     exp = sum(r["net"] for r in rows[1:] if time.strftime("%Y-%m-%d", time.gmtime(r["t"])) == day)
     assert abs(b.day["pnl"] - exp) < 1e-9
+
+
+def test_hourly_bar_lower_than_4h_bar(tmp_path, monkeypatch):
+    """12-11 Jerome: hourly coins enter at |f| >= 0.3%, 4 h+ coins stay at 0.5%."""
+    tr._IV.clear()
+    monkeypatch.setitem(tr.IV_READERS, "bitget", lambda s: {"IOTXUSDT": 1.0, "KATUSDT": 4.0}.get(s, 0))
+    monkeypatch.setattr(tr, "fee_extra_bar", lambda v, s: 0.0)
+    cfg = tr.Cfg({"DRIFT_THR": "0.5", "DRIFT_HOURLY_THR": "0.3"})
+    assert cfg.base_bar("bitget", "IOTXUSDT", -0.0035) == 0.3
+    assert cfg.base_bar("bitget", "KATUSDT", -0.0035) == 0.5
+    assert cfg.base_bar("bitget", "XUSDT", -0.0035) == 0.5          # interval unknown -> normal bar
+    assert cfg.base_bar("bitget", "KATUSDT") == 0.5 and cfg.base_bar("bitget", "IOTXUSDT") == 0.3
+    assert tr.Cfg({"DRIFT_THR": "0.5"}).base_bar("bitget", "IOTXUSDT", -0.0035) == 0.5   # off by default
+    env = tr.restart_env({"thr": 0.5, "hourly_thr": 0.0}, {"DRIFT_HOURLY_THR": "0.3"})
+    assert tr.Cfg(env).hourly_thr == 0.3
+    assert tr.restart_env({"thr": 0.5, "hourly_thr": 0.3}, {})["DRIFT_HOURLY_THR"] == "0.3"   # carried
+
+
+def test_addtrade_manual_rows_counted_in_ledger(tmp_path, monkeypatch, capsys):
+    import sys as _sys
+    _sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "drifttrader"))
+    import addtrade
+    d = tmp_path / "book"
+    d.mkdir()
+    (d / "trades.jsonl").write_text(json.dumps({"k": "close", "t": 1796960000, "id": "bitget|KATUSDT|1796956800",
+                                                "v": "bitget", "net": 10.0, "mode": "LIVE"}) + "\n")
+    args = ["addtrade.py", "--dir", str(d), "--v", "bitget", "--sym", "IOTXUSDT", "--T", "1796968800",
+            "--f", "-0.0035", "--side", "short", "--qty", "822009", "--entry", "0.003603", "--exit", "0.003500",
+            "--t-in", "1796968817", "--t-out", "1796969702", "--net", "81.975"]
+    monkeypatch.setattr(_sys, "argv", args)
+    addtrade.main()                                    # dry run writes nothing
+    assert len((d / "trades.jsonl").read_text().splitlines()) == 1
+    monkeypatch.setattr(_sys, "argv", args + ["--apply"])
+    addtrade.main()
+    rows = tr.load(str(d))
+    assert len(rows) == 3 and rows[-1]["manual"] and rows[-1]["id"].endswith("#manual")
+    assert abs(rows[-1]["fade_pnl"] - 84.667) < 0.01 and abs(rows[-1]["fees"] - 2.692) < 0.01
+    lp, dp = tr.ledger(rows, "2026-12-11")
+    assert abs(lp["bitget"] - 91.975) < 1e-6
+    with pytest.raises(SystemExit):                    # second run refuses a duplicate
+        addtrade.main()
+    assert len((d / "trades.jsonl").read_text().splitlines()) == 3

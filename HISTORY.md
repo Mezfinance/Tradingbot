@@ -5,6 +5,12 @@ Full dated status history of this repo, moved verbatim out of CLAUDE.md on 2026-
 
 
 
+### 2026-12-11 ~06:20 UTC: manual IOTX trade added to the live ledger; hourly coins get a 0.3% bar
+
+- Jerome shorted Bitget IOTXUSDT by hand at the 06:00 UTC settlement (-0.35% funding, under the 0.5% bar): 822,009 IOTX, 3x isolated, entry 0.003603 at 06:00:17, exit 0.003500 at 06:15:02, venue P&L +81.975 USDT (+8.30% ROI; price P&L 84.667, fees ~2.69, no funding since he entered after T). He asked for it in the ledger.
+- `drifttrader/addtrade.py` (md5 baff9ef8): appends one enter + one close row to a book's trades.jsonl, id `bitget|IOTXUSDT|1796968800#manual`, both tagged `manual: true`, mode LIVE, so live_pnl / day P&L / dashboard count it and it stays told apart from the bot's trades. Dry run unless --apply, backup kept, refuses a duplicate id. The running book reads it at its next restart.
+- Jerome: hourly coins should have a lower bar than 4 h coins (0.3% vs 0.5%). trader.py md5 4536874a: `DRIFT_HOURLY_THR` (0 = off) applies to coins whose funding interval is <= 1 h; 4 h+ and unknown intervals keep DRIFT_THR. The interval is read only when |f| is between the two bars. Restart takes it from the command (RESTART_OVERRIDE) and keeps it after. Applies to drift_live and drift_live_paper on restart with DRIFT_HOURLY_THR=0.3. Test `test_hourly_bar_lower_than_4h_bar`, `test_addtrade_manual_rows_counted_in_ledger`; drift + fundxv tests 68 passed.
+
 ### 2026-12-11 ~06:00 UTC: re-armed dip run, 0 fires in 2 h; skiplog_patch.sh built (not applied)
 
 Re-armed 03:42 UTC (fullsell, GAP_DELAY_S 0.7). By 05:50 UTC: feed healthy (221k pushes, ~400 pools, 0 reconnects), fires=0, skipped pull 355 / torn 402 / min_sol 36. Note: dip_trigger counts torn and pull_k on ANY push whose k moved > 5% (checked before the band), so these are not in-band drop counts. Earlier runs: 00:55 measure 30 fires (pull 574 / torn 643, 342k pushes), 01:31 run 0, armed run 3. Fires by UTC hour over 178 fires (12-04..12-11, slot-estimated): 02-08 UTC quiet (~1-2/h), 17-21 UTC busiest (3-5/h on 4 days), 10-11 UTC next. Verdict: time of day (Melbourne afternoon); revisit if still 0 by ~12 UTC. `deploy/box-patches/skiplog_patch.sh` (measure only, one JSON line per candidate push: torn / pull_k / below_lo (>= DIP_SKIP_MIN 0.10) / above_hi / pull / artifact / min_sol / fire with move, dsol, dtok, dk, act10 -> DIP_SKIP_LOG) built and tested on a repo copy; needs a runner restart, so Jerome left the run as is.
