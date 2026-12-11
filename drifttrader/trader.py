@@ -102,12 +102,7 @@ def _iv_bybit(sym):
         return 0
 
 
-def _iv_gate(sym):
-    code, d = http_json("GET", f"https://api.gateio.ws/api/v4/futures/usdt/contracts/{sym}")
-    return _f((d or {}).get("funding_interval")) / 3600.0 if code == 200 else 0
-
-
-IV_READERS = {"bitget": _iv_bitget, "bybit": _iv_bybit, "gate": _iv_gate, "hl": lambda s: 1.0}
+IV_READERS = {"bitget": _iv_bitget, "bybit": _iv_bybit, "hl": lambda s: 1.0}
 
 
 def interval_h(v, sym, ttl=300):
@@ -255,12 +250,6 @@ class Cfg:
         for kv in env.get("DRIFT_ALLOC", "").split(","):
             if "=" in kv:
                 self.alloc[kv.split("=")[0].strip()] = float(kv.split("=")[1])
-        # DRIFT_RESERVE "bybit=160,gate=160" (12-11, Jerome: shared margin pool with the shortbook): exchange free
-        # margin this book always leaves untouched, so the shortbook's next short (1x, <= $150) can always open.
-        self.reserve = {}
-        for kv in env.get("DRIFT_RESERVE", "").split(","):
-            if "=" in kv:
-                self.reserve[kv.split("=")[0].strip()] = float(kv.split("=")[1])
 
     def thr_for(self, v):
         for kv in self.venue_thr.split(","):
@@ -380,7 +369,7 @@ class PaperExec:
             raise RuntimeError(f"book too short for ${usd:,.0f}")
         return {"px": px, "qty": usd / px, "fee": usd * coin_fee(self.v, sym)}
 
-    def set_stop(self, sym, side, px, qty=None):
+    def set_stop(self, sym, side, px):
         return None
 
 
@@ -484,7 +473,6 @@ class BybitExec:
         self.v = "bybit"
         self._lot = {}
         self._lev_set = set()
-        self.shared = False     # 12-11: account shared with the shortbook (DRIFT_ALLOC names bybit)
 
     def _req(self, method, path, params=None, ok=(0,)):
         ts = str(int(self.now() * 1000))
@@ -647,8 +635,6 @@ class BybitExec:
             time.sleep(0.05)
         if not o or o["qty"] <= 0:
             raise LiveError(f"bybit {sym}: order {link} not filled ({o})")
-        if reduce and self.shared:
-            self.clear_stops(sym)
         return o
 
     def tick(self, sym):
@@ -658,23 +644,13 @@ class BybitExec:
             self._lot[k] = _f((((d.get("list") or [{}])[0]).get("priceFilter") or {}).get("tickSize"))
         return self._lot[k]
 
-    def set_stop(self, sym, side, px, qty=None):
+    def set_stop(self, sym, side, px):
         t = self.tick(sym)                       # 12-10: stop price on the symbol's tick grid
         if t:
             px = round(round(px / t) * t, 12)
-        p = {"category": "linear", "symbol": sym, "positionIdx": 0, "tpslMode": "Full", "stopLoss": f"{px:.10g}",
-             "slTriggerBy": "MarkPrice"}
-        if self.shared and qty:   # 12-11 shared account: a stop for THIS book's size only, never the whole position
-            p.update({"tpslMode": "Partial", "slSize": f"{qty:.12g}", "slOrderType": "Market"})
-        return self._req("POST", "/v5/position/trading-stop", p, ok=(0, 34040))
-
-    def clear_stops(self, sym):
-        """12-11 shared account: after this book closes its size, cancel its stop orders on the contract (the other
-        book never uses exchange stops), so a leftover partial stop can't later close the other book's position."""
-        try:
-            self._req("POST", "/v5/order/cancel-all", {"category": "linear", "symbol": sym, "orderFilter": "tpslOrder"})
-        except LiveError:
-            pass
+        return self._req("POST", "/v5/position/trading-stop", {"category": "linear", "symbol": sym, "positionIdx": 0,
+                                                               "tpslMode": "Full", "stopLoss": f"{px:.10g}",
+                                                               "slTriggerBy": "MarkPrice"}, ok=(0, 34040))
 
 
 class MexcRead:
@@ -785,195 +761,6 @@ class GateRead:
         d = self._get("/futures/usdt/accounts")
         return {"marginMode": "dual (hedge) - switch to single!" if d.get("in_dual_mode") else "single (one-way) ok",
                 "unifiedMarginStatus": "-"}
-
-
-class GateExec(GateRead):
-    """12-11 Gate v4 USDT futures, single (one-way) position mode, isolated DRIFT_LEV x. REAL MONEY.
-    Jerome 12-11: the Gate account is SHARED with the shortbook's fallback (~$300), so: DRIFT_ALLOC caps this book's
-    slice, DRIFT_RESERVE keeps margin free for the shortbook's next short, contracts with a position this book didn't
-    open are skipped (single mode nets them), the exchange stop is a reduce-only price order for THIS book's size only
-    (cancelled after the close), and closes are reduce-only orders of this book's size. Sizes are contracts on the
-    exchange (x quanto_multiplier = coin units in the book)."""
-    live = True
-
-    def __init__(self, key, secret, feed, lev, http=http_keep, now=time.time):
-        super().__init__(key, secret, http=http, now=now)
-        self.feed, self.lev, self.v = feed, lev, "gate"
-        self._c, self._lev_set, self._stops = {}, set(), {}
-        self.shared = False
-
-    def _req(self, method, path, query=None, body=None, ok=(200, 201, 204)):
-        qs = urllib.parse.urlencode(query or {})
-        b = json.dumps(body, separators=(",", ":")) if body is not None else ""
-        ts = str(int(self.now()))
-        s = "\n".join([method, self.P + path, qs, hashlib.sha512(b.encode()).hexdigest(), ts])
-        sign = hmac.new(self.secret.encode(), s.encode(), hashlib.sha512).hexdigest()
-        h = {"KEY": self.key, "Timestamp": ts, "SIGN": sign, "Content-Type": "application/json",
-             "Accept": "application/json", "User-Agent": "mzfq-drift"}
-        code, d = self.http(method, self.HOST + self.P + path + (f"?{qs}" if qs else ""), h, b or None)
-        if code not in ok:
-            lab = d.get("label") if isinstance(d, dict) else ""
-            msg = d.get("message") if isinstance(d, dict) else ""
-            raise LiveError(f"gate {path}: HTTP {code} {lab} {msg}"[:200])
-        return d
-
-    def _get(self, path, query=""):          # GateRead.equity/account use this
-        return self._req("GET", path, dict(urllib.parse.parse_qsl(query)) if query else None)
-
-    def contract(self, sym):
-        c = self._c.get(sym)
-        if not c or self.now() - c[0] > 600:
-            c = (self.now(), self._req("GET", f"/futures/usdt/contracts/{sym}"))
-            self._c[sym] = c
-        return c[1]
-
-    def qm(self, sym):
-        return _f(self.contract(sym).get("quanto_multiplier"), 1.0) or 1.0
-
-    def tick(self, sym):
-        return _f(self.contract(sym).get("order_price_round"))
-
-    def lot(self, sym):
-        return self.qm(sym), _f(self.contract(sym).get("order_size_min"), 1.0), 0.0
-
-    def book(self, sym):
-        return self.feed.book("gate", sym)
-
-    def available(self):
-        return _f(self._req("GET", "/futures/usdt/accounts").get("available"))
-
-    def prepare(self, sym):
-        """Single position mode (checked once) + isolated leverage on the contract (leverage > 0 = isolated)."""
-        if sym in self._lev_set:
-            return
-        if "dual" not in self._lev_set:
-            if self._req("GET", "/futures/usdt/accounts").get("in_dual_mode"):
-                raise LiveError("gate futures account is in dual (hedge) mode: switch it to single mode")
-            self._lev_set.add("dual")
-        self._req("POST", f"/futures/usdt/positions/{sym}/leverage", {"leverage": f"{self.lev:g}"})
-        self._lev_set.add(sym)
-
-    def position(self, sym):
-        """Signed open size in coin units (single mode)."""
-        try:
-            p = self._req("GET", f"/futures/usdt/positions/{sym}")
-        except LiveError as e:
-            if "POSITION_NOT_FOUND" in str(e) or "404" in str(e):
-                return 0.0
-            raise
-        return int(_f(p.get("size"))) * self.qm(sym)
-
-    def _by_text(self, sym, text):
-        for st in ("finished", "open"):
-            for o in self._req("GET", "/futures/usdt/orders", {"contract": sym, "status": st, "limit": 50}) or []:
-                if o.get("text") == text:
-                    return o
-        return None
-
-    def _fees(self, oid):
-        try:
-            return sum(abs(_f(t.get("fee"))) for t in self._req("GET", "/futures/usdt/my_trades", {"order": oid}) or [])
-        except LiveError:
-            return 0.0
-
-    def market(self, sym, side, usd, bk=None, qty=None, reduce=False, link=None):
-        """IOC market order (price 0); usd -> contracts at the book mid unless qty (coin units) is given. Fill read
-        back by order id: qty in coin units, px = fill price, fee from the trade list."""
-        self.prepare(sym)
-        qm, mn = self.qm(sym), _f(self.contract(sym).get("order_size_min"), 1.0) or 1.0
-        if qty is None:
-            bk = bk or self.book(sym)
-            m = mid_of(bk) if bk else 0
-            if m <= 0:
-                raise LiveError(f"gate {sym}: no price")
-            n = int(usd / m / qm + 1e-9)
-        else:
-            n = int(round(qty / qm))
-        if n < mn:
-            raise LiveError(f"gate {sym}: {n} contracts below the minimum {mn:g}")
-        text = "t-" + (link or f"dr{int(self.now() * 1000)}{next(_OID) % 1000:03d}")[:26]
-        body = {"contract": sym, "size": n if side > 0 else -n, "price": "0", "tif": "ioc", "text": text}
-        if reduce:
-            body["reduce_only"] = True
-        try:
-            o = self._req("POST", "/futures/usdt/orders", body=body)
-        except LiveError:
-            o = self._by_text(sym, text)
-            if not o:
-                raise
-        t0 = self.now()
-        while o.get("status") != "finished" and self.now() - t0 < 5:
-            time.sleep(0.05)
-            o = self._req("GET", f"/futures/usdt/orders/{o.get('id')}")
-        filled = abs(int(_f(o.get("size")))) - abs(int(_f(o.get("left"))))
-        if filled <= 0:
-            raise LiveError(f"gate {sym}: order {text} not filled ({o.get('finish_as')})")
-        if reduce:
-            self.clear_stops(sym)
-        return {"status": o.get("finish_as"), "qty": filled * qm, "px": _f(o.get("fill_price")),
-                "fee": self._fees(o.get("id")), "t_ex": _f(o.get("finish_time")) or None}
-
-    def set_stop(self, sym, side, px, qty=None):
-        """Reduce-only price order (mark price) for this book's size only: short -> buy when mark >= px."""
-        if not qty:
-            return None
-        t = self.tick(sym)
-        if t:
-            px = round(round(px / t) * t, 12)
-        n = int(round(qty / self.qm(sym)))
-        body = {"initial": {"contract": sym, "size": n if side < 0 else -n, "price": "0", "tif": "ioc",
-                            "reduce_only": True},
-                "trigger": {"strategy_type": 0, "price_type": 1, "price": f"{px:.10g}", "rule": 1 if side < 0 else 2,
-                            "expiration": 86400}}
-        d = self._req("POST", "/futures/usdt/price_orders", body=body)
-        self._stops.setdefault(sym, []).append(d.get("id"))
-        return d
-
-    def clear_stops(self, sym):
-        for oid in self._stops.pop(sym, []) or []:
-            try:
-                self._req("DELETE", f"/futures/usdt/price_orders/{oid}")
-            except LiveError:
-                pass
-
-    def probe_order(self, sym="DOGE_USDT", far=0.9):
-        """12-11 order-permission probe (like bybit-probe): single/dual mode, equity, free margin, then ONE post-only
-        (tif poc) limit BUY of the minimum size at `far` x last (cannot fill), cancelled at once, then the open-order
-        count. Changes no settings (no leverage call)."""
-        out = []
-        try:
-            a = self._req("GET", "/futures/usdt/accounts")
-            out.append(("account", {"total": a.get("total"), "available": a.get("available"),
-                                    "in_dual_mode": a.get("in_dual_mode"), "position_margin": a.get("position_margin")}))
-        except LiveError as e:
-            out.append(("account", str(e)))
-            return out
-        c = self.contract(sym)
-        last, mn, t = _f(c.get("last_price")), int(_f(c.get("order_size_min"), 1) or 1), self.tick(sym)
-        if not last:
-            out.append(("abort", "no last price"))
-            return out
-        px = last * far
-        if t:
-            px = round(round(px / t) * t, 12)
-        text = f"t-mzfqprobe{int(self.now())}"
-        try:
-            o = self._req("POST", "/futures/usdt/orders", body={"contract": sym, "size": mn, "price": f"{px:.10g}",
-                                                                 "tif": "poc", "text": text})
-            out.append(("order", {"last": last, "price": px, "size": mn, "id": o.get("id"), "status": o.get("status")}))
-            try:
-                self._req("DELETE", f"/futures/usdt/orders/{o.get('id')}")
-                out.append(("cancel", "ok"))
-            except LiveError as e:
-                out.append(("cancel", str(e)))
-        except LiveError as e:
-            out.append(("order", str(e)))
-        try:
-            n = len(self._req("GET", "/futures/usdt/orders", {"contract": sym, "status": "open"}) or [])
-            out.append(("open orders now", {"count": n}))
-        except LiveError as e:
-            out.append(("open orders now", str(e)))
-        return out
 
 
 class OkxRead:
@@ -1217,7 +1004,7 @@ class BitgetExec(BitgetRead):
                         "fee": 0.0, "id": None}
         return None
 
-    def set_stop(self, sym, side, px, qty=None):
+    def set_stop(self, sym, side, px):
         return None     # attached to the opening order (presetStopLossPrice)
 
     def probe_order(self, sym="DOGEUSDT", far=0.5):
@@ -1304,12 +1091,6 @@ def live_execs(env, feed, lev):
     if env.get("BITGET_DRIFT_KEY") and env.get("BITGET_DRIFT_SECRET") and env.get("BITGET_DRIFT_PASSPHRASE"):
         out["bitget"] = BitgetExec(env["BITGET_DRIFT_KEY"], env["BITGET_DRIFT_SECRET"], env["BITGET_DRIFT_PASSPHRASE"],
                                    feed, lev)
-    if env.get("GATE_DRIFT_KEY") and env.get("GATE_DRIFT_SECRET"):       # 12-11 Jerome: Gate live (shared account)
-        out["gate"] = GateExec(env["GATE_DRIFT_KEY"], env["GATE_DRIFT_SECRET"], feed, lev)
-    shared = {kv.split("=")[0].strip() for kv in env.get("DRIFT_ALLOC", "").split(",") if "=" in kv}
-    for v, ex in out.items():       # accounts shared with another book: per-size stops, cleared after the close
-        if v in shared and hasattr(ex, "shared"):
-            ex.shared = True
     return out
 
 
@@ -1776,9 +1557,7 @@ class Trader:
             eq, avail = self._venue_margin(v, ex)
             free = eq - self.book.margin_used(v)
             if avail is not None:                 # the exchange's own free margin, if lower
-                free = min(free, avail - self.cfg.reserve.get(v, 0.0))
-            elif v in self.cfg.reserve and self.cfg.real:
-                free = 0.0                        # reserve set but free margin unreadable: don't risk the other book
+                free = min(free, avail)
             cand = []                    # (eid, side, bk, cap) that pass every check, in priority order
             for eid, (bk, why) in zip(todo, reads):
                 e = self.events[eid]
@@ -1851,7 +1630,7 @@ class Trader:
 
     def _stop_on_exchange(self, ex, pos):
         try:
-            ex.set_stop(pos["sym"], pos["side"], pos["stop"], qty=pos["qty"])
+            ex.set_stop(pos["sym"], pos["side"], pos["stop"])
         except Exception as e:  # noqa: BLE001
             self.book.log({"k": "warn", "id": pos["id"], "msg": f"exchange stop not set: {e}"[:200]})
 
@@ -2471,8 +2250,7 @@ CFG_ENV = {"thr": "DRIFT_THR", "venue_thr": "DRIFT_VENUE_THR", "venues": "DRIFT_
            "max_open": "DRIFT_MAX_OPEN", "min_interval_h": "DRIFT_MIN_INTERVAL_H"}
 
 
-RESTART_OVERRIDE = ("DRIFT_MIN_INTERVAL_H", "DRIFT_MAX_NOTIONAL", "DRIFT_SIZE_X", "DRIFT_THR", "DRIFT_VENUES",
-                    "DRIFT_ALLOC", "DRIFT_RESERVE")   # other stray DRIFT_* in the caller's env are ignored
+RESTART_OVERRIDE = ("DRIFT_MIN_INTERVAL_H", "DRIFT_MAX_NOTIONAL", "DRIFT_SIZE_X", "DRIFT_THR", "DRIFT_VENUES")   # other stray DRIFT_* in the caller's env are ignored
 
 
 def restart_env(cfg, base):
@@ -2486,10 +2264,8 @@ def restart_env(cfg, base):
     for name in RESTART_OVERRIDE:     # 12-10: these, given on the restart command, override the last start
         if name in base:
             env[name] = base[name]
-    if cfg.get("alloc") and "DRIFT_ALLOC" not in base:
+    if cfg.get("alloc"):
         env["DRIFT_ALLOC"] = ",".join(f"{k}={v:g}" for k, v in cfg["alloc"].items())
-    if cfg.get("reserve") and "DRIFT_RESERVE" not in base:
-        env["DRIFT_RESERVE"] = ",".join(f"{k}={v:g}" for k, v in cfg["reserve"].items())
     if cfg.get("real"):
         if base.get("DRIFT_LIVE_CONFIRM") != LIVE_CONFIRM:
             return None
@@ -3007,19 +2783,6 @@ def cmd_bitget_probe(a):
         print(f"{step}: {json.dumps(res)}")
 
 
-def cmd_gate_probe(a):
-    """12-11 Gate futures order-permission probe (GateExec.probe_order): account mode + equity + free margin, ONE
-    unfillable post-only limit buy cancelled at once. Changes no settings. Needs GATE_DRIFT_KEY/_SECRET."""
-    force_ipv4()
-    e = os.environ
-    if not (e.get("GATE_DRIFT_KEY") and e.get("GATE_DRIFT_SECRET")):
-        print("GATE_DRIFT_KEY / GATE_DRIFT_SECRET not set")
-        return
-    ex = GateExec(e["GATE_DRIFT_KEY"], e["GATE_DRIFT_SECRET"], None, 3)
-    for step, res in ex.probe_order(a.symbol or "DOGE_USDT"):
-        print(f"{step}: {json.dumps(res)}")
-
-
 def cmd_check(a):
     cfg = Cfg()
     feed = fundlive.Feed()
@@ -3051,7 +2814,7 @@ def cmd_check(a):
 
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
-    ap.add_argument("cmd", choices=["run", "status", "report", "stop", "resume", "flatten", "check", "mexc-probe", "bitget-probe", "bybit-probe", "gate-probe", "bybit-fills", "serve", "books", "end", "restart", "audit", "replay", "backfill"])
+    ap.add_argument("cmd", choices=["run", "status", "report", "stop", "resume", "flatten", "check", "mexc-probe", "bitget-probe", "bybit-probe", "bybit-fills", "serve", "books", "end", "restart", "audit", "replay", "backfill"])
     ap.add_argument("--dirs", default="/data/drift_live,/data/drift_live_paper,/data/drift,/data/drift_both10s,/data/drift_fade1,/data/drift_fade2,/data/drift_fade15", help="serve/books: book dirs")
     ap.add_argument("--port", type=int, default=8090, help="serve: port")
     ap.add_argument("--host", default="::", help="serve: bind address (:: = Fly private network)")

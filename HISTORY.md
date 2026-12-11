@@ -6,14 +6,9 @@ Full dated status history of this repo, moved verbatim out of CLAUDE.md on 2026-
 
 
 
-### 2026-12-11 ~02:00 UTC: drift shared margin pool on Bybit + Gate (Jerome)
+### 2026-12-11 ~03:30 UTC: drift shared margin pool REVERTED (Jerome: "I'm not into this, revert it")
 
-Jerome: run a shared margin pool on Bybit so drift uses the ~$500 the shortbook leaves idle there, and put Gate's ~$300 to work too. Shortbook stays exactly as backtested and has priority on margin.
-- trader.py md5 2e60a783. Drift trades in the shortbook's own accounts (Bybit main unified, Gate main futures). `DRIFT_ALLOC bybit=500,gate=300` = drift's equity slice (+ its own live P&L). `DRIFT_RESERVE bybit=160,gate=160` = free margin drift never uses (one max $150 shortbook short + fees); no free-margin read with a reserve set = no entry. Contracts where the account already holds a position are skipped (existing `_read_entry` check).
-- Shared accounts: drift's exchange stop covers drift's qty only (Bybit Partial tpsl; Gate price-triggered reduce-only order) and is cancelled after drift's reduce-only close, so a shortbook position on the same coin is never stopped by drift.
-- `GateExec` live executor + `gate-probe`; Gate funding interval reader.
-- Caveats: the shortbook's NAV (sizing 10% and $750 floor) is account equity, so drift P&L moves it; one-way mode nets positions if the shortbook opens a coin drift holds mid-trade (rare, 15 min holds). Gate usable margin ~$140 -> ~$378 notional at 3x.
-- Setup: Bybit trade-only key on the MAIN account (IP 209.71.110.151) as BYBIT_DRIFT_KEY/_SECRET; Gate key needs futures trade permission; probes, then restart drift_live with venues bitget,bybit,gate + ALLOC + RESERVE.
+28f343f (GateExec, DRIFT_RESERVE, drift-only partial stops on accounts shared with the shortbook) reverted; trader.py back to md5 9821330a. Live drift book stays on its own accounts: Bitget + Bybit subaccount, hourly coins on, thr 0.5, $5k cap, 3x. Don't re-propose sharing the shortbook's margin.
 ### 2026-12-10 ~23:00 UTC: Jerome: hold 10 NEVER, max 2-4 slots
 
 Jerome 22:51 UTC: 'hold 10 never', the dip test is a 2-4 slot hold maximum. sellbuy.py default holds now 2,3,4 (rerun on the Mac pending: does 20%+ busy pass at 2-4 slots?); start_dip10.sh runs --dip-hold ${DIP_HOLD:-4} (measure logs holds 1-3 as net_h and 4 as mid_net); dipsum prints holds 2/3/4 + the run's hold. Measure restarted at hold 4. Armed GAP_DELAY_S must match a 2-4 slot hold (0.8 s was hold 3 on 12-05).
