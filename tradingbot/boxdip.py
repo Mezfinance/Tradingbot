@@ -220,6 +220,31 @@ def feed(d: str, now: float | None = None, n_fires: int = 300, log_lines: int = 
                                              "slip_used", "slip_bps", "hold_slots", "land_slots", "sig_to_buy", "lam",
                                              "n_trades", "net_sol_run", "send", "exit_path", "sol_res", "attempts")})
     trades.sort(key=lambda r: r.get("ts") or 0)
+    # 12-11 runs: the executor's n_trades counts landed trades from 1 in each run (it restarts with the runner), so a
+    # landed row whose n_trades is not above the previous one starts a new run; a jump of more than 1 inside a run =
+    # trades the log numbered but whose row was never written (the row write failed)
+    runs, run, prev, missing = [], 0, None, 0
+    for t in trades:
+        k = t.get("n_trades") if t.get("landed") else None
+        if k is not None:
+            if prev is None or k <= prev:
+                run += 1
+                missing += max(0, k - 1)
+            else:
+                missing += max(0, k - prev - 1)
+            prev = k
+        t["run_no"] = max(run, 1)
+        if not runs or runs[-1]["run"] != t["run_no"]:
+            runs.append({"run": t["run_no"], "landed": 0, "dropped": 0, "wallet_sol": 0.0, "first_ts": t.get("ts"),
+                         "max_no": 0})
+        r = runs[-1]
+        r["last_ts"] = t.get("ts")
+        if t.get("landed"):
+            r["landed"] += 1
+            r["max_no"] = max(r["max_no"], k or 0)
+            r["wallet_sol"] += (t.get("bal_delta_lam") or 0) / 1e9
+        else:
+            r["dropped"] += 1
     landed = [t for t in trades if t.get("landed")]
     wallet = [t["bal_delta_lam"] / 1e9 for t in landed if t.get("bal_delta_lam") is not None]
     tnet = [t["true_net"] for t in landed if t.get("true_net") is not None]
@@ -238,6 +263,8 @@ def feed(d: str, now: float | None = None, n_fires: int = 300, log_lines: int = 
             "fires_24h": sum(1 for r in out if r["t"] and now - r["t"] <= 86400),
             "stats": {"all": _agg(nets), "busy": _agg(busy), "last_24h": _agg(nets24)},
             "trades": trades[-200:],
-            "trade_stats": {"landed": len(landed), "dropped": len(trades) - len(landed),
+            "runs": runs,
+            "trade_stats": {"landed": len(landed), "dropped": len(trades) - len(landed), "runs": len(runs),
+                            "missing_rows": missing,
                             "wallet_sol": sum(wallet) if wallet else 0.0, **_agg(tnet)},
             "log": log}

@@ -129,3 +129,30 @@ def test_shipper_ident_is_stable_while_the_file_grows(tmp_path):
     with open(p, "a") as fh:
         fh.write("x" * 1000 + "\n")
     assert ds.ident(str(p)) == i0
+
+
+def test_feed_splits_runs_and_counts_trades_with_no_row(tmp_path, monkeypatch):
+    """n_trades restarts at 1 each run; a gap inside a run = a trade the log numbered whose row was never written."""
+    monkeypatch.setenv("TB_BOXDIP_TOKEN", "t0k")
+    d = str(tmp_path / "bd")
+    rows = [{"ts": 1.0, "landed": True, "n_trades": 1, "bal_delta_lam": -1e8},
+            {"ts": 2.0, "landed": True, "n_trades": 2, "bal_delta_lam": 1e7},
+            {"ts": 3.0, "landed": False, "why": "slip"},
+            {"ts": 4.0, "landed": True, "n_trades": 1, "bal_delta_lam": 2e7},        # run 2
+            {"ts": 5.0, "landed": True, "n_trades": 4, "bal_delta_lam": 0}]          # #2, #3 have no row
+    _post(d, "t0k", name="trades", ident="5-y", start=0, data="".join(json.dumps(r) + "\n" for r in rows))
+    f = boxdip.feed(d)
+    T = f["trade_stats"]
+    assert T["landed"] == 4 and T["dropped"] == 1 and T["runs"] == 2 and T["missing_rows"] == 2
+    assert [r["landed"] for r in f["runs"]] == [2, 2] and [r["max_no"] for r in f["runs"]] == [2, 4]
+    assert [t["run_no"] for t in f["trades"]] == [1, 1, 1, 2, 2]
+
+
+def test_shipper_reports_the_wallet_balance(tmp_path, monkeypatch):
+    ds = _load_shipper()
+    monkeypatch.setattr(ds, "sol_balance", lambda rpc, a: 1.2345)
+    sent = []
+    sh = ds.Shipper("http://x", "t", str(tmp_path), wallet="WaLLet111")
+    sh.post = lambda name, i, start, data, status=None: sent.append(status) or {}
+    sh.pass_once()
+    assert sent[-1]["wallet"]["addr"] == "WaLLet111" and sent[-1]["wallet"]["sol"] == 1.2345

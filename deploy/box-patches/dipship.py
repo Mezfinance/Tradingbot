@@ -73,9 +73,25 @@ def procs():
     return out
 
 
+WALLET_S = 60.0
+
+
+def sol_balance(rpc, addr):
+    """Public address only: getBalance on the RPC (default the public mainnet RPC). None on any failure."""
+    body = json.dumps({"jsonrpc": "2.0", "id": 1, "method": "getBalance",
+                       "params": [addr, {"commitment": "confirmed"}]}).encode()
+    req = urllib.request.Request(rpc, data=body, headers={"Content-Type": "application/json", "User-Agent": "dipship/1"})
+    try:
+        with urllib.request.urlopen(req, timeout=10) as r:
+            return json.load(r)["result"]["value"] / 1e9
+    except Exception:  # noqa: BLE001
+        return None
+
+
 class Shipper:
-    def __init__(self, url, tok, d, backfill=False, verbose=False):
+    def __init__(self, url, tok, d, backfill=False, verbose=False, wallet=None, rpc=None):
         self.url, self.tok, self.d, self.backfill, self.verbose = url, tok, d, backfill, verbose
+        self.wallet, self.rpc, self.bal, self._bal_t = wallet, rpc or "https://api.mainnet-beta.solana.com", None, 0.0
         self.known = {}          # name -> {ident: offset} as the server last reported
         self.sent = 0
 
@@ -160,6 +176,14 @@ class Shipper:
         st = {"box_ts": time.time(), "procs": procs(),
               "sizes": {os.path.basename(p): (os.path.getsize(p) if os.path.exists(p) else None)
                         for n in ("fires", "trades", "log") for p, c in self.files(n) if c}}
+        if self.wallet:
+            if time.time() - self._bal_t >= WALLET_S:
+                b = sol_balance(self.rpc, self.wallet)
+                self._bal_t = time.time()
+                if b is not None:
+                    self.bal = (b, self._bal_t)
+            st["wallet"] = {"addr": self.wallet, "sol": self.bal[0] if self.bal else None,
+                            "ts": self.bal[1] if self.bal else None}
         cur_log = os.path.join(self.d, "dip-measure.log")
         try:
             hb = ident(cur_log) or "none"
@@ -175,6 +199,10 @@ def main():
     ap.add_argument("--dir", default="/root/ls/prev2")
     ap.add_argument("--backfill", action="store_true", help="also ship old dip-fires-old-*.jsonl files")
     ap.add_argument("--once", action="store_true")
+    ap.add_argument("--wallet", default=os.environ.get("DIPSHIP_WALLET"),
+                    help="the dip wallet's PUBLIC address: its SOL balance goes on the page (read every 60 s)")
+    ap.add_argument("--rpc", default=os.environ.get("DIPSHIP_RPC", "https://api.mainnet-beta.solana.com"),
+                    help="RPC for the balance read (public by default; never put a keyed URL on the command line)")
     a = ap.parse_args()
     tok = token()
     if not tok:
@@ -188,13 +216,15 @@ def main():
         os.nice(10)
     except OSError:
         pass
-    sh = Shipper(a.url, tok, a.dir, backfill=a.backfill)
-    print("dipship: %s -> %s (token %d chars)%s" % (a.dir, a.url, len(tok), " backfill" if a.backfill else ""),
-          flush=True)
+    sh = Shipper(a.url, tok, a.dir, backfill=a.backfill, wallet=a.wallet, rpc=a.rpc)
+    print("dipship: %s -> %s (token %d chars)%s%s" % (a.dir, a.url, len(tok), " backfill" if a.backfill else "",
+                                                     " wallet %s" % a.wallet if a.wallet else ""), flush=True)
     wait, last_err = POLL_S, 0.0
     while True:
         try:
             sent = sh.pass_once()
+            if a.once and sh.wallet:
+                print("wallet %s balance %s SOL" % (sh.wallet, "%.6f" % sh.bal[0] if sh.bal else "unread"), flush=True)
             if sent or a.once:
                 print("%s sent %s" % (time.strftime("%H:%M:%S", time.gmtime()),
                                       ", ".join("%s %d B" % kv for kv in sent.items()) or "nothing new (ok)"),
