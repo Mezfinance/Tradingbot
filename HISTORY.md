@@ -5,6 +5,14 @@ Full dated status history of this repo, moved verbatim out of CLAUDE.md on 2026-
 
 
 
+### 2026-12-11 ~03:40 UTC: armed no-Jito dip run lost to a leftover bag; fullsell_patch.sh
+
+Armed 01:33 UTC by Jerome (busy 20%+ dips, age <= 240 s, GAP_DELAY_S 0.6, SLIP_BPS 500, 0.5% of pool cap 0.3 SOL, 20 trades, $20 stop priced live via `livepx_patch.sh`, staked + Sender swqos_only, no Jito). 4 trades, $20 stop hit: #1 +2.6%, #2-4 -38/-37/-43% (~0.11 SOL each); all landed hold 3. Pool mid over hold 4 was +3.5/-0.7/+2.6, no trap.
+
+Cause (from Jerome's nojito-trades.jsonl rows): probe.py quoted the buy on its own RPC read of the reserves, which was still PRE-dip (sol_res 114-135 SOL vs the trigger's post-dip 92-105 SOL), so the wallet received 1.60-1.75x the quote. The pre-signed blind sell sells only min_out (~57-63% of the bag) at the gap mark; `_close_token` sold the remaining 37-43% a few slots later into pools that had already crashed to ~1-2% of entry. The loss equals the leftover share on every losing trade. The 12-05 -29% trades show the same signature (gross -96%), so Jito was not the cause.
+
+Fix `deploy/box-patches/fullsell_patch.sh` (md5 1c03cc8a; `sh fullsell_patch.sh /root/ls/probe.py /root/ls/prev2/run_localshred.py`; anchored, backups, aborts on a missing/duplicate anchor, py_compile, idempotent): the runner hands the trigger's post-dip vault reserves to probe (`probe.FIRE_RES[pool] = (sol, tok, t)`), probe sizes, quotes and sets entry price from them when <= `FIRE_RES_MAX_AGE_S` (5) old (prints a warning when its RPC read is > 2% off; falls back with "[fullsell] no fresh trigger reserves"); `FULLSELL_READ_S` (0.12) before the gap mark it reads the token balance (processed) and, if above the pre-signed amount, re-signs the sell for the whole balance (same staked + Sender send), then sends at the exact gap mark (`FULLSELL=0` = old behaviour). The `[dip #]` print shows the capped size (min(size, DIP_MAX_SOL)) instead of the uncapped pool fraction. Tested on copies of the box files (stub sandwich): quote on post-dip reserves, 'selling all ... x3.52', send at the gap, stale/zero-balance fallbacks. Jerome 12-11: hit hold 3 at 0.6 -> re-arm with GAP_DELAY_S 0.7 for hold 4 (hard max; 0.8 risks hold 5). Remaining risk: 3 of 4 pools crashed within a few slots of our buy (possible reactive pull), so a pull at N+4/5 can still hit a full bag.
+
 ### 2026-12-10 ~23:00 UTC: Jerome: hold 10 NEVER, max 2-4 slots
 
 Jerome 22:51 UTC: 'hold 10 never', the dip test is a 2-4 slot hold maximum. sellbuy.py default holds now 2,3,4 (rerun on the Mac pending: does 20%+ busy pass at 2-4 slots?); start_dip10.sh runs --dip-hold ${DIP_HOLD:-4} (measure logs holds 1-3 as net_h and 4 as mid_net); dipsum prints holds 2/3/4 + the run's hold. Measure restarted at hold 4. Armed GAP_DELAY_S must match a 2-4 slot hold (0.8 s was hold 3 on 12-05).
