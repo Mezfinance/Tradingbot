@@ -5,6 +5,10 @@ Full dated status history of this repo, moved verbatim out of CLAUDE.md on 2026-
 
 
 
+### 2026-12-11 ~06:00 UTC: re-armed dip run, 0 fires in 2 h; skiplog_patch.sh built (not applied)
+
+Re-armed 03:42 UTC (fullsell, GAP_DELAY_S 0.7). By 05:50 UTC: feed healthy (221k pushes, ~400 pools, 0 reconnects), fires=0, skipped pull 355 / torn 402 / min_sol 36. Note: dip_trigger counts torn and pull_k on ANY push whose k moved > 5% (checked before the band), so these are not in-band drop counts. Earlier runs: 00:55 measure 30 fires (pull 574 / torn 643, 342k pushes), 01:31 run 0, armed run 3. Fires by UTC hour over 178 fires (12-04..12-11, slot-estimated): 02-08 UTC quiet (~1-2/h), 17-21 UTC busiest (3-5/h on 4 days), 10-11 UTC next. Verdict: time of day (Melbourne afternoon); revisit if still 0 by ~12 UTC. `deploy/box-patches/skiplog_patch.sh` (measure only, one JSON line per candidate push: torn / pull_k / below_lo (>= DIP_SKIP_MIN 0.10) / above_hi / pull / artifact / min_sol / fire with move, dsol, dtok, dk, act10 -> DIP_SKIP_LOG) built and tested on a repo copy; needs a runner restart, so Jerome left the run as is.
+
 ### 2026-12-11 ~03:40 UTC: armed no-Jito dip run lost to a leftover bag; fullsell_patch.sh
 
 Armed 01:33 UTC by Jerome (busy 20%+ dips, age <= 240 s, GAP_DELAY_S 0.6, SLIP_BPS 500, 0.5% of pool cap 0.3 SOL, 20 trades, $20 stop priced live via `livepx_patch.sh`, staked + Sender swqos_only, no Jito). 4 trades, $20 stop hit: #1 +2.6%, #2-4 -38/-37/-43% (~0.11 SOL each); all landed hold 3. Pool mid over hold 4 was +3.5/-0.7/+2.6, no trap.
