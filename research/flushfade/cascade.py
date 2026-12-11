@@ -110,6 +110,13 @@ def cmd_probe(a):
           f"ETH {'in' if any(r['symbol'] == 'ETHUSDT' for r in u) else 'MISSING'}")
     mm = sorted(r["symbol"] for r in u if is_meme(r["symbol"]))
     print(f"meme perps in universe: {len(mm)}: " + " ".join(mm))
+    up = os.path.join(a.dir, "universe.json")
+    if not os.path.exists(up):
+        json.dump(u, open(up, "w"))
+    fu = os.path.join(a.ff, "universe.json")
+    if os.path.isdir(a.ff) and not os.path.exists(fu):  # flush.py books / multi.py xbooks need it (after a wiped /tmp)
+        json.dump(u, open(fu, "w"))
+        print(f"wrote {fu} (was missing)")
     now = int(time.time()) // B5 * B5
     rows = klines_iv("BTCUSDT", now - 2 * 86400, now, 5)
     print(f"BTCUSDT 5m: {len(rows)} bars in 2 d (expect ~576), last {time.strftime('%m-%d %H:%M', time.gmtime(rows[-1][0])) if rows else '-'} UTC")

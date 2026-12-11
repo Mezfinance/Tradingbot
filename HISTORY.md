@@ -637,7 +637,7 @@ Jerome reopened clock buys (memecoin work otherwise shelved). Recap of what we h
 
 ## 2026-12-11 ~14:05 UTC: cascade.py meme baskets; first run never reported
 
-Jerome asked for the market-wide cascade result (12-10 commands); /tmp/cs/cascade.txt was not on helper `flush`, cause unknown from here (never started, died, or /tmp wiped on a helper restart). cascade.py (md5 83acc8c8) adds MEMES (every established meme perp at the trigger) and MEMEDUMP (memes that dumped themselves) baskets to GRID, ENTRY LAG and CAPACITY; probe lists the meme perps in the universe. Diagnostic + rerun commands sent in the thread.
+Jerome asked for the market-wide cascade result (12-10 commands); /tmp/cs/cascade.txt was not on helper `flush`, cause unknown from here (never started, died, or /tmp wiped on a helper restart). cascade.py (md5 4a587342) adds MEMES (every established meme perp at the trigger) and MEMEDUMP (memes that dumped themselves) baskets to GRID, ENTRY LAG and CAPACITY; probe lists the meme perps in the universe and writes universe.json to --dir (and to --ff if missing, for flush.py books / multi.py xbooks after a wiped /tmp). Diagnostic + rerun commands sent in the thread.
 
 ## 2026-12-11 09:15 UTC: carry paper VIP tier floor + header label
 
