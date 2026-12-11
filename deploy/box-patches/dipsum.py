@@ -62,11 +62,15 @@ tp_rows = [m for m in mids.values() if "net_h1" in m]             # 12-05: early
 if tp_rows:
     H = max(int(m.get("hold") or 3) for m in tp_rows)               # 12-10: the run's hold (3, or 10 for the hold-10 test)
     print("by hold (mid-to-mid after 1%% cost, same fires; hold %d = mid_net%% above)" % H)
-    for h in sorted({2, 3, 4} | {H}):
-        if h > H:
-            continue
-        agg([m["mid_net"] if h == int(m.get("hold") or 3) else m["net_h%d" % h]
-             for m in tp_rows if h == int(m.get("hold") or 3) or ("net_h%d" % h) in m], "  hold %d" % h)
+    _ok = {(f["pool"], f["slot"]) for f in fires if f.get("trade_ok", True)
+           and (f.get("act10") or 0) >= 6 and (f.get("watched_slots") or 0) >= 10}   # 12-11: busy = trade filter
+    for lab, rows in (("all fires", tp_rows), ("passes trade filter (busy)", [m for m in tp_rows if (m["pool"], m["slot"]) in _ok])):
+        print("  %s:" % lab)
+        for h in sorted({2, 3, 4} | {H}):
+            if h > H:
+                continue
+            agg([m["mid_net"] if h == int(m.get("hold") or 3) else m["net_h%d" % h]
+                 for m in rows if h == int(m.get("hold") or 3) or ("net_h%d" % h) in m], "    hold %d" % h)
     print("early take-profit: sell at the end of N+1/N+2 once up >= x, else at the run's hold")
     for x in (0.01, 0.02, 0.03):
         out = []

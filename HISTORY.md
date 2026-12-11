@@ -589,6 +589,10 @@ Jerome reopened clock buys (memecoin work otherwise shelved). Recap of what we h
 
 
 
+## 2026-12-11 ~00:55 UTC dipsum by-hold split all / busy
+
+- `deploy/box-patches/dipsum.py`: the by-hold block prints holds 2/3/4 + the run's hold for 'all fires' and 'passes trade filter (busy)' (trade_ok, act10 >= 6, watched >= 10; matched to mids by pool+slot). Jerome's 3.3 h read (hold-10 measure, old dipsum): 30 fires, busy n 21 hold 10 +2.82/+3.55 86% win (outside his 4-slot max), all-fire hold 2 +0.38/+0.61 70% win; repeat dips n 9 +5.54% 100% win (fires come in pairs per pool ~24-32 slots apart); slipcal: 500 bps fills 95% at N+1. Busy holds 2-4 need the new dipsum copied to the box.
+
 ## 2026-12-10 ~19:30 UTC: market-wide cascade fade study built (research/flushfade/cascade.py)
 
 Jerome said yes to the market-wide cascade study (study2's only survivor: market-wide dumps n 28 in 90 d, +3.88% mean, 82% win; single-coin flush fades failed) and asked whether market-wide dumps can take big trades. `cascade.py` (md5 219bd79f, stdlib, imports flush.py): a dump = the minute >= B% of Bybit USDT perps (>= $2M/day) are down >= D% over 15 min (first crossing). Stage 1 `bars5` = 365 d of 5m bars per coin; `events` = breadth grid (D 3/5 x B 25/40/60) and dump windows; `win` = 1m bars of every coin around each window; `study` = buy BTC / ETH / the dumped coins / all coins (split by depth) at +1/3/5 min, hold 15/60/240 min, net of taker + doubled entry spread + book walk, with 90% bootstrap, halves, BTC <= -2% split and a CAPACITY block ($10k..$1M on dump-time depth = normal depth x the live recorder's measured dump ratio x xbooks venue multiple; sets Bybit only / Jerome's accounts / all perps). Runs on helper `flush` (/tmp/cs). Offline test on synthetic dumps passes. Results pending.
