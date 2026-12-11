@@ -47,7 +47,28 @@ DS = [3.0, 5.0]
 BS = [25.0, 40.0, 60.0]
 HOLDS = [15, 60, 240]
 LAGS = [1, 3, 5]
-BASKETS = ["BTC", "ETH", "DUMPED", "ALL"]
+BASKETS = ["BTC", "ETH", "DUMPED", "ALL", "MEMES", "MEMEDUMP"]
+# 12-11 Jerome: established meme perps as their own baskets (MEMES = every meme perp at the trigger, MEMEDUMP = the
+# memes that were down >= D% themselves). Bases after stripping Bybit's 1000/1000000 prefixes and 1000 suffix.
+MEME_BASES = {"DOGE", "SHIB", "PEPE", "WIF", "BONK", "FLOKI", "POPCAT", "BRETT", "MEW", "FARTCOIN", "PENGU", "TRUMP",
+              "MOODENG", "GOAT", "PNUT", "SPX", "NEIROCTO", "NEIROETH", "NEIRO", "MOG", "TURBO", "BOME", "MEME",
+              "PEOPLE", "BABYDOGE", "CAT", "DOGS", "ACT", "CHILLGUY", "MELANIA", "PIPPIN", "AI16Z", "PUMP", "MYRO",
+              "SLERF", "WEN", "BAN", "HIPPO", "DEGEN", "TOSHI", "SUNDOG", "PEIPEI", "LADYS", "COQ", "MOCA", "BOOK",
+              "PONKE", "GIGA", "MICHI", "RATS", "ORDI", "SATS", "WOJAK", "ANDY", "APU", "MAGA", "FWOG", "ZEREBRO",
+              "BANANAS31", "GRIFFAIN", "VINE", "USELESS", "TROLL", "HOSICO"}
+
+
+def meme_base(sym):
+    """Bybit symbol -> base for the meme list: 1000PEPEUSDT -> PEPE, SHIB1000USDT -> SHIB, 1000000MOGUSDT -> MOG."""
+    b = sym[:-4] if sym.endswith("USDT") else sym
+    b = b.lstrip("0123456789")
+    if b.endswith("1000"):
+        b = b[:-4]
+    return b
+
+
+def is_meme(sym):
+    return meme_base(sym) in MEME_BASES
 ACCOUNT_PERPS = ["bybit_perp", "okx_perp", "bitget_perp", "gate_perp", "hl_perp"]
 ALL_PERPS = ACCOUNT_PERPS + ["binance_perp"]
 SETS = [("bybit only", ["bybit_perp"]), ("your accounts", ACCOUNT_PERPS), ("all perps", ALL_PERPS)]
@@ -87,6 +108,8 @@ def cmd_probe(a):
     u = flush.universe(a.min_turn)
     print(f"universe: {len(u)} Bybit USDT perps with 24h turnover >= ${a.min_turn:,.0f}; BTC {'in' if any(r['symbol'] == 'BTCUSDT' for r in u) else 'MISSING'}, "
           f"ETH {'in' if any(r['symbol'] == 'ETHUSDT' for r in u) else 'MISSING'}")
+    mm = sorted(r["symbol"] for r in u if is_meme(r["symbol"]))
+    print(f"meme perps in universe: {len(mm)}: " + " ".join(mm))
     now = int(time.time()) // B5 * B5
     rows = klines_iv("BTCUSDT", now - 2 * 86400, now, 5)
     print(f"BTCUSDT 5m: {len(rows)} bars in 2 d (expect ~576), last {time.strftime('%m-%d %H:%M', time.gmtime(rows[-1][0])) if rows else '-'} UTC")
@@ -385,8 +408,10 @@ def cmd_study(a):
                 if not tr:
                     continue
                 t, share, nv, dumped, rs = tr
-                e = {"t": t, "share": share, "nv": nv, "btc": rs.get("BTCUSDT"), "n_dump": len(dumped), "trades": {}}
-                groups = {"BTC": ["BTCUSDT"], "ETH": ["ETHUSDT"], "DUMPED": dumped, "ALL": list(rs)}
+                e = {"t": t, "share": share, "nv": nv, "btc": rs.get("BTCUSDT"), "n_dump": len(dumped), "trades": {},
+                     "n_meme": sum(1 for x in rs if is_meme(x)), "n_memedump": sum(1 for x in dumped if is_meme(x))}
+                groups = {"BTC": ["BTCUSDT"], "ETH": ["ETHUSDT"], "DUMPED": dumped, "ALL": list(rs),
+                          "MEMES": [x for x in rs if is_meme(x)], "MEMEDUMP": [x for x in dumped if is_meme(x)]}
                 for bk_name, mem in groups.items():
                     for lag in LAGS:
                         for h in HOLDS:
@@ -411,7 +436,8 @@ def cmd_study(a):
         for b in BS:
             es = ev.get((d, b), [])
             print(f"  D {d:g}% B {b:g}%: {len(es)} events ({len(es) / years:.1f}/yr), median coins dumped "
-                  f"{stt.median([e['n_dump'] for e in es]) if es else 0:.0f}")
+                  f"{stt.median([e['n_dump'] for e in es]) if es else 0:.0f}, memes in data / dumped "
+                  f"{stt.median([e['n_meme'] for e in es]) if es else 0:.0f} / {stt.median([e['n_memedump'] for e in es]) if es else 0:.0f}")
             for bk_name in BASKETS:
                 for h in HOLDS:
                     print(f"    {bk_name:<7} hold {h:3d}m  " + fs(stats(rows_of(es, (bk_name, 1, h, 'bybit only', 10000)), years, t_mid)))
@@ -419,7 +445,7 @@ def cmd_study(a):
     for d in DS:
         for b in (40.0,):
             es = ev.get((d, b), [])
-            for bk_name in ("DUMPED", "BTC"):
+            for bk_name in ("DUMPED", "BTC", "MEMEDUMP"):
                 for h in HOLDS:
                     cells = []
                     for lag in LAGS:
@@ -443,7 +469,7 @@ def cmd_study(a):
             es = ev.get((d, b), [])
             if not es:
                 continue
-            for bk_name in ("DUMPED", "BTC", "ETH", "ALL"):
+            for bk_name in ("DUMPED", "BTC", "ETH", "ALL", "MEMES", "MEMEDUMP"):
                 for h in (60, 240):
                     print(f"  D {d:g}% B {b:g}% {bk_name} hold {h}m ({len(es) / years:.1f} events/yr)")
                     for name, _ in SETS:

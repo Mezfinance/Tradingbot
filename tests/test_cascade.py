@@ -60,3 +60,9 @@ def test_cascade(tmp_path, capsys):
     assert "== study" in out and "all done" in out, out
     assert "=== GRID" in open(d / "cascade.txt").read()
     assert "events done" in open(d / "events.txt").read()
+
+
+def test_meme_base():
+    import cascade as C
+    assert C.meme_base("1000PEPEUSDT") == "PEPE" and C.meme_base("SHIB1000USDT") == "SHIB"
+    assert C.meme_base("1000000MOGUSDT") == "MOG" and C.is_meme("WIFUSDT") and not C.is_meme("BTCUSDT")

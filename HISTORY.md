@@ -634,6 +634,11 @@ Jerome reopened clock buys (memecoin work otherwise shelved). Recap of what we h
 
 
 
+
+## 2026-12-11 ~14:05 UTC: cascade.py meme baskets; first run never reported
+
+Jerome asked for the market-wide cascade result (12-10 commands); /tmp/cs/cascade.txt was not on helper `flush`, cause unknown from here (never started, died, or /tmp wiped on a helper restart). cascade.py (md5 83acc8c8) adds MEMES (every established meme perp at the trigger) and MEMEDUMP (memes that dumped themselves) baskets to GRID, ENTRY LAG and CAPACITY; probe lists the meme perps in the universe. Diagnostic + rerun commands sent in the thread.
+
 ## 2026-12-11 09:15 UTC: carry paper VIP tier floor + header label
 
 Jerome saw 'assumed VIP tier 0' at NAV $100,000. Same code as 12-06 (md5 ceacbd1d): tier = tier_from(CAPITAL + realized), and realized was -$0.3 after the MEME close, so NAV $99,999.70 fell under the $100k VIP 1 line. Now the balance tier uses max(CAPITAL, CAPITAL + realized), so the assumed $100k account is always VIP 1. Report header now reads 'entry: settled 24 h funding sum >= 2%, exit < 1%'. New md5 3d932b09493238967eed26a18adeacd6, 18 tests. Also: the loop went silent 12-09 07:19:28 UTC with no error in paper.log (last lines normal passes); cause not found. Upload = step 19c (4 parts).
