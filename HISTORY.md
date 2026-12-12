@@ -5,6 +5,10 @@ Full dated status history of this repo, moved verbatim out of CLAUDE.md on 2026-
 
 
 
+### 2026-12-12 ~21:40 UTC: Gate test moves to a Unified sub-account; signing fix
+
+Jerome's gate_opps run (main-account read-only key, classic account): unified endpoints 403 'Please open the Unified Account' (expected on classic), estimate_rate 401 INVALID_SIGNATURE, classic /margin/uni/borrowable 0 (no margin collateral). Pick for the real borrow test: BARD (funding pays the long 4.48%/d now, 7.71% settled 24 h, spot 1.6% over the perp, depth $9.5k spot bid / $5k perp ask; GUA/BLUAI spot depth $12-19, SIREN gap-only). Jerome: run it in a Gate sub-account switched to Unified, main account (shortbook futures) untouched. Steps given: create sub-account, ~$150 USDT, Unified, read-only key -> /data/carry/.gatekey (main key moved to .gatekey-main), borrow ~$50 BARD (stop if refused or > ~4%/d), sell, 1x long the same coin qty on BARD_USDT; unwind = close long, buy back > Q, repay. `carrybook/borrow_scan.py` md5 dd450eb653e68db7af6321933a6f140f: GateKey signs the query with raw commas (urlencode safe=','); suspected cause of the 401, unconfirmed until the next probe. Test test_gate_key_signs_raw_commas.
+
 ### 2026-12-12 ~21:30 UTC: gate_opps.py, Gate-only trade finder for a manual borrow test
 
 Jerome: 'I don't know that I can figure out what the max borrowable is. I can definitely borrow coins... The only way to know for sure is to set up a trade and see if it goes through. What's a profitable trade right now? Let's set it up on Gate.' The sandbox cannot reach api.gateio.ws (proxy 403), so no live pick from here: built `carrybook/gate_opps.py` (md5 98a99d9a08fd273f35f70e464fa1304f, stdlib, read-only, imports borrow_scan for get/GateKey) to run on shortbook-paper: Gate spot + perp + uni margin pair coins, rich-spot gap (spot bid over perp ask) and long-paid funding screen, live books for the top 12 (VWAP gap at $50..$1k, 0.5% depth), 24 h settled funding, borrow rate + account borrowable with the key, edge_1d net of 0.1%/0.05% taker both ways and today's spreads; writes /data/carry/bscan/gate_opps.json. Manual trade steps given with the instruction to use a Gate SUB-ACCOUNT (shortbook live on the main account, PREDICT open; never co-mingle). Tests tests/test_gate_opps.py (2).
@@ -693,9 +697,6 @@ Jerome reopened clock buys (memecoin work otherwise shelved). Recap of what we h
 
 
 
-## 2026-12-12 ~21:40 UTC: Gate test moves to a Unified sub-account; signing fix
-
-Jerome's gate_opps run (main-account read-only key, classic account): unified endpoints 403 'Please open the Unified Account' (expected on classic), estimate_rate 401 INVALID_SIGNATURE, classic /margin/uni/borrowable 0 (no margin collateral). Pick for the real borrow test: BARD (funding pays the long 4.48%/d now, 7.71% settled 24 h, spot 1.6% over the perp, depth $9.5k spot bid / $5k perp ask; GUA/BLUAI spot depth $12-19, SIREN gap-only). Jerome: run it in a Gate sub-account switched to Unified, main account (shortbook futures) untouched. Steps given: create sub-account, ~$150 USDT, Unified, read-only key -> /data/carry/.gatekey (main key moved to .gatekey-main), borrow ~$50 BARD (stop if refused or > ~4%/d), sell, 1x long the same coin qty on BARD_USDT; unwind = close long, buy back > Q, repay. `carrybook/borrow_scan.py` md5 dd450eb653e68db7af6321933a6f140f: GateKey signs the query with raw commas (urlencode safe=','); suspected cause of the 401, unconfirmed until the next probe. Test test_gate_key_signs_raw_commas.
 
 ## 2026-12-12 ~21:00 UTC: borrow_log probe result + multi-venue borrow scanner
 
