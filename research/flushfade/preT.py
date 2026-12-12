@@ -148,7 +148,7 @@ def run_xv(a, vset, label, out, summary):
         if size < 100:
             continue
         ca.fee = fundxv.FEES[e["v"]]
-        c = flush.cost_side(size, e["turn60"], None, ca)
+        c = 0.0 if a.gross else flush.cost_side(size, e["turn60"], None, ca)
         af = abs(e["f"]) * 100
         b = next((bb for bb in bks if bb[0] <= af < bb[1]), None)
         if not b:
@@ -183,7 +183,7 @@ def run_rec(a, vset, label, out, summary):
             continue
         used += 1
         sign = "NEG" if f < 0 else "POS"
-        fee = fundxv.FEES[e["v"]]
+        fee = 0.0 if a.gross else fundxv.FEES[e["v"]]
         T = e["T"]
         op = {int(t): o for t, o in (e.get("bars") or [])}
         S = snaps.get(e["id"], {})
@@ -225,6 +225,7 @@ def main(argv=None):
     ap.add_argument("--thr", type=float, default=0.3)
     ap.add_argument("--cap", type=float, default=2000)
     ap.add_argument("--size", type=int, default=2000, help="recorder book VWAP size (the recorder reads 2000/10000/30000)")
+    ap.add_argument("--gross", action="store_true", help="no fees / spread model / impact (book rows keep their VWAP)")
     ap.add_argument("--min-half-spread", type=float, default=0.0003)
     ap.add_argument("--turn-cap", type=float, default=0.02)
     ap.add_argument("--sets", default="bitget,bybit;" + ",".join(fundxv.ACCOUNTS),
@@ -233,7 +234,7 @@ def main(argv=None):
     out = io.StringIO()
     summary = []
     print(f"PRE-SETTLEMENT ENTRY: enter 1/2/3 min before T, exit before T (no funding) or hold through T (funding "
-          f"booked) to +1/2/5/15 min; both funding signs, both sides; |f| >= {a.thr:g}%. "
+          f"booked) to +1/2/5/15 min; both funding signs, both sides; |f| >= {a.thr:g}%{' GROSS (no fees/impact)' if a.gross else ''}. "
           f"Built {time.strftime('%Y-%m-%d %H:%M UTC', time.gmtime())}", file=out)
     for vset in a.sets.split(";"):
         label = vset if len(vset) < 40 else "all accounts"

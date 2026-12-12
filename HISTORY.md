@@ -5,6 +5,9 @@ Full dated status history of this repo, moved verbatim out of CLAUDE.md on 2026-
 
 
 
+### 2026-12-12 ~06:30 UTC: preT first read + `--gross`
+- preT.txt (Jerome): 90 d backtest NEG SHORT loses in every cell (-1m -> T -0.43%, 12% win at 0.3-0.5%), while recorder BAR NEG SHORT -1m/-2m/-3m -> T passes at |f| >= 1% (+0.27..+0.36%, 70-74% win, lo90 > 0, n 80 accounts / 37 bitget+bybit). Likely cause = cost model: backtest charges fee + 0.03% half spread + 0.10 x sqrt(size / daily turnover) per side (~0.3% per side at $2k on a ~$2M/day coin, ~0.75% round trip), recorder BAR charges taker fees only (0.11%). Jerome's ~2% = the H1 column of recorder -3m/-1m -> +15m at 0.3-0.5% (n 23; whole cell +0.7..+0.85%, median ~0, H2 +0.16..+0.19%). preT md5 744bee7f adds `--gross` to split move from cost; rerun + BOOK rows pending.
+
 ### 2026-12-12 ~05:50 UTC: pre-settlement entry backtest (`research/flushfade/preT.py`)
 - Jerome: short the last 1, 2 and 3 minutes before negative funding and exit before paying it; also hold through the funding and exit at +1/2/5/15 min; same on positive funding. `preT.py` (md5 1efdf5fa) on helper fundrift: 90 d backtest (xv files, 1m opens, fee + spread + impact at $2k) + live recorder (real book T-60 s -> T-3 s / +1/2/5/15 min at $2k VWAP, and recorder 1m bars), both signs x both sides x |f| bucket (0.3-0.5 / 0.5-1 / >= 1) x entry -3/-2/-1 x exit, with n/mean/median/win/halves/lo90 (day-block bootstrap); passing cells (n >= 20, lo90 > 0, both halves > 0) listed on top. Recorder has no -2/-3 min book read, so book rows are the 1 min entry only. Results pending (/tmp/fx/preT.txt).
 
