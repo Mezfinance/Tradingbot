@@ -60,3 +60,25 @@ def test_cascade(tmp_path, capsys):
     assert "== study" in out and "all done" in out, out
     assert "=== GRID" in open(d / "cascade.txt").read()
     assert "events done" in open(d / "events.txt").read()
+
+
+def test_meme_base():
+    import cascade as C
+    assert C.meme_base("1000PEPEUSDT") == "PEPE" and C.meme_base("SHIB1000USDT") == "SHIB"
+    assert C.meme_base("1000000MOGUSDT") == "MOG" and C.is_meme("WIFUSDT") and not C.is_meme("BTCUSDT")
+
+
+def test_breadth_core_only():
+    import cascade as C
+    M = 60
+    syms = [f"C{i}USDT" for i in range(C.MIN_COINS)] + ["WIFUSDT"]
+    bars = {}
+    for s in syms:
+        drop = s == "WIFUSDT" or s in syms[:5]  # the extra meme + 5 core coins dump 6%
+        bars[s] = [(t, 1.0, (0.94 if (drop and t >= 30 * M) else 1.0), 1.0) for t in range(0, 40 * M, M)]
+    core = set(syms[:-1])
+    b = 100.0 * 6 / len(syms) - 0.01  # breadth counting WIF would just clear this, core-only stays below
+    assert C.triggers(bars, 3, b) is not None
+    assert C.triggers(bars, 3, b, core) is None
+    t, share, nv, dumped, rs = C.triggers(bars, 3, 100.0 * 5 / len(core) - 0.01, core)
+    assert nv == len(core) and "WIFUSDT" in dumped and "WIFUSDT" in rs

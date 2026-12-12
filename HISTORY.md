@@ -9,6 +9,28 @@ Full dated status history of this repo, moved verbatim out of CLAUDE.md on 2026-
 
 - Jerome asked to clear the funding-drift kill switch after a couple of losses. Two separate stops exist: the KILL file (`stop`, cleared by `resume`) and the day-loss halt (day realised P&L < -10% of start-of-day equity, held in memory, rebuilt from trades.jsonl on every start, so `restart` alone keeps it until 00:00 UTC).
 - trader.py md5 aab049ca: `reset-day --dir D` appends a day_reset row; `ledger()` leaves that day's earlier closes out of the day P&L (live_pnl still counts them); the running book picks it up on `restart`. `status` now prints `day_halted`. Test `test_reset_day_clears_day_loss_but_keeps_live_pnl`; drift + fundxv tests 69 passed.
+### 2026-12-12 ~03:00 UTC: cascade events OOM fix + every-job checkpoint rule (cascade.py md5 365085db)
+
+- Jerome's `cascade.py all` run: bars5 fetched 203 coins (365 d 5m) 23:11-00:06 UTC into /tmp/cs/b5 (149 MB, one file per coin, kept). The `events` step then died silently: events.txt 0 bytes, no cascade process left, ~870 MB free afterwards = OOM kill. Cause: `load_b5` held every coin's year of 5m bars as Python (int, float) tuples (~21M tuples, ~3 GB) on a 1 GB helper.
+- Fix: `load_b5_grid` (core coins only, pass 1 streams first/last time per file, pass 2 fills one float32 array per coin on the shared grid). Synthetic 180 coins x 105k bars: 15 s, peak RSS 95 MB. A stderr line 'events: N core coins loaded ..., scanning' now shows in all.log. Rerunning `all` skips bars5 (per-coin files exist) and win windows already saved.
+- Jerome's standing rule added to CLAUDE.md Conventions: every job checkpoints progress to persistent storage as it goes and resumes on rerun; data on throwaway helpers gets pulled to the Mac after each fetch.
+
+### 2026-12-11 ~10:30 UTC: dip size sweep at hold 4; sizing by dip outflow (sellbuy.py md5 86c4185b)
+
+Jerome: max SOL per trade at hold 4, then 'is pool % the best metric?' -> yes to a dip-outflow sizing alternative. `research/tenx/sellbuy.py --fracs` now takes size specs: `0.01` = 1% of the pool's SOL at N (as before), `out0.10c0.01` = 10% of the SOL the dip took out of the pool at N (SOL at the previous slot end minus SOL at N), capped at 1% of pool SOL. PART 1 prints each size's mean stake in SOL (`~x.xx SOL`). Dip-book row = 'any sell' 20%+ busy. Runs on the Mac (flows-hist + flows-cache, no pulled_all.json there, so later LP pulls are under-counted). Live armed run at the time: 4 trades +0.0101 SOL at 0.3 SOL cap; Jerome moves to hold 4 after 20 trades. Results pending.
+### 2026-12-11 ~13:20 UTC: Dip book: runs, missing trade rows, on-chain wallet balance
+
+- Jerome: the Dip book showed 24 trades while a log showed 30, and is the SOL figure right? The tile counted landed rows in nojito-trades.jsonl over every run (that file is never moved aside, so it holds all armed runs; DIP_MAX_TRADES=20 is per run); the runner logs `[dip #N]` per FIRE (fires count, traded or not) and `[nojito] trade #N` per landed trade restarting each run, so neither log number is a total. A landed trade whose row write failed (`[nojito] trade row failed`) is numbered in the log but has no row. The 'Wallet change' tile was the sum of per-trade wallet deltas, not the wallet: it leaves out dropped-buy fees, transfers and remainder sells landing after the trade's balance read.
+- `boxdip.feed`: trades get `run_no` (a landed row whose n_trades is not above the previous one starts a new run), `runs` (landed, dropped, wallet SOL, last trade number per run), `trade_stats.runs` / `missing_rows` (numbers skipped inside a run). Page: Run and # columns, a per-run line, tile 'Real trades' says landed over all runs + rows missing, tile 'Trade results (sum)' renamed with what it leaves out, new tile 'Wallet balance' = on-chain SOL.
+- `dipship.py` (md5 5aac47ce) `--wallet ADDR` (public address, or DIPSHIP_WALLET) reads getBalance every 60 s on `--rpc` (default public mainnet RPC; never a keyed URL on the command line) into the heartbeat; `--once` prints it. Needs a supermeme deploy + shipper restart with --wallet. Tests 2 new in tests/test_boxdip.py.
+
+### 2026-12-11 ~09:40 UTC: Dip book section on the dashboard (box fires + trades shipped to Fly)
+
+- Jerome: stream the Hetzner box dip runner's log to Fly and show it on the dashboard; own section 'Dip book' (Jerome + coordinator, 09:17 UTC), not under Supermeme.
+- Push, not pull: `deploy/box-patches/dipship.py` (box, stdlib, read-only, niced, one copy via flock /tmp/dipship.lock, md5 d901aedf) tails `/root/ls/prev2/dip-fires.jsonl` (+ `dip-fires-old-*.jsonl` the server already holds part of, all with `--backfill`), `nojito-trades.jsonl` and `dip-measure.log` (first ship = last 256 KB) every 5 s and POSTs complete lines (<= 256 KB per POST) to `https://supermeme.fly.dev/api/boxdip/ingest` with header X-Box-Token (token from `$DIPSHIP_TOKEN` or `~/.dipship_token`). Heartbeat carries the `run_localshred.py` command lines (flags only) so the page shows running / measure / ARMED. Never touches the runner.
+- Server `tradingbot/boxdip.py`: `ingest` (Fly secret `TB_BOXDIP_TOKEN`, 404 when unset, 401 bad token, idempotent per (stream, ident = inode + hash of the first line): repeat ignored, overlap trimmed, gap 409 with the offset; the shipper keeps no state and resumes from the server's offsets; a file moved aside by start_dip10.sh = new segment, history kept); rows stamped `_rx`/`_run`; files `/data/boxdip/{fires,trades}.jsonl`, `log.txt` (trimmed to ~1 MB), `meta.json`. `feed()` = fires joined to their dip_mid results (fire time estimated from the slot, anchored on each run's newest fire receive time, 0.4 s/slot), mid-to-mid stats all / busy (dipsum's filter) / last 24 h, real trades (landed, dropped, wallet SOL sum), log tail, last-heard age. Route in health.py before the dashboard sign-in check (own token).
+- Dashboard: `Dashboard.fetch_boxdip` (thread `dashboard-boxdip`, every 3 s, rebuilt only when the files change or every 30 s), SSE event `boxdip`; top tab 'Dip book' `#/dipbook` (`renderBoxdip`): tiles (runner state, fires, busy mid net, real trades, wallet change), mid-to-mid by group, real trades, recent fires (holds 1-3 + run hold, trap), log tail; note when the token is unset, nothing received, or the box is silent > 60 s. Checked in Playwright with mock data at 1440 / 390 (no JS errors, no overflow).
+- Needs: `fly secrets set TB_BOXDIP_TOKEN=...` + a supermeme deploy (restarts the supermeme machine; canary stays off), then the shipper started on the box. Tests `tests/test_boxdip.py` (5).
 
 ### 2026-12-11 ~08:50 UTC: hourly coins at 0.3% vs 0.5%, per coin (fundiv rules --coin-table)
 
@@ -621,6 +643,20 @@ Jerome reopened clock buys (memecoin work otherwise shelved). Recap of what we h
 - 19:31 UTC Jerome CLOSED cross-venue arb ('not chasing that'; wants the token unlock work). Windowed reads not run; capture stopped and helper `cexarb` to be destroyed. Fix pushed anyway for any future rerun.
 
 
+
+
+
+## 2026-12-11 ~23:15 UTC: cascade.py meme perps below the $2M filter
+
+Jerome's probe listed only 8 meme perps (1000PEPE, DOGE, FARTCOIN, PENGU, SHIB1000, TRUMP, USELESS, WIF): the name matching was fine (1000BONK, POPCAT, MEW, BRETT, GOAT, MOODENG, PNUT, 1000FLOKI, SPX, AI16Z all match), they were just under today's $2M/24h turnover filter. cascade.py md5 0afe5dbe: meme perps kept down to `--meme-min-turn` $200k as extras (universe.json `core` false), traded only in MEMES / MEMEDUMP; breadth, DUMPED and ALL use core coins only (`triggers(..., core)`, events on core 5m series); probe always rewrites universe.json; PUMPFUN added to the meme list. Survivorship caveat: the universe is today's listings and turnover.
+
+## 2026-12-11 ~14:05 UTC: cascade.py meme baskets; first run never reported
+
+Jerome asked for the market-wide cascade result (12-10 commands); /tmp/cs/cascade.txt was not on helper `flush`, cause unknown from here (never started, died, or /tmp wiped on a helper restart). cascade.py (md5 4a587342) adds MEMES (every established meme perp at the trigger) and MEMEDUMP (memes that dumped themselves) baskets to GRID, ENTRY LAG and CAPACITY; probe lists the meme perps in the universe and writes universe.json to --dir (and to --ff if missing, for flush.py books / multi.py xbooks after a wiped /tmp). Diagnostic + rerun commands sent in the thread.
+
+## 2026-12-11 09:15 UTC: carry paper VIP tier floor + header label
+
+Jerome saw 'assumed VIP tier 0' at NAV $100,000. Same code as 12-06 (md5 ceacbd1d): tier = tier_from(CAPITAL + realized), and realized was -$0.3 after the MEME close, so NAV $99,999.70 fell under the $100k VIP 1 line. Now the balance tier uses max(CAPITAL, CAPITAL + realized), so the assumed $100k account is always VIP 1. Report header now reads 'entry: settled 24 h funding sum >= 2%, exit < 1%'. New md5 3d932b09493238967eed26a18adeacd6, 18 tests. Also: the loop went silent 12-09 07:19:28 UTC with no error in paper.log (last lines normal passes); cause not found. Upload = step 19c (4 parts).
 
 ## 2026-12-11 ~01:05 UTC dip arm: live SOL price for MAX_LOSS_USD
 

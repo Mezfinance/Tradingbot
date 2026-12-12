@@ -47,7 +47,46 @@ DS = [3.0, 5.0]
 BS = [25.0, 40.0, 60.0]
 HOLDS = [15, 60, 240]
 LAGS = [1, 3, 5]
-BASKETS = ["BTC", "ETH", "DUMPED", "ALL"]
+BASKETS = ["BTC", "ETH", "DUMPED", "ALL", "MEMES", "MEMEDUMP"]
+# 12-11 Jerome: established meme perps as their own baskets (MEMES = every meme perp at the trigger, MEMEDUMP = the
+# memes that were down >= D% themselves). Bases after stripping Bybit's 1000/1000000 prefixes and 1000 suffix.
+MEME_BASES = {"DOGE", "SHIB", "PEPE", "WIF", "BONK", "FLOKI", "POPCAT", "BRETT", "MEW", "FARTCOIN", "PENGU", "TRUMP",
+              "MOODENG", "GOAT", "PNUT", "SPX", "NEIROCTO", "NEIROETH", "NEIRO", "MOG", "TURBO", "BOME", "MEME",
+              "PEOPLE", "BABYDOGE", "CAT", "DOGS", "ACT", "CHILLGUY", "MELANIA", "PIPPIN", "AI16Z", "PUMP", "MYRO",
+              "SLERF", "WEN", "BAN", "HIPPO", "DEGEN", "TOSHI", "SUNDOG", "PEIPEI", "LADYS", "COQ", "MOCA", "BOOK",
+              "PONKE", "GIGA", "MICHI", "RATS", "ORDI", "SATS", "WOJAK", "ANDY", "APU", "MAGA", "FWOG", "ZEREBRO",
+              "BANANAS31", "GRIFFAIN", "VINE", "USELESS", "TROLL", "HOSICO", "PUMPFUN"}
+
+
+def meme_base(sym):
+    """Bybit symbol -> base for the meme list: 1000PEPEUSDT -> PEPE, SHIB1000USDT -> SHIB, 1000000MOGUSDT -> MOG."""
+    b = sym[:-4] if sym.endswith("USDT") else sym
+    b = b.lstrip("0123456789")
+    if b.endswith("1000"):
+        b = b[:-4]
+    return b
+
+
+def is_meme(sym):
+    return meme_base(sym) in MEME_BASES
+
+
+def get_universe(a):
+    """Core = Bybit USDT perps >= --min-turn 24h turnover (breadth is measured on these only); plus meme perps
+    >= --meme-min-turn as extras (core False): traded in the MEMES / MEMEDUMP baskets, never counted in breadth."""
+    u = flush.universe(min(a.min_turn, a.meme_min_turn))
+    out = []
+    for r in u:
+        core = r["turn24h"] >= a.min_turn or r["symbol"] == "BTCUSDT"
+        if core or is_meme(r["symbol"]):
+            r["core"] = core
+            out.append(r)
+    return out
+
+
+def core_set(d):
+    u = json.load(open(os.path.join(d, "universe.json")))
+    return {r["symbol"] for r in u if r.get("core", True)}
 ACCOUNT_PERPS = ["bybit_perp", "okx_perp", "bitget_perp", "gate_perp", "hl_perp"]
 ALL_PERPS = ACCOUNT_PERPS + ["binance_perp"]
 SETS = [("bybit only", ["bybit_perp"]), ("your accounts", ACCOUNT_PERPS), ("all perps", ALL_PERPS)]
@@ -84,9 +123,18 @@ def klines_iv(sym, start, end, iv):
 
 def cmd_probe(a):
     os.makedirs(a.dir, exist_ok=True)
-    u = flush.universe(a.min_turn)
-    print(f"universe: {len(u)} Bybit USDT perps with 24h turnover >= ${a.min_turn:,.0f}; BTC {'in' if any(r['symbol'] == 'BTCUSDT' for r in u) else 'MISSING'}, "
+    u = get_universe(a)
+    print(f"universe: {sum(1 for r in u if r['core'])} core + {sum(1 for r in u if not r['core'])} extra meme Bybit USDT perps with 24h turnover >= ${a.min_turn:,.0f}; BTC {'in' if any(r['symbol'] == 'BTCUSDT' for r in u) else 'MISSING'}, "
           f"ETH {'in' if any(r['symbol'] == 'ETHUSDT' for r in u) else 'MISSING'}")
+    mm = sorted(r["symbol"] for r in u if is_meme(r["symbol"]))
+    print(f"meme perps in universe: {len(mm)} (>= ${a.meme_min_turn:,.0f}/24h; * = in core): "
+          + " ".join(r["symbol"] + ("*" if r["core"] else "") for r in sorted(u, key=lambda r: r["symbol"]) if is_meme(r["symbol"])))
+    up = os.path.join(a.dir, "universe.json")
+    json.dump(u, open(up, "w"))  # probe starts a run: always the current universe (bars5/win/study read it)
+    fu = os.path.join(a.ff, "universe.json")
+    if os.path.isdir(a.ff) and not os.path.exists(fu):  # flush.py books / multi.py xbooks need it (after a wiped /tmp)
+        json.dump(u, open(fu, "w"))
+        print(f"wrote {fu} (was missing)")
     now = int(time.time()) // B5 * B5
     rows = klines_iv("BTCUSDT", now - 2 * 86400, now, 5)
     print(f"BTCUSDT 5m: {len(rows)} bars in 2 d (expect ~576), last {time.strftime('%m-%d %H:%M', time.gmtime(rows[-1][0])) if rows else '-'} UTC")
@@ -101,7 +149,7 @@ def cmd_bars5(a):
     flush.RATE.gap = 1.0 / a.rps
     os.makedirs(os.path.join(a.dir, "b5"), exist_ok=True)
     up = os.path.join(a.dir, "universe.json")
-    u = json.load(open(up)) if os.path.exists(up) else flush.universe(a.min_turn)
+    u = json.load(open(up)) if os.path.exists(up) else get_universe(a)
     if not os.path.exists(up):
         json.dump(u, open(up, "w"))
     end = int(time.time()) // B5 * B5
@@ -129,41 +177,57 @@ def cmd_bars5(a):
     return 0
 
 
-def load_b5(d):
-    series = {}
+def _b5_files(d, keep=None):
+    out = []
     for fn in sorted(os.listdir(os.path.join(d, "b5"))):
-        if not fn.endswith(".csv.gz"):
-            continue
-        rows = []
-        with gzip.open(os.path.join(d, "b5", fn), "rt") as f:
+        if fn.endswith(".csv.gz") and (keep is None or fn[:-7] in keep):
+            out.append((fn[:-7], os.path.join(d, "b5", fn)))
+    return out
+
+
+def load_b5_grid(d, keep=None):
+    """Memory-lean 5m load (12-12: the old list-of-tuples load needed ~3 GB for 200 coins x 1 y and died on
+    the 1 GB helper). Pass 1 streams each file for its first/last time, pass 2 fills one float32 array per coin
+    on the shared 5m grid (NaN = missing). -> (t0, n, {sym: array('f')})."""
+    files = _b5_files(d, keep)
+    t0 = t1 = None
+    for s, path in files:
+        first = last = None
+        with gzip.open(path, "rt") as f:
             for line in f:
-                t, c, _ = line.split(",")
-                rows.append((int(t), float(c)))
-        if rows:
-            series[fn[:-7]] = rows
-    return series
-
-
-def breadth5(series):
-    """-> grid start t0, per index: (valid coins, list of 15m returns), as arrays per coin (float32, NaN = missing)."""
-    t0 = min(r[0][0] for r in series.values())
-    t1 = max(r[-1][0] for r in series.values())
+                t = int(line.split(",", 1)[0])
+                if first is None:
+                    first = t
+                last = t
+        if first is None:
+            continue
+        t0 = first if t0 is None else min(t0, first)
+        t1 = last if t1 is None else max(t1, last)
+    if t0 is None:
+        return None, 0, {}
     n = (t1 - t0) // B5 + 1
     arrs = {}
-    for s, rows in series.items():
-        ar = array("f", [math.nan]) * n
-        for t, c in rows:
-            ar[(t - t0) // B5] = c
-        arrs[s] = ar
+    for s, path in files:
+        ar = None
+        with gzip.open(path, "rt") as f:
+            for line in f:
+                t, c, _ = line.split(",")
+                if ar is None:
+                    ar = array("f", [math.nan]) * n
+                ar[(int(t) - t0) // B5] = float(c)
+        if ar is not None:
+            arrs[s] = ar
     return t0, n, arrs
 
 
 def cmd_events(a):
-    series = load_b5(a.dir)
-    if not series:
+    core = core_set(a.dir)
+    t0, n, arrs = load_b5_grid(a.dir, core)
+    if not arrs:
         print("no 5m bars (run bars5 first)")
         return 1
-    t0, n, arrs = breadth5(series)
+    series = arrs
+    print(f"events: {len(arrs)} core coins loaded on {n} 5m slots, scanning", file=sys.stderr, flush=True)
     btc = arrs.get("BTCUSDT")
     cand, counts = [], {(d, b): 0 for d in DS for b in BS}
     last_hit = {(d, b): -10 ** 9 for d in DS for b in BS}
@@ -285,8 +349,9 @@ def depth_inputs(ff, cap_mult):
     return books, vm, vdef, dump, len(ratios)
 
 
-def triggers(bars, d, b):
-    """First minute where >= b% of coins are down >= d% over 15 min. -> (t, share, n valid, dumped list) or None."""
+def triggers(bars, d, b, core=None):
+    """First minute where >= b% of core coins are down >= d% over 15 min. -> (t, share, n valid core, dumped list
+    (all coins), returns of all coins) or None. core None = every coin counts."""
     closes = {s: {t: c for t, o, c, v in rows} for s, rows in bars.items()}
     ts = sorted({t for rows in bars.values() for t, *_ in rows})
     for t in ts:
@@ -295,12 +360,13 @@ def triggers(bars, d, b):
             c1, c0 = cs.get(t), cs.get(t - 15 * M)
             if c1 and c0:
                 rs[s] = c1 / c0 - 1
-        if len(rs) < MIN_COINS:
+        rc = rs if core is None else {k: v for k, v in rs.items() if k in core}
+        if len(rc) < MIN_COINS:
             continue
+        share = 100.0 * sum(1 for r in rc.values() if r <= -d / 100) / len(rc)
         dumped = [s for s, r in rs.items() if r <= -d / 100]
-        share = 100.0 * len(dumped) / len(rs)
         if share >= b:
-            return t, share, len(rs), dumped, rs
+            return t, share, len(rc), dumped, rs
     return None
 
 
@@ -362,6 +428,7 @@ def cmd_study(a):
     dump = a.dump_mult if a.dump_mult > 0 else min(1.0, dump_meas) if dump_meas else 1.0
     wdir = os.path.join(a.dir, "win")
     files = sorted(os.listdir(wdir), key=lambda f: int(f[1:].split(".")[0])) if os.path.isdir(wdir) else []
+    core = core_set(a.dir) if os.path.exists(os.path.join(a.dir, "universe.json")) else None
     if not files:
         print("no windows (run events + win first)")
         return 1
@@ -381,12 +448,16 @@ def cmd_study(a):
         bars = {s: [tuple(x) for x in rows] for s, rows in W["bars"].items()}
         for d in DS:
             for b in BS:
-                tr = triggers(bars, d, b)
+                tr = triggers(bars, d, b, core)
                 if not tr:
                     continue
                 t, share, nv, dumped, rs = tr
-                e = {"t": t, "share": share, "nv": nv, "btc": rs.get("BTCUSDT"), "n_dump": len(dumped), "trades": {}}
-                groups = {"BTC": ["BTCUSDT"], "ETH": ["ETHUSDT"], "DUMPED": dumped, "ALL": list(rs)}
+                e = {"t": t, "share": share, "nv": nv, "btc": rs.get("BTCUSDT"), "n_dump": sum(1 for x in dumped if core is None or x in core), "trades": {},
+                     "n_meme": sum(1 for x in rs if is_meme(x)), "n_memedump": sum(1 for x in dumped if is_meme(x))}
+                incore = (lambda x: core is None or x in core)
+                groups = {"BTC": ["BTCUSDT"], "ETH": ["ETHUSDT"], "DUMPED": [x for x in dumped if incore(x)],
+                          "ALL": [x for x in rs if incore(x)],
+                          "MEMES": [x for x in rs if is_meme(x)], "MEMEDUMP": [x for x in dumped if is_meme(x)]}
                 for bk_name, mem in groups.items():
                     for lag in LAGS:
                         for h in HOLDS:
@@ -411,7 +482,8 @@ def cmd_study(a):
         for b in BS:
             es = ev.get((d, b), [])
             print(f"  D {d:g}% B {b:g}%: {len(es)} events ({len(es) / years:.1f}/yr), median coins dumped "
-                  f"{stt.median([e['n_dump'] for e in es]) if es else 0:.0f}")
+                  f"{stt.median([e['n_dump'] for e in es]) if es else 0:.0f}, memes in data / dumped "
+                  f"{stt.median([e['n_meme'] for e in es]) if es else 0:.0f} / {stt.median([e['n_memedump'] for e in es]) if es else 0:.0f}")
             for bk_name in BASKETS:
                 for h in HOLDS:
                     print(f"    {bk_name:<7} hold {h:3d}m  " + fs(stats(rows_of(es, (bk_name, 1, h, 'bybit only', 10000)), years, t_mid)))
@@ -419,7 +491,7 @@ def cmd_study(a):
     for d in DS:
         for b in (40.0,):
             es = ev.get((d, b), [])
-            for bk_name in ("DUMPED", "BTC"):
+            for bk_name in ("DUMPED", "BTC", "MEMEDUMP"):
                 for h in HOLDS:
                     cells = []
                     for lag in LAGS:
@@ -443,7 +515,7 @@ def cmd_study(a):
             es = ev.get((d, b), [])
             if not es:
                 continue
-            for bk_name in ("DUMPED", "BTC", "ETH", "ALL"):
+            for bk_name in ("DUMPED", "BTC", "ETH", "ALL", "MEMES", "MEMEDUMP"):
                 for h in (60, 240):
                     print(f"  D {d:g}% B {b:g}% {bk_name} hold {h}m ({len(es) / years:.1f} events/yr)")
                     for name, _ in SETS:
@@ -476,6 +548,7 @@ def main(argv=None):
         p.add_argument("--dir", default="/tmp/cs")
         p.add_argument("--ff", default="/tmp/ff")
         p.add_argument("--min-turn", type=float, default=2e6)
+        p.add_argument("--meme-min-turn", type=float, default=2e5, help="meme perps kept down to this 24h turnover (baskets only)")
         p.add_argument("--days", type=float, default=365)
         p.add_argument("--rps", type=float, default=6)
         p.add_argument("--threads", type=int, default=3)
