@@ -5,6 +5,12 @@ Full dated status history of this repo, moved verbatim out of CLAUDE.md on 2026-
 
 
 
+### 2026-12-12 ~07:50 UTC: funding at entry vs shortbook squeezes (`research/listings/fund_entry.py`)
+
+Jerome (live PREDICT short squeezed, funding positive from the start): does positive funding at or soon after the listing predict squeezes or losers, and would a simple skip rule help? Evidence only; live book unchanged (Jerome 12-03: leave the shortbook as backtested).
+Free first look from `data/s1_trades.json.gz` (239 Bybit/Gate trades, 187 with real Binance funding; the stored funding is the 7-DAY HOLD SUM, so look-ahead): 7d funding > 0 (longs paid) n 53 mean +8.3% / median +8.4% / win 72% / 5 trades below -20%, vs -5..-1% n 41 +21.9% / 90% win, <= -5% n 52 +12.5%, -1..0 n 41 +11.6%. Hint that crowded-long coins squeeze more, but not usable as an entry rule.
+Built `fund_entry.py` (stdlib, py3.9+, md5 bb0349d0): `fetch` = funding prints from entry-3 d to entry+48 h on Bybit / Gate / Binance (fapi, archive fallback; 1000-prefix symbols tried) + Bybit 5m premium index for the hour before entry, one fsynced line per trade in ~/fundentry/fund.jsonl, rerun resumes; `report` = signals per 8 h (pre = last settled print before entry, causal; first = first print after entry; pred = Bybit predicted rate from the premium index; d1 = first-24 h mean, look-ahead) bucketed < 0 / 0..0.01% baseline / 0.01..0.05% / > 0.05% with mean, median, win, 90% bootstrap, p10, worst, lose>20%, MAE, halves; skip rules > 0 / > 0.01% / > 0.05% with $/yr ($100 per trade), bootstrap 90% range of the P&L change and per-half change; 20 worst trades with signals; `paper` = paper (+ live) trades from consistent copies of the shortbook dbs (predicted funding recorded at entry, first settled print, return). Runs on Jerome's Mac. Results pending.
+
 ### 2026-12-12 ~06:30 UTC: preT first read + `--gross`
 - preT.txt (Jerome): 90 d backtest NEG SHORT loses in every cell (-1m -> T -0.43%, 12% win at 0.3-0.5%), while recorder BAR NEG SHORT -1m/-2m/-3m -> T passes at |f| >= 1% (+0.27..+0.36%, 70-74% win, lo90 > 0, n 80 accounts / 37 bitget+bybit). Likely cause = cost model: backtest charges fee + 0.03% half spread + 0.10 x sqrt(size / daily turnover) per side (~0.3% per side at $2k on a ~$2M/day coin, ~0.75% round trip), recorder BAR charges taker fees only (0.11%). Jerome's ~2% = the H1 column of recorder -3m/-1m -> +15m at 0.3-0.5% (n 23; whole cell +0.7..+0.85%, median ~0, H2 +0.16..+0.19%). preT md5 744bee7f adds `--gross` to split move from cost; rerun + BOOK rows pending.
 
