@@ -1487,3 +1487,25 @@ def test_addtrade_manual_rows_counted_in_ledger(tmp_path, monkeypatch, capsys):
     with pytest.raises(SystemExit):                    # second run refuses a duplicate
         addtrade.main()
     assert len((d / "trades.jsonl").read_text().splitlines()) == 3
+
+
+def test_reset_day_clears_day_loss_but_keeps_live_pnl(tmp_path, capsys):
+    import time as _t
+    d = tmp_path / "b"
+    d.mkdir()
+    day = "2026-12-12"
+    t0 = 1797040000          # 2026-12-12 ~01:46 UTC
+    rows = [{"k": "close", "t": t0, "id": "a", "v": "bybit", "net": -80.0, "mode": "LIVE"},
+            {"k": "close", "t": t0 + 60, "id": "b", "v": "bitget", "net": -60.0, "mode": "LIVE"}]
+    (d / "trades.jsonl").write_text("".join(json.dumps(r) + "\n" for r in rows))
+    lp, dp = tr.ledger(tr.load(str(d)), day)
+    assert dp == -140.0
+    with open(d / "trades.jsonl", "a") as fh:
+        fh.write(json.dumps({"k": "day_reset", "t": t0 + 120}) + "\n")
+        fh.write(json.dumps({"k": "close", "t": t0 + 600, "id": "c", "v": "bybit", "net": 10.0, "mode": "LIVE"}) + "\n")
+    lp, dp = tr.ledger(tr.load(str(d)), day)
+    assert dp == 10.0 and lp == {"bybit": -70.0, "bitget": -60.0}
+    lp, dp = tr.ledger(tr.load(str(d)), "2026-12-13")     # a reset on another day changes nothing there
+    assert dp == 0.0
+    tr.main(["reset-day", "--dir", str(d)])
+    assert "day_reset written" in capsys.readouterr().out

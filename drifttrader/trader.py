@@ -28,7 +28,7 @@ BITGET_DRIFT_KEY/_SECRET/_PASSPHRASE, HL_DRIFT_ADDRESS/_SECRET.
 
   python trader.py run --dir /data/drift          # main loop (nohup ... &)
   python trader.py status|report --dir /data/drift
-  python trader.py stop|resume|flatten --dir /data/drift
+  python trader.py stop|resume|reset-day|flatten --dir /data/drift   (reset-day = clear today's day-loss halt, then restart)
   python trader.py check --dir /data/drift        # read-only: public reach per venue, signed balance where keys exist
   python trader.py books                          # is each paper book running? (+ the feed process)
   python trader.py serve                          # read-only feed of the books for the dashboard ([::]:8090/api/feed)
@@ -1983,7 +1983,15 @@ def dedupe(rows):
 def ledger(rows, day):
     """(realised LIVE net per venue, net of every close on UTC date `day`) from a book's rows."""
     lp, dp = {}, 0.0
+    # 12-12 (Jerome cleared a day-loss halt): closes on `day` before the latest day_reset row of that day leave the
+    # day P&L (they stay in live_pnl)
+    cut = max([r.get("t", 0) for r in rows if r.get("k") == "day_reset" and day
+               and time.strftime("%Y-%m-%d", time.gmtime(r.get("t", 0))) == day] or [0])
     for r in rows:
+        if r.get("k") in ("fund", "close") and r.get("t", 0) < cut:
+            if r.get("k") == "close" and r.get("net") is not None and r.get("mode") == "LIVE":
+                lp[r["v"]] = lp.get(r["v"], 0.0) + r["net"]
+            continue
         if r.get("k") == "fund" and r.get("adj") is not None:      # paid-funding correction (paper BOTH books)
             if day and time.strftime("%Y-%m-%d", time.gmtime(r.get("t", 0))) == day:
                 dp += r["adj"]
@@ -2713,6 +2721,8 @@ def cmd_status(a):
     st["live_pnl_total"] = round(sum(lp.values()), 4) if lp else None
     if day.get("d"):
         st["day"] = {**day, "pnl": round(dp, 4)}
+        pct = float(((start or {}).get("cfg") or {}).get("day_loss_pct") or 10)
+        st["day_halted"] = bool(day.get("start")) and day.get("d") == today and dp < -pct / 100 * day["start"]
     print(json.dumps({"mode": mode, "mode_from": f"last start row {since}" if since else "this shell's env (no start row)",
                       "killed": os.path.exists(os.path.join(a.dir, "KILL")), **st,
                       **({"day_note": note} if note else {})}, indent=1))
@@ -2729,6 +2739,16 @@ def cmd_resume(a):
     if os.path.exists(p):
         os.remove(p)
     print("KILL cleared")
+
+
+def cmd_reset_day(a):
+    """12-12 (Jerome): clear today's day-loss halt. Appends a day_reset row to trades.jsonl, so today's closes before it
+    leave the day P&L (live P&L keeps them). The running book reads it on its next start: run `restart` after this."""
+    t = time.time()
+    with open(os.path.join(a.dir, "trades.jsonl"), "a") as fh:
+        fh.write(json.dumps({"k": "day_reset", "t": t, "by": "hand"}, separators=(",", ":")) + "\n")
+    print(f"day_reset written {time.strftime('%Y-%m-%d %H:%M:%S UTC', time.gmtime(t))}: "
+          "restart the book so the running process drops the halt")
 
 
 def cmd_flatten(a):
@@ -2834,7 +2854,7 @@ def cmd_check(a):
 
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
-    ap.add_argument("cmd", choices=["run", "status", "report", "stop", "resume", "flatten", "check", "mexc-probe", "bitget-probe", "bybit-probe", "bybit-fills", "serve", "books", "end", "restart", "audit", "replay", "backfill"])
+    ap.add_argument("cmd", choices=["run", "status", "report", "stop", "resume", "reset-day", "flatten", "check", "mexc-probe", "bitget-probe", "bybit-probe", "bybit-fills", "serve", "books", "end", "restart", "audit", "replay", "backfill"])
     ap.add_argument("--dirs", default="/data/drift_live,/data/drift_live_paper,/data/drift,/data/drift_both10s,/data/drift_fade1,/data/drift_fade2,/data/drift_fade15", help="serve/books: book dirs")
     ap.add_argument("--port", type=int, default=8090, help="serve: port")
     ap.add_argument("--host", default="::", help="serve: bind address (:: = Fly private network)")

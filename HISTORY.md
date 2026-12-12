@@ -5,6 +5,11 @@ Full dated status history of this repo, moved verbatim out of CLAUDE.md on 2026-
 
 
 
+### 2026-12-12 ~05:30 UTC: clear the live drift book's day-loss halt (reset-day)
+
+- Jerome asked to clear the funding-drift kill switch after a couple of losses. Two separate stops exist: the KILL file (`stop`, cleared by `resume`) and the day-loss halt (day realised P&L < -10% of start-of-day equity, held in memory, rebuilt from trades.jsonl on every start, so `restart` alone keeps it until 00:00 UTC).
+- trader.py md5 aab049ca: `reset-day --dir D` appends a day_reset row; `ledger()` leaves that day's earlier closes out of the day P&L (live_pnl still counts them); the running book picks it up on `restart`. `status` now prints `day_halted`. Test `test_reset_day_clears_day_loss_but_keeps_live_pnl`; drift + fundxv tests 69 passed.
+
 ### 2026-12-11 ~08:50 UTC: hourly coins at 0.3% vs 0.5%, per coin (fundiv rules --coin-table)
 
 - Jerome: pull the hourly-coin data at the 0.3% bar, backtest too, side by side with 0.5%. He is not worried if the upside comes from a few trending coins (trending coins are where the money is).
