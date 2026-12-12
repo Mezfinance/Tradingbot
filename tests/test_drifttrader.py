@@ -1003,6 +1003,10 @@ def test_min_interval_filter_and_restart_override(monkeypatch):
     assert cfg.min_interval_h == 4
     env = T.restart_env({"thr": 0.5, "min_interval_h": 0.0}, {"DRIFT_MIN_INTERVAL_H": "4", "PATH": "x"})
     assert env["DRIFT_MIN_INTERVAL_H"] == "4" and env["DRIFT_THR"] == "0.5"
+    env = T.restart_env({"mode": "fade", "side": "both", "min_interval_h": 0.0},
+                        {"DRIFT_SIDE": "short", "DRIFT_MIN_INTERVAL_H": "4"})
+    c2 = T.Cfg(env)
+    assert c2.side == "short" and c2.min_interval_h == 4             # 12-12: DRIFT_SIDE overrides on restart
 
 
 def test_watch_list_marks_short_interval_coins_skipped(tmp_path, monkeypatch):

@@ -5,6 +5,10 @@ Full dated status history of this repo, moved verbatim out of CLAUDE.md on 2026-
 
 
 
+### 2026-12-12 ~10:25 UTC: live drift book short fades only, 4 h+ coins only (Jerome)
+
+Jerome: the live book is down ~30% today. Hourly-funding coin squeezes did it (BARD hourly shorts 12-11 13:15-17:15 UTC, BARD/BTW shorts 08:15 UTC 12-12 -$98/-$85), plus a 4 h EVAA LONG fade at 00:15 UTC (-$165). His call: hourly coins OFF (DRIFT_MIN_INTERVAL_H=4) and the long side OFF (DRIFT_SIDE=short) on drift_live + drift_live_paper. trader.py md5 19768020: DRIFT_SIDE added to RESTART_OVERRIDE (restart ignored it before). The 10% day halt is checked only before new entries and counts closed P&L only, so a single settlement batch can blow past it; a cap on the batch's summed worst-case stop loss was offered, not built.
+
 ### 2026-12-12 ~06:30 UTC: preT first read + `--gross`
 - preT.txt (Jerome): 90 d backtest NEG SHORT loses in every cell (-1m -> T -0.43%, 12% win at 0.3-0.5%), while recorder BAR NEG SHORT -1m/-2m/-3m -> T passes at |f| >= 1% (+0.27..+0.36%, 70-74% win, lo90 > 0, n 80 accounts / 37 bitget+bybit). Likely cause = cost model: backtest charges fee + 0.03% half spread + 0.10 x sqrt(size / daily turnover) per side (~0.3% per side at $2k on a ~$2M/day coin, ~0.75% round trip), recorder BAR charges taker fees only (0.11%). Jerome's ~2% = the H1 column of recorder -3m/-1m -> +15m at 0.3-0.5% (n 23; whole cell +0.7..+0.85%, median ~0, H2 +0.16..+0.19%). preT md5 744bee7f adds `--gross` to split move from cost; rerun + BOOK rows pending.
 

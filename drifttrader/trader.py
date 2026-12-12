@@ -2294,7 +2294,8 @@ CFG_ENV = {"thr": "DRIFT_THR", "venue_thr": "DRIFT_VENUE_THR", "venues": "DRIFT_
 
 
 RESTART_OVERRIDE = ("DRIFT_MIN_INTERVAL_H", "DRIFT_MAX_NOTIONAL", "DRIFT_SIZE_X", "DRIFT_THR", "DRIFT_VENUES",
-                    "DRIFT_HOURLY_THR")   # other stray DRIFT_* in the caller's env are ignored
+                    "DRIFT_HOURLY_THR", "DRIFT_SIDE")   # other stray DRIFT_* in the caller's env are ignored
+# 12-12 DRIFT_SIDE added (Jerome after the hourly-squeeze day: live short fades only, 4 h+ coins only)
 
 
 def restart_env(cfg, base):
