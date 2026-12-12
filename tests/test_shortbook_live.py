@@ -257,3 +257,46 @@ def test_gate_refuses_dual_mode():
         assert False
     except LiveError as e:
         assert "dual" in str(e)
+
+
+def test_live_close_covers_one_short_and_books_it():
+    c = Clock()
+    by = FakeVenue("bybit")
+    lb, s = live(c, {"bybit": by})
+    c.t += 10
+    paper(s, 1, "AAA", c.t, {"bybit": {"symbol": "AAAUSDT"}})
+    paper(s, 2, "BBB", c.t, {"bybit": {"symbol": "BBBUSDT"}})
+    lb.sync()
+    out = lb.close("aaa")
+    r = {x["base"]: x for x in lb.rows()}
+    assert r["AAA"]["status"] == "closed" and r["AAA"]["pnl_usd"] is not None
+    assert r["BBB"]["status"] == "open" and not lb.halted() and [x[0] for x in by.covers] == ["AAAUSDT"]
+    assert s.q("SELECT status FROM positions WHERE id=1")[0]["status"] == "open"     # paper book untouched
+    assert "error" in lb.close("ZZZ") and out["closed"][0]["base"] == "AAA"
+
+
+def test_short_closed_in_app_books_bybit_closed_pnl():
+    c = Clock()
+    by = FakeVenue("bybit")
+    by.last_close = lambda sym, since: {"status": "closed_outside", "units": 50.0, "qty": 50.0, "px": 1.5, "fee": 0.03}
+    lb, s = live(c, {"bybit": by})
+    c.t += 10
+    paper(s, 1, "AAA", c.t, {"bybit": {"symbol": "AAAUSDT"}})
+    lb.sync()
+    by.short.clear()                                                 # closed by hand in the app
+    by.cover = lambda sym, link: {"status": "flat", "qty": 0.0, "px": 0.0, "fee": 0.0, "units": 0.0}
+    lb.close("AAA")
+    r = lb.rows()[0]
+    assert r["status"] == "closed" and r["exit_px"] == 1.5 and abs(r["pnl_usd"] - (50 * 0.5 - 0.05 - 0.03)) < 1e-9
+    assert "outside" in r["note"]
+
+
+def test_bybit_last_close_reads_closed_pnl():
+    def handler(req):
+        assert req.url.path == "/v5/position/closed-pnl" and req.url.params["symbol"] == "AAAUSDT"
+        return httpx.Response(200, json={"retCode": 0, "result": {"list": [
+            {"closedSize": "30", "cumExitValue": "45", "closeFee": "0.02"},
+            {"closedSize": "20", "cumExitValue": "32", "closeFee": "0.01"}]}})
+    v = BybitLive("k", "s", client=httpx.Client(transport=httpx.MockTransport(handler)))
+    o = v.last_close("AAAUSDT", 1_800_000_000)
+    assert o["units"] == 50 and abs(o["px"] - 77 / 50) < 1e-12 and abs(o["fee"] - 0.03) < 1e-12

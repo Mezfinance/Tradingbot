@@ -5,6 +5,10 @@ Full dated status history of this repo, moved verbatim out of CLAUDE.md on 2026-
 
 
 
+### 2026-12-12 ~20:40 UTC: shortbook `live-close BASE`
+
+- Jerome briefly wanted to close the live PREDICT short by hand (Bybit converting its pre-market perp to a standard perp), then decided to hold the full 7 days; PREDICT is on Gate anyway, so the Bybit conversion doesn't touch it. Built for next time (not deployed): `python -m shortbook live-close BASE` covers one live short now and books it; if it was already closed in the Bybit app, Bybit's closed-P&L record is booked (Gate app closes still book pnl None). Mirror symbol tracking: the live row keeps the symbol it opened with, so a venue symbol rename would make the 7-day cover see 'flat'; Bybit pre-market conversions keep the symbol (not verified here). Tests: 3 new in test_shortbook_live.py.
+
 ### 2026-12-12 ~10:40 UTC: capital transfers in the drift ledger (`drifttrader/transfer.py`)
 
 Jerome moved $100 out of the live drift Bitget account to fund the Solana dip wallet and asked for the accounting. `drifttrader/transfer.py` (md5 05fe7a7c, stdlib, dry run unless --apply, backup) appends {k: transfer, t, v, usd, note} to trades.jsonl (usd < 0 = withdrawal). `ledger` (live_pnl, day P&L, 10% halt) reads close/fund rows only, so a transfer never counts as a loss; trader.py md5 6ecb5bf8 `book_feed` adds transfers to the NAV / equity curve and per-venue equity and lists them under `transfers`, so the dashboard NAV tracks the real account. Sizing reads live venue equity, so it shrinks by the $100 on its own. Today's day start (re-read ~10:22 UTC) is left as is. Needs trader.py push + serve restart (the live book itself needs no restart). Test `test_transfer_moves_nav_not_pnl`.
