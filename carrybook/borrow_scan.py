@@ -7,8 +7,8 @@ Two questions, logged every SCAN_POLL_S (300) to SCAN_DIR (/data/carry/bscan), a
     lendable supply each venue shows and its borrow rate:
       binance  /sapi/v1/margin/available-inventory (MARGIN pool, signed READ-ONLY key in .bnkey) + next hourly rate
       bybit    /v5/spot-margin-trade/flexible-available-inventory (signed; key from env or .bykey) + VIP-1 table rate
-      okx      /api/v5/finance/savings/lending-rate-summary (public; avgAmt = 24 h average lent in OKX's lending market,
-               a proxy for supply, not a borrow quote)
+      okx      /api/v5/finance/savings/lending-rate-summary (public; RATE ONLY: the 12-12 probe showed avgAmt empty for
+               every currency incl. BTC, so OKX gives no amount; logged as qty 'rate', left out of the $ shares)
       bitfinex /v2/funding/stats/f{COIN}/hist (public; offered funding minus funding used = unused offers)
       gate     /api/v4/margin/uni/currency_pairs (public; borrowable FLAG only, no amount without a key)
  2. Spot-rich moments (the basisrev trade: sell rich spot with borrowed coins, long the perp): bulk tickers of
@@ -291,10 +291,11 @@ class Okx:
         out = {}
         for c in coins:
             x = rows.get(c)
-            if not x: out[c] = (0.0, None); continue
-            amt = f(x.get("avgAmt"))
+            if not x: continue                     # absent = unknown, never 0
+            amt = f(x.get("avgAmt"))               # empty on every row seen (12-12 probe)
             est = f(x.get("estRate")) or f(x.get("avgRate"))
-            out[c] = (amt, None if est is None else est * 100 / 365)   # rates are annual fractions (to confirm on probe)
+            out[c] = ("rate" if amt is None else amt,
+                      None if est is None else est * 100 / 365)   # annual fraction (0.005 = 0.5 %/yr), unconfirmed
         return out
 
 
@@ -392,7 +393,7 @@ def cycle(state, venues=None, extra=()):
         for v, d in sup.items():
             if c not in d or d[c][0] is None: lend[v] = None; continue
             q, r = d[c]
-            usd = None if q is None or q == "flag" or px is None else round(q * px)
+            usd = None if q is None or isinstance(q, str) or px is None else round(q * px)
             lend[v] = dict(qty=q, usd=usd, rate_pd=None if r is None else round(r, 4))
         rows.append(dict(t="borrow", ts=round(now), coin=c, px=px, why=why, spot=sorted(v for v in spot if c in spot[v]),
                          lend=lend))
@@ -444,6 +445,7 @@ def run():
 
 # ------------------------------------------------------------ summary
 VENUES = ("binance", "bybit", "okx", "bitfinex", "gate")
+NO_AMT = ("gate", "okx")   # flag / rate only: never counted in $ shares or the ANY row
 
 
 def summary(path=OUT, since_h=None, out=print):
@@ -470,13 +472,17 @@ def summary(path=OUT, since_h=None, out=print):
                 fl = sum(1 for x in xs if x["qty"] == "flag")
                 out(f"{v:9} {len(xs):>6} {'':>7} {'':>7} {'':>10} {'':>9}  borrowable flag on {fl / len(xs):.0%} (amount needs a key)")
                 continue
+            if v == "okx" and all(x["qty"] == "rate" for x in xs):
+                rr = [x["rate_pd"] for x in xs if x["rate_pd"] is not None]
+                out(f"{v:9} {len(xs):>6} {'':>7} {'':>7} {'':>10} {'-' if not rr else f'{st.median(rr):.4f}':>9}  rate only, OKX publishes no amount")
+                continue
             us = [x["usd"] or 0 for x in xs]
             rates = [x["rate_pd"] for x in xs if x["rate_pd"] is not None and (x["usd"] or 0) > 0]
             note = {"okx": "24 h avg lent (supply proxy)", "bitfinex": "unused funding offers",
                     "binance": "platform margin pool", "bybit": "available inventory"}[v]
             out(f"{v:9} {len(xs):>6} {sum(u >= 1000 for u in us) / len(us):>7.0%} {sum(u >= 5000 for u in us) / len(us):>7.0%}"
                 f" {st.median(us):>10,.0f} {'-' if not rates else f'{st.median(rates):.3f}':>9}  {note}")
-        anyv = [max([(r['lend'].get(v) or {}).get('usd') or 0 for v in VENUES if v != "gate"]) for r in rows]
+        anyv = [max([(r['lend'].get(v) or {}).get('usd') or 0 for v in VENUES if v not in NO_AMT]) for r in rows]
         if anyv:
             out(f"{'ANY':9} {len(anyv):>6} {sum(u >= 1000 for u in anyv) / len(anyv):>7.0%} {sum(u >= 5000 for u in anyv) / len(anyv):>7.0%}"
                 f" {st.median(anyv):>10,.0f}")
@@ -498,8 +504,8 @@ def summary(path=OUT, since_h=None, out=print):
     cap_rows = []
     for e in sorted(eps, key=lambda e: e[0]["ts"]):
         s = e[0]; sv = s["spot_venue"]
-        own = (s["lend"].get(sv) or {}).get("usd") if sv in VENUES else None
-        oth = max([((s["lend"].get(v) or {}).get("usd") or 0, v) for v in VENUES if v not in (sv, "gate")], default=(0, "-"))
+        own = (s["lend"].get(sv) or {}).get("usd") if sv in VENUES and sv not in NO_AMT else None
+        oth = max([((s["lend"].get(v) or {}).get("usd") or 0, v) for v in VENUES if v != sv and v not in NO_AMT], default=(0, "-"))
         dur = (e[-1]["ts"] - s["ts"]) / 60 + POLL_S / 60
         cap_rows.append((s, own, dur))
         out(f"{s['coin']:9} {sv:8} {time.strftime('%m-%d %H:%M', time.gmtime(s['ts'])):11} {dur:>5.0f} {s['prem_pct']:>6.2f}"

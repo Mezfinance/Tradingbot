@@ -5,6 +5,10 @@ Full dated status history of this repo, moved verbatim out of CLAUDE.md on 2026-
 
 
 
+### 2026-12-12 ~21:10 UTC: borrow_scan OKX fix (rate only)
+
+Jerome's borrow_scan probe: all 7 spot + 7 perp quote venues answered (spot binance 421 / bybit 376 / okx 491 / gate 1964 / bitget 585 / kucoin 808 / mexc 1256), both keys loaded, no errors, 32 coins watched, 4 spot-rich moments (SIREN gate +6.6%, DRIFT mexc +8.5%, ESPORTS mexc +18.7%, GUA gate +15.0%), none with lendable supply on Binance/Bybit/Bitfinex (Gate flag yes, amount needs a key). The raw OKX lending-rate-summary row has avgAmt "" even for BTC, so the OKX zeros were an artefact (absent coins were also mapped to 0). `carrybook/borrow_scan.py` md5 4884d7ee7cac2ecc6a33de418b9ec7c3: OKX logged as qty 'rate' with rate_pd (estRate annual fraction x 100 / 365, unconfirmed), absent coins left out, OKX + Gate excluded from the $ shares, the ANY row and the best-other-venue column. Test added (6 in test_borrow_scan.py).
+
 ### 2026-12-12 ~20:40 UTC: shortbook `live-close BASE`
 
 - Jerome briefly wanted to close the live PREDICT short by hand (Bybit converting its pre-market perp to a standard perp), then decided to hold the full 7 days; PREDICT is on Gate anyway, so the Bybit conversion doesn't touch it. Built for next time (not deployed): `python -m shortbook live-close BASE` covers one live short now and books it; if it was already closed in the Bybit app, Bybit's closed-P&L record is booked (Gate app closes still book pnl None). Mirror symbol tracking: the live row keeps the symbol it opened with, so a venue symbol rename would make the 7-day cover see 'flat'; Bybit pre-market conversions keep the symbol (not verified here). Tests: 3 new in test_shortbook_live.py.

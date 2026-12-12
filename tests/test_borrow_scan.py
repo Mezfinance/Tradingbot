@@ -69,3 +69,25 @@ def test_unknown_supply_is_left_out(monkeypatch):
     rows, _ = bs.cycle({}, venues=venues)
     eul = [r for r in rows if r["t"] == "borrow" and r["coin"] == "EUL"][0]
     assert eul["lend"]["binance"] is None
+
+
+def test_okx_is_rate_only_and_absent_is_unknown(monkeypatch, tmp_path):
+    reply = {"data": [{"ccy": "BTC", "avgAmt": "", "avgAmtUsd": "", "estRate": "0.005", "avgRate": "0.005"},
+                      {"ccy": "EUL", "avgAmt": "", "estRate": "0.0365"}]}
+    monkeypatch.setattr(bs, "get", lambda *a, **k: reply)
+    s = bs.Okx().supply(["BTC", "EUL", "MEME"])
+    assert s["EUL"][0] == "rate" and abs(s["EUL"][1] - 0.01) < 1e-9
+    assert "MEME" not in s                       # absent coin = unknown, not 0
+    fake_env(monkeypatch)
+    class Exact:
+        keys = True
+        def supply(self, coins): return dict(s)
+    venues = {"okx": Exact(), "binance": V({"EUL": (1000.0, 0.2)})}
+    rows, _ = bs.cycle({}, venues=venues)
+    eul = [r for r in rows if r["t"] == "borrow" and r["coin"] == "EUL"][0]
+    assert eul["lend"]["okx"] == {"qty": "rate", "usd": None, "rate_pd": 0.01}
+    f = tmp_path / "scan.jsonl"
+    f.write_text("\n".join(json.dumps(r) for r in rows) + "\n")
+    lines = []
+    bs.summary(str(f), out=lines.append)
+    assert any("rate only, OKX publishes no amount" in x for x in lines), lines
