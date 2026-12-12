@@ -1542,3 +1542,25 @@ def test_reset_day_rebases_day_start(tmp_path, capsys):
     assert b3.day == {"d": "2026-12-13", "start": 1100.0, "pnl": 0.0}
     tr.main(["reset-day", "--dir", str(d), "--start", "1197"])
     assert "day start set to 1,197.00" in capsys.readouterr().out
+
+
+def test_transfer_moves_nav_not_pnl(tmp_path, monkeypatch):
+    import sys as _s
+    _s.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "drifttrader"))
+    import transfer as TF
+    import time
+    d = tmp_path / "drift_live"
+    d.mkdir()
+    t0 = 1797000000.0
+    rows = [{"k": "start", "t": t0, "cfg": {"real": True, "venues": ["bitget", "bybit"], "mode": "fade"}},
+            {"k": "beat", "t": t0 + 1, "day": {"d": "x", "start": 1000.0}},
+            {"k": "close", "t": t0 + 10, "id": "bitget|A|1", "v": "bitget", "sym": "A", "net": -20.0, "mode": "LIVE"},
+            TF.row_for("bitget", -100, "to dip wallet", t=t0 + 20)]
+    (d / "trades.jsonl").write_text("".join(json.dumps(r) + "\n" for r in rows))
+    day = time.strftime("%Y-%m-%d", time.gmtime(t0 + 10))
+    lp, dp = tr.ledger(tr.load(str(d)), day)
+    assert lp == {"bitget": -20.0} and dp == -20.0                      # transfer is not trading P&L
+    f = tr.book_feed(str(d))
+    assert f["nav_usd"] == 880.0 and f["equity"][-1][1] == 880.0       # NAV follows the real account
+    assert f["eq"]["bitget"] == 380.0 and f["stats"]["ALL"]["net"] == -20.0
+    assert f["transfers"][0]["usd"] == -100.0

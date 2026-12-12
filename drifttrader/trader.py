@@ -2202,9 +2202,12 @@ def book_feed(d, now=time.time):
             or ((st.get("day") or {}).get("start") or None)
         if live_start:
             start_usd = live_start
+    # 12-12 (Jerome moved $100 out of the Bitget drift account): transfer rows (drifttrader/transfer.py) move NAV and
+    # per-venue equity but never live_pnl / day P&L / the halt (those read close/fund rows only)
+    transfers = [r for r in rows if r.get("k") == "transfer"]
     curve, nav = [], start_usd
-    for r in closes:
-        nav += r.get("net") or 0.0
+    for r in sorted(closes + transfers, key=lambda x: x.get("t") or 0):
+        nav += (r.get("usd") or 0.0) if r.get("k") == "transfer" else (r.get("net") or 0.0)
         curve.append([r.get("t"), round(nav, 2)])
     enters = {r.get("id"): r for r in rows if r.get("k") == "enter"}
     out_closes = []
@@ -2223,7 +2226,8 @@ def book_feed(d, now=time.time):
             if r.get("period") != periods[-1]:
                 eq[r.get("v")] = eq.get(r.get("v"), start_eq) + (r.get("net") or 0.0)
     if live_start:
-        eq = {v: live_start / len(venues) + sum(r.get("net") or 0.0 for r in by.get(v, [])) for v in venues}
+        eq = {v: live_start / len(venues) + sum(r.get("net") or 0.0 for r in by.get(v, []))
+              + sum(r.get("usd") or 0.0 for r in transfers if r.get("v") == v) for v in venues}
         start_eq = live_start / len(venues)
     first_t = next((r.get("t") for r in rows if r.get("t")), None)
     return {"name": name, "dir": d, "exists": True, "cfg": cfg,
@@ -2237,6 +2241,8 @@ def book_feed(d, now=time.time):
             "open": list((st.get("open") or {}).values()), "stats": {"ALL": _stats(closes),
             **{v: _stats(rs) for v, rs in sorted(by.items())}}, "closes": out_closes, "equity": curve,
             "skips": dict(sorted(skips.items(), key=lambda x: -x[1])),
+            "transfers": [{"t": r.get("t"), "v": r.get("v"), "usd": r.get("usd"), "note": r.get("note")}
+                          for r in transfers],
             "errors": sum(1 for r in rows if r.get("k") == "error"),
             "stops": sum(1 for r in rows if r.get("k") == "stop"),
             "settlements_seen": len(closes) + sum(skips.values()),
