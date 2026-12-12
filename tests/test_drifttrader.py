@@ -1509,3 +1509,32 @@ def test_reset_day_clears_day_loss_but_keeps_live_pnl(tmp_path, capsys):
     assert dp == 0.0
     tr.main(["reset-day", "--dir", str(d)])
     assert "day_reset written" in capsys.readouterr().out
+
+
+def test_reset_day_rebases_day_start(tmp_path, capsys):
+    d = tmp_path / "b"
+    d.mkdir()
+    t0 = 1797040000          # 2026-12-12 ~01:46 UTC
+    clock = [t0 + 3600]
+    cfg = tr.Cfg()
+    (d / "state.json").write_text(json.dumps({"day": {"d": "2026-12-12", "start": 1350.83, "pnl": 0.0}}))
+    (d / "trades.jsonl").write_text(json.dumps({"k": "day_reset", "t": t0, "start": 1197}) + "\n")
+    b = tr.Book(str(d), cfg, now=lambda: clock[0])
+    assert b.day["start"] == 1197.0
+    b.roll_day(5000.0)                       # same day: pinned start kept
+    assert b.day["start"] == 1197.0
+    assert json.loads((d / "state.json").read_text())["day"]["start"] == 1197.0
+    b2 = tr.Book(str(d), cfg, now=lambda: clock[0])   # restart: reset applied once, kept
+    assert b2.day["start"] == 1197.0
+    # reset without --start: start re-read from venues at the next entry check
+    with open(d / "trades.jsonl", "a") as fh:
+        fh.write(json.dumps({"k": "day_reset", "t": t0 + 60}) + "\n")
+    b3 = tr.Book(str(d), cfg, now=lambda: clock[0])
+    assert b3.day["start"] == 0.0 and not b3.day_halted()
+    b3.roll_day(1201.5)
+    assert b3.day["start"] == 1201.5
+    clock[0] = t0 + 86400                    # next day rolls normally
+    b3.roll_day(1100.0)
+    assert b3.day == {"d": "2026-12-13", "start": 1100.0, "pnl": 0.0}
+    tr.main(["reset-day", "--dir", str(d), "--start", "1197"])
+    assert "day start set to 1,197.00" in capsys.readouterr().out

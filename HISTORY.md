@@ -5,6 +5,10 @@ Full dated status history of this repo, moved verbatim out of CLAUDE.md on 2026-
 
 
 
+### 2026-12-12 ~05:45 UTC: drift day start equity re-base (`reset-day --start`)
+- Jerome: status showed day start 1350.83 after the halt reset, real equity $1,197. Source: `Book.roll_day` sets day.start once per UTC day to the SUM of every live venue's `equity()` (Bybit UNIFIED totalEquity + Bitget USDT-FUTURES usdtEquity) at the first entry check after 00:00 UTC (11:00 Melbourne). Today's losses came after that read, so 1350 was the real equity at 00:00 UTC; no other account or double count. `reset-day` cleared the losses from day P&L but kept the old start, so the 10% halt sat at $135 below the cleared mark instead of $120.
+- Fix (trader md5 c5ca1975): `reset-day --start X` writes start into the day_reset row; without --start the start is set to 0 and re-read from the venues at the next entry check. Applied once per reset row (day.reset_t), state.json saved on start. Sizing was never affected: entries size from each venue's live equity + free margin at prep. Test `test_reset_day_rebases_day_start`.
+
 ### 2026-12-12 ~05:30 UTC: clear the live drift book's day-loss halt (reset-day)
 
 - Jerome asked to clear the funding-drift kill switch after a couple of losses. Two separate stops exist: the KILL file (`stop`, cleared by `resume`) and the day-loss halt (day realised P&L < -10% of start-of-day equity, held in memory, rebuilt from trades.jsonl on every start, so `restart` alone keeps it until 00:00 UTC).

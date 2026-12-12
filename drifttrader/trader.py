@@ -28,7 +28,7 @@ BITGET_DRIFT_KEY/_SECRET/_PASSPHRASE, HL_DRIFT_ADDRESS/_SECRET.
 
   python trader.py run --dir /data/drift          # main loop (nohup ... &)
   python trader.py status|report --dir /data/drift
-  python trader.py stop|resume|reset-day|flatten --dir /data/drift   (reset-day = clear today's day-loss halt, then restart)
+  python trader.py stop|resume|reset-day|flatten --dir /data/drift   (reset-day [--start X] = clear today's day-loss halt + re-base day start equity, then restart)
   python trader.py check --dir /data/drift        # read-only: public reach per venue, signed balance where keys exist
   python trader.py books                          # is each paper book running? (+ the feed process)
   python trader.py serve                          # read-only feed of the books for the dashboard ([::]:8090/api/feed)
@@ -1193,6 +1193,20 @@ class Book:
             self.live_pnl = lp
         if self.day.get("d"):
             self.day["pnl"] = dp
+        # 12-12 (Jerome: day start 1350.83 vs real equity $1,197): a day_reset row written today also re-bases the
+        # day's start equity: to the row's 'start' if given (reset-day --start X), else 0 = re-read from the venues at
+        # the next entry check (roll_day). Applied once per reset row (reset_t), so a later restart keeps it.
+        today = time.strftime("%Y-%m-%d", time.gmtime(self.now()))
+        rr = [r for r in load(d) if r.get("k") == "day_reset"
+              and time.strftime("%Y-%m-%d", time.gmtime(r.get("t", 0))) == today]
+        if rr:
+            last = max(rr, key=lambda r: r.get("t", 0))
+            if last.get("t", 0) > (self.day.get("reset_t") or 0):
+                if self.day.get("d") != today:
+                    self.day = {"d": today, "start": 0.0, "pnl": ledger(load(d), today)[1]}
+                self.day["start"] = float(last.get("start") or 0.0)
+                self.day["reset_t"] = last.get("t", 0)
+                self.save()
 
     def save(self):
         with self.lock:
@@ -1217,6 +1231,8 @@ class Book:
         with self.lock:
             if self.day.get("d") != d:
                 self.day = {"d": d, "start": total_eq, "pnl": 0.0}
+            elif not (self.day.get("start") or 0) > 0 and total_eq > 0:   # 12-12: re-based by reset-day
+                self.day["start"] = total_eq
 
     def day_halted(self):
         st = self.day.get("start") or 0
@@ -2745,9 +2761,13 @@ def cmd_reset_day(a):
     """12-12 (Jerome): clear today's day-loss halt. Appends a day_reset row to trades.jsonl, so today's closes before it
     leave the day P&L (live P&L keeps them). The running book reads it on its next start: run `restart` after this."""
     t = time.time()
+    row = {"k": "day_reset", "t": t, "by": "hand"}
+    if a.start is not None:
+        row["start"] = float(a.start)
     with open(os.path.join(a.dir, "trades.jsonl"), "a") as fh:
-        fh.write(json.dumps({"k": "day_reset", "t": t, "by": "hand"}, separators=(",", ":")) + "\n")
-    print(f"day_reset written {time.strftime('%Y-%m-%d %H:%M:%S UTC', time.gmtime(t))}: "
+        fh.write(json.dumps(row, separators=(",", ":")) + "\n")
+    st = f"day start set to {a.start:,.2f}" if a.start is not None else "day start re-read from the venues at the next entry check"
+    print(f"day_reset written {time.strftime('%Y-%m-%d %H:%M:%S UTC', time.gmtime(t))}, {st}: "
           "restart the book so the running process drops the halt")
 
 
@@ -2863,6 +2883,7 @@ def main(argv=None):
     ap.add_argument("--hours", type=float, default=1e9)
     ap.add_argument("--live", default="/tmp/fl/live.jsonl", help="replay: fundlive live.jsonl path or http url")
     ap.add_argument("--raw", default=None, help="audit: original log to audit (a trades.jsonl.bak-* file)")
+    ap.add_argument("--start", type=float, default=None, help="reset-day: today's start equity (else re-read from venues)")
     ap.add_argument("--fix", action="store_true", help="audit: correct the book (book stopped)")
     a = ap.parse_args(argv)
     if a.cmd not in ("serve", "replay", "backfill"):     # serve binds [::] and replay reads the recorder over Fly private net (IPv6); trading stays IPv4
