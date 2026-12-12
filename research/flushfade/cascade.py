@@ -177,42 +177,57 @@ def cmd_bars5(a):
     return 0
 
 
-def load_b5(d):
-    series = {}
+def _b5_files(d, keep=None):
+    out = []
     for fn in sorted(os.listdir(os.path.join(d, "b5"))):
-        if not fn.endswith(".csv.gz"):
-            continue
-        rows = []
-        with gzip.open(os.path.join(d, "b5", fn), "rt") as f:
+        if fn.endswith(".csv.gz") and (keep is None or fn[:-7] in keep):
+            out.append((fn[:-7], os.path.join(d, "b5", fn)))
+    return out
+
+
+def load_b5_grid(d, keep=None):
+    """Memory-lean 5m load (12-12: the old list-of-tuples load needed ~3 GB for 200 coins x 1 y and died on
+    the 1 GB helper). Pass 1 streams each file for its first/last time, pass 2 fills one float32 array per coin
+    on the shared 5m grid (NaN = missing). -> (t0, n, {sym: array('f')})."""
+    files = _b5_files(d, keep)
+    t0 = t1 = None
+    for s, path in files:
+        first = last = None
+        with gzip.open(path, "rt") as f:
             for line in f:
-                t, c, _ = line.split(",")
-                rows.append((int(t), float(c)))
-        if rows:
-            series[fn[:-7]] = rows
-    return series
-
-
-def breadth5(series):
-    """-> grid start t0, per index: (valid coins, list of 15m returns), as arrays per coin (float32, NaN = missing)."""
-    t0 = min(r[0][0] for r in series.values())
-    t1 = max(r[-1][0] for r in series.values())
+                t = int(line.split(",", 1)[0])
+                if first is None:
+                    first = t
+                last = t
+        if first is None:
+            continue
+        t0 = first if t0 is None else min(t0, first)
+        t1 = last if t1 is None else max(t1, last)
+    if t0 is None:
+        return None, 0, {}
     n = (t1 - t0) // B5 + 1
     arrs = {}
-    for s, rows in series.items():
-        ar = array("f", [math.nan]) * n
-        for t, c in rows:
-            ar[(t - t0) // B5] = c
-        arrs[s] = ar
+    for s, path in files:
+        ar = None
+        with gzip.open(path, "rt") as f:
+            for line in f:
+                t, c, _ = line.split(",")
+                if ar is None:
+                    ar = array("f", [math.nan]) * n
+                ar[(int(t) - t0) // B5] = float(c)
+        if ar is not None:
+            arrs[s] = ar
     return t0, n, arrs
 
 
 def cmd_events(a):
     core = core_set(a.dir)
-    series = {k: v for k, v in load_b5(a.dir).items() if k in core}
-    if not series:
+    t0, n, arrs = load_b5_grid(a.dir, core)
+    if not arrs:
         print("no 5m bars (run bars5 first)")
         return 1
-    t0, n, arrs = breadth5(series)
+    series = arrs
+    print(f"events: {len(arrs)} core coins loaded on {n} 5m slots, scanning", file=sys.stderr, flush=True)
     btc = arrs.get("BTCUSDT")
     cand, counts = [], {(d, b): 0 for d in DS for b in BS}
     last_hit = {(d, b): -10 ** 9 for d in DS for b in BS}

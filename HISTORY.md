@@ -5,6 +5,12 @@ Full dated status history of this repo, moved verbatim out of CLAUDE.md on 2026-
 
 
 
+### 2026-12-12 ~03:00 UTC: cascade events OOM fix + every-job checkpoint rule (cascade.py md5 365085db)
+
+- Jerome's `cascade.py all` run: bars5 fetched 203 coins (365 d 5m) 23:11-00:06 UTC into /tmp/cs/b5 (149 MB, one file per coin, kept). The `events` step then died silently: events.txt 0 bytes, no cascade process left, ~870 MB free afterwards = OOM kill. Cause: `load_b5` held every coin's year of 5m bars as Python (int, float) tuples (~21M tuples, ~3 GB) on a 1 GB helper.
+- Fix: `load_b5_grid` (core coins only, pass 1 streams first/last time per file, pass 2 fills one float32 array per coin on the shared grid). Synthetic 180 coins x 105k bars: 15 s, peak RSS 95 MB. A stderr line 'events: N core coins loaded ..., scanning' now shows in all.log. Rerunning `all` skips bars5 (per-coin files exist) and win windows already saved.
+- Jerome's standing rule added to CLAUDE.md Conventions: every job checkpoints progress to persistent storage as it goes and resumes on rerun; data on throwaway helpers gets pulled to the Mac after each fetch.
+
 ### 2026-12-11 ~10:30 UTC: dip size sweep at hold 4; sizing by dip outflow (sellbuy.py md5 86c4185b)
 
 Jerome: max SOL per trade at hold 4, then 'is pool % the best metric?' -> yes to a dip-outflow sizing alternative. `research/tenx/sellbuy.py --fracs` now takes size specs: `0.01` = 1% of the pool's SOL at N (as before), `out0.10c0.01` = 10% of the SOL the dip took out of the pool at N (SOL at the previous slot end minus SOL at N), capped at 1% of pool SOL. PART 1 prints each size's mean stake in SOL (`~x.xx SOL`). Dip-book row = 'any sell' 20%+ busy. Runs on the Mac (flows-hist + flows-cache, no pulled_all.json there, so later LP pulls are under-counted). Live armed run at the time: 4 trades +0.0101 SOL at 0.3 SOL cap; Jerome moves to hold 4 after 20 trades. Results pending.
