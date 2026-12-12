@@ -156,3 +156,49 @@ def test_shipper_reports_the_wallet_balance(tmp_path, monkeypatch):
     sh.post = lambda name, i, start, data, status=None: sent.append(status) or {}
     sh.pass_once()
     assert sent[-1]["wallet"]["addr"] == "WaLLet111" and sent[-1]["wallet"]["sol"] == 1.2345
+
+
+def test_capital_account_counts_deposits_once_and_prices_book_pnl(tmp_path, monkeypatch):
+    """12-12 (Jerome funded the dip wallet from the drift account): capital rows ship as their own stream, a repeated
+    signature counts once, a withdrawal takes capital out, book P&L = wallet SOL - capital in."""
+    monkeypatch.setenv("TB_BOXDIP_TOKEN", "t0k")
+    d = str(tmp_path / "bd")
+    rows = [{"ts": 1.0, "kind": "opening", "sol": 1.23}, {"ts": 2.0, "kind": "deposit", "sol": 0.5, "usd": 100, "sig": "S1"},
+            {"ts": 3.0, "kind": "deposit", "sol": 0.5, "usd": 100, "sig": "S1"}, {"ts": 4.0, "kind": "withdraw", "sol": 0.2},
+            {"ts": 5.0, "kind": "junk", "sol": 9}]
+    data = "".join(json.dumps(r) + "\n" for r in rows)
+    assert _post(d, "t0k", name="capital", ident="7-c", start=0, data=data,
+                 status={"wallet": {"addr": "W", "sol": 0.9}})[0] == 200
+    c = boxdip.feed(d)["capital"]
+    assert len(c["rows"]) == 3 and abs(c["in_sol"] - 1.53) < 1e-9 and abs(c["pnl_sol"] - (0.9 - 1.53)) < 1e-9
+    assert boxdip.capital_summary([], 1.0) == {"rows": [], "in_sol": 0.0, "in_usd": None, "pnl_sol": None}
+
+
+def test_dipcapital_reads_the_deposit_from_the_tx_and_refuses_repeats(tmp_path, monkeypatch, capsys):
+    spec = importlib.util.spec_from_file_location("dipcapital", os.path.join(ROOT, "deploy", "box-patches", "dipcapital.py"))
+    dc = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(dc)
+    tx = {"blockTime": 1800000000, "transaction": {"message": {"accountKeys": ["FROM", "DIPW"]}},
+          "meta": {"err": None, "preBalances": [9_000_000_000, 341_600_000], "postBalances": [8_399_995_000, 941_600_000]}}
+    monkeypatch.setattr(dc, "rpc", lambda m, p, url=None: tx if m == "getTransaction" else {"value": 941_600_000})
+    led = str(tmp_path / "cap.jsonl")
+    assert dc.main(["add", "--ledger", led, "--wallet", "DIPW", "--sig", "SIG1", "--usd", "100", "--src", "drift"]) == 0
+    assert not os.path.exists(led)                                        # dry run writes nothing
+    dc.main(["add", "--ledger", led, "--wallet", "DIPW", "--sig", "SIG1", "--usd", "100", "--src", "drift", "--apply"])
+    row = json.loads(open(led).read())
+    assert row["kind"] == "deposit" and abs(row["sol"] - 0.6) < 1e-12 and row["ts"] == 1800000000.0
+    try:
+        dc.main(["add", "--ledger", led, "--wallet", "DIPW", "--sig", "SIG1", "--apply"])
+        assert False, "repeat accepted"
+    except SystemExit as e:
+        assert "already" in str(e)
+    try:
+        dc.main(["add", "--ledger", led, "--wallet", "FROM", "--sig", "SIG2", "--apply"])   # sender lost SOL: not a deposit
+        assert False
+    except SystemExit as e:
+        assert "did not gain" in str(e)
+    dc.main(["add", "--ledger", led, "--kind", "opening", "--sol", "1.23", "--ts", "2026-12-11T01:30", "--apply"])
+    capsys.readouterr()
+    dc.main(["show", "--ledger", led, "--wallet", "DIPW"])
+    out = capsys.readouterr().out
+    assert "capital in 1.830000 SOL" in out and "-0.888400 SOL" in out

@@ -997,7 +997,7 @@ class Dashboard:
         from tradingbot import boxdip
         d = boxdip.data_dir(self.cfg)
         sig = []
-        for f in ("fires.jsonl", "trades.jsonl", "log.txt", "meta.json"):
+        for f in ("fires.jsonl", "trades.jsonl", "log.txt", "meta.json", "capital.jsonl"):
             try:
                 st = os.stat(os.path.join(d, f))
                 sig.append((st.st_size, st.st_mtime))
@@ -1721,6 +1721,7 @@ th.l,td.l{text-align:left}.stat .v.nm{font-size:26px;letter-spacing:-.02em}.tag.
 <div id="bd-note"></div>
 <div class="stats" id="bd-stats"></div>
 <section class="card"><p class="label eyebrow">Fires</p><h2>Mid-to-mid by group</h2><div class="scroll"><table id="bd-groups"></table></div></section>
+<section class="card"><p class="label eyebrow">Capital</p><h2>Capital account</h2><p class="sub">Money moved into or out of the dip wallet (box ledger dip-capital.jsonl). Book P&amp;L above = wallet balance minus net capital in.</p><div class="scroll"><table id="bd-cap"></table></div></section>
 <section class="card"><p class="label eyebrow">Trades</p><h2>Real trades</h2><p class="sub" id="bd-tsub"></p><div class="scroll"><table id="bd-trades"></table></div></section>
 <section class="card"><p class="label eyebrow">Fires</p><h2>Recent fires</h2><p class="sub">Newest first, last 300. Busy = act10 ≥ 6 with a full 10-slot window and the runner's trade filter passed (the fires an armed run trades).</p><div class="scroll"><table id="bd-fires"></table></div></section>
 <section class="card"><p class="label eyebrow">Log</p><h2>Runner log (tail)</h2><pre id="bd-log" style="white-space:pre-wrap;word-break:break-word;background:var(--sunken);border:2px solid var(--rule-soft);padding:10px;max-height:420px;overflow:auto;font:500 12px/1.5 var(--mono);margin:0"></pre></section>
@@ -2124,16 +2125,19 @@ b.closes.map(r=>`<tr>${hp?`<td class="l"><span class="tag sm ${r.period==="recor
 const sk=Object.entries(b.skips||{});$("dr-skips").innerHTML=sk.length?"<tr><th class=\"l\">Reason</th><th>Count</th></tr>"+sk.map(([k,v])=>`<tr><td class="l">${esc(k)}</td><td>${v}</td></tr>`).join("")+`<tr><td class="l muted">errors / stops</td><td>${b.errors||0} / ${b.stops||0}</td></tr>`:'<tr><td class="muted">No skips.</td></tr>'}
 /* 12-11 Hetzner box dip runner (boxdip.feed) */
 function renderBoxdip(){const B=S.boxdip;
-if(!B){$("bd-note").innerHTML='<p class="note">Waiting for the first box dip update.</p>';["bd-stats","bd-groups","bd-trades","bd-fires","bd-log"].forEach(i=>$(i).innerHTML="");return}
+if(!B){$("bd-note").innerHTML='<p class="note">Waiting for the first box dip update.</p>';["bd-stats","bd-groups","bd-cap","bd-trades","bd-fires","bd-log"].forEach(i=>$(i).innerHTML="");return}
 const age=B.age_s==null?null:B.age_s+Math.max(0,Date.now()/1000-(S.boxdipAt||Date.now()/1000)),st=B.status||{},procs=st.procs||[];
 $("bd-note").innerHTML=!B.enabled?'<p class="note">Box ingest is off: set the TB_BOXDIP_TOKEN secret on the Supermeme app.</p>':B.last_seen==null?'<p class="note">Nothing received from the box yet: start dipship.py on the box.</p>':age>60?`<p class="note">Last heard from the box ${agoStr(Math.round(age))} ago (${when(B.last_seen)} UTC): the shipper may be down; the runner itself may still be running.</p>`:"";
-const W=st.wallet,armed=procs.some(c=>/--fire/.test(c)),run=procs.length>0,a=B.stats.all||{},b=B.stats.busy||{},d=B.stats.last_24h||{},T=B.trade_stats||{};
+const C=B.capital||{},W=st.wallet,armed=procs.some(c=>/--fire/.test(c)),run=procs.length>0,a=B.stats.all||{},b=B.stats.busy||{},d=B.stats.last_24h||{},T=B.trade_stats||{};
 tiles("bd-stats",[["Runner",st._rx==null?"-":run?(armed?"ARMED":"measure"):"stopped",st._rx==null?"no status yet":run?`${procs.length} process${procs.length>1?"es":""} · shipper ${age==null?"-":agoStr(Math.round(age))} ago`:"no run_localshred.py on the box",armed],
 ["Fires",fmt(B.n_fires,0),`${fmt(B.fires_24h,0)} in the last 24 h`],
 ["Busy fires, mid net",b.n?sgn(b.mean_pct,2):"-",b.n?`mean · median ${sgn(b.median_pct,2)} · win ${fmt(b.win_pct,0,"%")} · n ${b.n}`:"no results yet"],
 ["Real trades",fmt(T.landed||0,0),`landed, all ${T.runs||0} run${T.runs===1?"":"s"} · ${T.dropped||0} dropped${T.missing_rows?` · <span class="neg">${T.missing_rows} with no log row</span>`:""}`],
 ["Wallet balance",W&&W.sol!=null?fmt(W.sol,4," SOL"):"-",W?`on-chain ${esc((W.addr||"").slice(0,6))}..${esc((W.addr||"").slice(-4))}${W.ts?` · read ${agoStr(Math.round(Date.now()/1000-W.ts))} ago`:" · not read yet"}`:"start dipship.py with --wallet to show it"],
-["Trade results (sum)",`<span class="${cls(T.wallet_sol)}">${sgn(T.wallet_sol,4," SOL")}</span>`,"wallet change over each landed trade; leaves out dropped-buy fees, transfers and anything sold after the trade's read"]]);
+["Trade results (sum)",`<span class="${cls(T.wallet_sol)}">${sgn(T.wallet_sol,4," SOL")}</span>`,"wallet change over each landed trade; leaves out dropped-buy fees, transfers and anything sold after the trade's read"],
+["Capital in",C.rows&&C.rows.length?fmt(C.in_sol,4," SOL"):"-",C.rows&&C.rows.length?`opening + deposits - withdrawals${C.in_usd!=null?` · $${fmt(C.in_usd,0)} recorded`:""} · ${C.rows.length} row${C.rows.length>1?"s":""}`:"no capital rows yet (dipcapital.py on the box)"],
+["Book P&L vs capital",C.pnl_sol==null?"-":`<span class="${cls(C.pnl_sol)}">${sgn(C.pnl_sol,4," SOL")}</span>`,"wallet balance - capital in: every cost counted, deposits never count as profit"]]);
+$("bd-cap").innerHTML=C.rows&&C.rows.length?'<tr><th class="l">Time (UTC)</th><th class="l">Kind</th><th>SOL</th><th>USD</th><th class="l">From / note</th><th class="l">Tx</th></tr>'+C.rows.map(r=>`<tr><td class="l mono">${r.ts?when(r.ts):"-"}</td><td class="l">${esc(r.kind||"")}</td><td class="${r.kind==="withdraw"?"neg":""}">${r.kind==="withdraw"?"-":""}${fmt(r.sol,4,"")}</td><td>${r.usd==null?"-":"$"+fmt(r.usd,2)}</td><td class="l">${esc([r.src,r.note].filter(Boolean).join(" · "))}</td><td class="l mono">${r.sig?`<a href="https://solscan.io/tx/${esc(r.sig)}" target="_blank" rel="noopener">${esc(r.sig.slice(0,10))}...</a>`:"-"}</td></tr>`).join(""):'<tr><td class="muted">No capital rows yet.</td></tr>';
 const RN=B.runs||[];$("bd-tsub").dataset.runs=RN.length;
 const grow=(l,x)=>`<tr><td class="l">${l}</td><td>${x.n||0}</td><td class="${cls(x.mean_pct)}">${x.n?sgn(x.mean_pct,2):"-"}</td><td class="${cls(x.median_pct)}">${x.n?sgn(x.median_pct,2):"-"}</td><td>${x.n?fmt(x.win_pct,0,"%"):"-"}</td><td>${x.n?x.traps:"-"}</td></tr>`;
 $("bd-groups").innerHTML="<tr><th class=\"l\">Group</th><th>n</th><th>Mean</th><th>Median</th><th>Win</th><th>Traps</th></tr>"+grow("All fires with a result",a)+grow("Busy (trade filter)",b)+grow("All, last 24 h",d);

@@ -668,6 +668,12 @@ Jerome reopened clock buys (memecoin work otherwise shelved). Recap of what we h
 
 
 
+
+## 2026-12-12 ~10:50 UTC — dip book capital account (Jerome moves $100 from the drift account into the dip wallet)
+
+Jerome found the dip wallet at 0.3416 SOL after two rugs in three trades (hold 3-4) and is sending $100 from the funding drift account; asked for the accounting. Before: dip P&L was only the per-trade wallet deltas (trades log), so a deposit never counted as profit but there was no capital base; drift's dashboard NAV = first day-start equity + realised closes and its day-loss halt uses realised P&L, so a withdrawal doesn't show as a drift loss (NAV there will read ~$100 above the venue equity from now on; sizing uses real free margin, so drift trades get a little smaller).
+Built: `deploy/box-patches/dipcapital.py` (md5 52765228; box ledger /root/ls/prev2/dip-capital.jsonl; `add --sig` reads the deposit SOL from the landed transfer, dry run unless --apply, refuses repeats/failed txs; `add --kind opening --sol --ts`; `show`), dipship.py (md5 b4715822) ships it as a 4th stream `capital`, `boxdip.capital_summary` + dashboard tiles 'Capital in' / 'Book P&L vs capital' and a 'Capital account' table. Opening row proposed: 1.23 SOL at the 12-11 01:33 UTC arming (Jerome to confirm). Tests in tests/test_boxdip.py. Needs a supermeme deploy and the new dipship.py on the box.
+
 ## 2026-12-11 ~23:15 UTC: cascade.py meme perps below the $2M filter
 
 Jerome's probe listed only 8 meme perps (1000PEPE, DOGE, FARTCOIN, PENGU, SHIB1000, TRUMP, USELESS, WIF): the name matching was fine (1000BONK, POPCAT, MEW, BRETT, GOAT, MOODENG, PNUT, 1000FLOKI, SPX, AI16Z all match), they were just under today's $2M/24h turnover filter. cascade.py md5 0afe5dbe: meme perps kept down to `--meme-min-turn` $200k as extras (universe.json `core` false), traded only in MEMES / MEMEDUMP; breadth, DUMPED and ALL use core coins only (`triggers(..., core)`, events on core 5m series); probe always rewrites universe.json; PUMPFUN added to the meme list. Survivorship caveat: the universe is today's listings and turnover.

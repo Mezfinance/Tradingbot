@@ -10,6 +10,7 @@ Files (in --dir, default /root/ls/prev2):
                                        or all of them with --backfill)
   trades = nojito-trades.jsonl
   log    = dip-measure.log          (first ship of a new log sends its last 256 KB, then every new line)
+  capital = dip-capital.jsonl       (12-12: the dip book's deposits / withdrawals, written by dipcapital.py)
 
 Every POLL_S seconds it asks the server how far it holds each file (by ident = inode + hash of the first bytes, so the
 start script moving a file aside starts a new segment) and POSTs the new complete lines in chunks of <= 256 KB to
@@ -116,7 +117,8 @@ class Shipper:
         return rep
 
     def files(self, name):
-        cur = {"fires": "dip-fires.jsonl", "trades": "nojito-trades.jsonl", "log": "dip-measure.log"}[name]
+        cur = {"fires": "dip-fires.jsonl", "trades": "nojito-trades.jsonl", "log": "dip-measure.log",
+               "capital": "dip-capital.jsonl"}[name]
         out = []
         if name == "fires":
             for p in sorted(glob.glob(os.path.join(self.d, "dip-fires-old-*.jsonl"))):
@@ -168,7 +170,7 @@ class Shipper:
 
     def pass_once(self):
         sent = {}
-        for name in ("fires", "trades", "log"):
+        for name in ("fires", "trades", "log", "capital"):
             for path, current in self.files(name):
                 b = self.ship_file(name, path, current)
                 if b:

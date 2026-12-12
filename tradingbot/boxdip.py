@@ -28,7 +28,7 @@ import statistics
 import threading
 import time
 
-NAMES = ("fires", "trades", "log")
+NAMES = ("fires", "trades", "log", "capital")   # capital (12-12) = dip-capital.jsonl: deposits / withdrawals
 MAX_BODY = 1_000_000          # bytes per POST (the shipper sends <= 256 KB)
 LOG_KEEP = 1_000_000          # log.txt is trimmed to its last ~1 MB once it passes 2x this
 SLOT_S = 0.4                  # Solana slot time, for the fire-time estimate
@@ -175,6 +175,25 @@ def _busy(f: dict) -> bool:
     return bool(f.get("trade_ok", True)) and (f.get("act10") or 0) >= 6 and (f.get("watched_slots") or 0) >= 10
 
 
+def capital_summary(rows: list[dict], wallet_sol: float | None) -> dict:
+    """12-12 (Jerome funded the dip wallet with $100 from the drift account): the dip book's capital account from the
+    box ledger dip-capital.jsonl (deploy/box-patches/dipcapital.py). kind opening / deposit add SOL, withdraw takes it
+    out; a row repeated by signature counts once. Book P&L = on-chain wallet SOL - net capital in, so a deposit never
+    shows as profit (the per-trade sum stays the trades-only view)."""
+    seen, out, cin, usd = set(), [], 0.0, 0.0
+    for r in sorted(rows, key=lambda r: r.get("ts") or 0):
+        k = r.get("sig") or (r.get("ts"), r.get("kind"), r.get("sol"))
+        if k in seen or r.get("kind") not in ("opening", "deposit", "withdraw"):
+            continue
+        seen.add(k)
+        sgn = -1.0 if r["kind"] == "withdraw" else 1.0
+        cin += sgn * float(r.get("sol") or 0.0)
+        usd += sgn * float(r.get("usd") or 0.0)
+        out.append({x: r.get(x) for x in ("ts", "kind", "sol", "usd", "src", "sig", "note")})
+    return {"rows": out, "in_sol": cin, "in_usd": usd if out else None,
+            "pnl_sol": (wallet_sol - cin) if (out and wallet_sol is not None) else None}
+
+
 def feed(d: str, now: float | None = None, n_fires: int = 300, log_lines: int = 200) -> dict:
     """Dashboard payload: fires joined with their mid-to-mid results, real trades, stats, the log tail, freshness."""
     now = time.time() if now is None else now
@@ -267,4 +286,6 @@ def feed(d: str, now: float | None = None, n_fires: int = 300, log_lines: int = 
             "trade_stats": {"landed": len(landed), "dropped": len(trades) - len(landed), "runs": len(runs),
                             "missing_rows": missing,
                             "wallet_sol": sum(wallet) if wallet else 0.0, **_agg(tnet)},
+            "capital": capital_summary(_rows(_path(d, "capital")),
+                                       ((m.get("status") or {}).get("wallet") or {}).get("sol")),
             "log": log}
