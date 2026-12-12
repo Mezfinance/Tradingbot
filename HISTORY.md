@@ -5,6 +5,10 @@ Full dated status history of this repo, moved verbatim out of CLAUDE.md on 2026-
 
 
 
+### 2026-12-12 ~21:42 UTC: Gate has no BARD to borrow
+
+Jerome found Gate's margin auto-borrow 'Max Sell' on the MAIN account: no BARD available to borrow, so the real borrow test is answered without a trade and the sub-account test is not needed. Same picture as Bybit (MEME $162 / VANA $185 / ZETA $0) and Binance (pool 0): the coins where long-paid funding or a rich spot pays are the coins nobody can lend. Pending Jerome: keep borrow_scan for a week or park borrow-based trades.
+
 ### 2026-12-12 ~21:40 UTC: Gate test moves to a Unified sub-account; signing fix
 
 Jerome's gate_opps run (main-account read-only key, classic account): unified endpoints 403 'Please open the Unified Account' (expected on classic), estimate_rate 401 INVALID_SIGNATURE, classic /margin/uni/borrowable 0 (no margin collateral). Pick for the real borrow test: BARD (funding pays the long 4.48%/d now, 7.71% settled 24 h, spot 1.6% over the perp, depth $9.5k spot bid / $5k perp ask; GUA/BLUAI spot depth $12-19, SIREN gap-only). Jerome: run it in a Gate sub-account switched to Unified, main account (shortbook futures) untouched. Steps given: create sub-account, ~$150 USDT, Unified, read-only key -> /data/carry/.gatekey (main key moved to .gatekey-main), borrow ~$50 BARD (stop if refused or > ~4%/d), sell, 1x long the same coin qty on BARD_USDT; unwind = close long, buy back > Q, repay. `carrybook/borrow_scan.py` md5 dd450eb653e68db7af6321933a6f140f: GateKey signs the query with raw commas (urlencode safe=','); suspected cause of the 401, unconfirmed until the next probe. Test test_gate_key_signs_raw_commas.
