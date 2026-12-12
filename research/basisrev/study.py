@@ -298,6 +298,10 @@ def do_pair(base, kind, ma, ra, ca, qa, mb, rb, cb, qb, only=None):
                 needs = 1 if borrow_ok_a else 2
             if mb["m"].endswith("spot") and pb_ < 0:
                 needs = max(needs, 1 if borrow_ok_b else 2)
+            if a.side == "long-spot" and (needs or kind in ("PP-x", "SS-x")):
+                continue   # one-sided book: only spot-cheap trades (buy spot, short the perp), no borrow
+            if a.side == "short-spot" and not needs:
+                continue
             if needs and kind != "SS-x":
                 borrow = a.borrow_pd / 100 * hold_d
             net = gain - fee - spread + fund - borrow
@@ -363,6 +367,8 @@ def main():
     ap.add_argument("--top", type=int, default=25)
     ap.add_argument("--save-trades", default="")
     ap.add_argument("--venues", default="", help="keep only pairs whose legs are both on these venues (e.g. bybit,gate)")
+    ap.add_argument("--side", default="both", choices=("both", "long-spot", "short-spot"),
+                    help="long-spot = only trades that buy spot and short the perp (spot below its normal gap; no borrow)")
     ap.add_argument("--by-venue", action="store_true", help="report PS-same per venue (PS-same:bybit, ...) with its own grid, walk-forward and splits")
     a = ap.parse_args()
     a.kinds = set(a.kinds.split(","))
@@ -383,7 +389,7 @@ def main():
     print(f"basisrev study {time.strftime('%Y-%m-%d %H:%M', time.gmtime())} UTC | {len(jobs)} bases, "
           f"{sum(len(ms) for _, ms in jobs)} markets, window {days:.1f} d | books for {len(bks)} markets | "
           f"min bar ${a.min_bar_usd:.0f}, base {a.base_min} m, lag {a.lag} m, persist {a.persist}, fee x{a.fee_mult}, "
-          f"borrow {a.borrow_pd}%/d, venues {','.join(sorted(a.venues)) or 'all'}{' (PS-same split by venue)' if a.by_venue else ''}, size cap: 4-side walk <= {a.slip_cap}% (max ${a.max_usd:,.0f})", flush=True)
+          f"borrow {a.borrow_pd}%/d, venues {','.join(sorted(a.venues)) or 'all'}{' (PS-same split by venue)' if a.by_venue else ''}{', side ' + a.side if a.side != 'both' else ''}, size cap: 4-side walk <= {a.slip_cap}% (max ${a.max_usd:,.0f})", flush=True)
     A = a
     acc, pst = {}, []
     for k, (ag, p) in enumerate(run_jobs(a, [(b, ms, None) for b, ms in jobs])):

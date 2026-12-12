@@ -109,6 +109,19 @@ def test_study_finds_reverting_gap(tmp_path):
                           "--venues", "bybit", "--by-venue"], capture_output=True, text=True, timeout=300)
     assert out.returncode == 0, out.stderr
     assert "-- PS-same:bybit --" in out.stdout and "SS-x" not in out.stdout and "venues bybit" in out.stdout
+    # one-sided views: the shocks only make the perp rich (short perp, long spot), so long-spot keeps every
+    # trade of that cell and short-spot keeps none
+    n_all = int(line.split("n ")[1].split()[0].replace(",", ""))
+    secs = {}
+    for side in ("long-spot", "short-spot"):
+        out = subprocess.run([sys.executable, os.path.join(ROOT, "study.py"), "--dir", d, "--procs", "1", "--min-n", "3",
+                              "--kinds", "PS-same", "--side", side], capture_output=True, text=True, timeout=300)
+        assert out.returncode == 0, out.stderr
+        assert f"side {side}" in out.stdout and "DONE" in out.stdout
+        secs[side] = out.stdout.split("-- PS-same --")[1] if "-- PS-same --" in out.stdout else ""
+    ln = next(x for x in secs["long-spot"].splitlines() if x.startswith("X 1.00% H    60 ef 0.0"))
+    assert int(ln.split("n ")[1].split()[0].replace(",", "")) == n_all
+    assert not any(x.startswith("X 1.00% H    60 ef 0.0") for x in secs["short-spot"].splitlines())
 
 
 def test_fetch_mexc(monkeypatch):
