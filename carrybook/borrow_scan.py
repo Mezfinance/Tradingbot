@@ -340,7 +340,7 @@ class GateKey:
         assert path in self.GET_ONLY, path
         if not self.keys: return None
         k, s = self.keys
-        q = urlencode(params)
+        q = urlencode(params, safe=",")   # raw commas: sign exactly what Gate sees (12-12 401 on currencies=A%2CB)
         ts = str(int(time.time()))
         msg = "\n".join(["GET", self.P + path, q, hashlib.sha512(b"").hexdigest(), ts])
         sign = hmac.new(s.encode(), msg.encode(), hashlib.sha512).hexdigest()

@@ -131,3 +131,16 @@ def test_gate_key_classic_fallback(monkeypatch, tmp_path):
     g = bs.GateKey()
     s = g.supply(["EUL", "QNT"])
     assert g.mode == "classic" and s["EUL"][0] == 33.0
+
+
+def test_gate_key_signs_raw_commas(monkeypatch, tmp_path):
+    seen = _gate_fake(monkeypatch, tmp_path)
+    g = bs.GateKey()
+    g.signed("/unified/estimate_rate", {"currencies": "EUL,QNT"}, "x")
+    url, h = seen[-1]
+    assert url.endswith("?currencies=EUL,QNT") and "%2C" not in url
+    import hashlib, hmac
+    k, s = g.keys
+    msg = "\n".join(["GET", "/api/v4/unified/estimate_rate", "currencies=EUL,QNT",
+                     hashlib.sha512(b"").hexdigest(), h["Timestamp"]])
+    assert h["SIGN"] == hmac.new(s.encode(), msg.encode(), hashlib.sha512).hexdigest()
