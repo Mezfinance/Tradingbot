@@ -12,6 +12,7 @@ live-check   keys, equity and margin mode on Bybit / Gate (reads only, no orders
 live-setup   put the Bybit unified account in ISOLATED_MARGIN (one-off, no orders)
 live-status  live NAV, halt state, open and closed live shorts
 live-stop    KILL SWITCH: no new live shorts, cover every live short now (reduce-only market orders)
+live-close BASE  cover one live short now and book it (or book a close already done in the Bybit app)
 live-resume  clear the halt; shorts the paper book opened while halted are not copied
 
 Vault mode (shortbook/vault.py, SB_VAULT=1; REAL MONEY only with SB_VAULT_CONFIRM and SB_LIVE_CONFIRM):
@@ -351,8 +352,9 @@ def serve(book: Book, port: int):
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(prog="shortbook")
     ap.add_argument("cmd", choices=["run", "status", "report", "market", "leverage", "check",
-                                    "live-check", "live-setup", "live-status", "live-stop", "live-resume",
+                                    "live-check", "live-setup", "live-status", "live-stop", "live-resume", "live-close",
                                     "vault-check", "vault-status"])
+    ap.add_argument("base", nargs="?", default=None, help="live-close: the token, e.g. PREDICT")
     ap.add_argument("--json", action="store_true")
     ap.add_argument("--book", default=None, help="an extra paper book from SB_EXTRA_BOOKS, e.g. r3 (its own db, never live)")
     a = ap.parse_args(argv)
@@ -386,9 +388,13 @@ def main(argv=None) -> int:
             print(f"failed: {e}")
             return 1
         return 0
-    if a.cmd in ("live-status", "live-stop", "live-resume"):
+    if a.cmd in ("live-status", "live-stop", "live-resume", "live-close"):
+        if a.cmd == "live-close" and not a.base:
+            print("usage: python -m shortbook live-close BASE")
+            return 1
         lb = livemod.LiveBook(cfg, Store(cfg.db_path), venues=livemod.venues_from_env())
-        out = lb.stop() if a.cmd == "live-stop" else lb.resume() if a.cmd == "live-resume" else lb.status()
+        out = (lb.stop() if a.cmd == "live-stop" else lb.resume() if a.cmd == "live-resume"
+               else lb.close(a.base) if a.cmd == "live-close" else lb.status())
         print(json.dumps(out, indent=2, default=str))
         return 0
     book = build(cfg)

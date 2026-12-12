@@ -180,6 +180,19 @@ class BybitLive:
         o["units"] = o["qty"]
         return o
 
+    def last_close(self, symbol: str, since_ts: float) -> dict | None:
+        """Closes of this symbol since since_ts from Bybit's closed-P&L record (a short closed in the app):
+        size-weighted exit price, units and close fees; None if Bybit lists none."""
+        d = self._req("GET", "/v5/position/closed-pnl", {"category": "linear", "symbol": symbol,
+                                                          "startTime": int(since_ts * 1000), "limit": 50})
+        rows = d.get("list") or []
+        units = sum(_f(x.get("closedSize")) for x in rows)
+        if units <= 0:
+            return None
+        return {"status": "closed_outside", "units": units, "qty": units,
+                "px": sum(_f(x.get("cumExitValue")) for x in rows) / units,
+                "fee": sum(_f(x.get("closeFee")) for x in rows)}
+
 
 # ---------------------------------------------------------------- Gate v4 futures
 class GateLive:
@@ -474,14 +487,23 @@ class LiveBook:
             log.warning("LIVE cover %s failed: %s", r["base"], e)
             self.s.x("UPDATE live_positions SET link_close=NULL WHERE id=?", (r["id"],))   # retry with a fresh id
             return
+        note = None
+        if o.get("status") == "flat" and hasattr(v, "last_close"):
+            try:   # already flat: closed by hand in the app, so book Bybit's own record of that close
+                lc = v.last_close(r["symbol"], r["entry_ts"] or 0)
+            except Exception as e:
+                lc = None
+                self.s.event("live_error", step="last_close", base=r["base"], error=str(e)[:300])
+            if lc:
+                o, note = lc, "closed outside the bot (Bybit closed-P&L record)"
         left = v.short_qty(r["symbol"])
         if left > 0:
             self.s.x("UPDATE live_positions SET link_close=NULL, note=? WHERE id=?", (f"partly covered, {left} left", r["id"]))
             return   # stays 'closing'; the next pass covers the rest
         units, px = o.get("units") or r["units"] or 0, o.get("px") or 0
         pnl = (r["entry_px"] - px) * units - (r["entry_fee"] or 0) - (o.get("fee") or 0) if px else None
-        self.s.x("UPDATE live_positions SET status='closed', exit_px=?, exit_fee=?, exit_ts=?, pnl_usd=? WHERE id=?",
-                 (px, o.get("fee"), self.now(), pnl, r["id"]))
+        self.s.x("UPDATE live_positions SET status='closed', exit_px=?, exit_fee=?, exit_ts=?, pnl_usd=?, "
+                 "note=COALESCE(?, note) WHERE id=?", (px, o.get("fee"), self.now(), pnl, note, r["id"]))
         self.s.event("live_close", base=r["base"], venue=r["venue"], px=px, pnl_usd=pnl)
         log.info("LIVE COVER %s @ %.6g: %s USD (excl. funding)", r["base"], px, f"{pnl:+.2f}" if pnl is not None else "?")
 
@@ -493,6 +515,18 @@ class LiveBook:
         self._reconcile()
         self._covers(force=True)
         return self.status()
+
+    def close(self, base: str) -> dict:
+        """Cover ONE live short now (reduce-only market order) and book it. The paper position, the other live
+        shorts and the rules are untouched. If the short was already closed in the app, Bybit's closed-P&L
+        record is booked instead. A failed order leaves the row 'closing' and the running book retries it."""
+        rows = self.rows("UPPER(base)=? AND status IN ('open','closing')", (base.upper(),))
+        if not rows:
+            return {"error": f"no open live short for {base.upper()}", **self.status()}
+        self.s.event("live_close_manual", base=base.upper())
+        for r in rows:
+            self._cover(r)
+        return {"closed": [dict(r) for r in self.rows("UPPER(base)=?", (base.upper(),))], **self.status()}
 
     def resume(self) -> dict:
         self.s.put("live_halt", None)
