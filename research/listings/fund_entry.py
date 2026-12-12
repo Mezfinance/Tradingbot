@@ -7,6 +7,8 @@ Read-only research. Stdlib only, Python 3.9+ (runs on the Mac). Never touches th
                            entry. One line per trade appended to DIR/fund.jsonl (fsync); a rerun skips done trades.
   paper  [--db A,B] [--out F]  paper (+ live) trades from the shortbook dbs: predicted funding the book recorded at
                            entry (data.perps[venue].funding_rate), first settled print, P&L. Read-only db open.
+  bars   [--out DIR]       1 h perp closes from entry-7 d to entry (bybit, gate, binance) -> DIR/bars.jsonl
+                           (resumable) for the pre-move test (Jerome: PREDICT faded INTO the listing, then pumped).
   report [--out DIR]       buckets by funding at entry, halves, worst trades, skip rules vs the base book.
                            Writes DIR/report.txt (and prints it).
 
@@ -107,6 +109,31 @@ def gate_funding(sym, a, b):
     return sorted((float(x["t"]), float(x["r"])) for x in d)
 
 
+def bybit_bars(sym, a, b):
+    d = http_json("https://api.bybit.com/v5/market/kline",
+                  {"category": "linear", "symbol": sym, "interval": "60", "start": int(a * 1000), "end": int(b * 1000), "limit": 1000})
+    if d.get("retCode") != 0:
+        raise RuntimeError(f"bybit {d.get('retCode')}")
+    return sorted((int(x[0]) / 1000, float(x[4])) for x in d["result"]["list"])
+
+
+def gate_bars(sym, a, b):
+    d = http_json("https://api.gateio.ws/api/v4/futures/usdt/candlesticks",
+                  {"contract": sym, "from": int(a), "to": int(b), "interval": "1h"})
+    if not isinstance(d, list):
+        raise RuntimeError("gate shape")
+    return sorted((float(x["t"]), float(x["c"])) for x in d)
+
+
+def binance_bars(sym, a, b):
+    d = http_json("https://fapi.binance.com/fapi/v1/klines",
+                  {"symbol": sym, "interval": "1h", "startTime": int(a * 1000), "endTime": int(b * 1000), "limit": 1000})
+    if not isinstance(d, list):
+        raise RuntimeError("binance shape")
+    return sorted((x[0] / 1000, float(x[4])) for x in d)
+
+
+BARS = {"bybit": (bybit_bars, "{p}{b}USDT"), "gate": (gate_bars, "{p}{b}_USDT"), "binance": (binance_bars, "{p}{b}USDT")}
 VENUE = {"bybit": (bybit_funding, "{p}{b}USDT"), "binance": (binance_funding, "{p}{b}USDT"), "gate": (gate_funding, "{p}{b}_USDT")}
 
 
@@ -137,6 +164,51 @@ def fetch_trade(t):
                 rec["errors"]["premium"] = str(e)
             time.sleep(0.15)
     return rec
+
+
+def bars_trade(t):
+    """1 h perp closes from entry-7 d to entry+1 h on the first venue that has them (bybit, gate, binance)."""
+    ts = t["ts"]
+    rec = {"key": t["key"], "ts": ts, "errors": {}}
+    for v in ("bybit", "gate", "binance"):
+        if v not in t["venues"]:
+            continue
+        fn, pat = BARS[v]
+        for p in PREFIXES:
+            sym = pat.format(p=p, b=t["base"])
+            try:
+                rows = fn(sym, ts - 7 * 86400, ts + 3600)
+            except RuntimeError as e:
+                rec["errors"][v] = str(e); rows = []
+            time.sleep(0.15)
+            if rows:
+                rec.update(venue=v, symbol=sym, bars=rows); rec["errors"].pop(v, None)
+                return rec
+    return rec
+
+
+def run_jobs(path, fn, label):
+    done = set()
+    if os.path.exists(path):
+        for line in open(path):
+            try:
+                done.add(json.loads(line)["key"])
+            except Exception:
+                pass  # a half-written last line from a crash: refetched
+    T = load_trades()
+    todo = [t for t in T if t["key"] not in done]
+    print(f"{len(T)} trades, {len(done)} already saved, {len(todo)} to fetch -> {path}", flush=True)
+    with open(path, "a") as f:
+        for i, t in enumerate(todo):
+            rec = fn(t)
+            f.write(json.dumps(rec) + "\n"); f.flush(); os.fsync(f.fileno())
+            print(f"[{i + 1}/{len(todo)}] {t['key']} {label(rec)} {rec['errors'] or ''}", flush=True)
+    print(f"{os.path.basename(path)} DONE", flush=True)
+
+
+def cmd_bars(args):
+    os.makedirs(args.out, exist_ok=True)
+    run_jobs(os.path.join(args.out, "bars.jsonl"), bars_trade, lambda r: f"{r.get('venue', 'none')}:{len(r.get('bars', []))}")
 
 
 def cmd_fetch(args):
@@ -239,6 +311,46 @@ BUCKETS = [("< 0 (shorts pay)", -9, 0.0), ("0..0.01% (baseline)", -1e-12, 0.0001
 RULES = [("skip if > 0", 0.0), ("skip if > 0.01% (above baseline)", 0.000100001), ("skip if > 0.05%", 0.0005)]
 
 
+def premove(bars, ts):
+    """Perp move INTO entry from 1 h closes (bar open time + 1 h = close time): m6/m24/m72 = price at entry vs
+    6/24/72 h before; m7d = vs the first bar in the 7 days before (new perps: since the perp opened)."""
+    def px_at(t):
+        c = [b[1] for b in bars if b[0] + 3600 <= t + 60]
+        return c[-1] if c else None
+    out = {}
+    p0 = px_at(ts)
+    if not p0:
+        return out
+    for k, h in (("m6", 6), ("m24", 24), ("m72", 72)):
+        q = px_at(ts - h * 3600)
+        if q and bars[0][0] + 3600 <= ts - h * 3600 + 60:
+            out[k] = p0 / q - 1
+    first = [b for b in bars if b[0] + 3600 <= ts + 60]
+    if len(first) >= 2:
+        out["m7d"] = p0 / first[0][1] - 1
+    return out
+
+
+def rule_lines(T, name, skip_fn, yrs, mid):
+    skip = [t for t in T if skip_fn(t)]
+    sk = set(id(t) for t in skip)
+    keep = [t for t in T if id(t) not in sk]
+    base_sum = sum(t["net"] for t in T)
+    rnd = random.Random(11); flags = [(id(t) in sk, t["net"]) for t in T]; d = []
+    for _ in range(2000):
+        smp = rnd.choices(flags, k=len(flags)); d.append(-sum(n for s_, n in smp if s_))
+    d.sort()
+    g1 = -sum(t["net"] for t in skip if t["ts"] < mid); g2 = -sum(t["net"] for t in skip if t["ts"] >= mid)
+    return [f"  {name:40} skips {len(skip):3} (their mean{pct(statistics.mean([t['net'] for t in skip]) if skip else None)},"
+            f" lose>20% {sum(t['net'] < -0.2 for t in skip)})  base ${base_sum * 100 / yrs:,.0f}/yr -> ${sum(t['net'] for t in keep) * 100 / yrs:,.0f}/yr"
+            f"  change ${-sum(t['net'] for t in skip) * 100 / yrs:+,.0f}/yr 90%[${d[100] * 100 / yrs:+,.0f}, ${d[1900] * 100 / yrs:+,.0f}]"
+            f"  H1 ${g1 * 100 / (yrs / 2):+,.0f}/yr H2 ${g2 * 100 / (yrs / 2):+,.0f}/yr",
+            "  " + summ("   kept", None, keep, mid)]
+
+
+MOVE_BUCKETS = [("down > 20%", -9, -0.2), ("down 5..20%", -0.2, -0.05), ("flat +-5%", -0.05, 0.05), ("up 5..20%", 0.05, 0.2), ("up > 20%", 0.2, 9)]
+
+
 def cmd_report(args):
     path = os.path.join(args.out, "fund.jsonl")
     recs = {}
@@ -252,6 +364,16 @@ def cmd_report(args):
     mid = T[len(T) // 2]["ts"]
     for t in T:
         t["sig"] = signals(recs[t["key"]]) if t["key"] in recs else {}
+    bpath = os.path.join(args.out, "bars.jsonl")
+    if os.path.exists(bpath):
+        for line in open(bpath):
+            try:
+                r = json.loads(line)
+            except Exception:
+                continue
+            t = next((x for x in T if x["key"] == r["key"]), None)
+            if t is not None and r.get("bars"):
+                t["sig"].update(premove(r["bars"], t["ts"]))
     L = [f"funding at entry vs 7-day listing short (net of 0.2% + 7-day funding), {len(T)} Bybit/Gate-shortable backtest trades,"
          f" {yrs:.2f} y, fetched {len(recs)}; rates per 8 h, + = longs pay; MAE = worst move against the short in the hold",
          f"halves split at {time.strftime('%Y-%m-%d', time.gmtime(mid))}", "", summ("BASE (all trades)", None, T, mid)]
@@ -282,11 +404,37 @@ def cmd_report(args):
                      f"  change ${-sum(t['net'] for t in skip) * 100 / yrs:+,.0f}/yr 90%[${d[100] * 100 / yrs:+,.0f}, ${d[1900] * 100 / yrs:+,.0f}]"
                      f"  H1 ${g1 * 100 / (yrs / 2):+,.0f}/yr H2 ${g2 * 100 / (yrs / 2):+,.0f}/yr")
             L.append("  " + summ("   kept", None, keep, mid))
-    L += ["", "=== 20 worst trades ===", f"{'key':34}{'net':>7}{'MAE':>7}{'pre':>9}{'first':>9}{'pred':>9}{'d1':>9}"]
+    mcov = {k: sum(k in t["sig"] for t in T) for k in ("m6", "m24", "m72", "m7d")}
+    if any(mcov.values()):
+        L += ["", "=== PRE-MOVE: perp price move INTO entry (1 h closes; causal) ===", "coverage: " + ", ".join(f"{k} {v}" for k, v in mcov.items())]
+        for k in ("m24", "m72", "m7d", "m6"):
+            sub = [t for t in T if k in t["sig"]]
+            L += [f"-- {k} (n {len(sub)}) --"]
+            for name, lo, hi in MOVE_BUCKETS:
+                L.append(summ("  " + name, None, [t for t in sub if lo <= t["sig"][k] < hi], mid))
+        L += ["", "=== COMBO: m24 direction x funding (above the 0.01% baseline or not) ==="]
+        for fk in ("pre", "first", "pred"):
+            L.append(f"-- funding signal {fk} --")
+            for dn, dfn in (("m24 down", lambda m: m < 0), ("m24 up", lambda m: m >= 0)):
+                for fn_, ffn in (("funding > 0.01%", lambda f: f > 0.000100001), ("funding <= 0.01%", lambda f: f <= 0.000100001)):
+                    L.append(summ(f"  {dn}, {fn_}", None, [t for t in T if "m24" in t["sig"] and fk in t["sig"]
+                                                         and dfn(t["sig"]["m24"]) and ffn(t["sig"][fk])], mid))
+        L += ["", "=== PRE-MOVE / COMBO skip rules (trades without the signal are kept) ==="]
+        hi_f = lambda t, k: k in t["sig"] and t["sig"][k] > 0.000100001
+        for name, fn_ in (("skip if m24 < 0", lambda t: t["sig"].get("m24", 0) < 0),
+                          ("skip if m24 < -5%", lambda t: t["sig"].get("m24", 0) < -0.05),
+                          ("skip if m24 < -10%", lambda t: t["sig"].get("m24", 0) < -0.10),
+                          ("skip if m72 < -10%", lambda t: t["sig"].get("m72", 0) < -0.10),
+                          ("skip if m24 < 0 and pre > 0.01%", lambda t: t["sig"].get("m24", 0) < 0 and hi_f(t, "pre")),
+                          ("skip if m24 < 0 and first > 0.01%", lambda t: t["sig"].get("m24", 0) < 0 and hi_f(t, "first")),
+                          ("skip if m24 < 0 and pred > 0.01%", lambda t: t["sig"].get("m24", 0) < 0 and hi_f(t, "pred"))):
+            L += rule_lines(T, name, fn_, yrs, mid)
+    L += ["", "=== 20 worst trades ===", f"{'key':34}{'net':>7}{'MAE':>7}{'pre':>9}{'first':>9}{'pred':>9}{'d1':>9}{'m24':>8}{'m72':>8}"]
     for t in sorted(T, key=lambda t: t["net"])[:20]:
         s = t["sig"]
         L.append(f"{t['key']:34} {pct(t['net'])} {pct(t['worst'])}" + "".join(
-            f"{(f'{s[k] * 100:+.4f}' if k in s else '-'):>9}" for k in ("pre", "first", "pred", "d1")))
+            f"{(f'{s[k] * 100:+.4f}' if k in s else '-'):>9}" for k in ("pre", "first", "pred", "d1"))
+                 + "".join(f"{(pct(s[k]) if k in s else '-'):>8}" for k in ("m24", "m72")))
     L += ["", "Bar: a skip rule is trusted only if the 90% range of its P&L change is above 0 and both halves gain."]
     txt = "\n".join(L)
     tmp = os.path.join(args.out, "report.txt.tmp"); open(tmp, "w").write(txt + "\n"); os.replace(tmp, os.path.join(args.out, "report.txt"))
@@ -342,12 +490,12 @@ def cmd_paper(args):
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sp = ap.add_subparsers(dest="cmd", required=True)
-    for n in ("fetch", "report"):
+    for n in ("fetch", "report", "bars"):
         s = sp.add_parser(n); s.add_argument("--out", default=os.path.expanduser("~/fundentry"))
     s = sp.add_parser("paper"); s.add_argument("--db", default="/data/shortbook.db,/data/shortbook_r3.db")
     s.add_argument("--out", default="/data/fundentry_paper.json")
     a = ap.parse_args(argv)
-    {"fetch": cmd_fetch, "report": cmd_report, "paper": cmd_paper}[a.cmd](a)
+    {"fetch": cmd_fetch, "report": cmd_report, "paper": cmd_paper, "bars": cmd_bars}[a.cmd](a)
 
 
 if __name__ == "__main__":
