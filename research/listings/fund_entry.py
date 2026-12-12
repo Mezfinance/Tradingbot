@@ -39,8 +39,8 @@ def http_json(url, params, tries=3):
                 return json.loads(r.read().decode())
         except urllib.error.HTTPError as e:
             err = f"HTTP {e.code}"
-            if e.code in (400, 404):
-                break
+            if 400 <= e.code < 500 and e.code not in (418, 429):
+                break  # client error (bad symbol, geo block): retrying won't help
         except Exception as e:  # network, timeout, bad json
             err = type(e).__name__
         time.sleep(1.5 * (i + 1))
@@ -76,29 +76,47 @@ def bybit_premium(sym, a, b):
     return sorted((int(x[0]) / 1000, float(x[4])) for x in d["result"]["list"])
 
 
-def binance_funding(sym, a, b):
+FAPI = {"ok": True, "why": ""}  # fapi.binance.com off for the rest of the run after a non-symbol failure (geo block / timeout)
+ARCH = {}  # (sym, month) -> rows, so a symbol's month zip is downloaded once
+
+
+def fapi_get(path, params):
+    if not FAPI["ok"]:
+        raise RuntimeError("fapi off: " + FAPI["why"])
     try:
-        d = http_json("https://fapi.binance.com/fapi/v1/fundingRate",
-                      {"symbol": sym, "startTime": int(a * 1000), "endTime": int(b * 1000), "limit": 1000})
-        if isinstance(d, list):
-            return sorted((x["fundingTime"] / 1000, float(x["fundingRate"])) for x in d)
-    except RuntimeError:
-        pass
-    rows = []  # fallback: monthly archive
-    months = sorted({time.strftime("%Y-%m", time.gmtime(x)) for x in (a, b)})
-    for ym in months:
+        return http_json("https://fapi.binance.com" + path, params, tries=2)
+    except RuntimeError as e:
+        if str(e) != "HTTP 400":  # 400 = unknown symbol; anything else = fapi unusable from here
+            FAPI["ok"] = False; FAPI["why"] = str(e)
+            print(f"  binance fapi off for this run ({e}); using the data.binance.vision archive", flush=True)
+        raise
+
+
+def binance_month(sym, ym):
+    if (sym, ym) not in ARCH:
+        rows = []
         url = f"https://data.binance.vision/data/futures/um/monthly/fundingRate/{sym}/{sym}-fundingRate-{ym}.zip"
         try:
             with urllib.request.urlopen(urllib.request.Request(url, headers=UA), timeout=30) as r:
                 z = zipfile.ZipFile(io.BytesIO(r.read()))
             for row in csv.reader(io.TextIOWrapper(z.open(z.namelist()[0]))):
                 if row and row[0].isdigit():
-                    ts = int(row[0]) / 1000
-                    if a <= ts <= b:
-                        rows.append((ts, float(row[-1])))
+                    rows.append((int(row[0]) / 1000, float(row[-1])))
         except Exception:
-            continue
-    return sorted(rows)
+            pass
+        ARCH[(sym, ym)] = rows
+    return ARCH[(sym, ym)]
+
+
+def binance_funding(sym, a, b):
+    try:
+        d = fapi_get("/fapi/v1/fundingRate", {"symbol": sym, "startTime": int(a * 1000), "endTime": int(b * 1000), "limit": 1000})
+        if isinstance(d, list) and d:
+            return sorted((x["fundingTime"] / 1000, float(x["fundingRate"])) for x in d)
+    except RuntimeError:
+        pass
+    months = sorted({time.strftime("%Y-%m", time.gmtime(x)) for x in (a, b)})
+    return sorted(r for ym in months for r in binance_month(sym, ym) if a <= r[0] <= b)
 
 
 def gate_funding(sym, a, b):
@@ -126,8 +144,7 @@ def gate_bars(sym, a, b):
 
 
 def binance_bars(sym, a, b):
-    d = http_json("https://fapi.binance.com/fapi/v1/klines",
-                  {"symbol": sym, "interval": "1h", "startTime": int(a * 1000), "endTime": int(b * 1000), "limit": 1000})
+    d = fapi_get("/fapi/v1/klines", {"symbol": sym, "interval": "1h", "startTime": int(a * 1000), "endTime": int(b * 1000), "limit": 1000})
     if not isinstance(d, list):
         raise RuntimeError("binance shape")
     return sorted((x[0] / 1000, float(x[4])) for x in d)
@@ -200,7 +217,9 @@ def run_jobs(path, fn, label):
     print(f"{len(T)} trades, {len(done)} already saved, {len(todo)} to fetch -> {path}", flush=True)
     with open(path, "a") as f:
         for i, t in enumerate(todo):
+            t0 = time.time()
             rec = fn(t)
+            rec["secs"] = round(time.time() - t0, 1)
             f.write(json.dumps(rec) + "\n"); f.flush(); os.fsync(f.fileno())
             print(f"[{i + 1}/{len(todo)}] {t['key']} {label(rec)} {rec['errors'] or ''}", flush=True)
     print(f"{os.path.basename(path)} DONE", flush=True)
@@ -208,29 +227,13 @@ def run_jobs(path, fn, label):
 
 def cmd_bars(args):
     os.makedirs(args.out, exist_ok=True)
-    run_jobs(os.path.join(args.out, "bars.jsonl"), bars_trade, lambda r: f"{r.get('venue', 'none')}:{len(r.get('bars', []))}")
+    run_jobs(os.path.join(args.out, "bars.jsonl"), bars_trade, lambda r: f"{r.get('venue', 'none')}:{len(r.get('bars', []))} {r['secs']}s")
 
 
 def cmd_fetch(args):
     os.makedirs(args.out, exist_ok=True)
-    path = os.path.join(args.out, "fund.jsonl")
-    done = set()
-    if os.path.exists(path):
-        for line in open(path):
-            try:
-                done.add(json.loads(line)["key"])
-            except Exception:
-                pass  # a half-written last line from a crash: refetched
-    T = load_trades()
-    todo = [t for t in T if t["key"] not in done]
-    print(f"{len(T)} trades, {len(done)} already saved, {len(todo)} to fetch -> {path}", flush=True)
-    with open(path, "a") as f:
-        for i, t in enumerate(todo):
-            rec = fetch_trade(t)
-            f.write(json.dumps(rec) + "\n"); f.flush(); os.fsync(f.fileno())
-            got = ",".join(f"{v}:{len(x['prints'])}" for v, x in rec["venues"].items()) or "none"
-            print(f"[{i + 1}/{len(todo)}] {t['key']} {got} {rec['errors'] or ''}", flush=True)
-    print("FETCH DONE", flush=True)
+    run_jobs(os.path.join(args.out, "fund.jsonl"), fetch_trade,
+             lambda r: (",".join(f"{v}:{len(x['prints'])}" for v, x in r["venues"].items()) or "none") + f" {r['secs']}s")
 
 
 # ---------------------------------------------------------------- signals
