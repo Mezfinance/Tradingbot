@@ -10,7 +10,11 @@ Two questions, logged every SCAN_POLL_S (300) to SCAN_DIR (/data/carry/bscan), a
       okx      /api/v5/finance/savings/lending-rate-summary (public; RATE ONLY: the 12-12 probe showed avgAmt empty for
                every currency incl. BTC, so OKX gives no amount; logged as qty 'rate', left out of the $ shares)
       bitfinex /v2/funding/stats/f{COIN}/hist (public; offered funding minus funding used = unused offers)
-      gate     /api/v4/margin/uni/currency_pairs (public; borrowable FLAG only, no amount without a key)
+      gate     with a READ-ONLY key in .gatekey (12-12): signed GET /unified/batch_borrowable (account max borrowable,
+               capped by the account's collateral, so it can understate supply) else /margin/uni/borrowable per
+               USDT pair (classic account), + /unified/estimate_rate (hourly); the public /unified/currencies row is
+               kept raw under 'extra' to see whether it carries a platform amount. Without the key: borrowable FLAG
+               from /margin/uni/currency_pairs. GET only: no order, transfer or settings endpoint is ever called.
  2. Spot-rich moments (the basisrev trade: sell rich spot with borrowed coins, long the perp): bulk tickers of
     spot binance/bybit/okx/gate/bitget/kucoin/mexc and perps of the same seven; a moment = a spot BID >= SCAN_PREM
     (3) % above the cheapest perp ASK and <= 25 % (above that = same ticker, different coin), with >= 2 perp venues
@@ -323,6 +327,63 @@ class Bitfinex:
         return out
 
 
+class GateKey:
+    """Gate v4 READ-ONLY reads with the key in KEYDIR/.gatekey (line 1 key, line 2 secret). GET only."""
+    H, P = "https://api.gateio.ws", "/api/v4"
+    GET_ONLY = ("/unified/batch_borrowable", "/unified/estimate_rate", "/margin/uni/borrowable", "/unified/accounts")
+
+    def __init__(self):
+        self.keys = _keyfile(".gatekey")
+        self.mode = None   # 'unified' | 'classic' after the first read
+
+    def signed(self, path, params, tag):
+        assert path in self.GET_ONLY, path
+        if not self.keys: return None
+        k, s = self.keys
+        q = urlencode(params)
+        ts = str(int(time.time()))
+        msg = "\n".join(["GET", self.P + path, q, hashlib.sha512(b"").hexdigest(), ts])
+        sign = hmac.new(s.encode(), msg.encode(), hashlib.sha512).hexdigest()
+        return get(self.H + self.P + path + (f"?{q}" if q else ""), headers={"KEY": k, "Timestamp": ts, "SIGN": sign},
+                   tag=tag)
+
+    def supply(self, coins):
+        cs = sorted(coins)
+        pub = get(self.H + self.P + "/unified/currencies", tag="b_gate_cur") or []
+        cur = {x.get("name"): x for x in pub if isinstance(x, dict)}
+        pairs = get(self.H + self.P + "/margin/uni/currency_pairs", tag="b_gate") or []
+        ok = {str(x.get("currency_pair", "")).split("_")[0] for x in pairs if isinstance(x, dict)
+              and str(x.get("currency_pair", "")).endswith("_USDT")}
+        amt, rate = {}, {}
+        if self.mode in (None, "unified"):
+            for i in range(0, len(cs), 10):
+                d = self.signed("/unified/batch_borrowable", {"currencies": ",".join(cs[i:i + 10])}, "b_gate_bb")
+                if not isinstance(d, list):
+                    if self.mode is None: self.mode = "classic"
+                    break
+                self.mode = "unified"
+                for x in d:
+                    if isinstance(x, dict): amt[x.get("currency")] = f(x.get("amount"))
+            for i in range(0, len(cs), 10):
+                d = self.signed("/unified/estimate_rate", {"currencies": ",".join(cs[i:i + 10])}, "b_gate_rate")
+                for c, r in (d or {}).items() if isinstance(d, dict) else ():
+                    if f(r) is not None: rate[c] = f(r) * 2400
+        if self.mode == "classic":
+            for c in cs:
+                if c not in ok: continue
+                d = self.signed("/margin/uni/borrowable", {"currency": c, "currency_pair": f"{c}_USDT"}, "b_gate_ub")
+                if isinstance(d, dict): amt[c] = f(d.get("borrowable"))
+                time.sleep(0.1)
+        if not amt and not ok: return {}
+        out = {}
+        for c in cs:
+            ex = {k: v for k, v in (cur.get(c) or {}).items() if k != "name"} or None
+            if c in amt and amt[c] is not None: out[c] = (amt[c], rate.get(c), ex)
+            elif c in ok: out[c] = ("flag", rate.get(c), ex)
+            elif ok: out[c] = (0.0, None, ex)
+        return out
+
+
 class GateFlag:
     keys = True
 
@@ -377,7 +438,9 @@ def cycle(state, venues=None, extra=()):
     fund = funding_coins()
     book = book_coins(now)
     watch = set(HISTORY) | fund | book | {p["coin"] for p in prem} | set(extra)
-    venues = venues or {"binance": Binance(), "bybit": Bybit(), "okx": Okx(), "bitfinex": Bitfinex(state), "gate": GateFlag()}
+    gk = GateKey() if venues is None else None
+    venues = venues or {"binance": Binance(), "bybit": Bybit(), "okx": Okx(), "bitfinex": Bitfinex(state),
+                        "gate": gk if gk.keys else GateFlag()}
     sup = {}
     for v, obj in venues.items():
         if not getattr(obj, "keys", True): continue
@@ -392,9 +455,10 @@ def cycle(state, venues=None, extra=()):
         lend = {}
         for v, d in sup.items():
             if c not in d or d[c][0] is None: lend[v] = None; continue
-            q, r = d[c]
+            q, r = d[c][0], d[c][1]
             usd = None if q is None or isinstance(q, str) or px is None else round(q * px)
             lend[v] = dict(qty=q, usd=usd, rate_pd=None if r is None else round(r, 4))
+            if len(d[c]) > 2 and d[c][2]: lend[v]["extra"] = d[c][2]
         rows.append(dict(t="borrow", ts=round(now), coin=c, px=px, why=why, spot=sorted(v for v in spot if c in spot[v]),
                          lend=lend))
     by_coin = {r["coin"]: r["lend"] for r in rows}
@@ -445,7 +509,6 @@ def run():
 
 # ------------------------------------------------------------ summary
 VENUES = ("binance", "bybit", "okx", "bitfinex", "gate")
-NO_AMT = ("gate", "okx")   # flag / rate only: never counted in $ shares or the ANY row
 
 
 def summary(path=OUT, since_h=None, out=print):
@@ -468,7 +531,7 @@ def summary(path=OUT, since_h=None, out=print):
         for v in VENUES:
             xs = [r["lend"].get(v) for r in rows if r["lend"].get(v) is not None]
             if not xs: out(f"{v:9} {0:>6}  (no data)"); continue
-            if v == "gate":
+            if v == "gate" and all(isinstance(x["qty"], str) for x in xs):
                 fl = sum(1 for x in xs if x["qty"] == "flag")
                 out(f"{v:9} {len(xs):>6} {'':>7} {'':>7} {'':>10} {'':>9}  borrowable flag on {fl / len(xs):.0%} (amount needs a key)")
                 continue
@@ -479,10 +542,11 @@ def summary(path=OUT, since_h=None, out=print):
             us = [x["usd"] or 0 for x in xs]
             rates = [x["rate_pd"] for x in xs if x["rate_pd"] is not None and (x["usd"] or 0) > 0]
             note = {"okx": "24 h avg lent (supply proxy)", "bitfinex": "unused funding offers",
-                    "binance": "platform margin pool", "bybit": "available inventory"}[v]
+                    "binance": "platform margin pool", "bybit": "available inventory",
+                    "gate": "account max borrowable (collateral-capped)"}[v]
             out(f"{v:9} {len(xs):>6} {sum(u >= 1000 for u in us) / len(us):>7.0%} {sum(u >= 5000 for u in us) / len(us):>7.0%}"
                 f" {st.median(us):>10,.0f} {'-' if not rates else f'{st.median(rates):.3f}':>9}  {note}")
-        anyv = [max([(r['lend'].get(v) or {}).get('usd') or 0 for v in VENUES if v not in NO_AMT]) for r in rows]
+        anyv = [max([(r['lend'].get(v) or {}).get('usd') or 0 for v in VENUES]) for r in rows]
         if anyv:
             out(f"{'ANY':9} {len(anyv):>6} {sum(u >= 1000 for u in anyv) / len(anyv):>7.0%} {sum(u >= 5000 for u in anyv) / len(anyv):>7.0%}"
                 f" {st.median(anyv):>10,.0f}")
@@ -504,8 +568,8 @@ def summary(path=OUT, since_h=None, out=print):
     cap_rows = []
     for e in sorted(eps, key=lambda e: e[0]["ts"]):
         s = e[0]; sv = s["spot_venue"]
-        own = (s["lend"].get(sv) or {}).get("usd") if sv in VENUES and sv not in NO_AMT else None
-        oth = max([((s["lend"].get(v) or {}).get("usd") or 0, v) for v in VENUES if v != sv and v not in NO_AMT], default=(0, "-"))
+        own = (s["lend"].get(sv) or {}).get("usd") if sv in VENUES else None
+        oth = max([((s["lend"].get(v) or {}).get("usd") or 0, v) for v in VENUES if v != sv], default=(0, "-"))
         dur = (e[-1]["ts"] - s["ts"]) / 60 + POLL_S / 60
         cap_rows.append((s, own, dur))
         out(f"{s['coin']:9} {sv:8} {time.strftime('%m-%d %H:%M', time.gmtime(s['ts'])):11} {dur:>5.0f} {s['prem_pct']:>6.2f}"
@@ -537,7 +601,18 @@ def stop():
 def probe(coins):
     state = {}
     rows, info = cycle(state, extra=coins)
-    print("keys: binance", "yes" if Binance().keys else "NO", "| bybit", "yes" if Bybit().keys else "NO")
+    g = GateKey()
+    print("keys: binance", "yes" if Binance().keys else "NO", "| bybit", "yes" if Bybit().keys else "NO",
+          "| gate", "yes" if g.keys else "NO")
+    if g.keys:
+        t = sorted(set(coins) or {"BTC", "ETH", "MEME"})[:10]
+        print("raw gate batch_borrowable:", json.dumps(g.signed("/unified/batch_borrowable", {"currencies": ",".join(t)}, "raw_gbb"))[:300],
+              LAST_ERR.get("raw_gbb", ""))
+        print("raw gate uni borrowable BTC_USDT:", json.dumps(g.signed("/margin/uni/borrowable", {"currency": "BTC", "currency_pair": "BTC_USDT"}, "raw_gub"))[:300],
+              LAST_ERR.get("raw_gub", ""))
+        print("raw gate estimate_rate:", json.dumps(g.signed("/unified/estimate_rate", {"currencies": ",".join(t)}, "raw_gr"))[:300])
+        cur = get("https://api.gateio.ws/api/v4/unified/currencies", tag="raw_gc") or []
+        print("raw gate unified/currencies:", json.dumps([x for x in cur if isinstance(x, dict) and x.get("name") in t][:3])[:500])
     print("quotes per venue: spot", json.dumps(info["spot"]), "perp", json.dumps(info["perp"]))
     print("watch", info["watch"], "coins; spot-rich now", info["prem"])
     print("errors:", json.dumps(info["errs"]))

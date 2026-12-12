@@ -5,6 +5,10 @@ Full dated status history of this repo, moved verbatim out of CLAUDE.md on 2026-
 
 
 
+### 2026-12-12 ~21:20 UTC: borrow_scan reads Gate amounts with a read-only key
+
+Jerome: 'let me give you a key and let's see what the deal is' (after the scanner showed Gate only as a borrowable flag). The drift trader's Gate key (GATE_DRIFT_KEY on mzfq-drift) was considered and dropped: it can trade and is locked to mzfq-drift's egress IP; Jerome makes a NEW read-only key saved to /data/carry/.gatekey on shortbook-paper. `carrybook/borrow_scan.py` md5 f4d26d021c101775bcb842b12962ba39: `GateKey` (sign as drifttrader GateRead: HMAC-SHA512 of GET, /api/v4 path, query, sha512(''), ts) calls only whitelisted GETs: /unified/batch_borrowable (Gate docs: per-account max borrowable, so it is capped by collateral and can understate platform supply), falling back to /margin/uni/borrowable per USDT pair for a classic account, /unified/estimate_rate (hourly fraction x 2400 = %/d); the public /unified/currencies row is logged raw under lend.gate.extra (field names unconfirmed; probe prints it). Without the key the Gate flag stays. Probe prints raw replies of each Gate call. Tests 8 in test_borrow_scan.py. Nothing touches the Gate account's settings (shortbook PREDICT open there).
+
 ### 2026-12-12 ~21:10 UTC: borrow_scan OKX fix (rate only)
 
 Jerome's borrow_scan probe: all 7 spot + 7 perp quote venues answered (spot binance 421 / bybit 376 / okx 491 / gate 1964 / bitget 585 / kucoin 808 / mexc 1256), both keys loaded, no errors, 32 coins watched, 4 spot-rich moments (SIREN gate +6.6%, DRIFT mexc +8.5%, ESPORTS mexc +18.7%, GUA gate +15.0%), none with lendable supply on Binance/Bybit/Bitfinex (Gate flag yes, amount needs a key). The raw OKX lending-rate-summary row has avgAmt "" even for BTC, so the OKX zeros were an artefact (absent coins were also mapped to 0). `carrybook/borrow_scan.py` md5 4884d7ee7cac2ecc6a33de418b9ec7c3: OKX logged as qty 'rate' with rate_pd (estRate annual fraction x 100 / 365, unconfirmed), absent coins left out, OKX + Gate excluded from the $ shares, the ANY row and the best-other-venue column. Test added (6 in test_borrow_scan.py).

@@ -91,3 +91,43 @@ def test_okx_is_rate_only_and_absent_is_unknown(monkeypatch, tmp_path):
     lines = []
     bs.summary(str(f), out=lines.append)
     assert any("rate only, OKX publishes no amount" in x for x in lines), lines
+
+
+def _gate_fake(monkeypatch, tmp_path, unified=True):
+    (tmp_path / ".gatekey").write_text("K\nS\n")
+    monkeypatch.setattr(bs, "KEYDIR", str(tmp_path))
+    seen = []
+
+    def fake_get(url, params=None, headers=None, tag="?"):
+        seen.append((url, headers))
+        if url.endswith("/unified/currencies"): return [{"name": "EUL", "total_max_borrow_amount": "5000"}]
+        if url.endswith("/margin/uni/currency_pairs"): return [{"currency_pair": "EUL_USDT"}, {"currency_pair": "QNT_USDT"}]
+        if "/unified/batch_borrowable" in url:
+            return [{"currency": "EUL", "amount": "120"}] if unified else None
+        if "/unified/estimate_rate" in url: return {"EUL": "0.0001", "QNT": ""} if unified else None
+        if "/margin/uni/borrowable" in url: return {"currency": "EUL", "currency_pair": "EUL_USDT", "borrowable": "33"}
+        return None
+    monkeypatch.setattr(bs, "get", fake_get)
+    return seen
+
+
+def test_gate_key_unified_and_get_only(monkeypatch, tmp_path):
+    seen = _gate_fake(monkeypatch, tmp_path)
+    g = bs.GateKey()
+    s = g.supply(["EUL", "QNT", "ZZZ"])
+    assert g.mode == "unified" and s["EUL"][0] == 120.0 and abs(s["EUL"][1] - 0.24) < 1e-9
+    assert s["EUL"][2] == {"total_max_borrow_amount": "5000"}
+    assert s["QNT"][0] == "flag" and s["ZZZ"][0] == 0.0
+    signed = [h for u, h in seen if h]
+    assert signed and all(set(h) == {"KEY", "Timestamp", "SIGN"} and len(h["SIGN"]) == 128 for h in signed)
+    try:
+        g.signed("/spot/orders", {}, "x"); assert False
+    except AssertionError as e:
+        assert "/spot/orders" in str(e)
+
+
+def test_gate_key_classic_fallback(monkeypatch, tmp_path):
+    _gate_fake(monkeypatch, tmp_path, unified=False)
+    g = bs.GateKey()
+    s = g.supply(["EUL", "QNT"])
+    assert g.mode == "classic" and s["EUL"][0] == 33.0
