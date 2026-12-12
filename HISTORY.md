@@ -5,6 +5,9 @@ Full dated status history of this repo, moved verbatim out of CLAUDE.md on 2026-
 
 
 
+### 2026-12-12 ~05:50 UTC: pre-settlement entry backtest (`research/flushfade/preT.py`)
+- Jerome: short the last 1, 2 and 3 minutes before negative funding and exit before paying it; also hold through the funding and exit at +1/2/5/15 min; same on positive funding. `preT.py` (md5 1efdf5fa) on helper fundrift: 90 d backtest (xv files, 1m opens, fee + spread + impact at $2k) + live recorder (real book T-60 s -> T-3 s / +1/2/5/15 min at $2k VWAP, and recorder 1m bars), both signs x both sides x |f| bucket (0.3-0.5 / 0.5-1 / >= 1) x entry -3/-2/-1 x exit, with n/mean/median/win/halves/lo90 (day-block bootstrap); passing cells (n >= 20, lo90 > 0, both halves > 0) listed on top. Recorder has no -2/-3 min book read, so book rows are the 1 min entry only. Results pending (/tmp/fx/preT.txt).
+
 ### 2026-12-12 ~05:45 UTC: drift day start equity re-base (`reset-day --start`)
 - Jerome: status showed day start 1350.83 after the halt reset, real equity $1,197. Source: `Book.roll_day` sets day.start once per UTC day to the SUM of every live venue's `equity()` (Bybit UNIFIED totalEquity + Bitget USDT-FUTURES usdtEquity) at the first entry check after 00:00 UTC (11:00 Melbourne). Today's losses came after that read, so 1350 was the real equity at 00:00 UTC; no other account or double count. `reset-day` cleared the losses from day P&L but kept the old start, so the 10% halt sat at $135 below the cleared mark instead of $120.
 - Fix (trader md5 c5ca1975): `reset-day --start X` writes start into the day_reset row; without --start the start is set to 0 and re-read from the venues at the next entry check. Applied once per reset row (day.reset_t), state.json saved on start. Sizing was never affected: entries size from each venue's live equity + free margin at prep. Test `test_reset_day_rebases_day_start`.
