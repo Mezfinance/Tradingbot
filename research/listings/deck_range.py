@@ -4,7 +4,7 @@ Edge haircut = s1_leverage.py method: every trade's hourly path drifts up agains
 mean 7-day move over the 7 days (k = 1, 0.75, 0.5). After fees (net_c, used in the deck since 12-13 22:51) = 40% at every hourly NAV update above the HWM + 0.25% management each month; net_m = 3%/yr management accrued monthly + 40% of profit
 above the high-water mark, charged monthly (also yearly) on the month-end NAV path. Bybit + Gate (all live-four
 trades, m 0.5) and Bybit only (m 0.3). Prints JSON rows for $20k..$1M and the month-end curves at $500k (--curve-nav N to move them; --only-curve runs just that Bybit+Gate row).
-12-13 (Jerome): --binance = Bybit + Gate + Binance (all live-four trades; no trade is Binance-only, so Binance adds
+12-13 (Jerome): --binance = Bybit + Gate + Binance (from $400k, Jerome 23:15) (all live-four trades; no trade is Binance-only, so Binance adds
 depth only: m 1.5) at $500k..$1M, $1.5M, $2M, $3M, $5M.
 Run: python research/listings/deck_range.py [--binance] > deck_range.json"""
 import gzip, json, os, statistics, sys
@@ -40,7 +40,7 @@ def main():
     cnav = float(sys.argv[sys.argv.index("--curve-nav") + 1]) if "--curve-nav" in sys.argv else 5e5
     if "--only-curve" in sys.argv: navs = [cnav]; runs = runs[:1]
     if "--binance" in sys.argv:
-        navs = [5e5, 6e5, 7e5, 8e5, 9e5, 1e6, 1.5e6, 2e6, 3e6, 5e6]; runs = (("bybit_gate_binance", live, 1.5),)
+        navs = [4e5, 5e5, 6e5, 7e5, 8e5, 9e5, 1e6, 1.5e6, 2e6, 3e6, 5e6]; runs = (("bybit_gate_binance", live, 1.5),)
     for name, tr, m in runs:
         P = C.prep(tr); edge = statistics.mean(-p[168] for p in P); rows = []
         for nav in navs:

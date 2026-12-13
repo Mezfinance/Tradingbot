@@ -2,6 +2,10 @@
 
 Full dated status history of this repo, moved verbatim out of CLAUDE.md on 2026-11-28 to keep CLAUDE.md small. Newest entries first. Add detailed entries here; keep only a short summary in CLAUDE.md "Current state".
 
+## 2026-12-13 ~23:18 UTC: investor deck, Binance switched on from $400k
+
+Jerome 23:15: 'we'll switch binance on from $400k'. `deck_range.py --binance` now also runs $400k (m 1.5, compounded): expected (3/4 edge) +134% / +63% after fees, low (half) +41% / +20%, raw backtest +244% / +106%, drawdown -25% / -35%. Capacity slide: Bybit + Gate rows $20k/$100k/$300k, '+ Binance' from $400k ($500k first close highlighted), $3M row dropped so the table fits; aside says Binance holds the rate up from $400k. Slide 2 footnote drops the $400k B+G line; risks/cover say Binance from $400k. Headline unchanged ($300k B+G +116% / +56%). Deck v1797203850-eabb.
+
 ## 2026-12-13 ~23:14 UTC: investor deck slide 2 = expected return up to a $500k book
 
 Jerome: slide 2 titled 'Expected return up to a $500k book', same one number (+116% / +56% net expected, low +41% / +20%, measured at $300k Bybit + Gate). Footnote is honest about the dip between $300k and the $500k Binance close: B+G compounded expected by size $100k +136/+64, $200k +128/+61, $300k +116/+56, $400k +107/+52, $500k +100/+49 (B+G only; with Binance $500k +131/+62). Deck v1797203623-80be.
