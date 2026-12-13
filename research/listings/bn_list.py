@@ -1,7 +1,7 @@
 """Rebuild liquid/binance_listings.json ([symbol, first-trade ts, source]) for every Binance spot USDT symbol ever
 listed (delisted ones included): symbols from the data.binance.vision S3 listing, first day = earliest 1h daily file,
 refined to the first 1-minute candle via data-api when the symbol still trades. Also liquid/btc_1h.npy."""
-from s1env import CA, ALL, EXTRA, wanted
+from s1env import CA, ALL, EXTRA, wanted, SINCE
 import httpx, json, re, time, numpy as np, os
 c = httpx.Client(timeout=30, verify=CA)
 S3 = "https://s3-ap-northeast-1.amazonaws.com/data.binance.vision"
@@ -33,7 +33,7 @@ for i, s in enumerate(syms):
     if ts: done[s] = [s, ts, src]
     if i % 100 == 0: json.dump(list(done.values()), open(path, "w")); print("bn", i, len(syms), flush=True)
 json.dump(list(done.values()), open(path, "w")); print("binance listings", len(done), flush=True)
-t, rows = 1717200000, []
+t, rows = min(1717200000, SINCE - 30 * 86400), []
 while t < time.time():
     d = c.get("https://data-api.binance.vision/api/v3/klines", params={"symbol": "BTCUSDT", "interval": "1h", "startTime": int(t * 1000), "limit": 1000}).json()
     if not d: break

@@ -1,6 +1,6 @@
 """Part 2b: exchanges without a published listing time: first daily candle of each market (Coinbase USD/USDC,
 Upbit KRW, KuCoin USDT). Checkpointed to cex/catalog_b.json."""
-from s1env import CA, ALL, EXTRA, wanted
+from s1env import CA, ALL, EXTRA, wanted, SCAN_START
 import httpx, json, time, datetime as dt
 c = httpx.Client(timeout=30, verify=CA, follow_redirects=True)
 try: out = json.load(open("cex/catalog_b.json"))
@@ -14,8 +14,8 @@ def get(url, params=None):
         except Exception: time.sleep(2)
     return None
 def iso(ts): return dt.datetime.fromtimestamp(ts, dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-START = 1704067200  # 2024-01-01: anything trading before then is an old listing
-# Coinbase: daily candles in 300-day windows from 2024-01-01 forward; first non-empty = listing day
+START = SCAN_START  # 2024-01-01 by default (S1_SINCE moves it back): anything trading before then is an old listing
+# Coinbase: daily candles in 300-day windows from START forward; first non-empty = listing day
 for p in get("https://api.exchange.coinbase.com/products") or []:
     if p["quote_currency"] not in ("USD", "USDC") or f"coinbase:{p['id']}" in out: continue
     first = None
@@ -33,7 +33,7 @@ json.dump(out, open("cex/catalog_b.json", "w"))
 for m in get("https://api.upbit.com/v1/market/all") or []:
     if not m["market"].startswith("KRW-") or f"upbit:{m['market']}" in out: continue
     to, first = None, None
-    for _ in range(6):
+    for _ in range(max(6, int((time.time() - START) / 86400 / 200) + 2)):  # 12-13: deep enough to reach START
         d = get("https://api.upbit.com/v1/candles/days", {"market": m["market"], "count": 200, **({"to": to} if to else {})})
         time.sleep(0.12)
         if not d: break

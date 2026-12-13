@@ -1,8 +1,8 @@
 """Part 3a: events. Earliest listing per token across all venues -> type A (the token's first CEX listings, within
 3 days of its first) or type B (a major venue listing a token already on another venue for 7+ days)."""
 import json, collections, os, time
-from s1env import ALL
-SINCE, UNTIL = 1727740800, time.time() - 8 * 86400
+from s1env import ALL, SINCE
+UNTIL = time.time() - 8 * 86400
 STABLE = {"USDT", "USDC", "USD", "FDUSD", "TUSD", "DAI", "USDE", "PYUSD", "EUR", "EURC", "USD1", "RLUSD", "USDD", "BUSD", "WBTC", "WETH", "STETH", "WSTETH", "CBBTC", "BTC", "ETH"}
 first = collections.defaultdict(list)  # base -> [(ts, exchange, market, symbol)]
 for r in json.load(open("cex/catalog_all.json")):
