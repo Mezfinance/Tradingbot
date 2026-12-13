@@ -2,6 +2,9 @@
 
 Full dated status history of this repo, moved verbatim out of CLAUDE.md on 2026-11-28 to keep CLAUDE.md small. Newest entries first. Add detailed entries here; keep only a short summary in CLAUDE.md "Current state".
 
+## 2026-12-13 ~23:00 UTC: deck fees on a constant profit share
+Jerome: 'rather than monthly, constant profit share'. Read as 40% charged at every NAV update above the high-water mark (hourly in the replay), 3%/yr accrued hourly: `deck_range.py` `fees_cont` -> `net_c` (s1_capacity.replay now also returns the hourly `navs`). About 1-8 points below monthly. $500k B+G low/mid/high net +19/+49/+74%; B+G+Binance $500k +20/+62/+101, $1M +20/+54/+85, $1.5M +19/+49/+74. Deck v1797202320-c984 uses net_c everywhere.
+
 ## 2026-12-13 ~22:55 UTC: deck range with Binance added (deck_range.py --binance)
 Jerome: with $500k+ in, Binance (via MZF Protocol Inc.) is a sure add. No live-four trade is Binance-only, so Binance adds depth only (s1_capacity m 1.5 = 3x the Bybit+Gate depth; the model scales, so B+G+Binance at 3x NAV = B+G). Compounded, monthly fees, low/mid/high (half / 3/4 / full edge): $500k +41/+131/+229% gross, +21/+65/+106% net, DD -35/-25/-16%; $1M +41/+112/+186, net +21/+56/+89; $1.5M +38/+100/+160, net +20/+51/+78; $2M +36/+91/+141; $3M +32/+77/+113; $5M +26/+55/+84. Deck not changed (Jerome to decide).
 

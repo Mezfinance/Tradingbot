@@ -1,7 +1,7 @@
 """Investor deck expected-return range (12-13, Jerome): compounded backtest (profits reinvested, 10% of current NAV,
 open-interest/depth/impact caps, 1x isolated; s1_capacity.replay compound=True) at full, 3/4 and half edge.
 Edge haircut = s1_leverage.py method: every trade's hourly path drifts up against the short by (1 - k) x the set's
-mean 7-day move over the 7 days (k = 1, 0.75, 0.5). After fees = 3%/yr management accrued monthly + 40% of profit
+mean 7-day move over the 7 days (k = 1, 0.75, 0.5). After fees (net_c, used in the deck since 12-13 22:51) = 40% at every hourly NAV update above the HWM + 3%/yr accrued hourly; net_m = 3%/yr management accrued monthly + 40% of profit
 above the high-water mark, charged monthly (also yearly) on the month-end NAV path. Bybit + Gate (all live-four
 trades, m 0.5) and Bybit only (m 0.3). Prints JSON rows for $20k..$1M and the month-end curves at $500k.
 12-13 (Jerome): --binance = Bybit + Gate + Binance (all live-four trades; no trade is Binance-only, so Binance adds
@@ -20,6 +20,16 @@ def fees(months, nav0, every=1):
         path[k] = net
     return net, path
 
+def fees_cont(navs, nav0):
+    """Constant profit share (12-13, Jerome): 40% charged at every hourly NAV update above the high-water mark,
+    3%/yr management accrued hourly."""
+    prev = nav0; net = nav0; hwm = nav0; mg = 0.03 / (24 * 365.25)
+    for v in navs:
+        if prev <= 0: break
+        net *= v / prev; prev = v; net -= net * mg
+        if net > hwm: net -= 0.4 * (net - hwm); hwm = net
+    return net
+
 def main():
     live = sets(json.load(gzip.open(os.path.join(HERE, "data", "s1_trades.json.gz"))))["live four (now)"]
     by = [t for t in live if "bybit" in t["venues"]]
@@ -37,12 +47,13 @@ def main():
                 PP = P if sh == 0 else [[x + sh * h / 168 for h, x in enumerate(p)] for p in P]
                 r = C.replay(tr, PP, nav, 1, None, m, True)
                 fm, pm = fees(r["months"], nav, 1); fy, _ = fees(r["months"], nav, 12)
+                fc = fees_cont(r["navs"], nav)
                 row[lab] = dict(gross=round(r["cagr"] * 100), net_m=round(((fm / nav) ** (1 / r["yrs"]) - 1) * 100),
-                                net_y=round(((fy / nav) ** (1 / r["yrs"]) - 1) * 100), dd=round(r["dd"] * 100, 1), end=round(r["fin"]),
+                                net_y=round(((fy / nav) ** (1 / r["yrs"]) - 1) * 100), net_c=round(((fc / nav) ** (1 / r["yrs"]) - 1) * 100), dd=round(r["dd"] * 100, 1), end=round(r["fin"]),
                                 yr1=round(nav * r["cagr"]), wm=round(r["wm"] * 100, 1), liq=r["liq"])
                 if nav == 5e5 and name == "bybit_gate":
                     out["curves"][lab] = {"gross": [[k2, round(v)] for k2, v in r["months"].items()], "net": [[k2, round(v)] for k2, v in pm.items()]}
-            print(name, int(nav), {l: (row[l]["gross"], row[l]["net_m"], row[l]["dd"]) for l in ("full", "q3", "half")}, file=sys.stderr, flush=True)
+            print(name, int(nav), {l: (row[l]["gross"], row[l]["net_c"], row[l]["net_m"], row[l]["dd"]) for l in ("full", "q3", "half")}, file=sys.stderr, flush=True)
             rows.append(row)
         out["rows"][name] = rows
     print(json.dumps(out))
