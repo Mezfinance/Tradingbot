@@ -2,6 +2,10 @@
 
 Full dated status history of this repo, moved verbatim out of CLAUDE.md on 2026-11-28 to keep CLAUDE.md small. Newest entries first. Add detailed entries here; keep only a short summary in CLAUDE.md "Current state".
 
+## 2026-12-13 ~23:10 UTC: investor deck headline = $300k Bybit + Gate (conservative)
+
+Jerome (23:08): first close stays $500k with Binance, but the HEADLINE return is the $300k Bybit + Gate figure: expected (3/4 edge) +116% before fees / +56% after, DD -24%; low (half) +41% / +20%, DD -35%. Cover, headline, curve ($300k -> $1.50M expected, $612k low; after fees ~$754k), terms and close slides switched; raise slide keeps the $500k close (+131% / +62% at that size). Curves from `deck_range.py --curve-nav 300000 --only-curve`. Deck v1797203386-f967.
+
 ## 2026-12-13 ~23:09 UTC: investor deck first close = $500k with Binance
 
 Jerome (23:08): first close is $500k with Binance (Bybit + Gate + Binance); the vault trades from the first deposit and closes to new money at $500k; later rounds up to $1.5M. Headline stays $500k with Binance (+131% / +62% net expected, low +41% / +20%); the $300k headline switch was dropped. Deck v1797203322-b08b.
