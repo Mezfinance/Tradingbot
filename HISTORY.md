@@ -2,6 +2,10 @@
 
 Full dated status history of this repo, moved verbatim out of CLAUDE.md on 2026-11-28 to keep CLAUDE.md small. Newest entries first. Add detailed entries here; keep only a short summary in CLAUDE.md "Current state".
 
+## 2026-12-13 ~23:14 UTC: investor deck slide 2 = expected return up to a $500k book
+
+Jerome: slide 2 titled 'Expected return up to a $500k book', same one number (+116% / +56% net expected, low +41% / +20%, measured at $300k Bybit + Gate). Footnote is honest about the dip between $300k and the $500k Binance close: B+G compounded expected by size $100k +136/+64, $200k +128/+61, $300k +116/+56, $400k +107/+52, $500k +100/+49 (B+G only; with Binance $500k +131/+62). Deck v1797203623-80be.
+
 ## 2026-12-13 ~23:11 UTC: investor deck shows one return number
 
 Raise tiles switched to the $300k Bybit + Gate figures (+116% / +56% net, low +41% / +20%); the $1.5M tile has no return figure; the cover note and terms row no longer quote the $500k Binance figure. $500k with Binance now appears only in the capacity table. Deck v1797203431-4794.
