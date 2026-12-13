@@ -5,6 +5,9 @@ Full dated status history of this repo, moved verbatim out of CLAUDE.md on 2026-
 
 
 
+### 2026-12-13 ~22:30 UTC: Hyperliquid check for the spot-rich gap trade (research/basisrev/hlcheck.py)
+Jerome: does HL charge funding like the CEXs, and could HL lending supply the borrow leg (fast moves between spot and perp)? Web check: HyperCore native lending (2026-09-18) lends only USDC/USDT against HYPE (65% LTV) / BTC (50%); HyperEVM money markets (Felix, HyperLend, HypurrFi) list HYPE, LSTs, UBTC, UETH, stables; Unit bridges BTC/ETH/SOL/SPL. None of EUL, VANA, MEME, BIGTIME, MOVE, ZETA appear. HL funding settles hourly and broadly tracks CEX funding. The sandbox proxy blocks api.hyperliquid.xyz and yields.llama.fi, so `hlcheck.py` (md5 de94ccad, read-only, public endpoints) runs on the Mac: our coins' HL spot/perp, HL spot-vs-perp gaps now and over 200 d 1h + 17 d 5m candles, DefiLlama HL-chain lending per coin. Results pending.
+
 ### 2026-12-12 ~20:40 UTC: shortbook `live-close BASE`
 
 - Jerome briefly wanted to close the live PREDICT short by hand (Bybit converting its pre-market perp to a standard perp), then decided to hold the full 7 days; PREDICT is on Gate anyway, so the Bybit conversion doesn't touch it. Built for next time (not deployed): `python -m shortbook live-close BASE` covers one live short now and books it; if it was already closed in the Bybit app, Bybit's closed-P&L record is booked (Gate app closes still book pnl None). Mirror symbol tracking: the live row keeps the symbol it opened with, so a venue symbol rename would make the 7-day cover see 'flat'; Bybit pre-market conversions keep the symbol (not verified here). Tests: 3 new in test_shortbook_live.py.
