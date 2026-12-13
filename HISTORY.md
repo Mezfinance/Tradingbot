@@ -23,6 +23,11 @@ Trade 2T1Jm23a4yk6... (run 7 #16, 21:34 UTC): -100.58%, wallet -0.292 SOL, fire 
 
 
 
+### 2026-12-13 22:14 UTC: hlcheck result, Hyperliquid route dead
+Jerome's Mac run (hlcheck md5 de94ccad): 361 HL spot pairs, 27 with an HL perp. Our 16 spot-rich coins: only BERA has HL spot (@117, $0/day, gap -54% = dead book); MEME/BIGTIME/MOVE/ZETA/ACE/BLUR/ONDO/INIT have HL perps only. HL-chain lending (DefiLlama, 74 lending-like pools): HYPE + LSTs, UBTC, UETH, USOL, stables; 0 pools for any of our coins. HL's own spot vs perp: only PURR ($305k/d) and UZEC ($284k/d) clear $10k/day; 5m (17 d) p99 0.21% / 0.40%, no >= 3% bar; 1h (200 d) PURR 1 bar >= 3% (06-04), UZEC 12 (last 09-17). Most 'gap now' rows are mismatched units or empty spot books (Unit assets with $0 volume). Verdict (coordinator told Jerome): no borrowable supply and no gaps on HL; closed.
+
+### 2026-12-13 ~22:30 UTC: Hyperliquid check for the spot-rich gap trade (research/basisrev/hlcheck.py)
+Jerome: does HL charge funding like the CEXs, and could HL lending supply the borrow leg (fast moves between spot and perp)? Web check: HyperCore native lending (2026-09-18) lends only USDC/USDT against HYPE (65% LTV) / BTC (50%); HyperEVM money markets (Felix, HyperLend, HypurrFi) list HYPE, LSTs, UBTC, UETH, stables; Unit bridges BTC/ETH/SOL/SPL. None of EUL, VANA, MEME, BIGTIME, MOVE, ZETA appear. HL funding settles hourly and broadly tracks CEX funding. The sandbox proxy blocks api.hyperliquid.xyz and yields.llama.fi, so `hlcheck.py` (md5 de94ccad, read-only, public endpoints) runs on the Mac: our coins' HL spot/perp, HL spot-vs-perp gaps now and over 200 d 1h + 17 d 5m candles, DefiLlama HL-chain lending per coin. Results pending.
 
 ### 2026-12-12 ~21:42 UTC: Gate has no BARD to borrow
 

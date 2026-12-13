@@ -525,3 +525,46 @@ def test_poollog_round_and_summary(monkeypatch, tmp_path):
     line3 = [ln for ln in out.splitlines() if ln.startswith(">= 3%")][0]
     # EUL (pool $10.5k) + PEPE (pool 0): 2 episodes on 2 coins, 1 with pool >= $2k
     assert " 2 " in line3 and "1/2 50%" in line3 and "QNT" in out and "SUMMARY DONE" in out
+
+
+def test_hlcheck_offline(tmp_path, monkeypatch, capsys):
+    import importlib.util
+    import sys as _sys
+    spec = importlib.util.spec_from_file_location("hlcheck", "research/basisrev/hlcheck.py")
+    hl = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(hl)
+    sm = [{"tokens": [{"index": 0, "name": "USDC"}, {"index": 1, "name": "HYPE"}, {"index": 2, "name": "UBTC"},
+                      {"index": 3, "name": "PURR"}],
+           "universe": [{"name": "@107", "tokens": [1, 0]}, {"name": "@142", "tokens": [2, 0]},
+                        {"name": "PURR/USDC", "tokens": [3, 0]}]},
+          [{"midPx": "40.0", "dayNtlVlm": "5e6"}, {"midPx": "100000", "dayNtlVlm": "1e6"}, {"midPx": "0.2", "dayNtlVlm": "5e4"}]]
+    pm = [{"universe": [{"name": "HYPE"}, {"name": "BTC"}, {"name": "VANA"}]},
+          [{"midPx": "40.4", "funding": "0.0000125", "dayNtlVlm": "1e8"},
+           {"midPx": "100000", "funding": "0.00001", "dayNtlVlm": "1e9"}, {"midPx": "5", "dayNtlVlm": "1e6"}]]
+
+    def fake_post(body, tries=4):
+        if body["type"] == "spotMetaAndAssetCtxs":
+            return sm
+        if body["type"] == "metaAndAssetCtxs":
+            return pm
+        coin = body["req"]["coin"]
+        px = {"@107": 41.6, "HYPE": 40.0, "@142": 100.0, "BTC": 100.0}[coin]
+        return [{"t": 1000 * i, "c": str(px if i % 2 else 40.0 if coin in ("@107", "HYPE") else 100.0), "v": "10"}
+                for i in range(10)]
+
+    monkeypatch.setattr(hl, "post", fake_post)
+    monkeypatch.setattr(hl, "get", lambda url: {"data": [
+        {"chain": "Hyperliquid L1", "project": "hyperlend", "symbol": "HYPE", "tvlUsd": 1e6, "totalBorrowUsd": 5e5},
+        {"chain": "Ethereum", "project": "aave-v3", "symbol": "VANA", "tvlUsd": 1e6}]})
+    monkeypatch.setattr(_sys, "argv", ["hlcheck", "--out", str(tmp_path), "--coins", "VANA,HYPE"])
+    hl.main()
+    out = capsys.readouterr().out
+    assert "HLCHECK DONE" in out
+    assert "VANA     no        yes" in out          # perp only, no HL spot
+    assert "HYPE     yes @107" in out
+    pairs = json.load(open(tmp_path / "pairs.json"))
+    btc = [p for p in pairs if p["base"] == "UBTC"][0]
+    assert btc["perp"] == "BTC" and abs(btc["gap"]) < 1e-9
+    hist = json.load(open(tmp_path / "hist.json"))
+    assert hist["@107|1h"]["a3"] == 5 and hist["@107|1h"]["max"] > 0.039
+    assert (tmp_path / "candles" / "at107_1h.json").exists()
