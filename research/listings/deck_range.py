@@ -3,7 +3,7 @@ open-interest/depth/impact caps, 1x isolated; s1_capacity.replay compound=True) 
 Edge haircut = s1_leverage.py method: every trade's hourly path drifts up against the short by (1 - k) x the set's
 mean 7-day move over the 7 days (k = 1, 0.75, 0.5). After fees (net_c, used in the deck since 12-13 22:51) = 40% at every hourly NAV update above the HWM + 0.25% management each month; net_m = 3%/yr management accrued monthly + 40% of profit
 above the high-water mark, charged monthly (also yearly) on the month-end NAV path. Bybit + Gate (all live-four
-trades, m 0.5) and Bybit only (m 0.3). Prints JSON rows for $20k..$1M and the month-end curves at $500k.
+trades, m 0.5) and Bybit only (m 0.3). Prints JSON rows for $20k..$1M and the month-end curves at $500k (--curve-nav N to move them; --only-curve runs just that Bybit+Gate row).
 12-13 (Jerome): --binance = Bybit + Gate + Binance (all live-four trades; no trade is Binance-only, so Binance adds
 depth only: m 1.5) at $500k..$1M, $1.5M, $2M, $3M, $5M.
 Run: python research/listings/deck_range.py [--binance] > deck_range.json"""
@@ -37,6 +37,8 @@ def main():
     navs = [2e4, 4e4, 6e4, 8e4, 1e5, 2e5, 3e5, 4e5, 5e5, 6e5, 7e5, 8e5, 9e5, 1e6]
     out = {"rows": {}, "curves": {}}
     runs = (("bybit_gate", live, 0.5), ("bybit", by, 0.3))
+    cnav = float(sys.argv[sys.argv.index("--curve-nav") + 1]) if "--curve-nav" in sys.argv else 5e5
+    if "--only-curve" in sys.argv: navs = [cnav]; runs = runs[:1]
     if "--binance" in sys.argv:
         navs = [5e5, 6e5, 7e5, 8e5, 9e5, 1e6, 1.5e6, 2e6, 3e6, 5e6]; runs = (("bybit_gate_binance", live, 1.5),)
     for name, tr, m in runs:
@@ -52,8 +54,9 @@ def main():
                 row[lab] = dict(gross=round(r["cagr"] * 100), net_m=round(((fm / nav) ** (1 / r["yrs"]) - 1) * 100),
                                 net_y=round(((fy / nav) ** (1 / r["yrs"]) - 1) * 100), net_c=round(((fc / nav) ** (1 / r["yrs"]) - 1) * 100), dd=round(r["dd"] * 100, 1), end=round(r["fin"]),
                                 yr1=round(nav * r["cagr"]), wm=round(r["wm"] * 100, 1), liq=r["liq"])
-                if nav == 5e5 and name == "bybit_gate":
-                    out["curves"][lab] = {"gross": [[k2, round(v)] for k2, v in r["months"].items()], "net": [[k2, round(v)] for k2, v in pm.items()]}
+                if nav == cnav and name == "bybit_gate":
+                    out["curves"][lab] = {"gross": [[k2, round(v)] for k2, v in r["months"].items()], "net": [[k2, round(v)] for k2, v in pm.items()],
+                                          "net_end": round(fc), "wm": round(r["wm"] * 100, 1), "end": round(r["fin"])}
             print(name, int(nav), {l: (row[l]["gross"], row[l]["net_c"], row[l]["net_m"], row[l]["dd"]) for l in ("full", "q3", "half")}, file=sys.stderr, flush=True)
             rows.append(row)
         out["rows"][name] = rows
