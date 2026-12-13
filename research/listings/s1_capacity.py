@@ -76,7 +76,7 @@ def replay(trades, paths, nav0, lev, stop, m, compound):
     cagr = (fin / nav0) ** (1 / yrs) - 1 if fin > 0 else -1.0
     mv = list(months.values()); mret = [mv[0] / nav0 - 1] + [b / x - 1 for x, b in zip(mv, mv[1:]) if x > 0]
     return dict(n=n, capped=capped, fin=fin, yrs=yrs, cagr=cagr, dd=dd, wm=min(mret), liq=liq, stops=stops,
-                imp=float(np.median(imps)) if imps else 0.0, yr_usd=(fin - nav0) / yrs)
+                imp=float(np.median(imps)) if imps else 0.0, yr_usd=(fin - nav0) / yrs, months=months)
 
 def money(x):
     s = "-" if x < 0 else ""; x = abs(x)
