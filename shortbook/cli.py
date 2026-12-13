@@ -10,6 +10,7 @@ check   which exchange endpoints answer from this machine (run it once after the
 Live mirror (shortbook/live.py, REAL MONEY when SB_LIVE=1 and SB_LIVE_CONFIRM are set):
 live-check   keys, equity and margin mode on Bybit / Gate (reads only, no orders)
 live-setup   put the Bybit unified account in ISOLATED_MARGIN (one-off, no orders)
+live-rehome  account switch: open Bybit live shorts are covered later with BYBIT_OLD_API_KEY (no orders now)
 live-status  live NAV, halt state, open and closed live shorts
 live-stop    KILL SWITCH: no new live shorts, cover every live short now (reduce-only market orders)
 live-close BASE  cover one live short now and book it (or book a close already done in the Bybit app)
@@ -111,11 +112,12 @@ def live_check(env=None) -> dict:
     for name, v in vs.items():
         try:
             out[f"{name}_equity_usd"] = v.equity()
-            if name == "bybit":
+            if name.startswith("bybit"):
                 a = v.account()
-                out["bybit_margin_mode"] = a.get("marginMode")
-                out["bybit_unified_status"] = a.get("unifiedMarginStatus")
-                out["bybit_btc_price"] = v.last_price("BTCUSDT")
+                out[f"{name}_margin_mode"] = a.get("marginMode")
+                out[f"{name}_unified_status"] = a.get("unifiedMarginStatus")
+                out[f"{name}_btc_price"] = v.last_price("BTCUSDT")
+                out[f"{name}_btc_copytrading"] = v.copy_flag("BTCUSDT")
             else:
                 out["gate_btc_price"] = float(v.contract("BTC_USDT").get("last_price") or 0)
                 out["gate_dual_mode"] = v.dual_mode()
@@ -352,7 +354,7 @@ def serve(book: Book, port: int):
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(prog="shortbook")
     ap.add_argument("cmd", choices=["run", "status", "report", "market", "leverage", "check",
-                                    "live-check", "live-setup", "live-status", "live-stop", "live-resume", "live-close",
+                                    "live-check", "live-setup", "live-status", "live-stop", "live-resume", "live-close", "live-rehome",
                                     "vault-check", "vault-status"])
     ap.add_argument("base", nargs="?", default=None, help="live-close: the token, e.g. PREDICT")
     ap.add_argument("--json", action="store_true")
@@ -388,13 +390,13 @@ def main(argv=None) -> int:
             print(f"failed: {e}")
             return 1
         return 0
-    if a.cmd in ("live-status", "live-stop", "live-resume", "live-close"):
+    if a.cmd in ("live-status", "live-stop", "live-resume", "live-close", "live-rehome"):
         if a.cmd == "live-close" and not a.base:
             print("usage: python -m shortbook live-close BASE")
             return 1
         lb = livemod.LiveBook(cfg, Store(cfg.db_path), venues=livemod.venues_from_env())
         out = (lb.stop() if a.cmd == "live-stop" else lb.resume() if a.cmd == "live-resume"
-               else lb.close(a.base) if a.cmd == "live-close" else lb.status())
+               else lb.close(a.base) if a.cmd == "live-close" else lb.rehome() if a.cmd == "live-rehome" else lb.status())
         print(json.dumps(out, indent=2, default=str))
         return 0
     book = build(cfg)

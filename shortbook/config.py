@@ -36,12 +36,18 @@ class Config:
     live_venues: str = "bybit,gate"        # first venue with the perp wins
     live_cash_usd: float = 1000.0          # dry-run NAV (real runs use exchange equity)
     live_trade_pct: float = 10.0           # each live short = this % of live NAV ...
-    live_max_trade_usd: float = 150.0      # ... capped at this many dollars
+    live_max_trade_usd: float = 150.0      # ... capped at this many dollars (0 = no dollar cap)
     live_gross_cap_pct: float = 100.0      # open live shorts <= this % of live NAV
     live_min_nav_usd: float = 750.0        # no new shorts below this NAV
     live_min_trade_usd: float = 10.0
     live_max_lag_s: float = 1800.0         # copy a paper short only within this long of its entry
     live_oi_cap_pct: float = 2.0           # vault mode: each live short <= this % of the venue's open interest
+    # Bybit Copy Trading Classic (12-13): the Bybit key is the Master Trader sub-account. Followers only copy symbols
+    # whose instruments-info copyTrading is both/utaOnly. live_copy_check=1 reads that flag before each Bybit entry;
+    # live_noncopy says what a non-copyable Bybit symbol does: "gate" = next venue in live_venues (skip if none),
+    # "bybit" = trade it on Bybit anyway (followers miss it), "skip" = no live trade
+    live_copy_check: int = 0
+    live_noncopy: str = "gate"
     # vault mode (shortbook/vault.py): the live mirror trades for an MZF strategy vault on Base. vault=1 runs DRY
     # unless SB_VAULT_CONFIRM=I_ACCEPT_TOTAL_LOSS_RISK is set. Sizing NAV = vault NAV net of queued exits, Bybit only,
     # no live_max_trade_usd cap, no NAV-floor halt (a vault with no deposits simply opens nothing)
