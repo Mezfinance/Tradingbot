@@ -2,6 +2,9 @@
 
 Full dated status history of this repo, moved verbatim out of CLAUDE.md on 2026-11-28 to keep CLAUDE.md small. Newest entries first. Add detailed entries here; keep only a short summary in CLAUDE.md "Current state".
 
+## 2026-12-13 ~23:05 UTC: management fee charged monthly
+Jerome: management fee monthly (0.25% of NAV each month); the 40% profit share stays constant above the HWM. `deck_range.py fees_cont` updated; figures move at most 1 point (B+G+Binance $500k high net +100%, Bybit $40k high +110%); deck v1797202395-47a0.
+
 ## 2026-12-13 ~23:00 UTC: deck fees on a constant profit share
 Jerome: 'rather than monthly, constant profit share'. Read as 40% charged at every NAV update above the high-water mark (hourly in the replay), 3%/yr accrued hourly: `deck_range.py` `fees_cont` -> `net_c` (s1_capacity.replay now also returns the hourly `navs`). About 1-8 points below monthly. $500k B+G low/mid/high net +19/+49/+74%; B+G+Binance $500k +20/+62/+101, $1M +20/+54/+85, $1.5M +19/+49/+74. Deck v1797202320-c984 uses net_c everywhere.
 

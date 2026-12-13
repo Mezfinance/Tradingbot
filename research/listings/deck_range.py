@@ -1,7 +1,7 @@
 """Investor deck expected-return range (12-13, Jerome): compounded backtest (profits reinvested, 10% of current NAV,
 open-interest/depth/impact caps, 1x isolated; s1_capacity.replay compound=True) at full, 3/4 and half edge.
 Edge haircut = s1_leverage.py method: every trade's hourly path drifts up against the short by (1 - k) x the set's
-mean 7-day move over the 7 days (k = 1, 0.75, 0.5). After fees (net_c, used in the deck since 12-13 22:51) = 40% at every hourly NAV update above the HWM + 3%/yr accrued hourly; net_m = 3%/yr management accrued monthly + 40% of profit
+mean 7-day move over the 7 days (k = 1, 0.75, 0.5). After fees (net_c, used in the deck since 12-13 22:51) = 40% at every hourly NAV update above the HWM + 0.25% management each month; net_m = 3%/yr management accrued monthly + 40% of profit
 above the high-water mark, charged monthly (also yearly) on the month-end NAV path. Bybit + Gate (all live-four
 trades, m 0.5) and Bybit only (m 0.3). Prints JSON rows for $20k..$1M and the month-end curves at $500k.
 12-13 (Jerome): --binance = Bybit + Gate + Binance (all live-four trades; no trade is Binance-only, so Binance adds
@@ -21,12 +21,13 @@ def fees(months, nav0, every=1):
     return net, path
 
 def fees_cont(navs, nav0):
-    """Constant profit share (12-13, Jerome): 40% charged at every hourly NAV update above the high-water mark,
-    3%/yr management accrued hourly."""
-    prev = nav0; net = nav0; hwm = nav0; mg = 0.03 / (24 * 365.25)
-    for v in navs:
+    """Jerome 12-13: 40% profit share charged constantly (every hourly NAV update above the high-water mark);
+    3%/yr management charged monthly (0.25% of NAV every 730.5 hours)."""
+    prev = nav0; net = nav0; hwm = nav0; per = 24 * 365.25 / 12
+    for i, v in enumerate(navs, 1):
         if prev <= 0: break
-        net *= v / prev; prev = v; net -= net * mg
+        net *= v / prev; prev = v
+        if i % round(per) == 0: net -= net * 0.0025
         if net > hwm: net -= 0.4 * (net - hwm); hwm = net
     return net
 
