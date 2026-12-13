@@ -2,6 +2,10 @@
 
 Full dated status history of this repo, moved verbatim out of CLAUDE.md on 2026-11-28 to keep CLAUDE.md small. Newest entries first. Add detailed entries here; keep only a short summary in CLAUDE.md "Current state".
 
+## 2026-12-13 ~23:05 UTC: investor deck raise slide, first close + day-one trading
+
+Jerome: $300k stays the first close (Bybit + Gate), but the vault trades continuously from day one with whatever capital is in. Raise slide lead says both. Deck v1797203079-96fb.
+
 ## 2026-12-13 ~23:10 UTC: deck final basis (Binance from $500k, low-to-expected headline)
 Jerome: Bybit + Gate below $500k, Bybit + Gate + Binance from $500k; headline = $500k with Binance; show only low (half edge) to expected (3/4 edge) as expected returns: the full edge appears only in the capacity tables, labelled 'raw backtest' (Jerome: a high number sets up disappointment). $500k: expected +131% before fees / +62% after, low case +41% / +20%, DD -24% / -35%; curve $500k -> $2.88M expected, $1.02M low. Stretch $1.5M expected +100% / +49%; first close $300k B+G +116% / +56%. Capacity table: $20k/$100k/$300k B+G, $500k/$1M/$1.5M/$3M/$5M with Binance; Bybit-only floor slide. Deck v1797202592-4b09 (layout checked).
 
