@@ -4,7 +4,9 @@ Edge haircut = s1_leverage.py method: every trade's hourly path drifts up agains
 mean 7-day move over the 7 days (k = 1, 0.75, 0.5). After fees = 3%/yr management accrued monthly + 40% of profit
 above the high-water mark, charged monthly (also yearly) on the month-end NAV path. Bybit + Gate (all live-four
 trades, m 0.5) and Bybit only (m 0.3). Prints JSON rows for $20k..$1M and the month-end curves at $500k.
-Run: python research/listings/deck_range.py > deck_range.json"""
+12-13 (Jerome): --binance = Bybit + Gate + Binance (all live-four trades; no trade is Binance-only, so Binance adds
+depth only: m 1.5) at $500k..$1M, $1.5M, $2M, $3M, $5M.
+Run: python research/listings/deck_range.py [--binance] > deck_range.json"""
 import gzip, json, os, statistics, sys
 HERE = os.path.dirname(os.path.abspath(__file__)); sys.path.insert(0, HERE)
 import s1_capacity as C
@@ -23,7 +25,10 @@ def main():
     by = [t for t in live if "bybit" in t["venues"]]
     navs = [2e4, 4e4, 6e4, 8e4, 1e5, 2e5, 3e5, 4e5, 5e5, 6e5, 7e5, 8e5, 9e5, 1e6]
     out = {"rows": {}, "curves": {}}
-    for name, tr, m in (("bybit_gate", live, 0.5), ("bybit", by, 0.3)):
+    runs = (("bybit_gate", live, 0.5), ("bybit", by, 0.3))
+    if "--binance" in sys.argv:
+        navs = [5e5, 6e5, 7e5, 8e5, 9e5, 1e6, 1.5e6, 2e6, 3e6, 5e6]; runs = (("bybit_gate_binance", live, 1.5),)
+    for name, tr, m in runs:
         P = C.prep(tr); edge = statistics.mean(-p[168] for p in P); rows = []
         for nav in navs:
             row = {"nav": nav}
