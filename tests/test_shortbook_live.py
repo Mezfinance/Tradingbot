@@ -300,3 +300,129 @@ def test_bybit_last_close_reads_closed_pnl():
     v = BybitLive("k", "s", client=httpx.Client(transport=httpx.MockTransport(handler)))
     o = v.last_close("AAAUSDT", 1_800_000_000)
     assert o["units"] == 50 and abs(o["px"] - 77 / 50) < 1e-12 and abs(o["fee"] - 0.03) < 1e-12
+
+
+# ---------------------------------------------------------------- Bybit Copy Trading Classic (12-13)
+class CopyVenue(FakeVenue):
+    def __init__(self, name, flags, **kw):
+        super().__init__(name, **kw)
+        self.flags = flags
+
+    def copy_flag(self, symbol):
+        return self.flags.get(symbol)
+
+
+BOTH = {"bybit": {"symbol": "AAAUSDT", "price": 2.0}, "gate": {"symbol": "AAA_USDT", "price": 2.0}}
+
+
+def test_copy_check_routes_noncopyable_bybit_symbols_by_rule():
+    for rule, flag, want_venue in (("gate", "none", "gate"), ("gate", "both", "bybit"), ("gate", "utaOnly", "bybit"),
+                                   ("bybit", "none", "bybit"), ("skip", "none", None)):
+        c = Clock()
+        by, ga = CopyVenue("bybit", {"AAAUSDT": flag}), FakeVenue("gate")
+        lb, s = live(c, venues={"bybit": by, "gate": ga}, live_copy_check=1, live_noncopy=rule)
+        c.t += 10
+        paper(s, 1, "AAA", c.t - 5, BOTH)
+        lb.sync()
+        r = lb.rows()[0]
+        assert r["venue"] == want_venue, (rule, flag, r["venue"])
+        if flag != "both" and flag != "utaOnly":
+            assert "copyTrading=none" in (r["note"] or "")
+        if want_venue is None:
+            assert r["status"] == "skipped" and not by.opens and not ga.opens
+
+
+def test_copy_check_off_keeps_old_routing_and_noncopy_without_gate_perp_is_skipped():
+    c = Clock()
+    by = CopyVenue("bybit", {"AAAUSDT": "none"})
+    lb, s = live(c, venues={"bybit": by, "gate": FakeVenue("gate")})
+    c.t += 10
+    paper(s, 1, "AAA", c.t - 5, BOTH)
+    lb.sync()
+    assert lb.rows()[0]["venue"] == "bybit"
+    c = Clock()
+    by = CopyVenue("bybit", {"BBBUSDT": "none"})
+    lb, s = live(c, venues={"bybit": by, "gate": FakeVenue("gate")}, live_copy_check=1)
+    c.t += 10
+    paper(s, 1, "BBB", c.t - 5, {"bybit": {"symbol": "BBBUSDT", "price": 2.0}})
+    lb.sync()
+    assert lb.rows()[0]["status"] == "skipped" and not by.opens
+
+
+def test_copy_check_in_dry_run_uses_the_public_flag():
+    c = Clock()
+    s = Store(":memory:")
+    lb = LiveBook(Config(db_path=":memory:", live=1, live_copy_check=1), s, env={}, now=c, arm=True,
+                  copy_flag=lambda sym: "none")
+    c.t += 10
+    paper(s, 1, "AAA", c.t - 5, BOTH)
+    lb.sync()
+    r = lb.rows()[0]
+    assert r["status"] == "dry" and r["venue"] == "gate" and "sent to gate" in r["note"]
+
+
+def test_max_trade_usd_zero_means_no_dollar_cap():
+    c = Clock()
+    by = FakeVenue("bybit", equity=10_000.0)
+    lb, s = live(c, venues={"bybit": by}, live_max_trade_usd=0)
+    c.t += 10
+    paper(s, 1, "AAA", c.t - 5, {"bybit": {"symbol": "AAAUSDT"}})
+    lb.sync()
+    assert by.opens[0][1] == 1000.0
+
+
+def test_rehome_covers_old_shorts_with_the_old_key_and_counts_its_equity():
+    c = Clock()
+    old = FakeVenue("bybit", equity=500.0)
+    lb, s = live(c, venues={"bybit": old}, live_min_nav_usd=100)
+    c.t += 10
+    paper(s, 1, "AAA", c.t - 5, {"bybit": {"symbol": "AAAUSDT"}})
+    lb.sync()
+    assert old.opens and lb.rows()[0]["venue"] == "bybit"
+    new, old2 = FakeVenue("bybit", equity=900.0), FakeVenue("bybit_old", equity=480.0)
+    old2.short = dict(old.short)
+    lb.venues = {"bybit": new, "bybit_old": old2}
+    out = lb.rehome()
+    assert out["rehomed"] == ["AAA"] and lb.rows()[0]["venue"] == "bybit_old"
+    assert lb.nav() == 900.0 + 480.0
+    c.t += 8 * 86400
+    lb.sync()
+    r = lb.rows()[0]
+    assert r["status"] == "closed" and old2.covers and not new.covers
+    assert lb.nav() == 900.0                       # nothing left on the old account: its equity leaves NAV
+
+
+def test_bybit_order_switches_to_hedge_index_on_position_mode_error():
+    sent = []
+
+    def handler(req):
+        p = req.url.path
+        if p == "/v5/order/create":
+            body = json.loads(req.content)
+            sent.append(body["positionIdx"])
+            if body["positionIdx"] == 0:
+                return httpx.Response(200, json={"retCode": 10001, "retMsg": "position idx not match position mode"})
+            return httpx.Response(200, json={"retCode": 0, "result": {"orderId": "x"}})
+        res = {"/v5/account/info": {"unifiedMarginStatus": 5, "marginMode": "ISOLATED_MARGIN"},
+               "/v5/market/tickers": {"list": [{"lastPrice": "1"}]},
+               "/v5/market/instruments-info": {"list": [{"copyTrading": "both", "lotSizeFilter": {
+                   "qtyStep": "1", "minOrderQty": "1", "minNotionalValue": "5"}}]},
+               "/v5/order/realtime": {"list": [{"orderStatus": "Filled", "cumExecQty": "100", "avgPrice": "1",
+                                                "cumExecFee": "0.05", "orderId": "x"}]},
+               "/v5/position/list": {"list": [{"side": "Sell", "size": "100"}]}}.get(p, {})
+        code = 110043 if p == "/v5/position/set-leverage" else 0
+        return httpx.Response(200, json={"retCode": code, "retMsg": "", "result": res})
+
+    b = BybitLive("K", "S", client=httpx.Client(transport=httpx.MockTransport(handler)), now=lambda: 1.7e9)
+    assert b.copy_flag("FOOUSDT") == "both"
+    b.open_short("FOOUSDT", 100.0, "sb9o")
+    assert sent == [0, 2] and b.pos_idx == 2
+    b.cover("FOOUSDT", "sb9c")
+    assert sent == [0, 2, 2]
+
+
+def test_venues_from_env_builds_the_old_bybit_account():
+    from shortbook.live import venues_from_env
+    v = venues_from_env({"BYBIT_API_KEY": "a", "BYBIT_API_SECRET": "b", "BYBIT_OLD_API_KEY": "c",
+                         "BYBIT_OLD_API_SECRET": "d"})
+    assert set(v) == {"bybit", "bybit_old"} and v["bybit_old"].name == "bybit_old"

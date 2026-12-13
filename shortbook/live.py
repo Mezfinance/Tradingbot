@@ -51,6 +51,20 @@ def floor_step(x: float, step: float) -> float:
     return round(n * step, 12)
 
 
+COPYABLE = ("both", "utaOnly")   # instruments-info copyTrading values a UTA master's trade is copied on
+
+
+def bybit_copy_flag(symbol: str, client=None) -> str | None:
+    """Public read of Bybit's copyTrading flag for a linear symbol (none / both / utaOnly / normalOnly); None if unknown."""
+    c = client or httpx.Client(timeout=10)
+    try:
+        r = c.get("https://api.bybit.com/v5/market/instruments-info", params={"category": "linear", "symbol": symbol})
+        lst = ((r.json().get("result") or {}).get("list")) or []
+        return lst[0].get("copyTrading") if lst else None
+    except Exception:
+        return None
+
+
 # ---------------------------------------------------------------- Bybit v5
 class BybitLive:
     name = "bybit"
@@ -61,6 +75,7 @@ class BybitLive:
         self.key, self.secret = key, secret
         self.c = client or httpx.Client(timeout=10)
         self.now, self.sleep = now, sleep
+        self.pos_idx = 0   # 0 = one-way; 2 = hedge-mode short side (copy-trading master accounts may be in hedge mode)
 
     def _req(self, method: str, path: str, params: dict | None = None, ok=(0,)) -> dict:
         ts = str(int(self.now() * 1000))
@@ -81,6 +96,22 @@ class BybitLive:
         if d.get("retCode") not in ok:
             raise LiveError(f"bybit {path}: {d.get('retCode')} {d.get('retMsg')}")
         return d.get("result") or {}
+
+    def _order(self, params: dict) -> None:
+        """Place an order with the account's position index; on Bybit's 'position idx not match position mode'
+        (10001) switch one-way <-> hedge short side once and resend with the same client id."""
+        try:
+            self._req("POST", "/v5/order/create", {**params, "positionIdx": self.pos_idx})
+        except LiveError as e:
+            if "position idx" not in str(e).lower() and "positionidx" not in str(e).lower():
+                raise
+            self.pos_idx = 2 if self.pos_idx == 0 else 0
+            self._req("POST", "/v5/order/create", {**params, "positionIdx": self.pos_idx})
+
+    def copy_flag(self, symbol: str) -> str | None:
+        d = self._req("GET", "/v5/market/instruments-info", {"category": "linear", "symbol": symbol})
+        lst = d.get("list") or []
+        return lst[0].get("copyTrading") if lst else None
 
     # reads
     def equity(self) -> float:
@@ -155,9 +186,8 @@ class BybitLive:
         if qty < mn or qty * px < mnot:
             raise LiveError(f"bybit {symbol}: ${usd:.2f} is below the minimum order (qty {mn}, ${mnot})")
         try:
-            self._req("POST", "/v5/order/create", {"category": "linear", "symbol": symbol, "side": "Sell",
-                                                   "orderType": "Market", "qty": f"{qty:.12g}", "orderLinkId": link,
-                                                   "positionIdx": 0})
+            self._order({"category": "linear", "symbol": symbol, "side": "Sell", "orderType": "Market",
+                         "qty": f"{qty:.12g}", "orderLinkId": link})
         except LiveError:
             if not self.order(link):   # sent or not? the client id answers it
                 raise
@@ -170,9 +200,8 @@ class BybitLive:
         if qty <= 0:
             return {"status": "flat", "qty": 0.0, "px": 0.0, "fee": 0.0, "units": 0.0}
         try:
-            self._req("POST", "/v5/order/create", {"category": "linear", "symbol": symbol, "side": "Buy",
-                                                   "orderType": "Market", "qty": f"{qty:.12g}", "reduceOnly": True,
-                                                   "orderLinkId": link, "positionIdx": 0})
+            self._order({"category": "linear", "symbol": symbol, "side": "Buy", "orderType": "Market",
+                         "qty": f"{qty:.12g}", "reduceOnly": True, "orderLinkId": link})
         except LiveError:
             if not self.order(link):
                 raise
@@ -303,6 +332,9 @@ def venues_from_env(env=os.environ, client=None) -> dict:
     out = {}
     if env.get("BYBIT_API_KEY") and env.get("BYBIT_API_SECRET"):
         out["bybit"] = BybitLive(env["BYBIT_API_KEY"], env["BYBIT_API_SECRET"], client=client)
+    if env.get("BYBIT_OLD_API_KEY") and env.get("BYBIT_OLD_API_SECRET"):   # previous Bybit account: covers only
+        out["bybit_old"] = BybitLive(env["BYBIT_OLD_API_KEY"], env["BYBIT_OLD_API_SECRET"], client=client)
+        out["bybit_old"].name = "bybit_old"
     if env.get("GATE_API_KEY") and env.get("GATE_API_SECRET"):
         out["gate"] = GateLive(env["GATE_API_KEY"], env["GATE_API_SECRET"], client=client)
     return out
@@ -310,8 +342,10 @@ def venues_from_env(env=os.environ, client=None) -> dict:
 
 # ---------------------------------------------------------------- the mirror
 class LiveBook:
-    def __init__(self, cfg, store, venues: dict | None = None, env=os.environ, now=time.time, arm: bool = False):
+    def __init__(self, cfg, store, venues: dict | None = None, env=os.environ, now=time.time, arm: bool = False,
+                 copy_flag=None):
         self.cfg, self.s, self.now = cfg, store, now
+        self.copy_flag = copy_flag or bybit_copy_flag
         self.real = env.get("SB_LIVE_CONFIRM") == LIVE_CONFIRM
         self.venues = venues if venues is not None else (venues_from_env(env) if self.real else {})
         self.vault_mode = bool(getattr(cfg, "vault", 0))
@@ -341,7 +375,10 @@ class LiveBook:
             closed = sum(r["pnl_usd"] or 0 for r in self.rows("status='dry_closed'"))
             return self.cfg.live_cash_usd + closed
         tot = 0.0
-        for name in self.order:
+        names = list(self.order)
+        if "bybit_old" in self.venues and self.rows("venue='bybit_old' AND status IN ('open','opening','closing')"):
+            names.append("bybit_old")   # the old account still holds a short: its equity stays in NAV until covered
+        for name in names:
             v = self.venues.get(name)
             if v:
                 tot += v.equity()     # raises: no NAV this pass, no new shorts
@@ -352,6 +389,30 @@ class LiveBook:
             if name in perps and (name in self.venues or not self.real):
                 return name
         return None
+
+    def pick_copy(self, perps: dict) -> tuple[str | None, str | None]:
+        """pick() plus the copy-trading rule: (venue, note). A Bybit symbol that followers can't copy goes to the
+        next venue (live_noncopy 'gate'), stays on Bybit ('bybit') or is skipped ('skip')."""
+        venue = self.pick(perps)
+        if venue != "bybit" or not self.cfg.live_copy_check:
+            return venue, None
+        sym = (perps.get("bybit") or {}).get("symbol")
+        v = self.venues.get("bybit")
+        try:
+            flag = v.copy_flag(sym) if v is not None and hasattr(v, "copy_flag") else self.copy_flag(sym)
+        except Exception:
+            flag = None
+        if flag in COPYABLE:
+            return venue, None
+        note = f"bybit copyTrading={flag}"
+        rule = (self.cfg.live_noncopy or "gate").lower()
+        if rule == "bybit":
+            return venue, note + ": traded anyway, followers miss it"
+        if rule == "gate":
+            for name in self.order:
+                if name != "bybit" and name in perps and (name in self.venues or not self.real):
+                    return name, note + f": sent to {name}"
+        return None, note + ": not copyable, skipped"
 
     def halted(self) -> bool:
         return bool(self.s.get("live_halt"))
@@ -388,17 +449,18 @@ class LiveBook:
             if p["id"] in known or p["entry_ts"] < armed or now - p["entry_ts"] > self.cfg.live_max_lag_s:
                 continue
             perps = (json.loads(p["ld"] or "{}").get("perps")) or {}
-            venue = self.pick(perps)
+            venue, cnote = (self.pick(perps), None) if self.vault_mode else self.pick_copy(perps)
             room = nav * self.cfg.live_gross_cap_pct / 100 - open_usd
             if self.vault_mode:   # no dollar cap; at most live_oi_cap_pct of the venue's open interest
                 oi = (perps.get(venue) or {}).get("oi_usd") if venue else None
                 oi_cap = oi * self.cfg.live_oi_cap_pct / 100 if oi else 0.0
                 usd = min(nav * self.cfg.live_trade_pct / 100, room, oi_cap)
             else:
-                usd = min(nav * self.cfg.live_trade_pct / 100, self.cfg.live_max_trade_usd, room)
+                cap = self.cfg.live_max_trade_usd if self.cfg.live_max_trade_usd > 0 else float("inf")
+                usd = min(nav * self.cfg.live_trade_pct / 100, cap, room)
             base = dict(paper_id=p["id"], base=p["base"], due=p["due_ts"])
             if not venue:
-                self._insert(**base, venue=None, symbol=None, status="skipped", usd=0, note="no Bybit/Gate perp")
+                self._insert(**base, venue=None, symbol=None, status="skipped", usd=0, note=cnote or "no Bybit/Gate perp")
                 continue
             sym = perps[venue].get("symbol")
             if usd < self.cfg.live_min_trade_usd:
@@ -408,12 +470,12 @@ class LiveBook:
             if not self.real:
                 px = (perps[venue].get("price") or p["entry_px"])
                 self._insert(**base, venue=venue, symbol=sym, status="dry", usd=usd, link=link, px=px,
-                             units=usd / px if px else 0, note="dry run: no order")
+                             units=usd / px if px else 0, note="dry run: no order" + (f"; {cnote}" if cnote else ""))
                 self.s.event("live_dry_open", base=p["base"], venue=venue, symbol=sym, usd=usd)
                 log.info("LIVE DRY short %s $%.2f on %s %s", p["base"], usd, venue, sym)
                 open_usd += usd
                 continue
-            rid = self._insert(**base, venue=venue, symbol=sym, status="opening", usd=usd, link=link)
+            rid = self._insert(**base, venue=venue, symbol=sym, status="opening", usd=usd, link=link, note=cnote)
             open_usd += usd
             try:
                 o = self.venues[venue].open_short(sym, usd, link)
@@ -527,6 +589,17 @@ class LiveBook:
         for r in rows:
             self._cover(r)
         return {"closed": [dict(r) for r in self.rows("UPPER(base)=?", (base.upper(),))], **self.status()}
+
+    def rehome(self) -> dict:
+        """Account switch: every open Bybit live short is relabelled 'bybit_old', so it is covered (at its due
+        time) with the old account's key (BYBIT_OLD_API_KEY/SECRET) while new shorts use the new BYBIT_API_KEY.
+        Same table, same history."""
+        rows = self.rows("venue='bybit' AND status IN ('open','opening','closing')")
+        for r in rows:
+            self.s.x(f"UPDATE live_positions SET venue='bybit_old', note=COALESCE(note || '; ', '') || ? WHERE id=?",
+                     ("moved to bybit_old at the copy-account switch", r["id"]))
+        self.s.event("live_rehome", rows=[r["base"] for r in rows])
+        return {"rehomed": [r["base"] for r in rows], **self.status()}
 
     def resume(self) -> dict:
         self.s.put("live_halt", None)

@@ -268,6 +268,26 @@ Fallbacks: close the positions in the Bybit / Gate app; `fly secrets unset SB_LI
 (back to dry); delete the API keys. `live-resume` clears the halt (shorts opened while halted are never copied).
 No new shorts while live NAV < `SB_LIVE_MIN_NAV_USD`=750.
 
+### Moving the live book to a Bybit Copy Trading master account (12-13)
+
+The whole live book moves: the Bybit key becomes the Copy Trading Classic Master Trader sub-account's key; same
+`live_positions` table, same track record (Gate stays the fallback). Followers only copy symbols whose
+instruments-info `copyTrading` is `both`/`utaOnly`; with `SB_LIVE_COPY_CHECK=1` the mirror reads it before each Bybit
+entry and `SB_LIVE_NONCOPY` decides a non-copyable one: `gate` (default: next venue, skipped if no Gate perp),
+`bybit` (trade it anyway, followers miss it), `skip`. `SB_LIVE_MAX_TRADE_USD=0` = no dollar cap (10% of NAV).
+Orders retry once with positionIdx 2 if the master account is in hedge mode (Bybit 10001).
+
+1. Deploy the code (behaviour unchanged until the secrets below are set): `fly deploy -c fly.shortbook.toml`.
+2. Apply as Master Trader, create the Master Trader sub-account, move the book's USDT there, create its API key
+   (Contract Orders & Positions, no withdrawals, IP-locked to the app's static egress IP).
+3. Easiest: switch after every open Bybit live short has covered. Otherwise run
+   `python -m shortbook live-rehome` first and set `BYBIT_OLD_API_KEY/SECRET` (the old account's key): those
+   shorts are covered later with the old key and its equity stays in NAV until then.
+4. Switch, dry: `fly secrets unset SB_LIVE_CONFIRM --stage -a shortbook-paper`, then
+   `fly secrets set BYBIT_API_KEY=... BYBIT_API_SECRET=... SB_LIVE_COPY_CHECK=1 SB_LIVE_NONCOPY=gate SB_LIVE_MAX_TRADE_USD=0 -a shortbook-paper`.
+5. `live-setup` (ISOLATED_MARGIN on the master account) and `live-check` (equity, margin mode, `bybit_btc_copytrading`).
+6. Re-arm (Jerome only): `fly secrets set SB_LIVE_CONFIRM=I_ACCEPT_TOTAL_LOSS_RISK -a shortbook-paper`.
+
 ### Vault mode (REAL MONEY, `shortbook/vault.py`; MZF strategy vault on Base)
 
 The live mirror trades for `MZFStrategyVault` (mzf-protocol ADR 0014/0015) instead of the $1k account: every
