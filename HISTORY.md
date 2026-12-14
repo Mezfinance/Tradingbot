@@ -2,6 +2,10 @@
 
 Full dated status history of this repo, moved verbatim out of CLAUDE.md on 2026-11-28 to keep CLAUDE.md small. Newest entries first. Add detailed entries here; keep only a short summary in CLAUDE.md "Current state".
 
+## 2026-12-14 01:35 UTC: deck4y.py (4-year deck data at 2x margin)
+
+Jerome: rebuild the investor deck on the 4-year run with all three numbers (low = half edge, expected = 3/4, high = raw backtest), 2x isolated margin, $300k Bybit + Gate headline. `research/listings/deck4y.py` (md5 393437bc) prints one compact JSON for the deck: per-half book returns at all three edges + trade stats, the $300k month-end curves with CAGR / continuous-fee net / DD / liquidations, and the sliding scale (Bybit + Gate $20k/$100k/$300k, + Binance $400k..$5M). Check on the 2-year file matches deck_range --margin 2 ($300k 3/4 +144% / +67% net, DD -18.6%). Runs on s1y against the 4-year trade file.
+
 ## 2026-12-14 ~01:25 UTC: 4-year margin result + deck range at 2x margin
 
 - Jerome's 4-y s1_margin (272 trades): 1x CAGR raw +72% / 3/4 +46% (DD -22/-33%, 7 liqs: ORDI, BONK, ACT, MOVE, HYPER, F, CHIP); 1.5x +81/+56 (DD -20/-27, 1 liq HYPER, 2 skips); 2x +83/+59 (DD -19/-27, 0 liqs, 3 skips); 1x stop +50% +70/+46. At 2x, 2023H2 +2.2/-3.1 and 2024H2 +14.2/+1.2 (raw/3/4). Open shorts: median 2, p90 4, max 10, >= 5 open 5% of hours. Coordinator recommended 2x to Jerome; awaiting his call.
