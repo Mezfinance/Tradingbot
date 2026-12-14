@@ -2,9 +2,26 @@
 
 Full dated status history of this repo, moved verbatim out of CLAUDE.md on 2026-11-28 to keep CLAUDE.md small. Newest entries first. Add detailed entries here; keep only a short summary in CLAUDE.md "Current state".
 
+
 ## 2026-12-14 05:45 UTC: Sharpe ratios in deck4y.py; deck headline on the 3/4 edge only
 
 Jerome (05:43): replace the deck's low/expected/high headline range with the 3/4 edge and include Sharpe ratios. `research/listings/deck4y.py` (md5 d0dc1a9d) adds `sharpe(nav0, navs, start, rf=0)`: month-end NAV from the hourly replay path, first month from nav0, mean / stdev of monthly returns x sqrt(12); net uses the same continuous fee path as `deck_range.fees_cont` (40% above HWM every hourly update, 0.25% every 730.5 h). Every curve and capacity row now carries `sg` (gross) and `sn` (net). Check on the 2-year trades: $300k 3/4 at 2x margin sg 2.71 / sn 2.31, and sg equals the month-end curve calculation (2.71). 4-year headline from the deck4y.json month-end curve (q3, $300k B+G, 2x margin): Sharpe 1.79 gross / 1.41 net (risk-free 0; 1.65 / 1.22 at 4%), annualised volatility ~28%; full edge 2.15 / 1.88, half edge 1.21 / 0.81. Capacity-row Sharpe needs a rerun of deck4y.py on s1y. Deck v1797227197-ae75: headline tiles +59% (net +30%), Sharpe 1.8 (1.4 net), max DD -27%; curve shows the expected line only; half-year table shows the expected book only; cover / terms / close / raise drop the range; risks keep a half-edge stress line (-38% DD).
+
+## 2026-12-14 ~02:10 UTC: live fade book back on at 1x
+
+Jerome ('nah, let's turn it back on at 1x'), after the blow-up test was built and before its results: the live drift book returns with the 12-12 rule (SHORT fades only, 4 h+ coins via DRIFT_MIN_INTERVAL_H=4, |f| >= 0.5%, close T + 15 min, Bitget + Bybit, 8% stop, 10% day halt) at 1x: DRIFT_LEV=1 and DRIFT_SIZE_X=1 (notional <= 1 x venue equity, room = free x 0.9 x 1). trader.py (md5 415f5b08): DRIFT_LEV added to RESTART_OVERRIDE (restart kept the old 3x otherwise); the executors already set each symbol's exchange leverage to cfg.lev at its first entry in a new process (Bybit /v5/position/set-leverage, Bitget set-leverage, isolated), so no hand change on the venues; `status` prints 'rule' from the last start row. Sequence for Jerome: push, resume (KILL), reset-day (today's halt from the -$132 day), restart drift_live with the confirm + overrides, restart drift_live_paper with the same overrides, status. Only Jerome arms.
+
+## 2026-12-14 ~02:20 UTC: dip book slot-5 rug, lasttrade/trace_trade fixes
+
+- lasttrade.py picked the last landed row (#47 G7XEYTkK, +1.66% hold 2), not the slot-5 rug Jerome stopped the runner for. Now (md5 7f643f8f) it prints the current run's trade table (rows after the last n_trades=1, flags hold >= 5 and true_net < -5%), then traces the hold >= 5 trade, else the worst bal_delta_lam; `--pool PREFIX` still overrides.
+- trace_trade.py crashed on one transaction (reported as v0). md5 9f4f97d7: every getTransaction result None-guarded, accountKeys read as dicts or strings, per-tx try/except, retry over plain HTTP (env RPC) when sandwich.rpc errors, pool window centred on the trade (SLOT-2..SLOT+14, 80 txs). Tested on a mock sandwich with an erroring and a null tx.
+- #47's runner line 'gross -99.8%' is a runner pricing artefact (wallet delta +0.0116 SOL); not investigated further.
+- Runner stays stopped; no re-arm.
+
+## 2026-12-14 ~02:10 UTC: blow-up risk of the fade book at 1x / 2x / 3x
+
+Jerome (after the long-book grid: 0 of 50 TP/SL cells pass, every cell ~-1.2%/trade in both halves, i.e. buying at T+1s eats the post-settlement drop the short fades caught): backtest the fade book the way live ran it at 3x and show the chance of blowing up the book ('I'm assuming ... quite high'). `research/flushfade/fadeblow.py` (md5 97305354): short fades +15 m, |f| >= 0.5% (4 h+; ALL-intervals group adds 1 h coins at the 0.5% data floor: the 0.3% hourly band isn't in the backtest or the recorder), one account per venue (bitget, bybit) from $1,500, free x 0.9 x lev split evenly, $5k cap, isolated, 8% stop on the path with gap fills, 10% day halt as built, compounding; actual order + worst batch, then 1,000 reshuffled and bootstrapped batch orders over 90 d -> P(DD <= -50%), P(ruin <= 10% of start). History on fundrift (/tmp/fx/blow_hist.txt) and recorder (/tmp/fx/blow_rec.txt) reported separately. Results pending. Paper/research only, live book untouched (KILLED since 12-14 00:21 UTC).
+
 
 ## 2026-12-14 01:35 UTC: deck4y.py (4-year deck data at 2x margin)
 
@@ -102,6 +119,10 @@ copy_check recent (Jerome, shortbook-paper): 8 paper shorts since 08-15, 6 with 
 ## 2026-12-13 ~01:45 UTC: Bybit copy trading for the shortbook (Classic chosen)
 
 Jerome wants outside money quickly; compared Bybit Copy Trading Classic vs Pro from Bybit's help centre. Classic: any KYC'd user can apply (no performance bar), trades from a Master Trader sub-account (UTA), USDT perps on the copy list only, followers copy by market order after the master (default slippage cap 0.1%, max 5%, else the copy is skipped), new followers copy only later trades, profit share 10% (Cadet/Bronze) .. 15% (Gold) weekly per follower, no high-water mark, follower whitelist available, per-trade follower margin caps by rank (Cadet 1,000 USDT). Pro: NAV shares in the master sub-account, up to 30% with HWM, master locks 10% of the share limit for 180 d, entry via Bronze 3 weeks + metrics or a relationship-manager recommendation. Recommended Pro (fills, secrecy, fees); Jerome chose CLASSIC for speed (01:26 UTC). API: V5 copytrade docs = master trades with /v5/order/create (key: Contract Orders & Positions), copyable symbols = instruments-info `copyTrading` both/utaOnly (none = not copyable). New `research/listings/copy_check.py` (md5 ab492d83, read-only) to measure how many shortbook trades were copyable and how many hours a fresh perp waits before it joins the copy list. Planned live.py change (not built): second live mirror for the copy sub-account (own key env, own table/state, copyTrading check before entry, sizing on its own equity, maybe hedge-mode positionIdx).
+
+## 2026-12-14 ~02:00 UTC: dip runner stopped after a slot-5 rug; lasttrade.py
+
+Jerome stopped the live dip runner: a trade held to slot 5 and was rugged; the run was net positive before it. Its buy landed at slot 1, so the late-buy guard (which can push a late-landing buy past slot 4) is not the cause; the sell itself landed late. `deploy/box-patches/lasttrade.py [--pool PREFIX]` (md5 d584b656, read-only) prints the last landed trade's row, its runner log lines and runs trace_trade.py on it, to tell whether the sell left late (wall-clock GAP vs slot length) or left on time and landed late. Slot-5 guard to follow from that answer. Not re-armed.
 
 ## 2026-12-12 ~22:25 UTC: late-buy guard for the dip executor (latebuy_patch.sh)
 

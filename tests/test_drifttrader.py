@@ -1040,6 +1040,21 @@ def test_restart_override_sizing():
     assert env["DRIFT_MAX_NOTIONAL"] == "5000" and env["DRIFT_SIZE_X"] == "3" and "DRIFT_EXIT_S" not in env
 
 
+def test_restart_override_lev_and_status_rule(tmp_path, capsys, monkeypatch):
+    env = tr.restart_env({"thr": 0.5, "lev": 3.0, "size_x": 3.0}, {"DRIFT_LEV": "1", "DRIFT_SIZE_X": "1"})
+    assert env["DRIFT_LEV"] == "1" and env["DRIFT_SIZE_X"] == "1"
+    assert tr.Cfg(env).lev == 1.0
+    monkeypatch.delenv("DRIFT_LIVE_CONFIRM", raising=False)
+    d = tmp_path / "b"
+    d.mkdir()
+    (d / "trades.jsonl").write_text(json.dumps({"t": 1700000000.0, "k": "start", "mode": "LIVE",
+                                                "cfg": {"lev": 1.0, "side": "short", "thr": 0.5}}) + "\n")
+    import argparse
+    tr.cmd_status(argparse.Namespace(dir=str(d)))
+    out = json.loads(capsys.readouterr().out)
+    assert out["rule"]["lev"] == 1.0 and out["rule"]["side"] == "short"
+
+
 def test_status_reads_mode_from_last_start_row(tmp_path, capsys, monkeypatch):
     monkeypatch.delenv("DRIFT_LIVE_CONFIRM", raising=False)
     d = tmp_path / "b"
