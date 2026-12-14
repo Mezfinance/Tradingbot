@@ -26,7 +26,7 @@ Report: per entry x hold, mean / median / win / worst, 90% month-block bootstrap
 half-year, splits by deal size, first-day pop (d1 close / offer), offer price, exchange; capacity = per-trade
 notional min(10% of NAV, PCT of the median $ volume of the 5 days from entry), $/yr by NAV, peak open notional.
 Run: python3 ipo_short.py <stage> [--dir ~/ipo]"""
-import argparse, datetime as dt, json, os, random, re, statistics, sys, time, urllib.request, urllib.error
+import argparse, datetime as dt, http.client, json, os, random, re, statistics, sys, time, urllib.request, urllib.error
 
 UA = {"User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 13_0) AppleWebKit/537.36 (KHTML, like Gecko) "
                     "Chrome/120.0 Safari/537.36", "Accept": "application/json, text/plain, */*",
@@ -338,7 +338,7 @@ def cmd_bars(a):
           f"start wait {a.start_wait:.0f} s", flush=True)
     if a.start_wait > 0:
         time.sleep(a.start_wait)
-    cool, n_ok, i = a.cool, 0, 0
+    cool, n_ok, i, net_wait = a.cool, 0, 0, 60.0
     while i < len(todo):
         r = todo[i]
         try:
@@ -350,10 +350,16 @@ def cmd_bars(a):
                 time.sleep(cool); cool = min(cool * 2, a.cool_max); n_ok = 0
                 continue
             print("ERR", r["t"], repr(e)[:120], flush=True); time.sleep(sleep); i += 1; continue
+        except (urllib.error.URLError, OSError, http.client.HTTPException) as e:
+            # network down / DNS / timeout / reset: nothing saved, wait and retry the same ticker
+            print(time.strftime("%H:%M:%S"), f"network error on {r['t']} ({repr(e)[:80]}): waiting {net_wait:.0f} s, "
+                  "then the same ticker again", flush=True)
+            time.sleep(net_wait); net_wait = min(net_wait * 2, 600)
+            continue
         except Exception as e:
             print("ERR", r["t"], repr(e)[:120], flush=True); time.sleep(sleep); i += 1; continue
         save(f"{a.dir}/bars/{r['t']}_{r['date']}.json", b)
-        n_ok += 1; cool = a.cool if n_ok >= 20 else cool
+        n_ok += 1; cool = a.cool if n_ok >= 20 else cool; net_wait = 60.0
         if i % 25 == 0 or n_ok == 1:
             print(time.strftime("%H:%M:%S"), f"{i + 1}/{len(todo)} {r['t']} {r['date']} bars={len(b['bars'])}",
                   flush=True)

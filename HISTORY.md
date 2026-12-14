@@ -3,6 +3,10 @@
 Full dated status history of this repo, moved verbatim out of CLAUDE.md on 2026-11-28 to keep CLAUDE.md small. Newest entries first. Add detailed entries here; keep only a short summary in CLAUDE.md "Current state".
 
 
+## 2026-12-14 07:28 UTC (18:28 Melbourne): IPO bars wait out network drops
+
+Jerome's slow Yahoo run hit DNS errors (gaierror 8: the Mac lost network) and skipped tickers with ERR. `ipo_short.py bars` (md5 551fa7b5): URLError / OSError / timeouts / http.client errors now wait 60 s (doubling to 600 s, reset on a good ticker) and retry the same ticker; HTTP errors other than 429 still skip. ERR'd tickers were never saved, so a restart refetches them. Mock-tested (DNS, 429, timeout, then ok).
+
 ## 2026-12-14 06:50 UTC (17:50 Melbourne): IPO bars stay on Yahoo at a slow pace
 
 Jerome after every source failed from his Mac: 'we need yahoo to work, just do it at a lower rate'. `ipo_short.py bars` (md5 52ae1ed9): `--src yahoo` runs without a probe pick; 5 s between tickers by default (`--sleep`); a 429 waits `--cool` 600 s, doubling to `--cool-max` 3600 s, then retries the same ticker (wait resets after 20 good tickers); `--start-wait` lets his IP cool off before the first request; per-ticker files mean a rerun resumes. Run with nohup + caffeinate on the Mac. Mock-tested (429 then retry).
