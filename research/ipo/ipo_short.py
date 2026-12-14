@@ -333,15 +333,32 @@ def cmd_bars(a):
     U = [r for r in universe(a.dir) if not r["spac"]]
     todo = [r for r in U if not os.path.exists(f"{a.dir}/bars/{r['t']}_{r['date']}.json")]
     print(f"universe {len(U)} non-SPAC, to fetch {len(todo)}", flush=True)
-    for i, r in enumerate(todo):
+    sleep = a.sleep if a.sleep != 0.7 else (5.0 if pick in ("yahoo", "ycrumb") else 0.7)
+    print(f"pace: {sleep:.1f} s between tickers, 429 -> wait {a.cool:.0f} s (doubling, max {a.cool_max:.0f} s), "
+          f"start wait {a.start_wait:.0f} s", flush=True)
+    if a.start_wait > 0:
+        time.sleep(a.start_wait)
+    cool, n_ok, i = a.cool, 0, 0
+    while i < len(todo):
+        r = todo[i]
         try:
             b = fetch_bars(r["t"], r["date"])
+        except urllib.error.HTTPError as e:
+            if e.code == 429:
+                print(time.strftime("%H:%M:%S"), f"429 on {r['t']} after {n_ok} ok: waiting {cool:.0f} s, "
+                      "then the same ticker again", flush=True)
+                time.sleep(cool); cool = min(cool * 2, a.cool_max); n_ok = 0
+                continue
+            print("ERR", r["t"], repr(e)[:120], flush=True); time.sleep(sleep); i += 1; continue
         except Exception as e:
-            print("ERR", r["t"], repr(e)[:120], flush=True); time.sleep(5); continue
+            print("ERR", r["t"], repr(e)[:120], flush=True); time.sleep(sleep); i += 1; continue
         save(f"{a.dir}/bars/{r['t']}_{r['date']}.json", b)
-        if i % 50 == 0:
-            print(f"{i}/{len(todo)} {r['t']} {r['date']} bars={len(b['bars'])}", flush=True)
-        time.sleep(a.sleep)
+        n_ok += 1; cool = a.cool if n_ok >= 20 else cool
+        if i % 25 == 0 or n_ok == 1:
+            print(time.strftime("%H:%M:%S"), f"{i + 1}/{len(todo)} {r['t']} {r['date']} bars={len(b['bars'])}",
+                  flush=True)
+        i += 1
+        time.sleep(sleep)
     print("bars done")
 
 
@@ -587,6 +604,9 @@ def main():
     ap.add_argument("--adv-pct", type=float, default=2.0)
     ap.add_argument("--out", default=None)
     ap.add_argument("--perp-since", default="2024-01-01")
+    ap.add_argument("--cool", type=float, default=600, help="bars: seconds to wait after a 429 (doubles)")
+    ap.add_argument("--cool-max", type=float, default=3600, help="bars: longest 429 wait")
+    ap.add_argument("--start-wait", type=float, default=0, help="bars: seconds to wait before the first request")
     ap.add_argument("--src", default=None, help="bars source: yahoo | ycrumb | stooq | nasdaq (default: probe's pick)")
     ap.add_argument("--probe-ticker", default="RDDT")
     ap.add_argument("--probe-date", default="2024-03-20")
