@@ -23,6 +23,7 @@ for p in get("https://api.exchange.coinbase.com/products") or []:
     while t < time.time() and first is None:
         d = get(f"https://api.exchange.coinbase.com/products/{p['id']}/candles",
                 {"granularity": 86400, "start": iso(t), "end": iso(t + 299 * 86400)}); time.sleep(0.15)
+        d = [x for x in d or [] if isinstance(x, list) and len(x) > 5 and x[5] > 0]  # 12-14: traded candles only
         if d: first = min(x[0] for x in d)
         t += 299 * 86400
     out[f"coinbase:{p['id']}"] = {"exchange": "coinbase", "base": p["base_currency"], "quote": p["quote_currency"],
