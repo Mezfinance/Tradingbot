@@ -2342,8 +2342,10 @@ CFG_ENV = {"thr": "DRIFT_THR", "venue_thr": "DRIFT_VENUE_THR", "venues": "DRIFT_
 
 
 RESTART_OVERRIDE = ("DRIFT_MIN_INTERVAL_H", "DRIFT_MAX_NOTIONAL", "DRIFT_SIZE_X", "DRIFT_THR", "DRIFT_VENUES",
-                    "DRIFT_HOURLY_THR", "DRIFT_SIDE", "DRIFT_DIR", "DRIFT_TP_PCT")   # other stray DRIFT_* in the caller's env are ignored
+                    "DRIFT_HOURLY_THR", "DRIFT_SIDE", "DRIFT_DIR", "DRIFT_TP_PCT", "DRIFT_LEV")   # other stray DRIFT_* in the caller's env are ignored
 # 12-12 DRIFT_SIDE added (Jerome after the hourly-squeeze day: live short fades only, 4 h+ coins only)
+# 12-14 DRIFT_LEV added (Jerome: live back on at 1x; the executors set the symbol's exchange leverage to cfg.lev on
+# the first entry of each symbol in a new process: Bybit set-leverage, Bitget set-leverage, isolated)
 
 
 def restart_env(cfg, base):
@@ -2788,8 +2790,11 @@ def cmd_status(a):
         st["day"] = {**day, "pnl": round(dp, 4)}
         pct = float(((start or {}).get("cfg") or {}).get("day_loss_pct") or 10)
         st["day_halted"] = bool(day.get("start")) and day.get("d") == today and dp < -pct / 100 * day["start"]
+    scfg = (start or {}).get("cfg") or {}
+    rule = {k: scfg[k] for k in ("lev", "size_x", "side", "dir", "thr", "hourly_thr", "min_interval_h", "venues",
+                                 "exit_s", "stop_pct", "max_notional", "day_loss_pct", "tp_pct") if k in scfg}
     print(json.dumps({"mode": mode, "mode_from": f"last start row {since}" if since else "this shell's env (no start row)",
-                      "killed": os.path.exists(os.path.join(a.dir, "KILL")), **st,
+                      "killed": os.path.exists(os.path.join(a.dir, "KILL")), **({"rule": rule} if rule else {}), **st,
                       **({"day_note": note} if note else {})}, indent=1))
 
 
