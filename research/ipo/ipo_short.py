@@ -389,7 +389,13 @@ def cmd_perps(a):
 def borrow_stage(name):
     def run(a):
         import ipo_borrow
-        U = [r for r in universe(a.dir) if not r["spac"]]
+        os.makedirs(a.dir, exist_ok=True)
+        if name == "sources-probe":
+            U = []  # the probe uses its own fixed sample tickers
+        elif not os.path.isdir(f"{a.dir}/cal"):
+            sys.exit(f"no IPO calendar in {a.dir}/cal: run `probe`, `cal` and `bars` first")
+        else:
+            U = [r for r in universe(a.dir) if not r["spac"]]
         getattr(ipo_borrow, "cmd_" + name.replace("-", "_"))(a, U)
     return run
 

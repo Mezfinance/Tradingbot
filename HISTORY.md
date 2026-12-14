@@ -3,6 +3,10 @@
 Full dated status history of this repo, moved verbatim out of CLAUDE.md on 2026-11-28 to keep CLAUDE.md small. Newest entries first. Add detailed entries here; keep only a short summary in CLAUDE.md "Current state".
 
 
+## 2026-12-14 06:45 UTC: IPO sources-probe runs without the calendar
+
+Jerome's `sources-probe` crashed (FileNotFoundError ~/ipo/cal): every borrow stage built the IPO universe from DIR/cal first. `borrow_stage` in `research/ipo/ipo_short.py` (md5 f80c5f1e) now creates DIR, gives `sources-probe` an empty universe (it uses its own fixed sample IPOs), and stops the other borrow stages with 'run probe, cal and bars first' when DIR/cal is missing. ipo_borrow.py unchanged (md5 6b29d404).
+
 ## 2026-12-14 06:35 UTC: IPO shorts, free borrow evidence + IBKR forward logger
 
 Jerome (06:12): crypto stock perps don't work for this, equity borrow only. 06:13 yes to FINRA short volume / short interest in the backtest and a daily IBKR borrow logger; 06:14 'let's use ortex' (checked: API tiers Trader $49/mo 1,000 credits 1 req/s page 100, Quant $149/mo 10,000 credits, Developer $499/mo; CTB path /api/v11/stock/{ns}/{t}/short/ctb/ costToBorrowAll/New, availability /short/availability/ shortAvailabilityShares; credit cost per call and history depth undocumented), then 06:17 'not ortex, free' -> Ortex dropped. Built `research/ipo/ipo_borrow.py` (md5 6b29d404): sources-probe (coverage of iBorrowDesk, FINRA CNMS short volume (from 2018-08-01), SEC FTD zips, Nasdaq threshold list, Wayback usa.txt), iborrow, shvol, si-probe/si (FINRA's documented short interest API covers OTC only; exchange-listed dataset name unverified, the probe tries both), ftd, threshold; report_extra (REAL BORROW at the real IBKR fee, first-available-day rule, FINRA/FTD/threshold splits). ipo_short.py md5 e70d4878 dispatches them. `research/ipo/ibkr_log.py` (md5 25b46d21): IBKR usa.txt every 30 min -> daily snapshots + new-listing rows, for Fly mzfq-drift /data/ibkr (a machine restart stops it). Synthetic offline checks only; nothing run on real data yet.
