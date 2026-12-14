@@ -44,6 +44,8 @@ Fade book (DRIFT_MODE=fade; Jerome 12-09 after the first fundlive read showed th
 LIVE allowed since 12-09 ~21:00 UTC for the first $1k on Bitget, DRIFT_MAX_OPEN=2): no run-in leg; open the fade side at T + DRIFT_FLIP_S, close at T + DRIFT_EXIT_S
 (e.g. 300 or 900). Run it in its own --dir beside the BOTH book. DRIFT_SIDE=short|long keeps only fades opening on
 that side (short = negative-funding coins).
+DRIFT_DIR=follow (12-14, Jerome) opens the funding RECEIVING side instead (negative funding -> long) at T + DRIFT_FLIP_S,
+with DRIFT_TP_PCT take profit + DRIFT_STOP_PCT stop (book watch + exchange TP/SL on Bybit / Bitget), DRIFT_EXIT_S cap.
 
 Log: DIR/trades.jsonl (one line per action), DIR/state.json (equity, open positions, day P&L)."""
 from __future__ import annotations
@@ -220,6 +222,17 @@ class Cfg:
             raise SystemExit(f"DRIFT_SIDE must be both, short or long, not {self.side!r}")
         if self.side != "both" and self.mode != "fade":
             raise SystemExit("DRIFT_SIDE only applies with DRIFT_MODE=fade")
+        # DRIFT_DIR (fade mode, 12-14 Jerome after the short-fade squeezes: 'reverse it'): "fade" (default) opens
+        # against the funding receiver at T + DRIFT_FLIP_S; "follow" opens the RECEIVING side instead (negative
+        # funding -> LONG), still after T (no funding collected). DRIFT_EXIT_S is then the time cap.
+        self.dir = env.get("DRIFT_DIR", "fade").strip().lower()
+        if self.dir not in ("fade", "follow"):
+            raise SystemExit(f"DRIFT_DIR must be fade or follow, not {self.dir!r}")
+        if self.dir != "fade" and self.mode != "fade":
+            raise SystemExit("DRIFT_DIR only applies with DRIFT_MODE=fade")
+        # DRIFT_TP_PCT: take profit at +X% from the fill (0 = off). Book watch closes on it; Bybit gets takeProfit on
+        # the position, Bitget presetStopSurplusPrice on the opening order (12-14 Jerome: +8% TP / -4% stop)
+        self.tp_pct = env_f(env, "DRIFT_TP_PCT", 0)
         self.lev = env_f(env, "DRIFT_LEV", 3)
         self.size_x = env_f(env, "DRIFT_SIZE_X", 2.0)                 # notional = 2 x venue equity ($1k -> $2k)
         self.max_notional = env_f(env, "DRIFT_MAX_NOTIONAL", 1000)   # Jerome 12-09: run at full edge; $1k/trade
@@ -260,6 +273,13 @@ class Cfg:
             if "=" in kv and kv.split("=")[0].strip() == v:
                 return float(kv.split("=")[1])
         return self.thr
+
+    def open_side(self, f):
+        """Side the book opens for funding f: BOTH's run leg / fade = against the receiver, follow = the receiver."""
+        recv = -1 if f > 0 else 1
+        if self.mode != "fade":
+            return recv
+        return recv if self.dir == "follow" else -recv
 
     def base_bar(self, v, sym, f=None):
         """Entry bar in % before the coin-fee extra: DRIFT_HOURLY_THR for hourly coins (12-11), else thr_for(v).
@@ -363,6 +383,13 @@ def stop_px(entry, side, pct):
     return entry * (1 - pct / 100) if side > 0 else entry * (1 + pct / 100)
 
 
+def tp_px(entry, side, pct):
+    """Take-profit price +pct% in the trade's favour (None when pct is 0 = off)."""
+    if not pct:
+        return None
+    return entry * (1 + pct / 100) if side > 0 else entry * (1 - pct / 100)
+
+
 # ---------------------------------------------------------------- executors
 class PaperExec:
     """Fills at the live book VWAP (side +1 buy at asks, -1 sell at bids) + venue taker fee. No keys."""
@@ -386,7 +413,7 @@ class PaperExec:
             raise RuntimeError(f"book too short for ${usd:,.0f}")
         return {"px": px, "qty": usd / px, "fee": usd * coin_fee(self.v, sym)}
 
-    def set_stop(self, sym, side, px):
+    def set_stop(self, sym, side, px, tp=None):
         return None
 
 
@@ -661,13 +688,16 @@ class BybitExec:
             self._lot[k] = _f((((d.get("list") or [{}])[0]).get("priceFilter") or {}).get("tickSize"))
         return self._lot[k]
 
-    def set_stop(self, sym, side, px):
+    def set_stop(self, sym, side, px, tp=None):
         t = self.tick(sym)                       # 12-10: stop price on the symbol's tick grid
         if t:
             px = round(round(px / t) * t, 12)
-        return self._req("POST", "/v5/position/trading-stop", {"category": "linear", "symbol": sym, "positionIdx": 0,
-                                                               "tpslMode": "Full", "stopLoss": f"{px:.10g}",
-                                                               "slTriggerBy": "MarkPrice"}, ok=(0, 34040))
+            tp = round(round(tp / t) * t, 12) if tp else tp
+        body = {"category": "linear", "symbol": sym, "positionIdx": 0, "tpslMode": "Full", "stopLoss": f"{px:.10g}",
+                "slTriggerBy": "MarkPrice"}
+        if tp:                                   # 12-14: take profit on the same position call
+            body.update({"takeProfit": f"{tp:.10g}", "tpTriggerBy": "MarkPrice"})
+        return self._req("POST", "/v5/position/trading-stop", body, ok=(0, 34040))
 
 
 class MexcRead:
@@ -953,7 +983,7 @@ class BitgetExec(BitgetRead):
     def _fmt(x, places):
         return f"{x:.{max(places, 0)}f}"
 
-    def order_body(self, sym, side, qty, reduce=False, stop=None, coid=None, limit=None, post_only=False):
+    def order_body(self, sym, side, qty, reduce=False, stop=None, coid=None, limit=None, post_only=False, tp=None):
         step, mn, mnot, pstep, vp, pp = self.spec(sym)
         b = {"symbol": sym, "productType": self.PT, "marginMode": "isolated", "marginCoin": self.MC,
              "size": self._fmt(qty, vp), "orderType": "limit" if limit else "market", "clientOid": coid}
@@ -971,9 +1001,11 @@ class BitgetExec(BitgetRead):
                 b["reduceOnly"] = "YES"
         if stop and not reduce:
             b["presetStopLossPrice"] = self._fmt(round(stop / pstep) * pstep, pp)
+        if tp and not reduce:                    # 12-14: take profit rides on the opening order too
+            b["presetStopSurplusPrice"] = self._fmt(round(tp / pstep) * pstep, pp)
         return b
 
-    def market(self, sym, side, usd, bk=None, qty=None, reduce=False, link=None, stop=None):
+    def market(self, sym, side, usd, bk=None, qty=None, reduce=False, link=None, stop=None, tp=None):
         """Market order; usd -> qty at the book mid unless qty is given. Fill read back by clientOid."""
         if not reduce:
             self.prepare(sym)
@@ -987,7 +1019,7 @@ class BitgetExec(BitgetRead):
         if qty < mn or (not reduce and qty * (m or 1) < mnot):
             raise LiveError(f"bitget {sym}: qty {qty} below minimum ({mn}, ${mnot})")
         coid = link or f"dr{int(self.now() * 1000)}{next(_OID) % 1000:03d}{'r' if reduce else 'o'}"   # unique when sent at once
-        _, code, d = self._place(lambda: self.order_body(sym, side, qty, reduce=reduce, stop=stop, coid=coid))
+        _, code, d = self._place(lambda: self.order_body(sym, side, qty, reduce=reduce, stop=stop, coid=coid, tp=tp))
         if str(d.get("code")) != "00000" and not self._order(sym, coid):
             raise LiveError(f"bitget {sym}: place-order HTTP {code} {d.get('code')} {d.get('msg')}")
         t0, o = self.now(), None
@@ -1021,8 +1053,8 @@ class BitgetExec(BitgetRead):
                         "fee": 0.0, "id": None}
         return None
 
-    def set_stop(self, sym, side, px):
-        return None     # attached to the opening order (presetStopLossPrice)
+    def set_stop(self, sym, side, px, tp=None):
+        return None     # attached to the opening order (presetStopLossPrice / presetStopSurplusPrice)
 
     def probe_order(self, sym="DOGEUSDT", far=0.5):
         """Order-permission probe (12-09, like mexc-probe): ONE post-only limit BUY of the minimum size at `far` x the
@@ -1322,8 +1354,7 @@ class Trader:
         if lead < self.cfg.min_lead_s or lead > self.cfg.lead_s + self.cfg.every * 2:
             return
         if self.cfg.mode == "fade" and self.cfg.side != "both":
-            fade_side = 1 if f > 0 else -1          # fade opens against the funding receiver
-            if (fade_side == -1) != (self.cfg.side == "short"):
+            if (self.cfg.open_side(f) == -1) != (self.cfg.side == "short"):   # fade or follow (DRIFT_DIR)
                 return
         self.events[eid] = {"v": v, "sym": sym, "T": T, "f": f}
         at = T + self.cfg.flip_s if self.cfg.mode == "fade" else max(T - self.cfg.lead_s, self.now())
@@ -1572,8 +1603,7 @@ class Trader:
                 todo = []
 
         def side_of(eid):
-            s = -1 if self.events[eid]["f"] > 0 else 1    # the side that receives funding (run-in leg)
-            return -s if fade else s                       # fade mode opens straight on the fade side after T
+            return self.cfg.open_side(self.events[eid]["f"])   # run-in leg / fade / follow (DRIFT_DIR)
 
         def read(eid):
             with self._idl_lock:
@@ -1638,7 +1668,8 @@ class Trader:
         fade = self.cfg.mode == "fade"
         try:
             if getattr(ex, "preset_stop", False):     # exchange stop rides on the opening order (Bitget)
-                fill = ex.market(sym, side, n, bk=bk, stop=stop_px(mid_of(bk), side, self.cfg.stop_pct))
+                fill = ex.market(sym, side, n, bk=bk, stop=stop_px(mid_of(bk), side, self.cfg.stop_pct),
+                                 tp=tp_px(mid_of(bk), side, self.cfg.tp_pct))
             else:
                 fill = ex.market(sym, side, n, bk=bk)
             t_fill = self.now()
@@ -1650,7 +1681,7 @@ class Trader:
         self.push(T + (self.cfg.exit_s if fade else self.cfg.flip_s), eid, "close" if fade else "flip")
         pos = {"id": eid, "v": v, "sym": sym, "T": T, "f": f, "side": side, "usd": n, "qty": fill["qty"],
                "px": fill["px"], "fees": fill["fee"], "pnl": 0.0, "leg": "fade" if fade else "run", "mode": self.mode(),
-               "stop": stop_px(fill["px"], side, self.cfg.stop_pct),
+               "stop": stop_px(fill["px"], side, self.cfg.stop_pct), "tp": tp_px(fill["px"], side, self.cfg.tp_pct),
                "in_by_s": None if fade else round(T - self.now(), 3)}   # run leg filled this long before T
         with self.book.lock:       # 12-10: in the book before anything else can fail (the queued close needs it)
             self.book.open[key] = pos
@@ -1664,7 +1695,10 @@ class Trader:
 
     def _stop_on_exchange(self, ex, pos):
         try:
-            ex.set_stop(pos["sym"], pos["side"], pos["stop"])
+            if pos.get("tp"):
+                ex.set_stop(pos["sym"], pos["side"], pos["stop"], tp=pos["tp"])
+            else:
+                ex.set_stop(pos["sym"], pos["side"], pos["stop"])
         except Exception as e:  # noqa: BLE001
             self.book.log({"k": "warn", "id": pos["id"], "msg": f"exchange stop not set: {e}"[:200]})
 
@@ -1845,6 +1879,9 @@ class Trader:
             if (pos["side"] > 0 and m <= pos["stop"]) or (pos["side"] < 0 and m >= pos["stop"]):
                 self.book.log({"k": "stop", "id": pos["id"], "mid": m, "stop": pos["stop"], "leg": pos["leg"]})
                 self.close(pos["id"], why="stop")
+            elif pos.get("tp") and ((pos["side"] > 0 and m >= pos["tp"]) or (pos["side"] < 0 and m <= pos["tp"])):
+                self.book.log({"k": "tp", "id": pos["id"], "mid": m, "tp": pos["tp"], "leg": pos["leg"]})
+                self.close(pos["id"], why="tp")
 
     def flatten(self):
         for pos in list(self.book.open.values()):
@@ -1882,8 +1919,7 @@ class Trader:
         for eid, v, sym, T, f, e in seen:
             if eid in out or (e is None and eid in self.done):
                 continue
-            run_side = -1 if f > 0 else 1
-            side = -run_side if fade else run_side
+            side = self.cfg.open_side(f)
             if self.cfg.mode == "fade" and self.cfg.side != "both" and (side == -1) != (self.cfg.side == "short"):
                 continue
             pos = open_by_id.get(eid)
@@ -2068,7 +2104,8 @@ def backfill_rows(cfg, live_lines, before):
         v, f, T = e["v"], e.get("f_pred") or 0.0, e["T"]
         if v not in venues or T + exit_s >= before or abs(f) * 100 < vthr.get(v, cfg.get("thr") or 1.0):
             continue
-        side = 1 if f > 0 else -1                  # the fade opens against the funding receiver
+        side = -1 if f > 0 else 1                  # the receiver ...
+        side = side if cfg.get("dir") == "follow" else -side   # fade opens against it, follow (12-14) with it
         S = snaps.get(i, {})
         pin, pout = fundlive.price(S.get(1), side, 2000), fundlive.price(S.get(exit_s), -side, 2000)
         if not pin or not pout:
@@ -2154,8 +2191,13 @@ def book_label(cfg):
         return "LIVE " + book_label({**cfg, "real": False})
     if (cfg or {}).get("mode") == "fade":
         side = cfg.get("side") or "both"
-        return f"FADE {'short-only ' if side == 'short' else 'long-only ' if side == 'long' else ''}" \
-               f"{(cfg.get('exit_s') or 0) / 60:g} min"
+        word = "FOLLOW" if cfg.get("dir") == "follow" else "FADE"
+        ex = cfg.get("exit_s") or 0
+        lab = f"{word} {'short-only ' if side == 'short' else 'long-only ' if side == 'long' else ''}" \
+              + (f"{ex / 3600:g} h cap" if ex >= 3600 else f"{ex / 60:g} min")
+        if cfg.get("tp_pct"):
+            lab += f" TP {cfg['tp_pct']:g} / SL {cfg.get('stop_pct') or 0:g}"
+        return lab
     lead = (cfg or {}).get("lead_s")
     if lead is None or lead == 900:
         return "BOTH"
@@ -2176,7 +2218,7 @@ def book_feed(d, now=time.time):
         pass
     starts = own_rows
     cfg = (starts[-1].get("cfg") if starts else {}) or {}
-    keep = ("mode", "side", "thr", "hourly_thr", "venue_thr", "venues", "lead_s", "min_lead_s", "fund_guard_s", "flip_s", "exit_s", "lev", "size_x",
+    keep = ("mode", "side", "dir", "tp_pct", "thr", "hourly_thr", "venue_thr", "venues", "lead_s", "min_lead_s", "fund_guard_s", "flip_s", "exit_s", "lev", "size_x",
             "max_notional", "min_notional", "slip_cap", "stop_pct", "day_loss_pct", "start_eq", "real")
     cfg = {k: cfg.get(k) for k in keep if k in cfg}
     venues = cfg.get("venues") or DEFAULT_VENUES
@@ -2296,11 +2338,11 @@ CFG_ENV = {"thr": "DRIFT_THR", "venue_thr": "DRIFT_VENUE_THR", "venues": "DRIFT_
            "stop_poll_s": "DRIFT_STOP_POLL_S", "day_loss_pct": "DRIFT_DAY_LOSS_PCT", "start_eq": "DRIFT_START_EQ",
            "min_turn": "DRIFT_MIN_TURN", "every": "DRIFT_REFRESH_S", "fund_guard_s": "DRIFT_FUND_GUARD_S",
            "max_open": "DRIFT_MAX_OPEN", "min_interval_h": "DRIFT_MIN_INTERVAL_H",
-           "hourly_thr": "DRIFT_HOURLY_THR"}
+           "hourly_thr": "DRIFT_HOURLY_THR", "dir": "DRIFT_DIR", "tp_pct": "DRIFT_TP_PCT"}
 
 
 RESTART_OVERRIDE = ("DRIFT_MIN_INTERVAL_H", "DRIFT_MAX_NOTIONAL", "DRIFT_SIZE_X", "DRIFT_THR", "DRIFT_VENUES",
-                    "DRIFT_HOURLY_THR", "DRIFT_SIDE")   # other stray DRIFT_* in the caller's env are ignored
+                    "DRIFT_HOURLY_THR", "DRIFT_SIDE", "DRIFT_DIR", "DRIFT_TP_PCT")   # other stray DRIFT_* in the caller's env are ignored
 # 12-12 DRIFT_SIDE added (Jerome after the hourly-squeeze day: live short fades only, 4 h+ coins only)
 
 
