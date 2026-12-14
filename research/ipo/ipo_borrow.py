@@ -215,10 +215,12 @@ def cmd_sources_probe(a, U):
     code, txt, _ = _req(SHVOL.format(d="20240321"), tries=2, timeout=20)
     print(f"  2024-03-21 HTTP {code}; header {txt.splitlines()[0][:100]!r}" if code == 200 else f"  HTTP {code}")
     print("== 3. SEC fails-to-deliver (half-month zip files)")
-    h = {"User-Agent": os.environ.get("SEC_UA", "ipo-research script")}
+    h = {"User-Agent": os.environ.get("SEC_UA", "IPO research script research@example.com")}
     for ym, hh in (("202403", "b"), ("201905", "a")):
         code, txt, _ = _req(FTD.format(ym=ym, h=hh), h, tries=2, timeout=30)
         print(f"  cnsfails{ym}{hh}.zip HTTP {code} ({len(txt)} bytes)")
+        if code == 403:
+            print("    SEC refused the User-Agent: export SEC_UA='Your Name you@yourdomain.com' and rerun")
     print("== 4. Nasdaq Reg SHO threshold list (daily)")
     for d in ("20240401", "20190520"):
         code, txt, _ = _req(NQTH.format(d=d), tries=2, timeout=20)
@@ -278,7 +280,7 @@ def cmd_ftd(a, U):
             x = d + dt.timedelta(days=k)
             need.add(f"{x.year}{x.month:02d}{'a' if x.day <= 15 else 'b'}")
     todo = sorted(n for n in need if not os.path.exists(f"{a.dir}/ftd/{n}.json"))
-    h = {"User-Agent": os.environ.get("SEC_UA", "ipo-research script")}
+    h = {"User-Agent": os.environ.get("SEC_UA", "IPO research script research@example.com")}
     print(f"ftd: {len(need)} half-months, {len(todo)} to fetch", flush=True)
     for n in todo:
         url = FTD.format(ym=n[:6], h=n[6])

@@ -3,6 +3,10 @@
 Full dated status history of this repo, moved verbatim out of CLAUDE.md on 2026-11-28 to keep CLAUDE.md small. Newest entries first. Add detailed entries here; keep only a short summary in CLAUDE.md "Current state".
 
 
+## 2026-12-14 06:40 UTC (17:40 Melbourne): IPO free borrow sources: probe result
+
+Jerome's sources-probe from his Mac: FINRA CNMS daily short volume OK (2024-03-21 header Date|Symbol|ShortVolume|ShortExemptVolume|TotalVolume|Market). Nasdaq threshold list OK for 2024-04-01 and 2019-05-20. iBorrowDesk drops the connection (RemoteDisconnected) even with a browser UA, so a curl/browser check is pending. SEC FTD returned 403 (User-Agent policy). Wayback has 0 usa.txt snapshots. `ipo_borrow.py` (md5 6bc5baf9): the SEC_UA default is now in SEC's 'name email' format, and the probe prints how to set SEC_UA on a 403. Real IBKR borrow history is unavailable for free unless iBorrowDesk answers. The forward logger (`ibkr_log.py`) is the route to real borrow from today.
+
 ## 2026-12-14 06:35 UTC (12-14 17:35 Melbourne): IPO sources-probe no longer hangs on iBorrowDesk
 
 On Jerome's Mac, iBorrowDesk closed the connection with no response (RemoteDisconnected) and the probe sat in retries until he hit Ctrl-C. `research/ipo/ipo_borrow.py` (md5 e86c3527): every request now sends a full Chrome User-Agent, and `_req` takes `timeout`. The probe tries iBorrowDesk once (15 s) and skips the rest of it on no response. FINRA, FTD, threshold and Wayback get 2 tries with 20-30 s timeouts. `iborrow` stops after 3 no-responses in a row; a rerun resumes. Offline run: completes in ~24 s with every host blocked. Next check: is iBorrowDesk blocking scripts, or down? Use curl with a browser UA plus the browser itself.
