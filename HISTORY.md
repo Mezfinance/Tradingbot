@@ -3,6 +3,10 @@
 Full dated status history of this repo, moved verbatim out of CLAUDE.md on 2026-11-28 to keep CLAUDE.md small. Newest entries first. Add detailed entries here; keep only a short summary in CLAUDE.md "Current state".
 
 
+## 2026-12-14 19:20 UTC: IPO bars, Yahoo 400 saved as no bars
+
+Jerome's ycffi run: NFE fetched (120 bars), so curl_cffi Chrome impersonation gets past Yahoo's 429. HOTH then returned HTTP 400, which ERR-skipped and would be refetched on every rerun. Yahoo's chart API answers 400 'Data doesn't exist for startDate = ..., endDate = ...' when the symbol has no bars in the window (ticker reused / renamed / history purged), a fixed per-ticker reply. `ycffi_bars` now saves 400/422 as `{bars: [], err: '400 <description>'}`; `bars` logs every empty result as 'no bars (reason), saved'. ipo_short.py md5 78ce4810. Mock-tested (fake curl_cffi: 400 body parsed, 200 parsed).
+
 ## 2026-12-14 19:05 UTC (06:05 Melbourne 12-15): IPO bars via curl_cffi (Yahoo blocks Python TLS)
 
 Jerome's overnight slow Yahoo run sat on NFE: 429 on every try, 0 successes, waits of 3600 s (gaps of ~3.5-4 h between tries = the Mac slept through waits). A 429 at one request per hour is not a rate limit: Yahoo rejects Python urllib's TLS fingerprint (yfinance hit the same and moved to curl_cffi browser impersonation; yfinance issues #2297/#2480). `ipo_short.py` (md5 b043df90): new `ycffi` source = same v8 chart URL through `curl_cffi.requests.Session(impersonate="chrome")` (fc.yahoo.com warm-up for cookies), first in `probe` order; curl errors raise OSError (bars waits and retries), non-200 -> HTTPError (429 cool-off path); `bars --src ycffi` exits with the pip hint if curl_cffi is missing. Mock-tested (429, DNS, ok). Needs Jerome's probe to confirm Yahoo answers it from his Mac.

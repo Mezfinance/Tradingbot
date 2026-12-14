@@ -198,6 +198,14 @@ def ycffi_bars(t, date, verbose=False):
         r = CF["s"].get(url, timeout=15)
     except Exception as e:  # curl errors (DNS, timeout, reset) -> OSError so bars waits and retries
         raise OSError(repr(e)[:150])
+    if r.status_code in (400, 422):
+        # Yahoo answers 400 'Data doesn't exist for startDate...' when the symbol has
+        # no bars in the window (ticker reused, renamed or history purged): a fixed
+        # per-ticker reply, so save it as no result instead of refetching every run
+        try: desc = (r.json().get("chart") or {}).get("error", {}).get("description", "")
+        except Exception: desc = r.text[:120]
+        if verbose: print("  ycffi", r.status_code, desc)
+        return {"bars": [], "err": "%d %s" % (r.status_code, desc[:100]), "src": "ycffi"}
     if r.status_code == 404:
         return {"bars": [], "err": "404", "src": "ycffi"}
     if r.status_code != 200:
@@ -396,7 +404,9 @@ def cmd_bars(a):
             print("ERR", r["t"], repr(e)[:120], flush=True); time.sleep(sleep); i += 1; continue
         save(f"{a.dir}/bars/{r['t']}_{r['date']}.json", b)
         n_ok += 1; cool = a.cool if n_ok >= 20 else cool; net_wait = 60.0
-        if i % 25 == 0 or n_ok == 1:
+        if not b["bars"]:
+            print(time.strftime("%H:%M:%S"), f"{i + 1}/{len(todo)} {r['t']} no bars ({b.get('err', '')[:90]}), saved", flush=True)
+        elif i % 25 == 0 or n_ok == 1:
             print(time.strftime("%H:%M:%S"), f"{i + 1}/{len(todo)} {r['t']} {r['date']} bars={len(b['bars'])}",
                   flush=True)
         i += 1
