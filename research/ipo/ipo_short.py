@@ -9,7 +9,9 @@ Stages (each checkpoints per month / per ticker with .tmp + os.replace; a rerun 
   cal   --from 2019-01 --to 2026-11     -> DIR/cal/YYYY-MM.json
   bars                      -> DIR/bars/<TICKER>.json  (first 120 trading days after pricing)
   report [--cost 0.3] [--out report.txt]
-  perps  [--perp-since 2024-01-01]  which IPO tickers have a Bybit / Gate / Hyperliquid perp, launch lag
+  perps  [--perp-since 2024-01-01]  which IPO tickers have a Bybit / Gate / Hyperliquid perp (12-14: Jerome ruled
+         crypto stock perps out; kept for reference)
+  sources-probe / iborrow / shvol / si-probe / si / ftd / threshold   free borrow evidence, see ipo_borrow.py
 
 Entries (trading day index from the first bar): d1open (first trade; usually NOT shortable, reference only),
 d1close, d2open, d3close, d5close, d10close. Holds H = 5/10/21/42/63 trading days (~1w/2w/1m/2m/3m), exit at the
@@ -320,6 +322,8 @@ def cmd_report(a):
                 cur += n; pk = max(pk, cur)
             P(f"    NAV ${nav/1e6:>6.1f}M  ${pnl/ys/1e3:>8.0f}k/yr  = {pnl/ys/nav*100:+6.1f}%/yr (simple)  "
               f"peak open notional {pk/nav*100:.0f}% of NAV")
+    import ipo_borrow
+    ipo_borrow.report_extra(a, sel, grid, P, line, stats, boot, trade)
     txt = "\n".join(out)
     print(txt)
     tmp = a.out + ".tmp"
@@ -382,9 +386,21 @@ def cmd_perps(a):
               f"deal ${r['usd']/1e6 if r['usd'] == r['usd'] else 0:,.0f}M  {r['name'][:40]}")
 
 
+def borrow_stage(name):
+    def run(a):
+        import ipo_borrow
+        U = [r for r in universe(a.dir) if not r["spac"]]
+        getattr(ipo_borrow, "cmd_" + name.replace("-", "_"))(a, U)
+    return run
+
+
+BORROW_STAGES = ["sources-probe", "iborrow", "shvol", "si-probe", "si", "ftd", "threshold"]
+
+
 def main():
+    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
     ap = argparse.ArgumentParser()
-    ap.add_argument("stage", choices=["probe", "cal", "bars", "report", "perps"])
+    ap.add_argument("stage", choices=["probe", "cal", "bars", "report", "perps"] + BORROW_STAGES)
     ap.add_argument("--dir", default=os.path.expanduser("~/ipo"))
     ap.add_argument("--from", dest="frm", default="2019-01")
     ap.add_argument("--to", default=time.strftime("%Y-%m"))
@@ -395,10 +411,15 @@ def main():
     ap.add_argument("--adv-pct", type=float, default=2.0)
     ap.add_argument("--out", default=None)
     ap.add_argument("--perp-since", default="2024-01-01")
+    ap.add_argument("--probe-ticker", default="RDDT")
+    ap.add_argument("--probe-date", default="2024-03-20")
+    ap.add_argument("--rps", type=float, default=1.0, help="requests per second for iborrow")
     a = ap.parse_args()
     os.makedirs(a.dir, exist_ok=True)
     a.out = a.out or f"{a.dir}/report.txt"
-    {"probe": cmd_probe, "cal": cmd_cal, "bars": cmd_bars, "report": cmd_report, "perps": cmd_perps}[a.stage](a)
+    fns = {"probe": cmd_probe, "cal": cmd_cal, "bars": cmd_bars, "report": cmd_report, "perps": cmd_perps}
+    fns.update({n: borrow_stage(n) for n in BORROW_STAGES})
+    fns[a.stage](a)
 
 
 if __name__ == "__main__":
