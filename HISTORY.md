@@ -2,6 +2,13 @@
 
 Full dated status history of this repo, moved verbatim out of CLAUDE.md on 2026-11-28 to keep CLAUDE.md small. Newest entries first. Add detailed entries here; keep only a short summary in CLAUDE.md "Current state".
 
+## 2026-12-14 ~02:20 UTC: dip book slot-5 rug, lasttrade/trace_trade fixes
+
+- lasttrade.py picked the last landed row (#47 G7XEYTkK, +1.66% hold 2), not the slot-5 rug Jerome stopped the runner for. Now (md5 7f643f8f) it prints the current run's trade table (rows after the last n_trades=1, flags hold >= 5 and true_net < -5%), then traces the hold >= 5 trade, else the worst bal_delta_lam; `--pool PREFIX` still overrides.
+- trace_trade.py crashed on one transaction (reported as v0). md5 9f4f97d7: every getTransaction result None-guarded, accountKeys read as dicts or strings, per-tx try/except, retry over plain HTTP (env RPC) when sandwich.rpc errors, pool window centred on the trade (SLOT-2..SLOT+14, 80 txs). Tested on a mock sandwich with an erroring and a null tx.
+- #47's runner line 'gross -99.8%' is a runner pricing artefact (wallet delta +0.0116 SOL); not investigated further.
+- Runner stays stopped; no re-arm.
+
 ## 2026-12-14 ~02:10 UTC: blow-up risk of the fade book at 1x / 2x / 3x
 
 Jerome (after the long-book grid: 0 of 50 TP/SL cells pass, every cell ~-1.2%/trade in both halves, i.e. buying at T+1s eats the post-settlement drop the short fades caught): backtest the fade book the way live ran it at 3x and show the chance of blowing up the book ('I'm assuming ... quite high'). `research/flushfade/fadeblow.py` (md5 97305354): short fades +15 m, |f| >= 0.5% (4 h+; ALL-intervals group adds 1 h coins at the 0.5% data floor: the 0.3% hourly band isn't in the backtest or the recorder), one account per venue (bitget, bybit) from $1,500, free x 0.9 x lev split evenly, $5k cap, isolated, 8% stop on the path with gap fills, 10% day halt as built, compounding; actual order + worst batch, then 1,000 reshuffled and bootstrapped batch orders over 90 d -> P(DD <= -50%), P(ruin <= 10% of start). History on fundrift (/tmp/fx/blow_hist.txt) and recorder (/tmp/fx/blow_rec.txt) reported separately. Results pending. Paper/research only, live book untouched (KILLED since 12-14 00:21 UTC).
