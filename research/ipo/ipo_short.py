@@ -36,7 +36,7 @@ BAR_URL = ("https://{host}/v8/finance/chart/{t}?period1={p1}&period2={p2}"
            "&interval=1d&events=splits&includeAdjustedClose=true")
 YAHOO_HOSTS = ["query2.finance.yahoo.com", "query1.finance.yahoo.com"]
 NQ_HIST = ("https://api.nasdaq.com/api/quote/{t}/historical?assetclass=stocks&fromdate={d1}&todate={d2}"
-           "&limit=9999")
+           "&limit=500")
 YAHOO_DEAD = {"n": 0}  # consecutive Yahoo failures; after 3 the run goes straight to Nasdaq
 ENTRIES = [("d1open", 0, "o"), ("d1close", 0, "c"), ("d2open", 1, "o"), ("d3close", 2, "c"),
            ("d5close", 4, "c"), ("d10close", 9, "c")]
@@ -110,6 +110,93 @@ def _nq_num(x):
         return None
 
 
+def get_raw(url, timeout=15, headers=None, opener=None):
+    """One request, no retries: returns text, raises on HTTP errors / timeouts."""
+    h = dict(UA); h.update(headers or {})
+    op = opener.open if opener else urllib.request.urlopen
+    with op(urllib.request.Request(url, headers=h), timeout=timeout) as r:
+        return r.read().decode("utf-8", "replace")
+
+
+YC = {"opener": None, "crumb": None}
+
+
+def _ycrumb(verbose=False):
+    """Yahoo cookie + crumb (what a browser session has); urllib without it gets 429."""
+    if YC["crumb"]:
+        return YC
+    import http.cookiejar
+    op = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(http.cookiejar.CookieJar()))
+    for u in ("https://fc.yahoo.com/", "https://finance.yahoo.com/"):
+        try:
+            get_raw(u, timeout=12, opener=op, headers={"Accept": "text/html"})
+        except Exception as e:
+            if verbose:
+                print("  cookie", u, repr(e)[:80], flush=True)
+    crumb = get_raw("https://query1.finance.yahoo.com/v1/test/getcrumb", timeout=12, opener=op).strip()
+    if not crumb or "<" in crumb or len(crumb) > 40:
+        raise RuntimeError("no crumb: " + crumb[:80])
+    YC.update(opener=op, crumb=crumb)
+    return YC
+
+
+def _yahoo_parse(js):
+    res = ((js or {}).get("chart") or {}).get("result") or []
+    if not res:
+        return {"bars": [], "err": "no_result"}
+    r = res[0]; ts = r.get("timestamp") or []
+    q = ((r.get("indicators") or {}).get("quote") or [{}])[0]
+    bars = []
+    for i, x in enumerate(ts):
+        o, h, l, c, v = (q.get(k, [None] * len(ts))[i] for k in ("open", "high", "low", "close", "volume"))
+        if None in (o, h, l, c):
+            continue
+        bars.append([dt.datetime.fromtimestamp(x, dt.timezone.utc).date().isoformat(), o, h, l, c, v or 0])
+    return {"bars": bars[:120], "tz": (r.get("meta") or {}).get("exchangeTimezoneName")}
+
+
+def ycrumb_bars(t, date, verbose=False):
+    y = _ycrumb(verbose)
+    d0 = dt.date.fromisoformat(date)
+    p1 = int(dt.datetime(d0.year, d0.month, d0.day).timestamp()) - 3 * 86400
+    url = BAR_URL.format(host="query1.finance.yahoo.com", t=t.replace(".", "-"), p1=p1, p2=p1 + 200 * 86400)
+    url += "&crumb=" + urllib.request.quote(y["crumb"])
+    if verbose:
+        print("  ycrumb:", url[:140], flush=True)
+    for i in range(3):
+        try:
+            b = _yahoo_parse(json.loads(get_raw(url, timeout=12, opener=y["opener"])))
+            b["src"] = "ycrumb"
+            return b
+        except urllib.error.HTTPError as e:
+            if e.code == 404:
+                return {"bars": [], "err": "404", "src": "ycrumb"}
+            if i == 2:
+                raise
+            time.sleep(5 * (i + 1))
+
+
+def stooq_bars(t, date, verbose=False):
+    d0 = dt.date.fromisoformat(date)
+    url = (f"https://stooq.com/q/d/l/?s={t.lower().replace('.', '-')}.us&i=d"
+           f"&d1={(d0 - dt.timedelta(days=3)):%Y%m%d}&d2={(d0 + dt.timedelta(days=200)):%Y%m%d}")
+    if verbose:
+        print("  stooq:", url, flush=True)
+    raw = get_raw(url, timeout=15, headers={"Accept": "text/csv,*/*"})
+    if verbose:
+        print("  stooq raw:", raw[:200].replace("\n", " | "), flush=True)
+    bars = []
+    for ln in raw.splitlines()[1:]:
+        f = ln.split(",")
+        if len(f) < 5:
+            continue
+        try:
+            bars.append([f[0], float(f[1]), float(f[2]), float(f[3]), float(f[4]), float(f[5]) if len(f) > 5 and f[5] else 0])
+        except ValueError:
+            continue
+    return {"bars": bars[:120], "src": "stooq"} if bars else {"bars": [], "err": "no_result", "src": "stooq"}
+
+
 def nasdaq_bars(t, date, verbose=False):
     """Fallback daily bars from Nasdaq's quote history (raw prices, not split-adjusted; listed tickers only)."""
     d0 = dt.date.fromisoformat(date)
@@ -117,7 +204,13 @@ def nasdaq_bars(t, date, verbose=False):
                          d2=(d0 + dt.timedelta(days=200)).isoformat())
     if verbose:
         print("  nasdaq:", url, flush=True)
-    js = get(url, tries=2, timeout=15)
+    raw = get_raw(url, timeout=15, headers={"Origin": "https://www.nasdaq.com", "Referer": "https://www.nasdaq.com/"})
+    if verbose:
+        print("  nasdaq raw:", raw[:300].replace("\n", " "), flush=True)
+    try:
+        js = json.loads(raw)
+    except ValueError:
+        js = None
     rows = ((((js or {}).get("data") or {}).get("tradesTable") or {}).get("rows")) or []
     bars = []
     for r in rows:
@@ -133,20 +226,13 @@ def nasdaq_bars(t, date, verbose=False):
     return {"bars": bars[:120], "src": "nasdaq"} if bars else {"bars": [], "err": "no_result", "src": "nasdaq"}
 
 
+SOURCES = {}  # filled after the source functions exist
+SRC = {"name": None}
+
+
 def fetch_bars(t, date, verbose=False):
-    """Yahoo (query2, then query1), else Nasdaq. Nothing waits more than ~15 s per request."""
-    if YAHOO_DEAD["n"] < 3:
-        try:
-            b = yahoo_bars(t, date, verbose)
-            if b["bars"]:
-                YAHOO_DEAD["n"] = 0
-                return b
-        except Exception as e:
-            YAHOO_DEAD["n"] += 1
-            if verbose or YAHOO_DEAD["n"] == 3:
-                print(f"  yahoo failed ({repr(e)[:100]})" + ("; using Nasdaq from now on" if YAHOO_DEAD["n"] == 3 else ""),
-                      flush=True)
-    return nasdaq_bars(t, date, verbose)
+    """Daily bars from the source `probe` picked (DIR/bars_src.json) or --src."""
+    return SOURCES[SRC["name"]](t, date, verbose)
 
 
 def yahoo_bars(t, date, verbose=False):
@@ -181,6 +267,10 @@ def yahoo_bars(t, date, verbose=False):
     return {"bars": bars[:120], "tz": (r.get("meta") or {}).get("exchangeTimezoneName"), "src": "yahoo"}
 
 
+SOURCE_ORDER = ["yahoo", "ycrumb", "stooq", "nasdaq"]
+SOURCES.update(yahoo=yahoo_bars, ycrumb=ycrumb_bars, stooq=stooq_bars, nasdaq=nasdaq_bars)
+
+
 def cmd_probe(a):
     print("1. Nasdaq IPO calendar 2024-03 ...", flush=True)
     js = get(CAL_URL.format(ym="2024-03"))
@@ -188,20 +278,20 @@ def cmd_probe(a):
     print("calendar keys:", list(((js or {}).get("data") or {}).keys()), "priced rows:", len(rows))
     if rows:
         print("raw row:", json.dumps(rows[0])[:600]); print("norm:", norm(rows[0]))
-    print("2. Yahoo daily bars RDDT ...", flush=True)
-    try:
-        y = yahoo_bars("RDDT", "2024-03-20", verbose=True)
-    except Exception as e:
-        y = {"bars": [], "err": repr(e)[:120]}
-    print("  yahoo RDDT bars:", len(y["bars"]), y["bars"][:2], y.get("err", ""), flush=True)
-    print("3. Nasdaq daily bars RDDT (fallback) ...", flush=True)
-    try:
-        n = nasdaq_bars("RDDT", "2024-03-20", verbose=True)
-    except Exception as e:
-        n = {"bars": [], "err": repr(e)[:120]}
-    print("  nasdaq RDDT bars:", len(n["bars"]), n["bars"][:2], n.get("err", ""), flush=True)
     good = lambda b: len(b["bars"]) > 50 and b["bars"][0][0] == "2024-03-21"
-    src = "yahoo" if good(y) else "nasdaq" if good(n) else None
+    src = None
+    for k, name in enumerate(SOURCE_ORDER, 2):
+        print(f"{k}. daily bars RDDT from {name} ...", flush=True)
+        try:
+            b = SOURCES[name]("RDDT", "2024-03-20", verbose=True)
+        except Exception as e:
+            b = {"bars": [], "err": repr(e)[:150]}
+        print(f"  {name}: {len(b['bars'])} bars {b['bars'][:2]} {b.get('err', '')}", flush=True)
+        if good(b) and not src:
+            src = name
+    if src:
+        os.makedirs(a.dir, exist_ok=True)
+        save(f"{a.dir}/bars_src.json", {"src": src})
     print("PROBE", ("OK, bars from " + src) if (rows and src) else "FAILED")
 
 
@@ -235,6 +325,11 @@ def universe(d):
 
 def cmd_bars(a):
     os.makedirs(f"{a.dir}/bars", exist_ok=True)
+    pick = a.src or (json.load(open(f"{a.dir}/bars_src.json"))["src"] if os.path.exists(f"{a.dir}/bars_src.json") else None)
+    if pick not in SOURCES:
+        sys.exit("no working price source picked: run `probe` first (it saves DIR/bars_src.json) or pass --src")
+    SRC["name"] = pick
+    print("bars source:", pick, flush=True)
     U = [r for r in universe(a.dir) if not r["spac"]]
     todo = [r for r in U if not os.path.exists(f"{a.dir}/bars/{r['t']}_{r['date']}.json")]
     print(f"universe {len(U)} non-SPAC, to fetch {len(todo)}", flush=True)
@@ -492,6 +587,7 @@ def main():
     ap.add_argument("--adv-pct", type=float, default=2.0)
     ap.add_argument("--out", default=None)
     ap.add_argument("--perp-since", default="2024-01-01")
+    ap.add_argument("--src", default=None, help="bars source: yahoo | ycrumb | stooq | nasdaq (default: probe's pick)")
     ap.add_argument("--probe-ticker", default="RDDT")
     ap.add_argument("--probe-date", default="2024-03-20")
     ap.add_argument("--rps", type=float, default=1.0, help="requests per second for iborrow")
