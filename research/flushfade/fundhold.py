@@ -17,6 +17,7 @@ falling market?).
 
   python fundhold.py fetch --dir /tmp/fx                 # threads per venue; prints progress; resumable
   python fundhold.py study --dir /tmp/fx > fundhold.txt  # needs flush.py in --dir (as fundxv study)
+  python fundhold.py bracket --dir /tmp/fx > bracket.txt  # 12-14: LONG after f <= -0.5% (1 h coins -0.3%), TP 8 / SL 4
 
 Report per side x |f| bar (0.5 / 1 / 2%) x hold x stop, for Jerome's accounts and all venues: n, /d, mean, median,
 win, 90% day-block range, halves, $/d at $1k, price vs funding parts, BTC-hedged mean, worst adverse 1m open;
@@ -348,22 +349,122 @@ def cmd_study(a):
     return 0
 
 
+def run_bracket(e, d, tp, sl, cap, D, c):
+    """12-14 bracket: enter at the T bar open on side d, exit at the first 1m open at >= +tp or <= -sl from entry, else
+    at T + cap. Funding received/paid at every settlement held. Opens only (a wick through both is unseen)."""
+    p, T = D["p"], e["T"]
+    p0 = p.get(T)
+    if not p0 or T + cap > D["last"]:
+        return None
+    last, t_exit, why, mae, px_exit = p0, T + cap, "cap", 0.0, None
+    for i in range(1, cap // M + 1):
+        x = p.get(T + i * M) or last
+        last = x
+        r = d * (x / p0 - 1)
+        mae = min(mae, r)
+        if r >= tp or r <= -sl:
+            t_exit, why, px_exit = T + i * M, "tp" if r >= tp else "sl", x
+            break
+    px_exit = px_exit or last
+    price = d * (px_exit / p0 - 1)
+    fund = sum(-d * f * (near(p, t, 5) or p0) / p0 for t, f in D["fund"] if T < t <= t_exit)
+    return {"t": T, "T": T, "t_out": t_exit, "net": price + fund - 2 * c, "price": price, "fund": fund, "why": why,
+            "mae": mae, "v": e["v"], "sym": e["sym"], "base": e["base"], "f": e["f"]}
+
+
+def interval_of(D, T):
+    """Funding interval in hours at T from the gap to the previous settlement in the history (None if unknown)."""
+    ts = [t for t, _ in D["fund"] if t < T]
+    return round((T - ts[-1]) / 3600) if ts else None
+
+
+def cmd_bracket(a):
+    """12-14 (Jerome: 'reverse it', LONG after negative funding, TP +8% / SL -4%; 4 h+ coins at f <= -0.5%, 1 h coins
+    at f <= -0.3%): the drift book's paper rule on 90 d of bars. One position per venue+coin at a time."""
+    sys.path.insert(0, a.dir)
+    import flush
+    ca = SimpleNamespace(fee=0.0, min_half_spread=a.min_half_spread, book_mult=1.0, turn_cap=0.02)
+    evs, data, btc = load(a)
+    if not evs:
+        print("no events with long bars (run fundxv fetch, then fundhold fetch)")
+        return 1
+    t0, t1 = evs[0]["T"], evs[-1]["T"]
+    days = max((t1 - t0) / 86400, 1)
+    mid = t0 + (t1 - t0) / 2
+    print(f"BRACKET after negative funding: {len(evs)} settlements |f| >= {a.thr}% with bars ({days:.0f} d), "
+          f"${a.usd:,.0f}/trade, entry T bar open, exits on 1m opens (wicks unseen: a real stop fills worse), funding "
+          f"booked at each settlement held. Bar: 1 h coins {a.bar1h}%, others {a.bar}% (hourly 0.3-0.5% only if the "
+          f"files were fetched with --thr 0.3)")
+    print(f"break-even win rate before costs for TP x / SL y = y / (x + y): 8/4 -> 33%")
+
+    def hh(h):
+        return f"{h['mean'] * 100:+6.2f}%" if h else "   n/a "
+
+    for d, dn in ((1, "LONG after f <= -bar (Jerome's rule)"), (-1, "SHORT after f <= -bar (old side, same bracket)")):
+        print(f"\n=== {dn} ===")
+        for tp, sl in a.brackets:
+            for cap_h in a.caps:
+                for name, vs in (("your accounts", X.ACCOUNTS), ("bitget+bybit", ("bitget", "bybit")),
+                                 ("all venues", X.VENUES)):
+                    for grp in ("all", "1h", "4h+"):
+                        busy, rs = {}, []
+                        for e in evs:
+                            if e["v"] not in vs or e["f"] >= 0:
+                                continue
+                            k = (e["v"], e["sym"])
+                            D = data[k]
+                            iv = interval_of(D, e["T"])
+                            hourly = iv is not None and iv <= 1
+                            if grp == "1h" and not hourly or grp == "4h+" and (iv is None or iv < 4):
+                                continue
+                            if abs(e["f"]) * 100 < (a.bar1h if hourly else a.bar) or busy.get(k, 0) >= e["T"]:
+                                continue
+                            ca.fee = X.FEES[e["v"]]
+                            c = flush.cost_side(a.usd, e["turn60"], None, ca)
+                            r = run_bracket(e, d, tp / 100, sl / 100, int(cap_h * 3600), D, c)
+                            if r:
+                                r["usd"] = r["net"] * a.usd
+                                busy[k] = r["t_out"]
+                                rs.append(r)
+                        if len(rs) < 5:
+                            continue
+                        s_ = flush.summary(rs, days)
+                        h1 = flush.summary([r for r in rs if r["t"] < mid], days / 2)
+                        h2 = flush.summary([r for r in rs if r["t"] >= mid], days / 2)
+                        nt = sum(1 for r in rs if r["why"] == "tp")
+                        ns = sum(1 for r in rs if r["why"] == "sl")
+                        print(f"  TP {tp:g}/SL {sl:g} cap {cap_h:g}h {name:<13} {grp:<4} {flush.fmt(s_)} H1 {hh(h1)} "
+                              f"H2 {hh(h2)} ${s_['usd_d']:5.0f}/d | tp {nt} sl {ns} cap {len(rs) - nt - ns} "
+                              f"(tp share {nt / len(rs) * 100:.0f}%) price {stt.mean(r['price'] for r in rs) * 100:+.2f} "
+                              f"fund {stt.mean(r['fund'] for r in rs) * 100:+.2f}")
+                print()
+    return 0
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     sp = ap.add_subparsers(dest="cmd", required=True)
-    for name in ("fetch", "study"):
+    for name in ("fetch", "study", "bracket"):
         p = sp.add_parser(name)
         p.add_argument("--dir", default="/tmp/fx")
         p.add_argument("--venues", default=",".join(X.VENUES))
         p.add_argument("--thr", type=float, default=0.5)
         if name == "fetch":
             p.add_argument("--days", type=float, default=92)
+        elif name == "bracket":
+            p.add_argument("--bar", type=float, default=0.5)
+            p.add_argument("--bar1h", type=float, default=0.3)
+            p.add_argument("--brackets", type=lambda s: [tuple(float(y) for y in x.split("/")) for x in s.split(",")],
+                           default=[(8.0, 4.0), (4.0, 2.0), (8.0, 8.0)])
+            p.add_argument("--caps", type=lambda s: [float(x) for x in s.split(",")], default=[4.0, 24.0])
+            p.add_argument("--usd", type=float, default=1000)
+            p.add_argument("--min-half-spread", type=float, default=0.0003)
         else:
             p.add_argument("--groups", type=lambda s: [float(x) for x in s.split(",")], default=[0.5, 1.0, 2.0])
             p.add_argument("--usd", type=float, default=1000)
             p.add_argument("--min-half-spread", type=float, default=0.0003)
     a = ap.parse_args(argv)
-    return {"fetch": cmd_fetch, "study": cmd_study}[a.cmd](a)
+    return {"fetch": cmd_fetch, "study": cmd_study, "bracket": cmd_bracket}[a.cmd](a)
 
 
 if __name__ == "__main__":

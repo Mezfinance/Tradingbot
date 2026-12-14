@@ -1564,3 +1564,69 @@ def test_transfer_moves_nav_not_pnl(tmp_path, monkeypatch):
     assert f["nav_usd"] == 880.0 and f["equity"][-1][1] == 880.0       # NAV follows the real account
     assert f["eq"]["bitget"] == 380.0 and f["stats"]["ALL"]["net"] == -20.0
     assert f["transfers"][0]["usd"] == -100.0
+
+
+def test_follow_long_on_negative_funding_with_tp_and_stop(tmp_path):
+    """12-14 Jerome: reverse the fade = LONG after negative funding, +8% TP / -4% stop, 1 h coins at 0.3%."""
+    with pytest.raises(SystemExit):
+        tr.Cfg({"DRIFT_DIR": "follow"})                    # needs fade mode
+    with pytest.raises(SystemExit):
+        tr.Cfg({"DRIFT_MODE": "fade", "DRIFT_DIR": "upside"})
+    env = {"DRIFT_MODE": "fade", "DRIFT_DIR": "follow", "DRIFT_SIDE": "long", "DRIFT_THR": "0.5",
+           "DRIFT_TP_PCT": "8", "DRIFT_STOP_PCT": "4", "DRIFT_EXIT_S": "86400"}
+    t, c = mk(tmp_path, env=env)
+    assert t.cfg.open_side(-0.01) == 1 and t.cfg.open_side(0.01) == -1
+    T = c.t + 900
+    t.consider("bybit", "POSUSDT", 0.012, T)                # positive funding: would open short, long-only skips
+    assert not any(e2.endswith(f"POSUSDT|{T}") for _, _, e2, _ in t.heap)
+    t.consider("bybit", "XUSDT", -0.012, T)
+    eid = f"bybit|XUSDT|{T}"
+    assert t.watch_rows()[0]["side"] == 1
+    c.t = T + 1
+    t.enter(eid)
+    pos = t.book.open["bybit|XUSDT"]
+    assert pos["side"] == 1 and pos["leg"] == "fade"
+    assert abs(pos["tp"] - pos["px"] * 1.08) < 1e-9 and abs(pos["stop"] - pos["px"] * 0.96) < 1e-9
+    t.feed.bk = book(mid=pos["px"] * 1.05)
+    t.check_stops()
+    assert "bybit|XUSDT" in t.book.open                     # +5%: still open
+    t.feed.bk = book(mid=pos["px"] * 1.09)
+    t.check_stops()
+    assert "bybit|XUSDT" not in t.book.open
+    rows = [json.loads(x) for x in open(tmp_path / "trades.jsonl")]
+    assert any(r["k"] == "tp" for r in rows)
+    cl = [r for r in rows if r["k"] == "close"][0]
+    assert cl["why"] == "tp" and cl["net"] > 0
+    assert tr.book_label({"mode": "fade", "dir": "follow", "side": "long", "exit_s": 86400, "tp_pct": 8,
+                          "stop_pct": 4}) == "FOLLOW long-only 24 h cap TP 8 / SL 4"
+    env2 = tr.restart_env({"mode": "fade", "dir": "follow", "side": "long", "stop_pct": 4.0, "tp_pct": 8.0,
+                           "exit_s": 86400.0}, {})
+    assert env2["DRIFT_DIR"] == "follow" and env2["DRIFT_TP_PCT"] == "8" and env2["DRIFT_STOP_PCT"] == "4" \
+        and env2["DRIFT_EXIT_S"] == "86400" and env2["DRIFT_SIDE"] == "long"
+
+
+def test_follow_stop_closes_long(tmp_path):
+    env = {"DRIFT_MODE": "fade", "DRIFT_DIR": "follow", "DRIFT_TP_PCT": "8", "DRIFT_STOP_PCT": "4"}
+    t, c = mk(tmp_path, env=env)
+    T = c.t + 900
+    t.consider("bybit", "XUSDT", -0.012, T)
+    c.t = T + 1
+    t.enter(f"bybit|XUSDT|{T}")
+    px = t.book.open["bybit|XUSDT"]["px"]
+    t.feed.bk = book(mid=px * 0.95)
+    t.check_stops()
+    cl = [json.loads(x) for x in open(tmp_path / "trades.jsonl") if '"close"' in x][0]
+    assert cl["why"] == "stop" and cl["net"] < 0
+
+
+def test_exchange_take_profit_bybit_and_bitget():
+    http = FakeBybit()
+    ex = tr.BybitExec("k", "s", None, 3, http=http, now=lambda: 1700000000.0)
+    ex.set_stop("LAUSDT", 1, 0.192, tp=0.216 + 0.0000033)
+    b = json.loads([x for x in http.sent if "trading-stop" in x[1]][0][3])
+    assert b["stopLoss"] == "0.192" and b["takeProfit"] == "0.216" and b["tpTriggerBy"] == "MarkPrice"
+    hb = FakeBitget()
+    bx = tr.BitgetExec("k", "s", "pp", FakeFeed(), 3, http=hb, now=lambda: 1700000000.0, sleep=lambda x: None)
+    bx.market("XUSDT", 1, 1000, stop=96.0, tp=108.0)
+    o = json.loads([x for x in hb.sent if "place-order" in x[1]][0][3])
+    assert o["presetStopLossPrice"] == "96.000" and o["presetStopSurplusPrice"] == "108.000"
