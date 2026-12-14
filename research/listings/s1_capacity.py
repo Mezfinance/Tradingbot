@@ -39,7 +39,7 @@ def replay(trades, paths, nav0, lev, stop, m, compound):
     for i, t in enumerate(trades): ev[int(t["ts"]) // H].append(i)
     start, end = min(ev), max(ev) + 170
     cash, open_, navs, months = nav0, {}, [], {}
-    capped = n = liq = stops = 0; imps = []
+    capped = n = liq = stops = skipped = 0; imps = []; peak_m = 0.0; liq_ids = []
     for hr in range(start, end):
         unreal = 0.0
         for i in list(open_):
@@ -48,7 +48,7 @@ def replay(trades, paths, nav0, lev, stop, m, compound):
             f = (trades[i].get("funding") or 0.0) * min(h, 168) / 168
             pnl = None
             if rh >= liq_at and not (stop is not None and stop < liq_at):
-                pnl = notional * (-1.0 / lev - imp - FEE / 2); liq += 1
+                pnl = notional * (-1.0 / lev - imp - FEE / 2); liq += 1; liq_ids.append(i)
             elif stop is not None and rh >= stop:
                 pnl = notional * (-max(stop, r) + f - 2 * imp - FEE); stops += 1
             elif h >= 168:
@@ -64,18 +64,19 @@ def replay(trades, paths, nav0, lev, stop, m, compound):
             cap = CAP_OI * (t.get("oi") or 0) * m
             room = (nav - sum(x[0] for x in open_.values()) / lev) * lev
             notional = min(want, cap, room)
-            if notional < 5: continue              # exchange minimum order / no room left
+            if notional < 5: skipped += 1; continue  # exchange minimum order / no room left
             capped += cap < want; n += 1
             vol = (t.get("vol24") or 0) * m
             imp = min(MAX_IMP, K_IMP * math.sqrt(notional / vol)) if vol > 0 else 0.005
             imps.append(imp); open_[i] = (notional, hr, imp)
+        if nav > 0: peak_m = max(peak_m, sum(x[0] for x in open_.values()) / lev / nav)
         navs.append(nav); months[month(hr * H)] = nav
         if nav <= 0: break
     a = np.array(navs); dd = float(np.min(a / np.maximum.accumulate(a) - 1))
     yrs = len(a) / (24 * 365.25); fin = float(a[-1])
     cagr = (fin / nav0) ** (1 / yrs) - 1 if fin > 0 else -1.0
     mv = list(months.values()); mret = [mv[0] / nav0 - 1] + [b / x - 1 for x, b in zip(mv, mv[1:]) if x > 0]
-    return dict(n=n, capped=capped, fin=fin, yrs=yrs, cagr=cagr, dd=dd, wm=min(mret), liq=liq, stops=stops,
+    return dict(n=n, capped=capped, fin=fin, yrs=yrs, cagr=cagr, dd=dd, wm=min(mret), liq=liq, stops=stops, skipped=skipped, peak_margin=peak_m, liq_ids=liq_ids,
                 imp=float(np.median(imps)) if imps else 0.0, yr_usd=(fin - nav0) / yrs, months=months, navs=navs)
 
 def money(x):
