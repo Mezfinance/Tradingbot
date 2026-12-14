@@ -6,10 +6,12 @@ above the high-water mark, charged monthly (also yearly) on the month-end NAV pa
 trades, m 0.5) and Bybit only (m 0.3). Prints JSON rows for $20k..$1M and the month-end curves at $500k (--curve-nav N to move them; --only-curve runs just that Bybit+Gate row).
 12-13 (Jerome): --binance = Bybit + Gate + Binance (from $400k, Jerome 23:15) (all live-four trades; no trade is Binance-only, so Binance adds
 depth only: m 1.5) at $500k..$1M, $1.5M, $2M, $3M, $5M.
-Run: python research/listings/deck_range.py [--binance] > deck_range.json"""
+Run: python research/listings/deck_range.py [--binance] [--trades cex/s1_trades.json] [--curve-nav 300000 --only-curve] [--margin 2] > deck_range.json"""
 import gzip, json, os, statistics, sys
 HERE = os.path.dirname(os.path.abspath(__file__)); sys.path.insert(0, HERE)
 import s1_capacity as C
+MARGIN = float(sys.argv[sys.argv.index("--margin") + 1]) if "--margin" in sys.argv else 1.0  # 12-14: isolated margin x notional (2 = 200% cover)
+C.W = C.W * MARGIN  # replay sizes notional = W x lev x NAV; lev = 1/MARGIN keeps notional at 10% of NAV
 from s1_sizing import sets
 
 def fees(months, nav0, every=1):
@@ -32,7 +34,8 @@ def fees_cont(navs, nav0):
     return net
 
 def main():
-    live = sets(json.load(gzip.open(os.path.join(HERE, "data", "s1_trades.json.gz"))))["live four (now)"]
+    tp = sys.argv[sys.argv.index("--trades") + 1] if "--trades" in sys.argv else os.path.join(HERE, "data", "s1_trades.json.gz")
+    live = sets(json.load((gzip.open if tp.endswith(".gz") else open)(tp, "rt")))["live four (now)"]  # --trades: e.g. the 4-year run's file
     by = [t for t in live if "bybit" in t["venues"]]
     navs = [2e4, 4e4, 6e4, 8e4, 1e5, 2e5, 3e5, 4e5, 5e5, 6e5, 7e5, 8e5, 9e5, 1e6]
     out = {"rows": {}, "curves": {}}
@@ -48,7 +51,7 @@ def main():
             for lab, k in (("full", 1.0), ("q3", 0.75), ("half", 0.5)):
                 sh = (1 - k) * edge
                 PP = P if sh == 0 else [[x + sh * h / 168 for h, x in enumerate(p)] for p in P]
-                r = C.replay(tr, PP, nav, 1, None, m, True)
+                r = C.replay(tr, PP, nav, 1.0 / MARGIN, None, m, True)
                 fm, pm = fees(r["months"], nav, 1); fy, _ = fees(r["months"], nav, 12)
                 fc = fees_cont(r["navs"], nav)
                 row[lab] = dict(gross=round(r["cagr"] * 100), net_m=round(((fm / nav) ** (1 / r["yrs"]) - 1) * 100),

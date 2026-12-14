@@ -32,7 +32,10 @@ def first_hour(e):
         return REGISTRY[e["exchange"]].hour_of(e["symbol"], day)
     if e["exchange"] == "coinbase":
         d = get(f"https://api.exchange.coinbase.com/products/{e['symbol']}/candles", {"granularity": 3600, "start": iso(day - 86400), "end": iso(day + 2 * 86400)})
-        first = min((x[0] for x in d or []), default=None)
+        # 12-14: traded candles only, and never the window start itself (the 4-year run booked every Coinbase listing
+        # at 00:00 the day before its real launch: PEPE 11-12 00:00 vs the real 11-13 16:00)
+        first = min((x[0] for x in (d if isinstance(d, list) else []) if isinstance(x, list) and len(x) > 5 and x[5] > 0), default=None)
+        if first is not None and first <= day - 86400: first = None
     else:  # upbit
         d = get("https://api.upbit.com/v1/candles/minutes/60", {"market": e["symbol"], "count": 72, "to": iso(day + 2 * 86400).replace("T", " ").replace("Z", "")})
         first = min((dt.datetime.strptime(x["candle_date_time_utc"], "%Y-%m-%dT%H:%M:%S").replace(tzinfo=dt.timezone.utc).timestamp() for x in (d if isinstance(d, list) else [])), default=None)
@@ -74,7 +77,10 @@ for ex, es in todo.items():
         k = key(e); first = ck.get(k)
         if first:
             px.pop(k, None); e["ts"] = float(first); e["hour_fixed"] = True; done += 1
-        elif ex not in ("coinbase", "upbit"):
+        else:  # 12-14: also Coinbase/Upbit (they used to keep the day's 00:00 as the entry, hours before the real launch)
             e["day_only"] = True   # no hourly history at the listing (e.g. HTX older than ~83 days): s1_trades skips it
 json.dump(ev, open("cex/events.json", "w")); json.dump(px, open("cex/prices.json", "w"))
 print("fixed", done)
+cb = [e for es in todo.values() for e in es if e["exchange"] == "coinbase"]
+hrs = sorted({time.gmtime(e["ts"]).tm_hour for e in cb if e.get("hour_fixed")})
+print("coinbase events:", len(cb), "hour fixed:", sum(bool(e.get("hour_fixed")) for e in cb), "day only:", sum(bool(e.get("day_only")) for e in cb), "entry hours UTC:", hrs)
