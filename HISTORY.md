@@ -2,6 +2,16 @@
 
 Full dated status history of this repo, moved verbatim out of CLAUDE.md on 2026-11-28 to keep CLAUDE.md small. Newest entries first. Add detailed entries here; keep only a short summary in CLAUDE.md "Current state".
 
+## 2026-12-14 ~23:40 UTC: borrow/carry routes all closed (lendscan + xfund results)
+
+- lendscan (Jerome's Mac): 2,856 lending pools / 61 chains; only BERA (Berachain Dolomite, $34.8k, 39.9% APY), INIT (Echelon Initia, $379k, borrowed $1.31M, so tvlUsd likely = free liquidity) and ONDO (Morpho Ethereum, $259k). Zero pools for MEME, VANA, ZETA, STABLE, MMT, HNT, MOVE, BARD, EUL, BIGTIME, THE, ERA, ACE, BLUR, EVAA, HAEDAL, BTW, SIREN, GUA, DRIFT, ESPORTS, QNT.
+- xfund study --price (120 d, 7 venues): DISPERSION 830 coin-times (39 coins) with a venue paying longs >= 2%/d: other venue >= 1%/d less negative 44%, >= 2% 30%, median spread 0.77%/d vs median long trail -3.61%/d, shorts paid both sides 4%.
+- CARRY 1%/d: n 171, funding +0.65%, basis -0.69%, net -0.45% mean / -0.41% med, win 22%, -$6.4/d at $1k/leg; both halves negative.
+- CARRY 2%/d: n 77, net +0.15% / -0.40% med, win 34%, $1/d; half 1 -0.38%, half 2 +0.66%; without top 3 (INIT, EUL, ZETA) -0.41%.
+- CARRY 3%/d: n 46, net +0.82% / -0.26% med, win 41%, $3.2/d; halves +0.64/+1.00; Jerome's venues n 18 +1.22%, $1.8/d; without top 3 (INIT, EUL, BIRB) -0.33%.
+- Holds ~0.2-0.7 d: the spread collapses within a settlement or two, and the perp-perp gap moves against the pair by about the funding collected (cheap perp on the long-paid venue converges). Worst: ONE okx>binance -15%.
+- Verdict: closed. Borrow is absent at our size everywhere (CEX, OTC $500k+, on-chain), and the no-borrow pair keeps only a few coins' tails.
+
 ## 2026-12-14 21:50 UTC: boxsend.py (box wallet SOL -> Bitget)
 
 Jerome asked for a command to send the box wallet's SOL back to Bitget. `deploy/box-patches/boxsend.py` (md5 5f12fffe): dry run prints the wallet, balance, BROK held and whether brokbuy.py runs; `--send` + CONFIRM=1 sends balance - 0.005 SOL (or `--amount`) as a plain System transfer to Helius staked RPC (no Jito, no tip), refuses while brokbuy runs or BROK is held, logs the signature before sending so a rerun never double-sends. Simulated test (fake chain): dry run, CONFIRM guard, BROK guard, send + confirm, rerun = nothing to send. boxdrain.py (12-05) does the same but sends through probe's `_submit`; boxsend avoids that path.
