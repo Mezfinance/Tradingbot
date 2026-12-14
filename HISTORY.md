@@ -3,6 +3,10 @@
 Full dated status history of this repo, moved verbatim out of CLAUDE.md on 2026-11-28 to keep CLAUDE.md small. Newest entries first. Add detailed entries here; keep only a short summary in CLAUDE.md "Current state".
 
 
+## 2026-12-14 19:05 UTC (06:05 Melbourne 12-15): IPO bars via curl_cffi (Yahoo blocks Python TLS)
+
+Jerome's overnight slow Yahoo run sat on NFE: 429 on every try, 0 successes, waits of 3600 s (gaps of ~3.5-4 h between tries = the Mac slept through waits). A 429 at one request per hour is not a rate limit: Yahoo rejects Python urllib's TLS fingerprint (yfinance hit the same and moved to curl_cffi browser impersonation; yfinance issues #2297/#2480). `ipo_short.py` (md5 b043df90): new `ycffi` source = same v8 chart URL through `curl_cffi.requests.Session(impersonate="chrome")` (fc.yahoo.com warm-up for cookies), first in `probe` order; curl errors raise OSError (bars waits and retries), non-200 -> HTTPError (429 cool-off path); `bars --src ycffi` exits with the pip hint if curl_cffi is missing. Mock-tested (429, DNS, ok). Needs Jerome's probe to confirm Yahoo answers it from his Mac.
+
 ## 2026-12-14 07:28 UTC (18:28 Melbourne): IPO bars wait out network drops
 
 Jerome's slow Yahoo run hit DNS errors (gaierror 8: the Mac lost network) and skipped tickers with ERR. `ipo_short.py bars` (md5 551fa7b5): URLError / OSError / timeouts / http.client errors now wait 60 s (doubling to 600 s, reset on a good ticker) and retry the same ticker; HTTP errors other than 429 still skip. ERR'd tickers were never saved, so a restart refetches them. Mock-tested (DNS, 429, timeout, then ok).

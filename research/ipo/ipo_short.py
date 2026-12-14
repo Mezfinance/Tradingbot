@@ -176,6 +176,37 @@ def ycrumb_bars(t, date, verbose=False):
             time.sleep(5 * (i + 1))
 
 
+CF = {"s": None}
+
+
+def ycffi_bars(t, date, verbose=False):
+    """Yahoo chart through curl_cffi with a Chrome TLS fingerprint (pip install curl_cffi). Yahoo answers 429 to
+    Python's own TLS handshake whatever the pace; yfinance moved to curl_cffi for the same reason."""
+    if CF["s"] is None:
+        from curl_cffi import requests as cr
+        CF["s"] = cr.Session(impersonate="chrome")
+        try:
+            CF["s"].get("https://fc.yahoo.com/", timeout=12)
+        except Exception:
+            pass
+    d0 = dt.date.fromisoformat(date)
+    p1 = int(dt.datetime(d0.year, d0.month, d0.day).timestamp()) - 3 * 86400
+    url = BAR_URL.format(host="query2.finance.yahoo.com", t=t.replace(".", "-"), p1=p1, p2=p1 + 200 * 86400)
+    if verbose:
+        print("  ycffi:", url[:140], flush=True)
+    try:
+        r = CF["s"].get(url, timeout=15)
+    except Exception as e:  # curl errors (DNS, timeout, reset) -> OSError so bars waits and retries
+        raise OSError(repr(e)[:150])
+    if r.status_code == 404:
+        return {"bars": [], "err": "404", "src": "ycffi"}
+    if r.status_code != 200:
+        raise urllib.error.HTTPError(url, r.status_code, "ycffi", {}, None)
+    b = _yahoo_parse(r.json())
+    b["src"] = "ycffi"
+    return b
+
+
 def stooq_bars(t, date, verbose=False):
     d0 = dt.date.fromisoformat(date)
     url = (f"https://stooq.com/q/d/l/?s={t.lower().replace('.', '-')}.us&i=d"
@@ -267,8 +298,8 @@ def yahoo_bars(t, date, verbose=False):
     return {"bars": bars[:120], "tz": (r.get("meta") or {}).get("exchangeTimezoneName"), "src": "yahoo"}
 
 
-SOURCE_ORDER = ["yahoo", "ycrumb", "stooq", "nasdaq"]
-SOURCES.update(yahoo=yahoo_bars, ycrumb=ycrumb_bars, stooq=stooq_bars, nasdaq=nasdaq_bars)
+SOURCE_ORDER = ["ycffi", "yahoo", "ycrumb", "stooq", "nasdaq"]
+SOURCES.update(ycffi=ycffi_bars, yahoo=yahoo_bars, ycrumb=ycrumb_bars, stooq=stooq_bars, nasdaq=nasdaq_bars)
 
 
 def cmd_probe(a):
@@ -329,11 +360,16 @@ def cmd_bars(a):
     if pick not in SOURCES:
         sys.exit("no working price source picked: run `probe` first (it saves DIR/bars_src.json) or pass --src")
     SRC["name"] = pick
+    if pick == "ycffi":
+        try:
+            import curl_cffi  # noqa: F401
+        except ImportError:
+            sys.exit("ycffi needs curl_cffi: python3 -m pip install curl_cffi")
     print("bars source:", pick, flush=True)
     U = [r for r in universe(a.dir) if not r["spac"]]
     todo = [r for r in U if not os.path.exists(f"{a.dir}/bars/{r['t']}_{r['date']}.json")]
     print(f"universe {len(U)} non-SPAC, to fetch {len(todo)}", flush=True)
-    sleep = a.sleep if a.sleep != 0.7 else (5.0 if pick in ("yahoo", "ycrumb") else 0.7)
+    sleep = a.sleep if a.sleep != 0.7 else (5.0 if pick in ("yahoo", "ycrumb", "ycffi") else 0.7)
     print(f"pace: {sleep:.1f} s between tickers, 429 -> wait {a.cool:.0f} s (doubling, max {a.cool_max:.0f} s), "
           f"start wait {a.start_wait:.0f} s", flush=True)
     if a.start_wait > 0:
@@ -613,7 +649,7 @@ def main():
     ap.add_argument("--cool", type=float, default=600, help="bars: seconds to wait after a 429 (doubles)")
     ap.add_argument("--cool-max", type=float, default=3600, help="bars: longest 429 wait")
     ap.add_argument("--start-wait", type=float, default=0, help="bars: seconds to wait before the first request")
-    ap.add_argument("--src", default=None, help="bars source: yahoo | ycrumb | stooq | nasdaq (default: probe's pick)")
+    ap.add_argument("--src", default=None, help="bars source: ycffi | yahoo | ycrumb | stooq | nasdaq (default: probe's pick)")
     ap.add_argument("--probe-ticker", default="RDDT")
     ap.add_argument("--probe-date", default="2024-03-20")
     ap.add_argument("--rps", type=float, default=1.0, help="requests per second for iborrow")
