@@ -1,0 +1,485 @@
+"""Can anything known early pick the 100x memecoins? (Jerome 12-14, after the BROK question.)
+
+Survivorship-free: the universe is EVERY graduation the watcher saw (graduations were kept 100%, unlike curves),
+not a list of winners. For each one we take the factors known at a checkpoint (default 60 min after graduation,
+also 1440 min) from the existing no-peeking feature pipeline (`watch_analysis.build_dataset`: GeckoTerminal
+snapshot numbers, token info (holders, dev holding, socials, gt_score), pump.fun state + creator history, Helius
+bundles/snipers/holder concentration where fetched, Jupiter organic score, RugCheck, attention lists, narrative...)
+and the outcome AFTER the checkpoint: the best 5-min close in the next 24 h (watch.db candles) joined with
+GeckoTerminal DAILY candles up to today (free API, one call per pool).
+
+Stages (each resumable; every file written atomically or appended line by line):
+
+  export   (Fly helper, needs /app + bucket secrets) newest watch.db backup -> DIR/rows_<age>.jsonl.gz
+           (graduation pools only, one row per mint, features + p0/mcap0/liq0 + 24 h labels)
+           python hx.py export --out /tmp/hx [--ages 60,1440] [--since-days N] [--key watch/watch-...db.gz]
+  outcome  (anywhere with internet) GeckoTerminal daily candles per pool -> DIR/outcomes.jsonl (append, resumes)
+           python hx.py outcome --dir /tmp/hx [--pace 2.2]
+  report   (stdlib) base rates, univariate lift, single + paired threshold rules picked on one time half and
+           scored on the other (both directions), and the trade result after costs for the best rules
+           python hx.py report --dir /tmp/hx [--age 60] [--label 100] [--horizon td]
+
+Label = best CLOSE after the checkpoint >= label x the checkpoint price (closes, not wicks: one print in a thin
+pool is a trade nobody else could sell into). Horizons: 7 (7 days), 30 (30 days, only pools old enough), td (to the
+day the outcome was fetched).
+"""
+import argparse
+import gzip
+import json
+import math
+import os
+import random
+import shutil
+import sys
+import time
+import urllib.error
+import urllib.request
+
+DAY = 86400
+LAUNCHPAD_DEXES = {"pump-fun", "meteora-dbc", "raydium-launchlab", "letsbonk", "moonshot", "moonit", "boop-fun",
+                   "bags-fm", "stonkfun"}
+SUFFIXES = ("pump", "bonk")
+SKIP_KEYS = {"pool", "mint", "dex", "created_ts", "age", "hel_selection", "x_selection", "p0", "mcap0", "liq0",
+             "best_mult", "best_close_mult", "worst_mult", "pump2x", "pump5x", "clean2x", "trade_ret", "rugged",
+             "launchpad", "dex_pumpfun", "dex_launchlab", "dex_bags", "dex_meteora_dbc"}
+
+
+def atomic_write_gz(path, lines):
+    tmp = path + ".tmp"
+    with gzip.open(tmp, "wt") as fh:
+        for ln in lines:
+            fh.write(ln + "\n")
+    os.replace(tmp, path)
+
+
+def read_jsonl(path):
+    op = gzip.open if path.endswith(".gz") else open
+    out = []
+    with op(path, "rt") as fh:
+        for ln in fh:
+            try:
+                out.append(json.loads(ln))
+            except ValueError:
+                pass  # torn last line after a crash
+    return out
+
+
+# ---------------------------------------------------------------- export (Fly helper)
+def stage_export(a):
+    sys.path.insert(0, "/app")
+    os.makedirs(a.out, exist_ok=True)
+    db = a.db or os.path.join(a.out, "watch.db")
+    if not os.path.exists(db):
+        from tradingbot.backups import s3_client
+        c = s3_client()
+        if c is None:
+            raise SystemExit("no bucket: BUCKET_NAME / AWS_ACCESS_KEY_ID missing")
+        b = os.environ["BUCKET_NAME"]
+        keys, tok = [], None
+        while True:
+            kw = {"Bucket": b, "Prefix": "watch/"}
+            if tok:
+                kw["ContinuationToken"] = tok
+            r = c.list_objects_v2(**kw)
+            keys += [(o["Key"], o["Size"]) for o in r.get("Contents", [])]
+            if not r.get("IsTruncated"):
+                break
+            tok = r["NextContinuationToken"]
+        keys.sort()
+        for k, s in keys[-5:]:
+            print(f"  {k}  {s/1e6:,.0f} MB gz", flush=True)
+        key = a.key or keys[-1][0]
+        print(f"free disk {shutil.disk_usage(a.out).free/1e9:.1f} GB; downloading {key}", flush=True)
+        gz = db + ".gz"
+        c.download_file(b, key, gz)
+        with gzip.open(gz, "rb") as src, open(db + ".tmp", "wb") as dst:
+            shutil.copyfileobj(src, dst, 1 << 22)
+        os.replace(db + ".tmp", db)
+        os.unlink(gz)
+    print(f"watch.db {os.path.getsize(db)/1e9:.2f} GB", flush=True)
+
+    from tradingbot.watcher import WatchStore
+    from tradingbot import watch_analysis as wa
+    store = WatchStore(db)
+    lo, hi = store.query("SELECT MIN(created_ts) AS lo, MAX(created_ts) AS hi FROM watch_pools")[0]
+    print(f"pools created {time.strftime('%Y-%m-%d', time.gmtime(lo))} .. "
+          f"{time.strftime('%Y-%m-%d %H:%M', time.gmtime(hi))} UTC", flush=True)
+    # graduation pools: a launchpad mint suffix or a launchpad sibling pool of the same mint; first pool per mint
+    pad_mints = {r["mint"] for r in store.query(
+        "SELECT DISTINCT mint FROM watch_pools WHERE dex IN (%s)" % ",".join("?" * len(LAUNCHPAD_DEXES)),
+        tuple(LAUNCHPAD_DEXES))}
+    first_pool = {}
+    for r in store.query("SELECT pool, mint, dex, created_ts FROM watch_pools ORDER BY created_ts"):
+        if r["dex"] in LAUNCHPAD_DEXES or not r["mint"]:
+            continue
+        if not (r["mint"].endswith(SUFFIXES) or r["mint"] in pad_mints):
+            continue
+        first_pool.setdefault(r["mint"], (r["pool"], r["dex"], r["created_ts"]))
+    grads = {v[0] for v in first_pool.values()}
+    by_dex = {}
+    for v in first_pool.values():
+        by_dex[v[1]] = by_dex.get(v[1], 0) + 1
+    days = max(1.0, (hi - lo) / DAY)
+    print(f"graduation pools (first per mint): {len(grads)} = {len(grads)/days:.0f}/day; by dex {by_dex}", flush=True)
+
+    since = (hi - a.since_days * DAY) if a.since_days else None
+    shared = {}
+    for age in [int(x) for x in a.ages.split(",")]:
+        path = os.path.join(a.out, f"rows_{age}.jsonl.gz")
+        if os.path.exists(path):
+            print(f"age {age}: {path} exists, skipped (delete it to rebuild)", flush=True)
+            continue
+        t0 = time.time()
+        rows = wa.build_dataset(store, age, shared=shared, since=since)
+        snaps = shared["snaps"]
+        out = []
+        for r in rows:
+            if r["pool"] not in grads:
+                continue
+            d = snaps[r["pool"]][age][1]
+            r["p0"], r["mcap0"], r["liq0"] = d.get("price"), d.get("mcap") or d.get("fdv"), d.get("liq")
+            out.append(json.dumps(r, default=str))
+        atomic_write_gz(path, out)
+        print(f"age {age}: {len(rows)} rows, {len(out)} graduations -> {path} "
+              f"({os.path.getsize(path)/1e6:.1f} MB, {time.time()-t0:.0f} s)", flush=True)
+    # the pool list for the outcome stage (all graduations, whatever age they have rows at)
+    plist = os.path.join(a.out, "grads.jsonl.gz")
+    atomic_write_gz(plist, [json.dumps({"pool": p, "mint": m, "dex": d, "created_ts": t})
+                            for m, (p, d, t) in first_pool.items()])
+    print(f"wrote {plist}\ndone", flush=True)
+
+
+# ---------------------------------------------------------------- outcome (GeckoTerminal daily candles)
+def gt_daily(pool, mint, timeout=20):
+    url = (f"https://api.geckoterminal.com/api/v2/networks/solana/pools/{pool}/ohlcv/day"
+           f"?aggregate=1&limit=1000&currency=usd&token={mint}")
+    req = urllib.request.Request(url, headers={"Accept": "application/json", "User-Agent": "Mozilla/5.0 research"})
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        data = json.loads(r.read())
+    rows = ((data.get("data") or {}).get("attributes") or {}).get("ohlcv_list") or []
+    return sorted(rows, key=lambda x: x[0])
+
+
+def stage_outcome(a):
+    rows_files = [f for f in os.listdir(a.dir) if f.startswith("rows_") and f.endswith(".jsonl.gz")]
+    want = {}
+    for f in rows_files:  # only pools that have a feature row somewhere
+        for r in read_jsonl(os.path.join(a.dir, f)):
+            want[r["pool"]] = r["mint"]
+    path = os.path.join(a.dir, "outcomes.jsonl")
+    done = set()
+    if os.path.exists(path):
+        done = {r["pool"] for r in read_jsonl(path) if r.get("status") in ("ok", "404", "empty")}
+    todo = [(p, m) for p, m in sorted(want.items()) if p not in done]
+    print(f"pools with rows {len(want)}, done {len(done)}, to fetch {len(todo)} "
+          f"(~{len(todo)*a.pace/3600:.1f} h at {a.pace} s)", flush=True)
+    cool, errs = 60, 0
+    with open(path, "a") as fh:
+        for i, (pool, mint) in enumerate(todo):
+            while True:
+                try:
+                    c = gt_daily(pool, mint)
+                    rec = {"pool": pool, "status": "ok" if c else "empty", "t": time.time(), "c": c}
+                    cool, errs = 60, 0
+                    break
+                except urllib.error.HTTPError as e:
+                    if e.code == 429:
+                        print(f"  429 at {i}: waiting {cool} s", flush=True)
+                        time.sleep(cool)
+                        cool = min(cool * 2, 900)
+                        continue
+                    if e.code == 404:
+                        rec = {"pool": pool, "status": "404", "t": time.time(), "c": []}
+                        break
+                    errs += 1
+                    print(f"  HTTP {e.code} {pool}: retry in 30 s", flush=True)
+                    time.sleep(30)
+                except Exception as e:  # noqa: BLE001 (network/DNS: wait and retry the same pool)
+                    errs += 1
+                    w = min(600, 30 * errs)
+                    print(f"  {type(e).__name__} {pool}: retry in {w} s", flush=True)
+                    time.sleep(w)
+                if errs >= 8:
+                    rec = {"pool": pool, "status": "error", "t": time.time(), "c": []}
+                    errs = 0
+                    break
+            fh.write(json.dumps(rec, separators=(",", ":")) + "\n")
+            fh.flush()
+            if i % 25 == 0:
+                os.fsync(fh.fileno())
+                print(f"  {i+1}/{len(todo)} {time.strftime('%H:%M:%S')}", flush=True)
+            time.sleep(a.pace)
+    print("done", flush=True)
+
+
+# ---------------------------------------------------------------- report
+def wilson_lo(k, n, z=1.64):
+    if n == 0:
+        return 0.0
+    p = k / n
+    d = 1 + z * z / n
+    return (p + z * z / (2 * n) - z * math.sqrt(p * (1 - p) / n + z * z / (4 * n * n))) / d
+
+
+def q(xs, p):
+    xs = sorted(xs)
+    return xs[min(len(xs) - 1, int(p * len(xs)))] if xs else float("nan")
+
+
+def build(a):
+    rows = read_jsonl(os.path.join(a.dir, f"rows_{a.age}.jsonl.gz"))
+    oc = {}
+    op = os.path.join(a.dir, "outcomes.jsonl")
+    if os.path.exists(op):
+        for r in read_jsonl(op):
+            oc[r["pool"]] = r
+    out = []
+    for r in rows:
+        p0 = r.get("p0")
+        try:
+            p0 = float(p0)
+        except (TypeError, ValueError):
+            continue
+        if not p0 > 0:
+            continue
+        ck = r["created_ts"] + a.age * 60
+        o = oc.get(r["pool"])
+        r["_has_daily"] = bool(o and o.get("status") in ("ok", "empty", "404"))
+        fetched = o["t"] if o else ck + DAY
+        r["_age_days"] = (fetched - ck) / DAY
+        c = [x for x in (o["c"] if o else []) if x[0] > ck]  # daily candles that start after the checkpoint
+        b_hi, b_cl = float(r.get("best_mult") or 1), float(r.get("best_close_mult") or 1)
+        for name, h in (("7", 7), ("30", 30), ("td", 10 ** 6)):
+            w = [x for x in c if x[0] <= ck + h * DAY]
+            r[f"mh_{name}"] = max([b_hi] + [float(x[2]) / p0 for x in w])
+            r[f"mc_{name}"] = max([b_cl] + [float(x[4]) / p0 for x in w])
+        r["_c"] = c
+        r["_p0"] = p0
+        out.append(r)
+    return out
+
+
+def feats(rows, min_cov):
+    names = {}
+    for r in rows:
+        for k, v in r.items():
+            if k in SKIP_KEYS or k.startswith(("_", "mh_", "mc_")) or isinstance(v, bool):
+                continue
+            if isinstance(v, (int, float)) and math.isfinite(v):
+                names[k] = names.get(k, 0) + 1
+    return sorted(k for k, n in names.items() if n >= min_cov * len(rows))
+
+
+def trade(r, size, fee, h_close=7, ladder=(3, 8, 20, 37)):
+    """Return of buying at p0 with `size` USD. A: hold to day h_close close. B: Jerome's ladder (sell 25% at each
+    level, daily highs = optimistic), rest at the day-30 close or the last close. Cost: fee + impact 2*size/liq."""
+    liq = float(r.get("liq0") or 0)
+    cost = fee + (min(0.5, 2 * size / liq) if liq > 0 else 0.5)
+    p0, ck, c = r["_p0"], r["created_ts"] + r["age"] * 60, r["_c"]
+    b24 = float(r.get("best_close_mult") or 1)
+
+    def close_at(days):
+        w = [x for x in c if x[0] <= ck + days * DAY]
+        return float(w[-1][4]) / p0 if w else (0.0 if r.get("rugged") else 1.0)
+    a_ret = close_at(h_close) - 1 - cost
+    peak = max([b24] + [float(x[2]) / p0 for x in c if x[0] <= ck + 30 * DAY])
+    sold, got = 0.0, 0.0
+    for lv in ladder:
+        if peak >= lv:
+            sold += 0.25
+            got += 0.25 * lv
+    got += (1 - sold) * close_at(30)
+    return a_ret, got - 1 - cost
+
+
+def stage_report(a):
+    rows = build(a)
+    if not rows:
+        raise SystemExit("no rows")
+    H, L = a.horizon, a.label
+    lab = f"mc_{H}"
+    if H == "30":
+        rows = [r for r in rows if r["_age_days"] >= 30]
+    nd = sum(r["_has_daily"] for r in rows)
+    rows.sort(key=lambda r: r["created_ts"])
+    span = (rows[-1]["created_ts"] - rows[0]["created_ts"]) / DAY
+    f = lambda t: time.strftime("%Y-%m-%d", time.gmtime(t))
+    print(f"=== 100x filter study: checkpoint {a.age} min after graduation, label close >= {L}x, horizon {H}")
+    print(f"graduations with a checkpoint price: {len(rows)} ({f(rows[0]['created_ts'])} .. "
+          f"{f(rows[-1]['created_ts'])}, {len(rows)/max(1,span):.0f}/day); daily candles joined for {nd} "
+          f"({100*nd/len(rows):.0f}%), rest judged on the first 24 h only")
+    m0 = [float(r["mcap0"]) for r in rows if r.get("mcap0")]
+    print(f"market cap at checkpoint: p10 ${q(m0,.1):,.0f}  median ${q(m0,.5):,.0f}  p90 ${q(m0,.9):,.0f}")
+    ad = [r["_age_days"] for r in rows]
+    print(f"days of outcome after checkpoint: min {min(ad):.1f}, median {q(ad,.5):.1f}")
+
+    print("\n-- BASE RATES (share of ALL graduations reaching x times the checkpoint price) --")
+    print(f"{'mult':>6} | {'close 7d':>9} {'close 30d*':>10} {'close td':>9} | {'high td':>8}")
+    old = [r for r in rows if r["_age_days"] >= 30]
+    for m in (2, 5, 10, 30, 100, 300):
+        c7 = sum(r["mc_7"] >= m for r in rows)
+        c30 = sum(r["mc_30"] >= m for r in old)
+        ctd = sum(r["mc_td"] >= m for r in rows)
+        htd = sum(r["mh_td"] >= m for r in rows)
+        pc = lambda k, n: f"{100*k/max(1,n):6.2f}% ({k})"
+        print(f"{m:>5}x | {pc(c7,len(rows)):>14} {pc(c30,len(old)):>14} {pc(ctd,len(rows)):>14} | "
+              f"{pc(htd,len(rows)):>14}")
+    print(f"  (* 30d only for the {len(old)} pools with >= 30 days of outcome)")
+    winners = [r for r in rows if r[lab] >= L]
+    print(f"\n-- the {len(winners)} coins at >= {L}x (close, {H}) --")
+    for r in sorted(winners, key=lambda r: -r[lab])[:40]:
+        print(f"  {f(r['created_ts'])}  {r['mint'][:8]}..  mcap0 ${float(r.get('mcap0') or 0):>11,.0f}  "
+              f"close x{r[lab]:,.0f}  high x{r['mh_td']:,.0f}")
+
+    y = lambda r: r[lab] >= L
+    names = feats(rows, a.min_cov)
+    half = len(rows) // 2
+    A, B = rows[:half], rows[half:]
+    print(f"\n{len(names)} numeric factors with >= {int(100*a.min_cov)}% coverage; time halves: "
+          f"H1 {f(A[0]['created_ts'])}..{f(A[-1]['created_ts'])} base {100*sum(map(y,A))/len(A):.2f}% "
+          f"({sum(map(y,A))}), H2 {f(B[0]['created_ts'])}..{f(B[-1]['created_ts'])} base "
+          f"{100*sum(map(y,B))/len(B):.2f}% ({sum(map(y,B))})")
+
+    # univariate: hit rate by quintile on all rows (descriptive only)
+    print("\n-- UNIVARIATE (all rows): label rate in the top and bottom fifth of each factor, sorted by spread --")
+    uni = []
+    base_all = sum(map(y, rows)) / len(rows)
+    for k in names:
+        have = [r for r in rows if isinstance(r.get(k), (int, float))]
+        if len(have) < 50:
+            continue
+        have.sort(key=lambda r: r[k])
+        n5 = len(have) // 5
+        lo, hi = have[:n5], have[-n5:]
+        rl, rh = sum(map(y, lo)) / max(1, len(lo)), sum(map(y, hi)) / max(1, len(hi))
+        uni.append((max(rl, rh) / max(base_all, 1e-9), k, rl, rh, len(have), sum(map(y, lo)), sum(map(y, hi))))
+    uni.sort(reverse=True)
+    for lift, k, rl, rh, n, kl, kh in uni[:25]:
+        print(f"  {k:<34} n {n:5d}  bottom5th {100*rl:5.2f}% ({kl:3d})  top5th {100*rh:5.2f}% ({kh:3d})  "
+              f"best lift x{lift:4.1f}")
+
+    def rules_on(train):
+        base = sum(map(y, train)) / len(train)
+        minn = max(a.min_n, int(a.min_frac * len(train)))
+        out = []
+        for k in names:
+            vals = sorted(r[k] for r in train if isinstance(r.get(k), (int, float)))
+            if len(vals) < minn:
+                continue
+            ths = sorted({vals[int(p / 10 * (len(vals) - 1))] for p in range(1, 10)})
+            for th in ths:
+                for d in (">=", "<="):
+                    sel = [r for r in train if isinstance(r.get(k), (int, float)) and
+                           (r[k] >= th if d == ">=" else r[k] <= th)]
+                    if len(sel) < minn:
+                        continue
+                    hk = sum(map(y, sel))
+                    out.append((wilson_lo(hk, len(sel)), (k, d, th), hk, len(sel)))
+        out.sort(key=lambda x: -x[0])
+        best, seen = [], set()
+        for s in out:
+            if s[1][0] in seen:
+                continue
+            seen.add(s[1][0])
+            best.append(s)
+        return best, base, minn
+
+    def passes(r, rule):
+        return all(isinstance(r.get(k), (int, float)) and (r[k] >= th if d == ">=" else r[k] <= th)
+                   for k, d, th in rule)
+
+    def score(rule, rows_):
+        sel = [r for r in rows_ if passes(r, rule)]
+        return sel, sum(map(y, sel))
+
+    for tr_name, train, test in (("H1 -> H2", A, B), ("H2 -> H1", B, A)):
+        best, base, minn = rules_on(train)
+        tbase = sum(map(y, test)) / len(test)
+        print(f"\n-- RULES picked on {tr_name.split()[0]} (min {minn} coins), scored on {tr_name.split()[-1]} "
+              f"(base {100*tbase:.2f}%) --")
+        print(f"  {'rule':<46} {'train n':>7} {'hit%':>6} {'lift':>5} | {'test n':>6} {'hits':>4} {'hit%':>6} "
+              f"{'lift':>5}")
+        singles = [((s[1],), s) for s in best[:15]]
+        pairs = []
+        top = [s[1] for s in best[:a.pair_pool]]
+        for i in range(len(top)):
+            for j in range(i + 1, len(top)):
+                rule = (top[i], top[j])
+                sel, hk = score(rule, train)
+                if len(sel) >= minn:
+                    pairs.append((wilson_lo(hk, len(sel)), rule, hk, len(sel)))
+        pairs.sort(key=lambda x: -x[0])
+        for rule, s in singles + [(p[1], p) for p in pairs[:10]]:
+            tsel, thk = score(rule, test)
+            txt = " & ".join(f"{k}{d}{th:.3g}" for k, d, th in rule)
+            tr_rate = s[2] / s[3]
+            te_rate = thk / len(tsel) if tsel else 0
+            print(f"  {txt[:46]:<46} {s[3]:>7} {100*tr_rate:6.2f} {tr_rate/max(base,1e-9):5.1f} | "
+                  f"{len(tsel):>6} {thk:>4} {100*te_rate:6.2f} {te_rate/max(tbase,1e-9):5.1f}")
+
+        # trade result on the TEST half for the 3 best singles and the best pair, vs buying everything
+        print(f"  trade on {tr_name.split()[-1]} at ${a.size:.0f}/coin, fee {100*a.fee:.0f}% + impact 2*size/liq: "
+              f"A = hold 7 d close, B = sell 25% at 3/8/20/37x (daily highs, optimistic), rest day-30 close")
+        cand = [("buy every graduation", ())] + [(" & ".join(f"{k}{d}{th:.3g}" for k, d, th in rule), rule)
+                                                 for rule, _ in singles[:3]]
+        if pairs:
+            cand.append((" & ".join(f"{k}{d}{th:.3g}" for k, d, th in pairs[0][1]), pairs[0][1]))
+        for txt, rule in cand:
+            sel = [r for r in test if passes(r, rule)]
+            if not sel:
+                continue
+            ts = [trade(r, a.size, a.fee) for r in sel]
+            ra, rb = [t[0] for t in ts], [t[1] for t in ts]
+            exa = sorted(ra)[:-1] or [0]
+            exb = sorted(rb)[:-1] or [0]
+            print(f"    {txt[:44]:<44} n {len(sel):5d} | A mean {100*sum(ra)/len(ra):+7.1f}% med "
+                  f"{100*q(ra,.5):+6.1f}% win {100*sum(x>0 for x in ra)/len(ra):3.0f}% ex-best {100*sum(exa)/len(exa):+7.1f}% "
+                  f"| B mean {100*sum(rb)/len(rb):+7.1f}% med {100*q(rb,.5):+6.1f}% ex-best {100*sum(exb)/len(exb):+7.1f}%")
+
+    # shuffled control: same search on randomly permuted labels shows how much lift chance alone finds
+    rnd = random.Random(1)
+    labs = [y(r) for r in rows]
+    rnd.shuffle(labs)
+    for r, v in zip(rows, labs):
+        r["_shuf"] = v
+    y_real = y
+    y = lambda r: r["_shuf"]  # noqa: E731
+    best, base, minn = rules_on(A)
+    tsel, thk = score((best[0][1],), B) if best else ([], 0)
+    tb = sum(map(y, B)) / len(B)
+    print(f"\n-- SHUFFLED-LABEL CONTROL: best H1 rule {best[0][1] if best else None} train lift "
+          f"x{(best[0][2]/best[0][3])/max(base,1e-9):.1f}, test lift x{(thk/max(1,len(tsel)))/max(tb,1e-9):.1f} "
+          f"(chance level for the tables above)")
+    y = y_real
+    print("done")
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser()
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    e = sub.add_parser("export")
+    e.add_argument("--out", default="/tmp/hx")
+    e.add_argument("--db")
+    e.add_argument("--key")
+    e.add_argument("--ages", default="60,1440")
+    e.add_argument("--since-days", type=float, default=0)
+    o = sub.add_parser("outcome")
+    o.add_argument("--dir", default="/tmp/hx")
+    o.add_argument("--pace", type=float, default=2.2)
+    r = sub.add_parser("report")
+    r.add_argument("--dir", default="/tmp/hx")
+    r.add_argument("--age", type=int, default=60)
+    r.add_argument("--label", type=float, default=100)
+    r.add_argument("--horizon", default="td", choices=("7", "30", "td"))
+    r.add_argument("--min-cov", type=float, default=0.3)
+    r.add_argument("--min-n", type=int, default=30)
+    r.add_argument("--min-frac", type=float, default=0.03)
+    r.add_argument("--pair-pool", type=int, default=20)
+    r.add_argument("--size", type=float, default=500)
+    r.add_argument("--fee", type=float, default=0.02)
+    a = ap.parse_args(argv)
+    {"export": stage_export, "outcome": stage_outcome, "report": stage_report}[a.cmd](a)
+
+
+if __name__ == "__main__":
+    main()
