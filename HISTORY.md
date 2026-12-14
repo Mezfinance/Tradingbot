@@ -3,6 +3,10 @@
 Full dated status history of this repo, moved verbatim out of CLAUDE.md on 2026-11-28 to keep CLAUDE.md small. Newest entries first. Add detailed entries here; keep only a short summary in CLAUDE.md "Current state".
 
 
+## 2026-12-14 05:55 UTC: deck Sharpe at a 4% risk-free rate
+
+Jerome agreed (05:54) to use a 4% risk-free rate (about US T-bills) instead of 0%. `deck4y.py` (md5 be65d1af) `sharpe()` defaults to rf=0.04. Deck v1797227697-9020: Sharpe 1.65 before fees / 1.2 after (was 1.8 / 1.4 at 0%) on the headline, cover, curve, terms and close slides; footnotes say "4% risk-free rate".
+
 ## 2026-12-14 05:45 UTC: Sharpe ratios in deck4y.py; deck headline on the 3/4 edge only
 
 Jerome (05:43): replace the deck's low/expected/high headline range with the 3/4 edge and include Sharpe ratios. `research/listings/deck4y.py` (md5 d0dc1a9d) adds `sharpe(nav0, navs, start, rf=0)`: month-end NAV from the hourly replay path, first month from nav0, mean / stdev of monthly returns x sqrt(12); net uses the same continuous fee path as `deck_range.fees_cont` (40% above HWM every hourly update, 0.25% every 730.5 h). Every curve and capacity row now carries `sg` (gross) and `sn` (net). Check on the 2-year trades: $300k 3/4 at 2x margin sg 2.71 / sn 2.31, and sg equals the month-end curve calculation (2.71). 4-year headline from the deck4y.json month-end curve (q3, $300k B+G, 2x margin): Sharpe 1.79 gross / 1.41 net (risk-free 0; 1.65 / 1.22 at 4%), annualised volatility ~28%; full edge 2.15 / 1.88, half edge 1.21 / 0.81. Capacity-row Sharpe needs a rerun of deck4y.py on s1y. Deck v1797227197-ae75: headline tiles +59% (net +30%), Sharpe 1.8 (1.4 net), max DD -27%; curve shows the expected line only; half-year table shows the expected book only; cover / terms / close / raise drop the range; risks keep a half-edge stress line (-38% DD).

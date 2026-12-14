@@ -3,7 +3,7 @@ everything the deck needs at 2x isolated margin (notional 10% of NAV, margin 2x 
   halves: per half-year trades / mean / median / win of the live four set + book return at full, 3/4, half edge ($300k B+G)
   curve:  month-end NAV ($k) of the $300k Bybit + Gate book at full / 3/4 / half edge, plus CAGR, net (continuous fees), DD, liqs
   cap:    sliding scale: Bybit + Gate (m 0.5) $20k/$100k/$300k, + Binance (m 1.5) $400k..$5M: gross / net_c / DD per edge
-  sg/sn:  annualised Sharpe of monthly returns, gross / net of fees, risk-free 0 (12-14, Jerome: include Sharpe ratios)
+  sg/sn:  annualised Sharpe of monthly returns, gross / net of fees, 4% risk-free (12-14, Jerome: include Sharpe ratios)
 Edge haircut and fees as deck_range.py. Writes OUT atomically and prints it.
 Run (on s1y): python -u scripts/deck4y.py cex/s1_trades.json --out deck4y.json"""
 import gzip, json, os, statistics, sys, time
@@ -16,8 +16,8 @@ MARGIN = float(sys.argv[sys.argv.index("--margin") + 1]) if "--margin" in sys.ar
 C.W = C.W * MARGIN
 H = 3600
 
-def sharpe(nav0, navs, start, rf=0.0):
-    """Annualised Sharpe of MONTHLY returns (month-end NAV, first month from nav0; rf = yearly risk-free, 0 by default),
+def sharpe(nav0, navs, start, rf=0.04):
+    """Annualised Sharpe of MONTHLY returns (month-end NAV, first month from nav0; rf = yearly risk-free, 4% by default (Jerome 12-14, ~US T-bills)),
     gross (book NAV) and net (same continuous fees as fees_cont: 40% above HWM every hourly update, 0.25% every 730.5 h)."""
     per = round(24 * 365.25 / 12); prev = nav0; net = nav0; hwm = nav0; g, n = {}, {}
     for i, v in enumerate(navs, 1):
