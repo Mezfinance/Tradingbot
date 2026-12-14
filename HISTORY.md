@@ -3,6 +3,10 @@
 Full dated status history of this repo, moved verbatim out of CLAUDE.md on 2026-11-28 to keep CLAUDE.md small. Newest entries first. Add detailed entries here; keep only a short summary in CLAUDE.md "Current state".
 
 
+## 2026-12-14 06:50 UTC (17:50 Melbourne): IPO bars stay on Yahoo at a slow pace
+
+Jerome after every source failed from his Mac: 'we need yahoo to work, just do it at a lower rate'. `ipo_short.py bars` (md5 52ae1ed9): `--src yahoo` runs without a probe pick; 5 s between tickers by default (`--sleep`); a 429 waits `--cool` 600 s, doubling to `--cool-max` 3600 s, then retries the same ticker (wait resets after 20 good tickers); `--start-wait` lets his IP cool off before the first request; per-ticker files mean a rerun resumes. Run with nohup + caffeinate on the Mac. Mock-tested (429 then retry).
+
 ## 2026-12-14 06:45 UTC (17:45 Melbourne): IPO price source picker
 
 Jerome's probe rerun: Yahoo answered 429 on query2 and query1, and Nasdaq quote history returned no rows for RDDT. `research/ipo/ipo_short.py` (md5 67a38d3e): `probe` now tries four price sources in order: `yahoo`; `ycrumb` (fc.yahoo.com cookie + getcrumb, then chart with crumb); `stooq` (CSV q/d/l s=T.us); `nasdaq` (Origin/Referer headers, limit 500, raw reply printed). It saves the first source whose RDDT bars start 2024-03-21 to DIR/bars_src.json. `bars` uses that file or `--src`, and stops with 'run probe first' when it has neither. Every request is a single try with a 12-15 s timeout. Offline mock: three 429s, then stooq picked. If all four fail from his Mac, next step is a Fly helper (other IP).
