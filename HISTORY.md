@@ -3,6 +3,10 @@
 Full dated status history of this repo, moved verbatim out of CLAUDE.md on 2026-11-28 to keep CLAUDE.md small. Newest entries first. Add detailed entries here; keep only a short summary in CLAUDE.md "Current state".
 
 
+## 2026-12-14 19:50 UTC: IPO bars, Tiingo fallback for purged tickers
+
+Jerome: 91 bar files, 42 empty (46%) on the early-2019 names: Yahoo 404 for acquired/delisted (KRTX, MORF, CHNG), 400 for old windows (HOTH, GNFT). Survivorship gap cuts both ways (bankruptcies = best shorts missing, acquisitions at a premium = losers missing). Added `tiingo` source (free key, env TIINGO_KEY; Tiingo keeps delisted tickers), `tprobe` stage (tries Tiingo on saved empty files, prints first bar day vs pricing day) and `bars --refill --src tiingo` (only empty files not yet tried on Tiingo; can run beside the Yahoo run, which only writes missing files). Free-tier limits (about 50 req/h, 1000/day, 500 unique symbols/month as reported) unverified from the sandbox (api.tiingo.com blocked here): default pace 75 s/ticker. ipo_short.py md5 cf29d76e. Mock-tested.
+
 ## 2026-12-14 19:20 UTC: IPO bars, Yahoo 400 saved as no bars
 
 Jerome's ycffi run: NFE fetched (120 bars), so curl_cffi Chrome impersonation gets past Yahoo's 429. HOTH then returned HTTP 400, which ERR-skipped and would be refetched on every rerun. Yahoo's chart API answers 400 'Data doesn't exist for startDate = ..., endDate = ...' when the symbol has no bars in the window (ticker reused / renamed / history purged), a fixed per-ticker reply. `ycffi_bars` now saves 400/422 as `{bars: [], err: '400 <description>'}`; `bars` logs every empty result as 'no bars (reason), saved'. ipo_short.py md5 78ce4810. Mock-tested (fake curl_cffi: 400 body parsed, 200 parsed).

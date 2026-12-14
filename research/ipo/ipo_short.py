@@ -26,7 +26,7 @@ Report: per entry x hold, mean / median / win / worst, 90% month-block bootstrap
 half-year, splits by deal size, first-day pop (d1 close / offer), offer price, exchange; capacity = per-trade
 notional min(10% of NAV, PCT of the median $ volume of the 5 days from entry), $/yr by NAV, peak open notional.
 Run: python3 ipo_short.py <stage> [--dir ~/ipo]"""
-import argparse, datetime as dt, http.client, json, os, random, re, statistics, sys, time, urllib.request, urllib.error
+import argparse, datetime as dt, http.client, json, os, random, re, statistics, sys, time, urllib.parse, urllib.request, urllib.error
 
 UA = {"User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 13_0) AppleWebKit/537.36 (KHTML, like Gecko) "
                     "Chrome/120.0 Safari/537.36", "Accept": "application/json, text/plain, */*",
@@ -265,6 +265,70 @@ def nasdaq_bars(t, date, verbose=False):
     return {"bars": bars[:120], "src": "nasdaq"} if bars else {"bars": [], "err": "no_result", "src": "nasdaq"}
 
 
+TIINGO_URL = "https://api.tiingo.com/tiingo/daily/{t}/prices?startDate={d1}&endDate={d2}&format=json"
+
+
+def tiingo_bars(t, date, verbose=False):
+    """Tiingo EOD (free key in env TIINGO_KEY): keeps delisted / acquired tickers that Yahoo purged.
+    Unadjusted o/h/l/c/v (IPO windows rarely have splits; the report's reuse guard still applies)."""
+    key = os.environ.get("TIINGO_KEY", "").strip()
+    if not key:
+        raise SystemExit("tiingo needs a free key: export TIINGO_KEY=... (read -rs TIINGO_KEY; export TIINGO_KEY)")
+    d0 = dt.date.fromisoformat(date)
+    url = TIINGO_URL.format(t=urllib.parse.quote(t.replace(".", "-").lower()),
+                            d1=(d0 - dt.timedelta(days=3)).isoformat(), d2=(d0 + dt.timedelta(days=200)).isoformat())
+    if verbose:
+        print("  tiingo:", url, flush=True)
+    try:
+        txt = get_raw(url, timeout=20, headers={"Authorization": "Token " + key, "Content-Type": "application/json"})
+    except urllib.error.HTTPError as e:
+        if e.code in (400, 404):
+            try: body = e.read().decode()[:120]
+            except Exception: body = ""
+            return {"bars": [], "err": f"{e.code} {body}", "src": "tiingo"}
+        if e.code in (401, 403):
+            raise SystemExit(f"tiingo {e.code}: key refused (check TIINGO_KEY)")
+        raise
+    rows = json.loads(txt or "[]")
+    if isinstance(rows, dict):  # error object
+        return {"bars": [], "err": str(rows)[:120], "src": "tiingo"}
+    bars = [[r["date"][:10], r["open"], r["high"], r["low"], r["close"], r.get("volume") or 0]
+            for r in rows if None not in (r.get("open"), r.get("high"), r.get("low"), r.get("close"))]
+    return ({"bars": bars[:120], "src": "tiingo"} if bars
+            else {"bars": [], "err": "no_rows", "src": "tiingo"})
+
+
+def cmd_tprobe(a):
+    """Try Tiingo on tickers whose saved bars came back empty (Yahoo 404/400)."""
+    d = f"{a.dir}/bars"
+    empty = []
+    for f in sorted(os.listdir(d)) if os.path.isdir(d) else []:
+        if f.endswith(".json"):
+            try: b = json.load(open(f"{d}/{f}"))
+            except Exception: continue
+            if not b.get("bars"):
+                empty.append(f[:-5].rsplit("_", 1))
+    picks = empty[:8] or [["KRTX", "2019-06-28"], ["CHNG", "2019-06-27"]]
+    print(f"{len(empty)} empty bar files; trying Tiingo on {len(picks)}", flush=True)
+    ok = 0
+    for t, date in picks:
+        try:
+            b = tiingo_bars(t, date, verbose=False)
+        except urllib.error.HTTPError as e:
+            print(f"  {t} {date}: HTTP {e.code}", flush=True); continue
+        n = len(b["bars"])
+        if n:
+            first = b["bars"][0][0]
+            gap = (dt.date.fromisoformat(first) - dt.date.fromisoformat(date)).days
+            ok += gap <= 7
+            print(f"  {t} {date}: {n} bars, first {first} (day {gap}) open {b['bars'][0][1]} last {b['bars'][-1][0]}"
+                  + ("" if gap <= 7 else "  <- starts late: ticker reused?"), flush=True)
+        else:
+            print(f"  {t} {date}: none ({b.get('err', '')[:80]})", flush=True)
+        time.sleep(2)
+    print(f"TIINGO {'OK' if ok else 'NO'}: {ok}/{len(picks)} empty tickers recovered from the IPO date", flush=True)
+
+
 SOURCES = {}  # filled after the source functions exist
 SRC = {"name": None}
 
@@ -307,7 +371,7 @@ def yahoo_bars(t, date, verbose=False):
 
 
 SOURCE_ORDER = ["ycffi", "yahoo", "ycrumb", "stooq", "nasdaq"]
-SOURCES.update(ycffi=ycffi_bars, yahoo=yahoo_bars, ycrumb=ycrumb_bars, stooq=stooq_bars, nasdaq=nasdaq_bars)
+SOURCES.update(tiingo=tiingo_bars, ycffi=ycffi_bars, yahoo=yahoo_bars, ycrumb=ycrumb_bars, stooq=stooq_bars, nasdaq=nasdaq_bars)
 
 
 def cmd_probe(a):
@@ -375,9 +439,20 @@ def cmd_bars(a):
             sys.exit("ycffi needs curl_cffi: python3 -m pip install curl_cffi")
     print("bars source:", pick, flush=True)
     U = [r for r in universe(a.dir) if not r["spac"]]
-    todo = [r for r in U if not os.path.exists(f"{a.dir}/bars/{r['t']}_{r['date']}.json")]
+    def _need(r):
+        p = f"{a.dir}/bars/{r['t']}_{r['date']}.json"
+        if not os.path.exists(p):
+            return not a.refill
+        if not a.refill:
+            return False
+        try: b = json.load(open(p))
+        except Exception: return True
+        return not b.get("bars") and b.get("src") != pick  # empty and not already tried on this source
+    todo = [r for r in U if _need(r)]
+    if a.refill:
+        print("refill: only saved files with no bars, not yet tried on", pick, flush=True)
     print(f"universe {len(U)} non-SPAC, to fetch {len(todo)}", flush=True)
-    sleep = a.sleep if a.sleep != 0.7 else (5.0 if pick in ("yahoo", "ycrumb", "ycffi") else 0.7)
+    sleep = a.sleep if a.sleep != 0.7 else (5.0 if pick in ("yahoo", "ycrumb", "ycffi") else 75.0 if pick == "tiingo" else 0.7)
     print(f"pace: {sleep:.1f} s between tickers, 429 -> wait {a.cool:.0f} s (doubling, max {a.cool_max:.0f} s), "
           f"start wait {a.start_wait:.0f} s", flush=True)
     if a.start_wait > 0:
@@ -402,6 +477,9 @@ def cmd_bars(a):
             continue
         except Exception as e:
             print("ERR", r["t"], repr(e)[:120], flush=True); time.sleep(sleep); i += 1; continue
+        if a.refill and not b["bars"]:
+            prev = json.load(open(f"{a.dir}/bars/{r['t']}_{r['date']}.json"))
+            b["err"] = f"{prev.get('src', '?')}: {prev.get('err', '')[:60]} | {pick}: {b.get('err', '')[:60]}"
         save(f"{a.dir}/bars/{r['t']}_{r['date']}.json", b)
         n_ok += 1; cool = a.cool if n_ok >= 20 else cool; net_wait = 60.0
         if not b["bars"]:
@@ -645,7 +723,7 @@ BORROW_STAGES = ["sources-probe", "iborrow", "shvol", "si-probe", "si", "ftd", "
 def main():
     sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
     ap = argparse.ArgumentParser()
-    ap.add_argument("stage", choices=["probe", "cal", "bars", "report", "perps"] + BORROW_STAGES)
+    ap.add_argument("stage", choices=["probe", "cal", "bars", "report", "perps", "tprobe"] + BORROW_STAGES)
     ap.add_argument("--dir", default=os.path.expanduser("~/ipo"))
     ap.add_argument("--from", dest="frm", default="2019-01")
     ap.add_argument("--to", default=time.strftime("%Y-%m"))
@@ -659,14 +737,15 @@ def main():
     ap.add_argument("--cool", type=float, default=600, help="bars: seconds to wait after a 429 (doubles)")
     ap.add_argument("--cool-max", type=float, default=3600, help="bars: longest 429 wait")
     ap.add_argument("--start-wait", type=float, default=0, help="bars: seconds to wait before the first request")
-    ap.add_argument("--src", default=None, help="bars source: ycffi | yahoo | ycrumb | stooq | nasdaq (default: probe's pick)")
+    ap.add_argument("--src", default=None, help="bars source: ycffi | yahoo | ycrumb | stooq | nasdaq | tiingo (default: probe's pick)")
+    ap.add_argument("--refill", action="store_true", help="bars: refetch only saved files with no bars (e.g. --src tiingo for tickers Yahoo purged)")
     ap.add_argument("--probe-ticker", default="RDDT")
     ap.add_argument("--probe-date", default="2024-03-20")
     ap.add_argument("--rps", type=float, default=1.0, help="requests per second for iborrow")
     a = ap.parse_args()
     os.makedirs(a.dir, exist_ok=True)
     a.out = a.out or f"{a.dir}/report.txt"
-    fns = {"probe": cmd_probe, "cal": cmd_cal, "bars": cmd_bars, "report": cmd_report, "perps": cmd_perps}
+    fns = {"probe": cmd_probe, "cal": cmd_cal, "bars": cmd_bars, "report": cmd_report, "perps": cmd_perps, "tprobe": cmd_tprobe}
     fns.update({n: borrow_stage(n) for n in BORROW_STAGES})
     fns[a.stage](a)
 
