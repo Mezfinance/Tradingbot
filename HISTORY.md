@@ -2,6 +2,12 @@
 
 Full dated status history of this repo, moved verbatim out of CLAUDE.md on 2026-11-28 to keep CLAUDE.md small. Newest entries first. Add detailed entries here; keep only a short summary in CLAUDE.md "Current state".
 
+## 2026-12-14 ~01:25 UTC: 4-year margin result + deck range at 2x margin
+
+- Jerome's 4-y s1_margin (272 trades): 1x CAGR raw +72% / 3/4 +46% (DD -22/-33%, 7 liqs: ORDI, BONK, ACT, MOVE, HYPER, F, CHIP); 1.5x +81/+56 (DD -20/-27, 1 liq HYPER, 2 skips); 2x +83/+59 (DD -19/-27, 0 liqs, 3 skips); 1x stop +50% +70/+46. At 2x, 2023H2 +2.2/-3.1 and 2024H2 +14.2/+1.2 (raw/3/4). Open shorts: median 2, p90 4, max 10, >= 5 open 5% of hours. Coordinator recommended 2x to Jerome; awaiting his call.
+- 4-y deck range at 1x ($300k B+G, net = continuous 40% + 0.25%/mo): low +16/+7, expected +46/+23, raw +72/+36. `deck_range.py --margin X` (md5 69d4a07a) = same at X x notional margin (2-y check at 2x: 3/4 +144/+67, low +67/+33, raw +221/+98, 0 liqs).
+- Live build if chosen: Bybit POST /v5/position/add-margin (isolated, margin in USDT, positionIdx) and Gate POST /futures/usdt/positions/{contract}/margin?change=X after each fill; leverage stays 1x; not built.
+
 ## 2026-12-14 ~01:30 UTC: fixed 4-year halves read, margin-cover test, 12-06 compare rerun plan
 
 - Fixed 4-year run (Jerome, Coinbase hours fixed): 272 trades, +12.5% mean, 78% win, CAGR raw +72% (DD -22%), 3/4 +46% (DD -33%); book negative in 2023H2 (-5.6 / -9.8) and 2024H2 (-5.5 / -15.8); trade mean positive in every half.
