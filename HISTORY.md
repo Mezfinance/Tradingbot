@@ -2,6 +2,10 @@
 
 Full dated status history of this repo, moved verbatim out of CLAUDE.md on 2026-11-28 to keep CLAUDE.md small. Newest entries first. Add detailed entries here; keep only a short summary in CLAUDE.md "Current state".
 
+## 2026-12-14 ~00:50 UTC: TP/SL grid for the long book, on history and on the live-measured settlements
+
+- Jerome: which TP / SL is best for the long book, and include every live-measured move (hourly coins the live book didn't trade too). `fundhold.py` md5 6dec4fac: `bracket --grid` = TP 4/6/8/10/15 x SL 2/3/4/6/8 x cap 4/24 h for LONG after f <= -0.5% (1 h coins -0.3%, files floor 0.5%), per venue set x all/1h/4h+, a cell passes only with n >= 30 and both halves > 0, ex-top-3-coin mean beside it. `recfetch` builds the live-measured set: fundlive recorder done rows (helper fundrift /tmp/fl, every venue at |f| >= 0.5% incl. hourly coins, hl >= 0.1%, since 12-09 ~02:45 UTC) + the drift books' enter/skip rows (live + twin logged hourly coins from 0.3% on 12-11..12-12, fade15 both sides at 0.5%), then fetches 24 h of 1m bars + funding per settlement fresh from the venues; `bracket --grid --rec` runs the grid on that set separately. The recorder itself only keeps T-15m..T+1h, which is why bars are refetched. Results pending.
+
 ## 2026-12-14 ~00:40 UTC: drift live STOPPED; reversed long rule (follow + TP/SL) built as a paper book
 
 - 00:21 UTC Jerome: stop live drift trading, paper only for now (after another big loss on short-fade squeezes). Sent `trader.py stop --dir /data/drift_live`; his status: killed true, nothing open, day pnl -$132.62 (halted), live total -$583.38 (bitget -$578.68, bybit -$4.70).

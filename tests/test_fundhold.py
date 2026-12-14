@@ -55,3 +55,24 @@ def test_fetch_and_study(tmp_path, capsys, monkeypatch):
     assert "stops 2" in row8  # the +30% spike on both venues
     assert "ex-top3" in out.split("ROBUSTNESS")[1] or "all $" in out.split("ROBUSTNESS")[1]
     assert "worst " in out.split("top coins and worst 10")[1]
+
+
+def test_bracket_tp_sl_and_live_events(tmp_path):
+    import json
+    T = 1_700_000_000 // 60 * 60
+    p = {T + i * 60: 100 * (1 + 0.001 * i) for i in range(300)}
+    D = {"p": p, "last": max(p), "fund": [(T - 3600, -0.01), (T, -0.01), (T + 3600, -0.01)]}
+    e = {"v": "bybit", "sym": "X", "base": "X", "T": T, "f": -0.01}
+    r = H.run_bracket(e, 1, 0.08, 0.04, 4 * 3600, D, 0.001)
+    assert r["why"] == "tp" and abs(r["price"] - 0.08) < 1e-9 and r["fund"] > 0      # long receives negative funding
+    assert H.run_bracket(e, -1, 0.08, 0.04, 4 * 3600, D, 0.001)["why"] == "sl"
+    assert H.interval_of(D, T) == 1
+    live = tmp_path / "live.jsonl"
+    live.write_text(json.dumps({"k": "done", "v": "bybit", "sym": "A", "T": T, "f_paid": -0.006}) + "\n"
+                    + json.dumps({"k": "done", "v": "bybit", "sym": "B", "T": T, "f_paid": 0.006}) + "\n")
+    bk = tmp_path / "drift_live"
+    bk.mkdir()
+    (bk / "trades.jsonl").write_text(json.dumps({"k": "skip", "v": "bitget", "sym": "C", "T": T, "f": -0.0035}) + "\n")
+    import types
+    ev = H.rec_events(types.SimpleNamespace(live=str(live), books=str(bk / "trades.jsonl")))
+    assert set(ev) == {("bybit", "A", T), ("bitget", "C", T)} and ev[("bitget", "C", T)][1] == "book:drift_live"
