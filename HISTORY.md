@@ -2,6 +2,10 @@
 
 Full dated status history of this repo, moved verbatim out of CLAUDE.md on 2026-11-28 to keep CLAUDE.md small. Newest entries first. Add detailed entries here; keep only a short summary in CLAUDE.md "Current state".
 
+## 2026-12-14 21:50 UTC: boxsend.py (box wallet SOL -> Bitget)
+
+Jerome asked for a command to send the box wallet's SOL back to Bitget. `deploy/box-patches/boxsend.py` (md5 5f12fffe): dry run prints the wallet, balance, BROK held and whether brokbuy.py runs; `--send` + CONFIRM=1 sends balance - 0.005 SOL (or `--amount`) as a plain System transfer to Helius staked RPC (no Jito, no tip), refuses while brokbuy runs or BROK is held, logs the signature before sending so a rerun never double-sends. Simulated test (fake chain): dry run, CONFIRM guard, BROK guard, send + confirm, rerun = nothing to send. boxdrain.py (12-05) does the same but sends through probe's `_submit`; boxsend avoids that path.
+
 
 ## 2026-12-14 ~22:00 UTC: borrow-source survey + cross-venue funding carry + on-chain supply scan
 
