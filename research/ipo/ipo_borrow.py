@@ -36,15 +36,19 @@ def _save(path, obj):
     os.replace(tmp, path)
 
 
-def _req(url, headers=None, body=None, tries=4):
-    h = {"User-Agent": "Mozilla/5.0", "Accept": "application/json"}
+BROWSER_UA = ("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) "
+              "Chrome/131.0 Safari/537.36")
+
+
+def _req(url, headers=None, body=None, tries=4, timeout=40):
+    h = {"User-Agent": BROWSER_UA, "Accept": "application/json, text/plain, */*"}
     h.update(headers or {})
     data = None
     if body is not None:
         data = json.dumps(body).encode(); h["Content-Type"] = "application/json"
     for i in range(tries):
         try:
-            with urllib.request.urlopen(urllib.request.Request(url, data=data, headers=h), timeout=40) as r:
+            with urllib.request.urlopen(urllib.request.Request(url, data=data, headers=h), timeout=timeout) as r:
                 return r.status, r.read().decode("utf-8", "replace"), dict(r.headers)
         except urllib.error.HTTPError as e:
             txt = e.read().decode("utf-8", "replace")[:400]
@@ -188,11 +192,14 @@ def cmd_sources_probe(a, U):
              ("ARM", "2023-09-13"), ("RDDT", "2024-03-20")]
     if a.probe_ticker and a.probe_date:
         tests.append((a.probe_ticker, a.probe_date))
-    print("== 1. iBorrowDesk (IBKR borrow fee + shares available, daily archive)")
+    print("== 1. iBorrowDesk (IBKR borrow fee + shares available, daily archive)", flush=True)
     for t, d in tests:
-        code, txt, _ = _req(IBD.format(t=t))
+        code, txt, _ = _req(IBD.format(t=t), tries=1, timeout=15)
+        if code == 0:
+            print(f"  {t}: no response ({txt[:100]}) -> iBorrowDesk unreachable from here, skipping it", flush=True)
+            break
         if code != 200:
-            print(f"  {t}: HTTP {code} {txt[:120]!r}"); continue
+            print(f"  {t}: HTTP {code} {txt[:120]!r}", flush=True); continue
         try:
             js = json.loads(txt)
         except ValueError:
@@ -204,21 +211,21 @@ def cmd_sources_probe(a, U):
               f"{rows[0][0] if rows else '-'}..{rows[-1][0] if rows else '-'}; rows in first 14 days {len(first10)}"
               + (f"; first {first10[:3]}" if first10 else ""))
         time.sleep(1.0)
-    print("== 2. FINRA daily short volume (CNMS, from 2018-08-01)")
-    code, txt, _ = _req(SHVOL.format(d="20240321"))
+    print("== 2. FINRA daily short volume (CNMS, from 2018-08-01)", flush=True)
+    code, txt, _ = _req(SHVOL.format(d="20240321"), tries=2, timeout=20)
     print(f"  2024-03-21 HTTP {code}; header {txt.splitlines()[0][:100]!r}" if code == 200 else f"  HTTP {code}")
     print("== 3. SEC fails-to-deliver (half-month zip files)")
     h = {"User-Agent": os.environ.get("SEC_UA", "ipo-research script")}
     for ym, hh in (("202403", "b"), ("201905", "a")):
-        code, txt, _ = _req(FTD.format(ym=ym, h=hh), h)
+        code, txt, _ = _req(FTD.format(ym=ym, h=hh), h, tries=2, timeout=30)
         print(f"  cnsfails{ym}{hh}.zip HTTP {code} ({len(txt)} bytes)")
     print("== 4. Nasdaq Reg SHO threshold list (daily)")
     for d in ("20240401", "20190520"):
-        code, txt, _ = _req(NQTH.format(d=d))
+        code, txt, _ = _req(NQTH.format(d=d), tries=2, timeout=20)
         print(f"  nasdaqth{d}.txt HTTP {code}; {txt.splitlines()[0][:80]!r}" if code == 200 and txt else f"  {d} HTTP {code}")
     print("== 5. Wayback snapshots of IBKR's usa.txt")
     for u in ("ftp3.interactivebrokers.com/usa.txt", "ftp.interactivebrokers.com/usa.txt"):
-        code, txt, _ = _req(WAYBACK.format(u=u))
+        code, txt, _ = _req(WAYBACK.format(u=u), tries=2, timeout=30)
         try:
             n = max(0, len(json.loads(txt)) - 1) if code == 200 and txt.strip() else 0
         except ValueError:
@@ -231,8 +238,13 @@ def cmd_iborrow(a, U):
     os.makedirs(f"{a.dir}/iborrow", exist_ok=True)
     todo = [r for r in U if not os.path.exists(f"{a.dir}/iborrow/{r['t']}_{r['date']}.json")]
     print(f"iborrow: {len(todo)} IPOs to fetch", flush=True)
+    dead = 0
     for i, r in enumerate(todo):
-        code, txt, _ = _req(IBD.format(t=r["t"]))
+        code, txt, _ = _req(IBD.format(t=r["t"]), tries=2, timeout=20)
+        dead = dead + 1 if code == 0 else 0
+        if dead >= 3:
+            print("iborrow: no response 3 times in a row -> iBorrowDesk unreachable, stopping (rerun resumes)")
+            return
         if code == 429:
             print("iborrow: rate limited, sleeping 60 s", flush=True); time.sleep(60); continue
         if code not in (200, 404):

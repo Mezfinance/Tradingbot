@@ -3,6 +3,10 @@
 Full dated status history of this repo, moved verbatim out of CLAUDE.md on 2026-11-28 to keep CLAUDE.md small. Newest entries first. Add detailed entries here; keep only a short summary in CLAUDE.md "Current state".
 
 
+## 2026-12-14 06:35 UTC (12-14 17:35 Melbourne): IPO sources-probe no longer hangs on iBorrowDesk
+
+On Jerome's Mac, iBorrowDesk closed the connection with no response (RemoteDisconnected) and the probe sat in retries until he hit Ctrl-C. `research/ipo/ipo_borrow.py` (md5 e86c3527): every request now sends a full Chrome User-Agent, and `_req` takes `timeout`. The probe tries iBorrowDesk once (15 s) and skips the rest of it on no response. FINRA, FTD, threshold and Wayback get 2 tries with 20-30 s timeouts. `iborrow` stops after 3 no-responses in a row; a rerun resumes. Offline run: completes in ~24 s with every host blocked. Next check: is iBorrowDesk blocking scripts, or down? Use curl with a browser UA plus the browser itself.
+
 ## 2026-12-14 06:45 UTC: IPO sources-probe runs without the calendar
 
 Jerome's `sources-probe` crashed (FileNotFoundError ~/ipo/cal): every borrow stage built the IPO universe from DIR/cal first. `borrow_stage` in `research/ipo/ipo_short.py` (md5 f80c5f1e) now creates DIR, gives `sources-probe` an empty universe (it uses its own fixed sample IPOs), and stops the other borrow stages with 'run probe, cal and bars first' when DIR/cal is missing. ipo_borrow.py unchanged (md5 6b29d404).
