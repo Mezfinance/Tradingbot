@@ -3,6 +3,10 @@
 Full dated status history of this repo, moved verbatim out of CLAUDE.md on 2026-11-28 to keep CLAUDE.md small. Newest entries first. Add detailed entries here; keep only a short summary in CLAUDE.md "Current state".
 
 
+## 2026-12-14 06:20 UTC: IPO short backtest built (research/ipo)
+
+Jerome (06:05): 'expand our universe to IPOs; the way to go from $1.5M full edge to basically unlimited'. `research/ipo/ipo_short.py` (md5 96f2070f, stdlib) tests the shortbook rule on US IPOs: Nasdaq IPO calendar (priced rows per month, SPACs dropped) + Yahoo daily bars; entries d1open (reference, usually not shortable) / d1close / d2open / d3close / d5close / d10close, holds 5-63 trading days, 0.3% round trip, borrow 0/20/50/100%/yr, 1x liquidation at +100%, bootstrap 90% range, half-years, splits by deal size / day-1 pop / offer price / exchange, ADV capacity by NAV; `perps` lists IPO tickers with Bybit / Gate / Hyperliquid perps and the launch lag. Offline synthetic check only (sandbox blocks Nasdaq and Yahoo). Feasibility read (web, 12-14): Bybit TradFi perps (200+ equities, pre-IPO perps for SpaceX / Unitree / Moonshot), Hyperliquid HIP-3 pre-IPO perps (SpaceX $1.4B day at IPO, Cerebras, Anthropic) cover only mega IPOs; broad IPO shorting needs equity borrow (IBKR), usually unavailable or costly in the first days. Results pending.
+
 ## 2026-12-14 05:55 UTC: deck Sharpe at a 4% risk-free rate
 
 Jerome agreed (05:54) to use a 4% risk-free rate (about US T-bills) instead of 0%. `deck4y.py` (md5 be65d1af) `sharpe()` defaults to rf=0.04. Deck v1797227697-9020: Sharpe 1.65 before fees / 1.2 after (was 1.8 / 1.4 at 0%) on the headline, cover, curve, terms and close slides; footnotes say "4% risk-free rate".

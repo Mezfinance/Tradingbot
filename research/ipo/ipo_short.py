@@ -1,0 +1,405 @@
+"""IPO short backtest (12-14, Jerome: expand the shortbook universe to IPOs to lift capacity).
+
+Same simple rule as the shortbook: short a new listing, fixed hold, no stop, 1x (a +100% move = liquidated, -100%).
+Universe: US IPOs priced on Nasdaq/NYSE/NYSE American (Nasdaq public IPO calendar), SPACs dropped.
+Prices: Yahoo daily bars (split-adjusted). Runs on the Mac (stdlib only); the sandbox can't reach either host.
+
+Stages (each checkpoints per month / per ticker with .tmp + os.replace; a rerun skips what is saved):
+  probe                     one month of the calendar + one ticker's bars, prints the raw fields
+  cal   --from 2019-01 --to 2026-11     -> DIR/cal/YYYY-MM.json
+  bars                      -> DIR/bars/<TICKER>.json  (first 120 trading days after pricing)
+  report [--cost 0.3] [--out report.txt]
+  perps  [--perp-since 2024-01-01]  which IPO tickers have a Bybit / Gate / Hyperliquid perp, launch lag
+
+Entries (trading day index from the first bar): d1open (first trade; usually NOT shortable, reference only),
+d1close, d2open, d3close, d5close, d10close. Holds H = 5/10/21/42/63 trading days (~1w/2w/1m/2m/3m), exit at the
+close H days after the entry day. Net = short return - round-trip cost - borrow (annual % x calendar days / 365),
+borrow rows 0 / 20 / 50 / 100 % a year. Liquidation: high >= 2x entry anywhere in the hold -> -100%.
+A ticker whose bars stop inside the hold (delisted / acquired) closes at its last close (counted, 'ended').
+Ticker-reuse guard: the first bar must fall within 7 calendar days of the priced date, else MISMATCH (dropped).
+Known bias: Yahoo drops many delisted tickers -> missing names skew toward survivors (understates short returns
+on the worst names, but also drops ticker-reused ones).
+
+Report: per entry x hold, mean / median / win / worst, 90% month-block bootstrap range of the mean, every
+half-year, splits by deal size, first-day pop (d1 close / offer), offer price, exchange; capacity = per-trade
+notional min(10% of NAV, PCT of the median $ volume of the 5 days from entry), $/yr by NAV, peak open notional.
+Run: python3 ipo_short.py <stage> [--dir ~/ipo]"""
+import argparse, datetime as dt, json, os, random, re, statistics, sys, time, urllib.request, urllib.error
+
+UA = {"User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 13_0) AppleWebKit/537.36 (KHTML, like Gecko) "
+                    "Chrome/120.0 Safari/537.36", "Accept": "application/json, text/plain, */*",
+      "Accept-Language": "en-US,en;q=0.9"}
+CAL_URL = "https://api.nasdaq.com/api/ipo/calendar?date={ym}"
+BAR_URL = ("https://query2.finance.yahoo.com/v8/finance/chart/{t}?period1={p1}&period2={p2}"
+           "&interval=1d&events=splits&includeAdjustedClose=true")
+ENTRIES = [("d1open", 0, "o"), ("d1close", 0, "c"), ("d2open", 1, "o"), ("d3close", 2, "c"),
+           ("d5close", 4, "c"), ("d10close", 9, "c")]
+HOLDS = [5, 10, 21, 42, 63]
+BORROWS = [0, 20, 50, 100]
+NAVS = [300e3, 1e6, 3e6, 10e6, 30e6, 100e6]
+SPAC = re.compile(r"acqui|merger|blank check|spac\b", re.I)
+
+
+def get(url, tries=5):
+    for i in range(tries):
+        try:
+            with urllib.request.urlopen(urllib.request.Request(url, headers=UA), timeout=30) as r:
+                return json.loads(r.read().decode())
+        except urllib.error.HTTPError as e:
+            if e.code == 404:
+                return None
+            if i == tries - 1:
+                raise
+            time.sleep(3 * (i + 1) * (4 if e.code == 429 else 1))
+        except Exception:
+            if i == tries - 1:
+                raise
+            time.sleep(3 * (i + 1))
+
+
+def save(path, obj):
+    tmp = path + ".tmp"
+    with open(tmp, "w") as f:
+        json.dump(obj, f)
+    os.replace(tmp, path)
+
+
+def months(a, b):
+    y, m = map(int, a.split("-")); y2, m2 = map(int, b.split("-"))
+    while (y, m) <= (y2, m2):
+        yield f"{y}-{m:02d}"
+        m += 1
+        if m == 13:
+            y, m = y + 1, 1
+
+
+def money(s):
+    try:
+        return float(str(s).replace("$", "").replace(",", "").strip() or "nan")
+    except ValueError:
+        return float("nan")
+
+
+def priced_rows(js):
+    d = (js or {}).get("data") or {}
+    p = d.get("priced") or {}
+    return p.get("rows") or []
+
+
+def norm(r):
+    try:
+        pd = dt.datetime.strptime(r.get("pricedDate", ""), "%m/%d/%Y").date()
+    except ValueError:
+        return None
+    return {"t": (r.get("proposedTickerSymbol") or "").strip().upper(), "name": r.get("companyName") or "",
+            "ex": r.get("proposedExchange") or "", "px": money(r.get("proposedSharePrice")),
+            "sh": money(r.get("sharesOffered")), "usd": money(r.get("dollarValueOfSharesOffered")),
+            "date": pd.isoformat(), "id": r.get("dealID")}
+
+
+def fetch_bars(t, date):
+    d0 = dt.date.fromisoformat(date)
+    p1 = int(dt.datetime(d0.year, d0.month, d0.day).timestamp()) - 3 * 86400
+    p2 = p1 + 200 * 86400
+    js = get(BAR_URL.format(t=t.replace(".", "-"), p1=p1, p2=p2))
+    res = ((js or {}).get("chart") or {}).get("result") or []
+    if not res:
+        return {"bars": [], "err": "no_result"}
+    r = res[0]; ts = r.get("timestamp") or []
+    q = ((r.get("indicators") or {}).get("quote") or [{}])[0]
+    bars = []
+    for i, x in enumerate(ts):
+        o, h, l, c, v = (q.get(k, [None] * len(ts))[i] for k in ("open", "high", "low", "close", "volume"))
+        if None in (o, h, l, c):
+            continue
+        bars.append([dt.datetime.fromtimestamp(x, dt.timezone.utc).date().isoformat(), o, h, l, c, v or 0])
+    return {"bars": bars[:120], "tz": (r.get("meta") or {}).get("exchangeTimezoneName")}
+
+
+def cmd_probe(a):
+    js = get(CAL_URL.format(ym="2024-03"))
+    rows = priced_rows(js)
+    print("calendar keys:", list(((js or {}).get("data") or {}).keys()), "priced rows:", len(rows))
+    if rows:
+        print("raw row:", json.dumps(rows[0])[:600]); print("norm:", norm(rows[0]))
+    b = fetch_bars("RDDT", "2024-03-20")
+    print("RDDT bars:", len(b["bars"]), b["bars"][:3])
+    ok = bool(rows) and len(b["bars"]) > 50 and b["bars"][0][0] == "2024-03-21"
+    print("PROBE", "OK" if ok else "FAILED")
+
+
+def cmd_cal(a):
+    os.makedirs(f"{a.dir}/cal", exist_ok=True)
+    n = 0
+    for ym in months(a.frm, a.to):
+        p = f"{a.dir}/cal/{ym}.json"
+        if os.path.exists(p) and ym < time.strftime("%Y-%m"):
+            continue
+        rows = [x for x in (norm(r) for r in priced_rows(get(CAL_URL.format(ym=ym)))) if x]
+        save(p, rows); n += 1
+        print(ym, len(rows), "priced", flush=True); time.sleep(1.0)
+    print("cal done, fetched", n, "months")
+
+
+def universe(d):
+    out, seen = [], set()
+    for f in sorted(os.listdir(f"{d}/cal")):
+        if not f.endswith(".json"):
+            continue
+        for r in json.load(open(f"{d}/cal/{f}")):
+            k = (r["t"], r["date"])
+            if not r["t"] or k in seen:
+                continue
+            seen.add(k)
+            r["spac"] = bool(SPAC.search(r["name"])) or r["t"].endswith("U") and r["px"] == 10
+            out.append(r)
+    return out
+
+
+def cmd_bars(a):
+    os.makedirs(f"{a.dir}/bars", exist_ok=True)
+    U = [r for r in universe(a.dir) if not r["spac"]]
+    todo = [r for r in U if not os.path.exists(f"{a.dir}/bars/{r['t']}_{r['date']}.json")]
+    print(f"universe {len(U)} non-SPAC, to fetch {len(todo)}", flush=True)
+    for i, r in enumerate(todo):
+        try:
+            b = fetch_bars(r["t"], r["date"])
+        except Exception as e:
+            print("ERR", r["t"], repr(e)[:120], flush=True); time.sleep(5); continue
+        save(f"{a.dir}/bars/{r['t']}_{r['date']}.json", b)
+        if i % 50 == 0:
+            print(f"{i}/{len(todo)} {r['t']} {r['date']} bars={len(b['bars'])}", flush=True)
+        time.sleep(a.sleep)
+    print("bars done")
+
+
+def half(d):
+    return f"{d[:4]}H{1 if int(d[5:7]) <= 6 else 2}"
+
+
+def stats(xs):
+    if not xs:
+        return None
+    s = sorted(xs)
+    return {"n": len(xs), "mean": statistics.mean(xs), "med": statistics.median(xs),
+            "win": sum(x > 0 for x in xs) / len(xs), "worst": s[0]}
+
+
+def boot(trs, key, it=2000, seed=1):
+    by = {}
+    for t in trs:
+        by.setdefault(t["date"][:7], []).append(t[key])
+    ks = list(by); rnd = random.Random(seed); ms = []
+    for _ in range(it):
+        xs = [x for k in (rnd.choice(ks) for _ in ks) for x in by[k]]
+        ms.append(statistics.mean(xs))
+    ms.sort()
+    return ms[int(0.05 * it)], ms[int(0.95 * it)]
+
+
+def trade(r, bars, ent, H, cost, borrow):
+    _, i, fld = ent
+    if len(bars) <= i:
+        return None
+    e = bars[i][1] if fld == "o" else bars[i][4]
+    j = i + H; ended = False
+    if j >= len(bars):
+        last = dt.date.fromisoformat(bars[-1][0])
+        if (dt.date.today() - last).days < 10:
+            return None  # still trading, hold not finished
+        j = len(bars) - 1; ended = True
+    path = bars[i:j + 1] if fld == "o" else bars[i + 1:j + 1]
+    hi = max([b[2] for b in path] or [e])
+    x = bars[j][4]
+    days = (dt.date.fromisoformat(bars[j][0]) - dt.date.fromisoformat(bars[i][0])).days
+    g = -1.0 if hi >= 2 * e else (e - x) / e
+    net = max(-1.0, g - cost / 100 - borrow / 100 * days / 365)
+    adv = statistics.median([b[4] * b[5] for b in bars[i:i + 5]])
+    return {"g": g, "net": net, "ended": ended, "liq": hi >= 2 * e, "adv": adv, "days": days}
+
+
+def line(lbl, s, rng=None):
+    if not s:
+        return f"  {lbl:<22} n 0"
+    r = f" 90% [{rng[0]*100:+.1f},{rng[1]*100:+.1f}]" if rng else ""
+    return (f"  {lbl:<22} n {s['n']:>4}  mean {s['mean']*100:+6.1f}%  med {s['med']*100:+6.1f}%  "
+            f"win {s['win']*100:4.0f}%  worst {s['worst']*100:+6.0f}%{r}")
+
+
+def bucket(v, edges, names):
+    for e, n in zip(edges, names):
+        if v < e:
+            return n
+    return names[-1]
+
+
+def cmd_report(a):
+    U = [r for r in universe(a.dir) if not r["spac"]]
+    data, mism, nob = [], 0, 0
+    for r in U:
+        p = f"{a.dir}/bars/{r['t']}_{r['date']}.json"
+        if not os.path.exists(p):
+            continue
+        bars = json.load(open(p))["bars"]
+        if not bars:
+            nob += 1; continue
+        if not (0 <= (dt.date.fromisoformat(bars[0][0]) - dt.date.fromisoformat(r["date"])).days <= 7):
+            mism += 1; continue
+        r["bars"] = bars
+        r["pop"] = bars[0][4] / r["px"] - 1 if r["px"] == r["px"] and r["px"] > 0 else float("nan")
+        data.append(r)
+    out = []
+    P = out.append
+    P(f"IPO short backtest  {time.strftime('%Y-%m-%d %H:%M UTC', time.gmtime())}")
+    P(f"universe non-SPAC {len(U)}; with bars {len(data)}; no bars {nob}; ticker mismatch {mism}; "
+      f"cost {a.cost}% round trip; 1x, +100% = liquidated")
+    sel = [r for r in data if (r["usd"] != r["usd"] or r["usd"] >= a.min_usd * 1e6) and
+           (r["px"] != r["px"] or r["px"] >= a.min_px)]
+    P(f"filter: deal >= ${a.min_usd:.0f}M (or unknown), offer >= ${a.min_px}: {len(sel)} IPOs, "
+      f"{sel[0]['date'] if sel else '-'} .. {sel[-1]['date'] if sel else '-'}")
+    P("\n== GRID (borrow 0%): entry x hold")
+    grid = {}
+    for ent in ENTRIES:
+        for H in HOLDS:
+            trs = []
+            for r in sel:
+                t = trade(r, r["bars"], ent, H, a.cost, 0)
+                if t:
+                    t.update(date=r["date"], r=r); trs.append(t)
+            grid[(ent[0], H)] = trs
+            s = stats([t["net"] for t in trs])
+            P(line(f"{ent[0]} H{H}", s, boot(trs, "net") if s else None) +
+              (f"  liq {sum(t['liq'] for t in trs)} ended {sum(t['ended'] for t in trs)}" if s else ""))
+    P("\n== BORROW (annual %) on realistic entries")
+    for e in ("d2open", "d3close", "d5close"):
+        for H in (5, 21):
+            for b in BORROWS:
+                xs = [t["g"] if t["liq"] else t["net"] - b / 100 * t["days"] / 365 for t in grid[(e, H)]]
+                xs = [max(-1.0, x) for x in xs]
+                P(line(f"{e} H{H} b{b}%", stats(xs)))
+    focus = [(e, H) for e in ("d1close", "d3close") for H in (5, 21)]
+    for e, H in focus:
+        trs = grid[(e, H)]
+        P(f"\n== {e} H{H}: by half-year")
+        hs = {}
+        for t in trs:
+            hs.setdefault(half(t["date"]), []).append(t["net"])
+        for h in sorted(hs):
+            P(line(h, stats(hs[h])))
+        for name, fn in (("deal size", lambda r: bucket(r["usd"] / 1e6 if r["usd"] == r["usd"] else -1,
+                                                          [0, 100, 300, 1000], ["unknown", "<$100M", "$100-300M",
+                                                                                "$300M-1B", "$1B+"])),
+                         ("day-1 pop", lambda r: bucket(r["pop"] if r["pop"] == r["pop"] else -9,
+                                                        [-8, 0, 0.2, 0.5], ["unknown", "<0", "0-20%", "20-50%",
+                                                                            "50%+"])),
+                         ("offer price", lambda r: bucket(r["px"] if r["px"] == r["px"] else -1,
+                                                          [0, 5, 10, 20], ["unknown", "<$5", "$5-10", "$10-20",
+                                                                           "$20+"])),
+                         ("exchange", lambda r: "NYSE" if "NYSE" in r["ex"].upper() else
+                          ("Nasdaq" if "NASDAQ" in r["ex"].upper() else r["ex"] or "?"))):
+            P(f"  -- by {name}")
+            g = {}
+            for t in trs:
+                g.setdefault(fn(t["r"]), []).append(t["net"])
+            for k in sorted(g):
+                P(line(str(k), stats(g[k])))
+        ys = (dt.date.fromisoformat(trs[-1]["date"]) - dt.date.fromisoformat(trs[0]["date"])).days / 365 if trs else 1
+        P(f"  -- capacity ({len(trs)/ys:.0f} trades/yr; notional = min(10% NAV, {a.adv_pct}% of 5-day median $ vol))")
+        for nav in NAVS:
+            pnl, opens = 0.0, []
+            for t in trs:
+                n = min(0.1 * nav, a.adv_pct / 100 * t["adv"])
+                pnl += n * t["net"]
+                opens.append((t["date"], t["days"], n))
+            evs = []
+            for d, days, n in opens:
+                d0 = dt.date.fromisoformat(d)
+                evs += [(d0, n), (d0 + dt.timedelta(days=days), -n)]
+            cur = pk = 0.0
+            for _, n in sorted(evs, key=lambda z: (z[0], z[1])):
+                cur += n; pk = max(pk, cur)
+            P(f"    NAV ${nav/1e6:>6.1f}M  ${pnl/ys/1e3:>8.0f}k/yr  = {pnl/ys/nav*100:+6.1f}%/yr (simple)  "
+              f"peak open notional {pk/nav*100:.0f}% of NAV")
+    txt = "\n".join(out)
+    print(txt)
+    tmp = a.out + ".tmp"
+    open(tmp, "w").write(txt + "\n"); os.replace(tmp, a.out)
+
+
+def post(url, body):
+    req = urllib.request.Request(url, data=json.dumps(body).encode(), headers={**UA, "Content-Type": "application/json"})
+    with urllib.request.urlopen(req, timeout=30) as r:
+        return json.loads(r.read().decode())
+
+
+def cmd_perps(a):
+    """Which IPO tickers have a crypto-venue perp, and how many days after the IPO it launched (read-only, public).
+    Bybit linear instruments (launchTime), Gate USDT contracts (launch_time), Hyperliquid HIP-3 dexes (listed now,
+    no launch time). Matches are by ticker only (same ticker, other asset possible: check the name)."""
+    U = [r for r in universe(a.dir) if not r["spac"] and r["date"] >= a.perp_since]
+    tick = {r["t"]: r for r in U}
+    found = []
+    cur, by = "", {}
+    while True:
+        js = get("https://api.bybit.com/v5/market/instruments-info?category=linear&limit=1000" +
+                 (f"&cursor={cur}" if cur else ""))
+        res = (js or {}).get("result") or {}
+        for x in res.get("list") or []:
+            by[x["symbol"]] = x
+        cur = res.get("nextPageCursor") or ""
+        if not cur:
+            break
+    print("bybit linear instruments:", len(by))
+    for t, r in tick.items():
+        x = by.get(t + "USDT")
+        if x:
+            lt = int(x.get("launchTime") or 0) / 1000
+            found.append(("bybit", t, r, dt.datetime.fromtimestamp(lt, dt.timezone.utc).date().isoformat() if lt else "?"))
+    gs = get("https://api.gateio.ws/api/v4/futures/usdt/contracts") or []
+    print("gate usdt contracts:", len(gs))
+    gm = {g["name"]: g for g in gs}
+    for t, r in tick.items():
+        g = gm.get(t + "_USDT") or gm.get(t + "X_USDT")
+        if g:
+            lt = g.get("launch_time") or g.get("create_time") or 0
+            found.append(("gate", t, r, dt.datetime.fromtimestamp(int(lt), dt.timezone.utc).date().isoformat() if lt else "?"))
+    try:
+        dexes = [d["name"] for d in post("https://api.hyperliquid.xyz/info", {"type": "perpDexs"}) if d]
+        names = set()
+        for d in dexes:
+            for u in (post("https://api.hyperliquid.xyz/info", {"type": "meta", "dex": d}) or {}).get("universe", []):
+                names.add(u["name"].split(":")[-1].upper())
+        print("hyperliquid HIP-3 dexes:", len(dexes), "markets:", len(names))
+        for t, r in tick.items():
+            if t in names:
+                found.append(("hl", t, r, "listed now"))
+    except Exception as e:
+        print("hyperliquid read failed:", repr(e)[:120])
+    print(f"\nIPOs since {a.perp_since}: {len(U)}; with a perp on any venue (ticker match): {len({f[1] for f in found})}")
+    for v, t, r, lt in sorted(found, key=lambda z: z[2]["date"]):
+        lag = (dt.date.fromisoformat(lt) - dt.date.fromisoformat(r["date"])).days if lt[:2] == "20" else None
+        print(f"  {v:<6} {t:<6} IPO {r['date']}  perp {lt}  lag {lag if lag is not None else '-':>5} d  "
+              f"deal ${r['usd']/1e6 if r['usd'] == r['usd'] else 0:,.0f}M  {r['name'][:40]}")
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("stage", choices=["probe", "cal", "bars", "report", "perps"])
+    ap.add_argument("--dir", default=os.path.expanduser("~/ipo"))
+    ap.add_argument("--from", dest="frm", default="2019-01")
+    ap.add_argument("--to", default=time.strftime("%Y-%m"))
+    ap.add_argument("--sleep", type=float, default=0.7)
+    ap.add_argument("--cost", type=float, default=0.3)
+    ap.add_argument("--min-usd", type=float, default=0, help="min deal size $M")
+    ap.add_argument("--min-px", type=float, default=0, help="min offer price $")
+    ap.add_argument("--adv-pct", type=float, default=2.0)
+    ap.add_argument("--out", default=None)
+    ap.add_argument("--perp-since", default="2024-01-01")
+    a = ap.parse_args()
+    os.makedirs(a.dir, exist_ok=True)
+    a.out = a.out or f"{a.dir}/report.txt"
+    {"probe": cmd_probe, "cal": cmd_cal, "bars": cmd_bars, "report": cmd_report, "perps": cmd_perps}[a.stage](a)
+
+
+if __name__ == "__main__":
+    main()
