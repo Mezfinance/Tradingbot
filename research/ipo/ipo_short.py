@@ -32,8 +32,12 @@ UA = {"User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 13_0) AppleWebKit/53
                     "Chrome/120.0 Safari/537.36", "Accept": "application/json, text/plain, */*",
       "Accept-Language": "en-US,en;q=0.9"}
 CAL_URL = "https://api.nasdaq.com/api/ipo/calendar?date={ym}"
-BAR_URL = ("https://query2.finance.yahoo.com/v8/finance/chart/{t}?period1={p1}&period2={p2}"
+BAR_URL = ("https://{host}/v8/finance/chart/{t}?period1={p1}&period2={p2}"
            "&interval=1d&events=splits&includeAdjustedClose=true")
+YAHOO_HOSTS = ["query2.finance.yahoo.com", "query1.finance.yahoo.com"]
+NQ_HIST = ("https://api.nasdaq.com/api/quote/{t}/historical?assetclass=stocks&fromdate={d1}&todate={d2}"
+           "&limit=9999")
+YAHOO_DEAD = {"n": 0}  # consecutive Yahoo failures; after 3 the run goes straight to Nasdaq
 ENTRIES = [("d1open", 0, "o"), ("d1close", 0, "c"), ("d2open", 1, "o"), ("d3close", 2, "c"),
            ("d5close", 4, "c"), ("d10close", 9, "c")]
 HOLDS = [5, 10, 21, 42, 63]
@@ -42,21 +46,21 @@ NAVS = [300e3, 1e6, 3e6, 10e6, 30e6, 100e6]
 SPAC = re.compile(r"acqui|merger|blank check|spac\b", re.I)
 
 
-def get(url, tries=5):
+def get(url, tries=3, timeout=15):
     for i in range(tries):
         try:
-            with urllib.request.urlopen(urllib.request.Request(url, headers=UA), timeout=30) as r:
+            with urllib.request.urlopen(urllib.request.Request(url, headers=UA), timeout=timeout) as r:
                 return json.loads(r.read().decode())
         except urllib.error.HTTPError as e:
             if e.code == 404:
                 return None
             if i == tries - 1:
                 raise
-            time.sleep(3 * (i + 1) * (4 if e.code == 429 else 1))
+            time.sleep(2 * (i + 1) * (3 if e.code == 429 else 1))
         except Exception:
             if i == tries - 1:
                 raise
-            time.sleep(3 * (i + 1))
+            time.sleep(2 * (i + 1))
 
 
 def save(path, obj):
@@ -99,14 +103,73 @@ def norm(r):
             "date": pd.isoformat(), "id": r.get("dealID")}
 
 
-def fetch_bars(t, date):
+def _nq_num(x):
+    try:
+        return float(str(x).replace("$", "").replace(",", "").strip())
+    except (TypeError, ValueError):
+        return None
+
+
+def nasdaq_bars(t, date, verbose=False):
+    """Fallback daily bars from Nasdaq's quote history (raw prices, not split-adjusted; listed tickers only)."""
+    d0 = dt.date.fromisoformat(date)
+    url = NQ_HIST.format(t=t.replace(".", "-"), d1=(d0 - dt.timedelta(days=3)).isoformat(),
+                         d2=(d0 + dt.timedelta(days=200)).isoformat())
+    if verbose:
+        print("  nasdaq:", url, flush=True)
+    js = get(url, tries=2, timeout=15)
+    rows = ((((js or {}).get("data") or {}).get("tradesTable") or {}).get("rows")) or []
+    bars = []
+    for r in rows:
+        try:
+            d = dt.datetime.strptime(r["date"], "%m/%d/%Y").date().isoformat()
+        except (KeyError, ValueError):
+            continue
+        o, h, l, c, v = (_nq_num(r.get(k)) for k in ("open", "high", "low", "close", "volume"))
+        if None in (o, h, l, c):
+            continue
+        bars.append([d, o, h, l, c, v or 0])
+    bars.sort()
+    return {"bars": bars[:120], "src": "nasdaq"} if bars else {"bars": [], "err": "no_result", "src": "nasdaq"}
+
+
+def fetch_bars(t, date, verbose=False):
+    """Yahoo (query2, then query1), else Nasdaq. Nothing waits more than ~15 s per request."""
+    if YAHOO_DEAD["n"] < 3:
+        try:
+            b = yahoo_bars(t, date, verbose)
+            if b["bars"]:
+                YAHOO_DEAD["n"] = 0
+                return b
+        except Exception as e:
+            YAHOO_DEAD["n"] += 1
+            if verbose or YAHOO_DEAD["n"] == 3:
+                print(f"  yahoo failed ({repr(e)[:100]})" + ("; using Nasdaq from now on" if YAHOO_DEAD["n"] == 3 else ""),
+                      flush=True)
+    return nasdaq_bars(t, date, verbose)
+
+
+def yahoo_bars(t, date, verbose=False):
     d0 = dt.date.fromisoformat(date)
     p1 = int(dt.datetime(d0.year, d0.month, d0.day).timestamp()) - 3 * 86400
     p2 = p1 + 200 * 86400
-    js = get(BAR_URL.format(t=t.replace(".", "-"), p1=p1, p2=p2))
+    js, err = None, None
+    for host in YAHOO_HOSTS:
+        url = BAR_URL.format(host=host, t=t.replace(".", "-"), p1=p1, p2=p2)
+        if verbose:
+            print("  yahoo:", url, flush=True)
+        try:
+            js = get(url, tries=1, timeout=12)
+            break
+        except Exception as e:
+            err = e
+            if verbose:
+                print("  yahoo error:", repr(e)[:120], flush=True)
+    if js is None and err is not None:
+        raise err
     res = ((js or {}).get("chart") or {}).get("result") or []
     if not res:
-        return {"bars": [], "err": "no_result"}
+        return {"bars": [], "err": "no_result", "src": "yahoo"}
     r = res[0]; ts = r.get("timestamp") or []
     q = ((r.get("indicators") or {}).get("quote") or [{}])[0]
     bars = []
@@ -115,19 +178,31 @@ def fetch_bars(t, date):
         if None in (o, h, l, c):
             continue
         bars.append([dt.datetime.fromtimestamp(x, dt.timezone.utc).date().isoformat(), o, h, l, c, v or 0])
-    return {"bars": bars[:120], "tz": (r.get("meta") or {}).get("exchangeTimezoneName")}
+    return {"bars": bars[:120], "tz": (r.get("meta") or {}).get("exchangeTimezoneName"), "src": "yahoo"}
 
 
 def cmd_probe(a):
+    print("1. Nasdaq IPO calendar 2024-03 ...", flush=True)
     js = get(CAL_URL.format(ym="2024-03"))
     rows = priced_rows(js)
     print("calendar keys:", list(((js or {}).get("data") or {}).keys()), "priced rows:", len(rows))
     if rows:
         print("raw row:", json.dumps(rows[0])[:600]); print("norm:", norm(rows[0]))
-    b = fetch_bars("RDDT", "2024-03-20")
-    print("RDDT bars:", len(b["bars"]), b["bars"][:3])
-    ok = bool(rows) and len(b["bars"]) > 50 and b["bars"][0][0] == "2024-03-21"
-    print("PROBE", "OK" if ok else "FAILED")
+    print("2. Yahoo daily bars RDDT ...", flush=True)
+    try:
+        y = yahoo_bars("RDDT", "2024-03-20", verbose=True)
+    except Exception as e:
+        y = {"bars": [], "err": repr(e)[:120]}
+    print("  yahoo RDDT bars:", len(y["bars"]), y["bars"][:2], y.get("err", ""), flush=True)
+    print("3. Nasdaq daily bars RDDT (fallback) ...", flush=True)
+    try:
+        n = nasdaq_bars("RDDT", "2024-03-20", verbose=True)
+    except Exception as e:
+        n = {"bars": [], "err": repr(e)[:120]}
+    print("  nasdaq RDDT bars:", len(n["bars"]), n["bars"][:2], n.get("err", ""), flush=True)
+    good = lambda b: len(b["bars"]) > 50 and b["bars"][0][0] == "2024-03-21"
+    src = "yahoo" if good(y) else "nasdaq" if good(n) else None
+    print("PROBE", ("OK, bars from " + src) if (rows and src) else "FAILED")
 
 
 def cmd_cal(a):

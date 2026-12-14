@@ -3,6 +3,10 @@
 Full dated status history of this repo, moved verbatim out of CLAUDE.md on 2026-11-28 to keep CLAUDE.md small. Newest entries first. Add detailed entries here; keep only a short summary in CLAUDE.md "Current state".
 
 
+## 2026-12-14 06:40 UTC (17:40 Melbourne): IPO bars fall back to Nasdaq when Yahoo returns 429
+
+On Jerome's Mac, `probe` looked hung. The Nasdaq calendar part passed, but Yahoo v8 chart answered HTTP 429 on the first bar request, and get() then retried 5 times with long sleeps. `research/ipo/ipo_short.py` (md5 2a637919): get() now makes 3 tries with a 15 s timeout and shorter sleeps. `yahoo_bars` tries query2 then query1, each once with a 12 s timeout. `nasdaq_bars` = api.nasdaq.com/api/quote/T/historical (raw prices, not split-adjusted; only tickers Nasdaq still lists, so delisted IPOs are missing and the sample carries survivorship bias). `fetch_bars` falls back to Nasdaq and, after 3 Yahoo failures in a row, uses Nasdaq for the rest of the run. Bar files carry `src`. `probe` prints each step and both sources, then `PROBE OK, bars from <src>`. Offline mock: three 429s, then Nasdaq, in 0.01 s.
+
 ## 2026-12-14 06:40 UTC (17:40 Melbourne): IPO free borrow sources: probe result
 
 Jerome's sources-probe from his Mac: FINRA CNMS daily short volume OK (2024-03-21 header Date|Symbol|ShortVolume|ShortExemptVolume|TotalVolume|Market). Nasdaq threshold list OK for 2024-04-01 and 2019-05-20. iBorrowDesk drops the connection (RemoteDisconnected) even with a browser UA, so a curl/browser check is pending. SEC FTD returned 403 (User-Agent policy). Wayback has 0 usa.txt snapshots. `ipo_borrow.py` (md5 6bc5baf9): the SEC_UA default is now in SEC's 'name email' format, and the probe prints how to set SEC_UA on a 403. Real IBKR borrow history is unavailable for free unless iBorrowDesk answers. The forward logger (`ibkr_log.py`) is the route to real borrow from today.
