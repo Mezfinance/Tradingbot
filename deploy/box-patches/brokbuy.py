@@ -6,9 +6,14 @@ price into a market cap (price x on-chain supply). The quote already includes pr
 fires only when the price we would actually pay is at or below it.
 
   buys     --buy 600000:100,340000:200     market cap : USD. Each level fires once.
+  breakout --buy-above 2000000:150         buy when the market cap is >= 2M on 3 polls in a row AND 5-min volume
+                                           is rising (DexScreener m5 x 12 >= h1; unknown = no buy)
   cap      --max-usd 300                   total USD for all buys (hard ceiling HARD_MAX_USD = 5000: thin exit)
   sells    --tp 2:0.5,3:0.25,5:0.25        multiple of the average entry market cap : share of the tokens bought
+  sells mc --tp-mc 3m:0.25,8m:0.25          absolute market cap : share of the tokens bought
   stop     --stop 0.5                      sell everything if the sell price falls to 0.5x the average entry
+  stop mc  --stop-mc 300k                   sell everything once a sell would fill at or below this market cap
+                                           (no more buys after any stop)
   time     --time-stop-h 72                sell half if no take-profit hit within 72 h of the first buy (0 = off)
   insiders --insider-exit                  sell everything when a watched top holder sells >= 25% of its bag
                                            (without the flag it only logs an ALERT)
@@ -78,26 +83,42 @@ def held(st):
     return st["tokens_bought"] - st["tokens_sold"]
 
 
-def buy_orders(st, buys, max_usd):
-    """Buy levels still open and affordable under the cap, highest market cap first: [(key, mc, usd)]."""
+def buy_orders(st, buys, max_usd, above=()):
+    """Buy levels still open and affordable under the cap: [(key, mc, usd, kind)]. kind 'below' = limit buy
+    (fires at or below mc, highest first); 'above' = breakout buy (fires at or above mc, see breakout_ok)."""
     out, room = [], max_usd - st["usd_spent"]
-    for mc, usd in sorted(buys, reverse=True):
-        key = "%d" % mc
+    rows = [("%d" % mc, mc, usd, "below") for mc, usd in sorted(buys, reverse=True)]
+    rows += [("a%d" % mc, mc, usd, "above") for mc, usd in sorted(above)]
+    for key, mc, usd, kind in rows:
         if key in st["levels"] or st["attempts"].get("b" + key, 0) >= MAX_ATTEMPTS:
             continue
         usd = min(usd, room)
         if usd < 5:
             continue
-        out.append((key, mc, usd))
+        out.append((key, mc, usd, kind))
         room -= usd
     return out
+
+
+BREAKOUT_TICKS = int(os.environ.get("BREAKOUT_TICKS", "3"))     # consecutive quotes at/above the level
+
+
+def breakout_ok(st, key, level, quote_mc, impact_pct, vol_up):
+    """Breakout buy: quote mc >= level on BREAKOUT_TICKS ticks in a row AND 5-min volume rising
+    (vol_up True; None = unknown = no buy), impact guard as for limit buys. Updates the tick counter."""
+    seen = st.setdefault("above_seen", {})
+    if quote_mc is None or quote_mc < level:
+        seen[key] = 0
+        return False
+    seen[key] = seen.get(key, 0) + 1
+    return seen[key] >= BREAKOUT_TICKS and vol_up is True and impact_pct <= MAX_IMPACT_PCT
 
 
 def buy_fires(level_mc, quote_mc, impact_pct):
     return quote_mc is not None and quote_mc <= level_mc and impact_pct <= MAX_IMPACT_PCT
 
 
-def sell_plan(st, tps, stop, time_stop_h, now, sell_mc):
+def sell_plan(st, tps, stop, time_stop_h, now, sell_mc, tps_mc=(), stop_mc=0):
     """What to sell now, given the market cap a sell clip would fill at. Returns (reason, raw tokens) or None.
     Order: full exits (stop / insider) first, then take-profit levels, then the time stop."""
     h = held(st)
@@ -106,11 +127,16 @@ def sell_plan(st, tps, stop, time_stop_h, now, sell_mc):
     if st["exit_all"]:
         return (st["exit_all"], h)
     mult = sell_mc / st["entry_mc"]
-    if stop and mult <= stop:
+    if (stop and mult <= stop) or (stop_mc and sell_mc <= stop_mc):
         return ("stop", h)
     for m, frac in sorted(tps):
         key = "%g" % m
         if key in st["tps"] or mult < m:
+            continue
+        return ("tp" + key, min(h, int(st["tokens_bought"] * frac)))
+    for mc, frac in sorted(tps_mc):                      # absolute market-cap take-profits
+        key = "mc%d" % mc
+        if key in st["tps"] or sell_mc < mc:
             continue
         return ("tp" + key, min(h, int(st["tokens_bought"] * frac)))
     if (time_stop_h and not st["tps"] and not st["time_stop_done"] and st["first_buy_ts"]
@@ -235,6 +261,21 @@ class Chain:
         return None, None
 
 
+PAIR = "2hAZAsB63kGThF2BvhoMxoSUGWk8mvkdWudVXGNLLKQ4"     # main Pumpswap BROK/WBTC pool
+
+
+def vol_rising():
+    """True if the main pool's last-5-min volume x 12 >= its last-hour volume (DexScreener); None if unknown."""
+    try:
+        d = http_json("https://api.dexscreener.com/latest/dex/pairs/solana/" + PAIR)
+        p = (d.get("pairs") or [d.get("pair")])[0]
+        v = p.get("volume") or {}
+        m5, h1 = float(v.get("m5") or 0), float(v.get("h1") or 0)
+        return h1 > 0 and m5 * 12 >= h1
+    except Exception:
+        return None
+
+
 def jup_quote(inp, out, amount):
     q = http_json(JUP + "/swap/v1/quote?" + urllib.parse.urlencode({
         "inputMint": inp, "outputMint": out, "amount": int(amount), "slippageBps": SLIP_BPS}))
@@ -278,36 +319,41 @@ def main(argv):
         sys.exit("ABORT: this script only trades BROK %s" % MINT)
     buys = parse_pairs(args.get("--buy", ""))
     tps = parse_pairs(args.get("--tp", ""))
+    above = parse_pairs(args.get("--buy-above", ""))
+    tps_mc = parse_pairs(args.get("--tp-mc", ""))
+    stop_mc = num(args["--stop-mc"]) if "--stop-mc" in args else 0
     max_usd = float(args.get("--max-usd", "0"))
     stop = float(args.get("--stop", "0"))
     time_stop_h = float(args.get("--time-stop-h", "0"))
     insider_exit = bool(args.get("--insider-exit"))
     armed = bool(args.get("--fire")) and os.environ.get("CONFIRM") == "1"
-    if buys and max_usd <= 0:
+    if (buys or above) and max_usd <= 0:
         sys.exit("ABORT: --max-usd is required with --buy")
     if max_usd > HARD_MAX_USD:
         sys.exit("ABORT: --max-usd %.0f is over the hard cap $%.0f (BROK exit liquidity is ~$150k)"
                  % (max_usd, HARD_MAX_USD))
-    if sum(f for _, f in tps) > 1.0001:
+    if sum(f for _, f in tps) + sum(f for _, f in tps_mc) > 1.0001:
         sys.exit("ABORT: --tp shares add up to more than 1")
     ch = Chain()
     st = load_state()
-    print("brokbuy %s  wallet %s  SOL %.4f  BROK supply %.0f  buys %s  max $%.0f  tp %s  stop %s  time-stop %sh"
+    print("brokbuy %s  wallet %s  SOL %.4f  BROK supply %.0f  buys %s  above %s  max $%.0f  tp %s  tp-mc %s"
+          "  stop-mc %s  stop %s  time-stop %sh"
           "  insider-exit %s  state %s" % ("ARMED" if armed else "DRY RUN (needs --fire + CONFIRM=1)", ch.me,
-                                           ch.sol_balance(), ch.supply, buys, max_usd, tps, stop or "-",
+                                           ch.sol_balance(), ch.supply, buys, above, max_usd, tps, tps_mc,
+                                           stop_mc or "-", stop or "-",
                                            time_stop_h or "-", insider_exit, STATE), flush=True)
     if not st["insider_base"]:
         st["insider_base"] = ch.balances(INSIDERS)
         save_state(st)
     while True:
         try:
-            tick(ch, st, buys, tps, max_usd, stop, time_stop_h, insider_exit, armed)
+            tick(ch, st, buys, tps, max_usd, stop, time_stop_h, insider_exit, armed, above, tps_mc, stop_mc)
         except Exception as e:
             log({"ev": "error", "err": repr(e)[:300]})
         time.sleep(POLL_S)
 
 
-def tick(ch, st, buys, tps, max_usd, stop, time_stop_h, insider_exit, armed):
+def tick(ch, st, buys, tps, max_usd, stop, time_stop_h, insider_exit, armed, above=(), tps_mc=(), stop_mc=0):
     su = sol_usd()
     scale = 10 ** ch.dec
     # insiders
@@ -321,13 +367,14 @@ def tick(ch, st, buys, tps, max_usd, stop, time_stop_h, insider_exit, armed):
             st["exit_all"] = "insider"
             save_state(st)
     # buys (none after an insider alert when --insider-exit is on)
-    orders = [] if (st["exit_all"] or (insider_exit and st.get("insider_alerted"))) else buy_orders(st, buys, max_usd)
+    orders = [] if (st["exit_all"] or (insider_exit and st.get("insider_alerted"))) else buy_orders(st, buys, max_usd, above)
     ref_buy = None
     if orders:
         rl = int(20 / su * 1e9)
         rq = jup_quote(SOL, MINT, rl)
         ref_buy = (rl / 1e9 * su) / (int(rq["outAmount"]) / scale) * ch.supply
-    for key, level, usd in orders:
+    vol_up = vol_rising() if any(o[3] == "above" for o in orders) else None
+    for key, level, usd, kind in orders:
         lam = int(usd / su * 1e9)
         spare = int((ch.sol_balance() - KEEP_SOL) * 1e9)
         if lam > spare:
@@ -338,9 +385,14 @@ def tick(ch, st, buys, tps, max_usd, stop, time_stop_h, insider_exit, armed):
         mc = (lam / 1e9 * su) / (int(q["outAmount"]) / scale) * ch.supply
         jimp = impact(q)                              # Jupiter says ~90-100% when it can't value a token: ignore that
         imp = max(ref_impact(mc, ref_buy, "buy"), jimp if jimp < 90 else 0.0)
-        fires = buy_fires(level, mc, imp)
-        print("buy level $%.0f (%s USD): quote mc $%.0f impact %.2f%% -> %s" % (
-            level, usd, mc, imp, "FIRE" if fires else "wait"), flush=True)
+        if kind == "above":
+            fires = breakout_ok(st, key, level, mc, imp, vol_up)
+        else:
+            fires = buy_fires(level, mc, imp)
+        print("buy %s $%.0f (%s USD): quote mc $%.0f impact %.2f%%%s -> %s" % (
+            "breakout above" if kind == "above" else "at/below", level, usd, mc, imp,
+            "  ticks %d vol_up %s" % (st.get("above_seen", {}).get(key, 0), vol_up) if kind == "above" else "",
+            "FIRE" if fires else "wait"), flush=True)
         if not fires:
             continue
         if not armed:
@@ -374,7 +426,7 @@ def tick(ch, st, buys, tps, max_usd, stop, time_stop_h, insider_exit, armed):
     clip_tok = min(h, max(1, int(CLIP_USD / (ref_sell / ch.supply) * scale)))
     q = jup_quote(MINT, SOL, clip_tok)
     sell_mc = smc(q, clip_tok)
-    plan = sell_plan(st, tps, stop, time_stop_h, time.time(), sell_mc)
+    plan = sell_plan(st, tps, stop, time_stop_h, time.time(), sell_mc, tps_mc, stop_mc)
     print("held %.0f BROK  entry mc $%.0f  sell mc $%.0f (%.2fx)  plan %s" % (
         h / scale, st["entry_mc"], sell_mc, sell_mc / st["entry_mc"], plan), flush=True)
     if not plan:

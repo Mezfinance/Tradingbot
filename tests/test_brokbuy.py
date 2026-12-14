@@ -107,3 +107,52 @@ def test_simulated_run(tmp_path, monkeypatch):
     # restart resumes from the state file
     st2 = b.load_state()
     assert st2["levels"].keys() == st["levels"].keys()
+
+
+def test_breakout_and_mc_tps(tmp_path, monkeypatch):
+    b = load(tmp_path)
+    ch = FakeChain()
+    su = 130.0
+    price = lambda: ch.mc / ch.supply
+
+    def quote(inp, out, amount):
+        if out == b.USDC:
+            return {"outAmount": str(int(su * 1e6)), "inAmount": str(amount)}
+        if inp == b.SOL:
+            return {"inputMint": "SOL", "inAmount": str(amount),
+                    "outAmount": str(int(amount / 1e9 * su / price() * 1e6)), "priceImpactPct": "0.01"}
+        return {"inputMint": "BROK", "inAmount": str(amount),
+                "outAmount": str(int(amount / 1e6 * price() / su * 1e9)), "priceImpactPct": "0.01"}
+
+    vol = {"up": False}
+    monkeypatch.setattr(b, "jup_quote", quote)
+    monkeypatch.setattr(b, "vol_rising", lambda: vol["up"])
+    st = b.new_state()
+    buys, above = [(1300000.0, 150.0), (650000.0, 200.0)], [(2000000.0, 150.0)]
+    tps_mc = [(3e6, 0.25), (8e6, 0.25)]
+    run = lambda: b.tick(ch, st, buys, [], 500, 0.5, 0, True, True, above, tps_mc)
+    ch.mc = 1000000.0
+    run()
+    assert list(st["levels"]) == ["1300000"]           # buy now at ~1M
+    ch.mc = 2100000.0
+    for _ in range(4):
+        run()                                          # above 2M but volume not rising: no breakout buy
+    assert "a2000000" not in st["levels"]
+    vol["up"] = True
+    run()                                              # counter already >= 3 at 2.1M, volume now rising: buys
+    assert "a2000000" in st["levels"] and abs(st["usd_spent"] - 300) < 2
+    ch.mc = 1900000.0
+    run()                                              # dipping under 2M resets nothing that matters now
+    ch.mc = 3100000.0
+    run()
+    assert "mc3000000" in st["tps"]
+    ch.mc = 640000.0
+    run()                                              # 650k dip level fills (cap 500 leaves 200)
+    assert "650000" in st["levels"] and abs(st["usd_spent"] - 500) < 3
+
+
+def test_stop_mc(tmp_path):
+    b = load(tmp_path)
+    st = b.new_state(); st.update(tokens_bought=1000, entry_mc=800000.0, first_buy_ts=1)
+    assert b.sell_plan(st, [], 0, 0, 10, 310000, (), 300000) is None
+    assert b.sell_plan(st, [], 0, 0, 10, 295000, (), 300000) == ("stop", 1000)
