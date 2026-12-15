@@ -6,7 +6,7 @@ Rule (the backtest lead, research/ipo/ipo_stops.py): every non-SPAC US IPO with 
 (bar 125, ~6 months); no stop (a +50% stop is tracked as information only). Paper size per trade = --size % of
 --nav, capped at --adv-pct % of the 5-day median dollar volume ending at the entry bar.
 
-Borrow: IBKR's public shortable file (ftp3.interactivebrokers.com usa.txt, same source as ibkr_log.py) is read on
+Borrow: IBKR's public shortable file (ftp2.interactivebrokers.com usa.txt, same source as ibkr_log.py) is read on
 every `sync`: at entry the fee (%/yr) and shares available are stored with the read time and the lag in days from
 the entry close (entry is booked from bars, so a late sync still books the right price; only the borrow read is
 late). While a position is open every sync appends one borrow row per UTC day; net P&L is shown at 0 / 5% and at
@@ -25,11 +25,21 @@ Commands:
   report                open, closed and upcoming positions, totals vs the backtest (+8.9%/trade at 5% borrow)
   add T DATE USD_M      add an IPO by hand (e.g. if the calendar misses it): add ANT 2026-11-19 81000
   probe                 one calendar month, one bar fetch and one IBKR read, raw replies (check before the first sync)
+
+QQQ hedge (12-16, Jerome said yes after ipo_hedge.py: equal-dollar QQQ took the $10M 1x book from Sharpe ~0.8 to 1.19):
+every position also carries a paper LONG QQQ leg of the same notional, opened at the QQQ close on the short's entry date
+and closed at the QQQ close on its exit date (marked at the short's mark date while open). QQQ closes are dividend-
+adjusted when curl_cffi is installed (ipo_hedge.fetch_etf), else raw closes from the bar sources; DIR/paper/bars/QQQ.json.
+Hedged net = short net + QQQ return - --hcost (0.02% round trip). Looked up by date, so a late sync books the same prices.
 """
 import argparse, datetime as dt, ftplib, io, json, os, statistics, sys, time
+import warnings
+warnings.filterwarnings("ignore", category=DeprecationWarning)  # 12-16: py3.12 utcnow warnings looked like tracebacks in fly logs
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import ipo_short as S  # noqa: E402
+
+HEDGE = "QQQ"
 
 ENTRY_BAR, EXIT_BAR = 62, 125  # close of trading day 63 / 126
 BT_MEAN = 8.9                  # backtest $500M+ d63close 6m no stop, 5% borrow (12-15 OOS run)
@@ -63,22 +73,106 @@ def trading_day(date, n):
         d += dt.timedelta(days=1)
 
 
-def ibkr_read():
-    """-> (read_utc, {sym: (fee, avail, plus)}) or (None, {}) on failure."""
+# 12-16: ftp3 no longer answers (Mac OSError 51, Fly 113); ftp2 is the live host. IPO_IBKR_HOSTS overrides.
+IBKR_HOSTS = [h for h in os.environ.get("IPO_IBKR_HOSTS", "ftp2.interactivebrokers.com,ftp3.interactivebrokers.com").split(",") if h]
+
+
+def _ftp_get(host, verbose):
     buf = io.BytesIO()
+    ftp = ftplib.FTP(timeout=60)
+    ftp.connect(host, 21, timeout=60)
     try:
-        ftp = ftplib.FTP("ftp3.interactivebrokers.com", timeout=60)
+        ftp.login("shortstock", "")
+        ftp.set_pasv(True)
+        ftp.retrbinary("RETR usa.txt", buf.write)
+    finally:
         try:
-            ftp.login("shortstock", "")
-            ftp.retrbinary("RETR usa.txt", buf.write)
-        finally:
-            try:
-                ftp.quit()
-            except Exception:
-                ftp.close()
+            ftp.quit()
+        except Exception:
+            ftp.close()
+    return buf.getvalue()
+
+
+def _fetch_host(host, errs, verbose):
+    """usa.txt from one host: ftplib per IPv4 address, curl -4, ftplib by name; None if all fail."""
+    import socket, subprocess
+    try:
+        v4 = sorted({ai[4][0] for ai in socket.getaddrinfo(host, 21, socket.AF_INET, socket.SOCK_STREAM)})
     except Exception as e:
-        print("IBKR read failed:", repr(e)[:150], flush=True)
+        v4 = []; errs.append(f"dns v4 {e!r}"[:90])
+    if verbose:
+        try:
+            allv = sorted({ai[4][0] for ai in socket.getaddrinfo(host, 21)})
+        except Exception as e:
+            allv = [repr(e)[:60]]
+        print(f"  IBKR host {host}: v4 {v4} all {allv}", flush=True)
+    for ip in v4[:3]:
+        try:
+            data = _ftp_get(ip, verbose)
+            if verbose: print(f"  IBKR ftplib via {ip}: {len(data)} bytes", flush=True)
+            return data
+        except Exception as e:
+            errs.append(f"ftplib {ip} {e!r}"[:90])
+            if verbose: print(f"  IBKR ftplib via {ip} failed: {e!r}"[:140], flush=True)
+    try:
+        r = subprocess.run(["curl", "-4", "-s", "-S", "--max-time", "90", f"ftp://shortstock:@{host}/usa.txt"],
+                           capture_output=True, timeout=120)
+        if r.returncode == 0 and r.stdout:
+            if verbose: print(f"  IBKR curl -4: {len(r.stdout)} bytes", flush=True)
+            return r.stdout
+        errs.append(f"curl rc {r.returncode} {r.stderr[:80]!r}")
+        if verbose: print(f"  IBKR curl -4 failed: rc {r.returncode} {r.stderr[:120]!r}", flush=True)
+    except Exception as e:
+        errs.append(f"curl {e!r}"[:90])
+    try:
+        return _ftp_get(host, verbose)
+    except Exception as e:
+        errs.append(f"ftplib {host} {e!r}"[:90])
+        if verbose: print(f"  IBKR ftplib {host} failed: {e!r}"[:140], flush=True)
+    return None
+
+
+def _fetch_usa(verbose=False):
+    """usa.txt bytes, trying (1) ftplib to each IPv4 address of the host, (2) curl -4 (handles EPSV/PASV quirks),
+    (3) ftplib by hostname, (4) Fly: `fly ssh console -a $IPO_IBKR_FLY (mzfq-drift) -C 'python3 /data/ibkr/ibkr_log.py dump'`
+    (set IPO_IBKR_FLY='' to skip). 12-16: Jerome's Mac got OSError 51 'Network is unreachable' on the plain ftplib call."""
+    import subprocess
+    errs = []
+    for host in IBKR_HOSTS:
+        data = _fetch_host(host, errs, verbose)
+        if data:
+            return data
+    # (4) 12-16: Jerome's network blocks port 21 -> read it on Fly (ibkr_log.py dump) over `fly ssh console`
+    app = os.environ.get("IPO_IBKR_FLY", "mzfq-drift")
+    script = os.environ.get("IPO_IBKR_FLY_SCRIPT", "/data/ibkr/ibkr_log.py")
+    if app:
+        try:
+            r = subprocess.run(["fly", "ssh", "console", "-a", app, "-C", f"python3 {script} dump"],
+                               capture_output=True, timeout=180)
+            out = r.stdout.decode("latin-1")
+            if "=====USA.TXT.GZ.B64=====" in out and "=====END=====" in out:
+                import base64, gzip
+                b64 = out.split("=====USA.TXT.GZ.B64=====", 1)[1].split("=====END=====", 1)[0]
+                data = gzip.decompress(base64.b64decode("".join(b64.split())))
+                if verbose: print(f"  IBKR via Fly {app}: {len(data)} bytes", flush=True)
+                return data
+            msg = (out.strip().splitlines() or [""])[-1][:100] + " " + r.stderr.decode("latin-1").strip()[-100:]
+            errs.append(f"fly {app}: {msg}")
+            if verbose: print(f"  IBKR via Fly {app} failed: rc {r.returncode} {msg}", flush=True)
+        except Exception as e:
+            errs.append(f"fly {e!r}"[:90])
+            if verbose: print(f"  IBKR via Fly failed: {e!r}"[:140], flush=True)
+    raise OSError("; ".join(errs))
+
+
+def ibkr_read(verbose=False):
+    """-> (read_utc, {sym: (fee, avail, plus)}) or (None, {}) on failure."""
+    try:
+        data = _fetch_usa(verbose)
+    except Exception as e:
+        print("IBKR read failed:", str(e)[:400], flush=True)
         return None, {}
+    buf = io.BytesIO(data)
     hdr, out = None, {}
     for ln in buf.getvalue().decode("latin-1").splitlines():
         if ln.startswith("#SYM"):
@@ -194,6 +288,60 @@ def net_real(p):
     return max(-1.0, g - 0.003 - cost) * 100
 
 
+def qqq_closes(d, since):
+    """{date: close} for QQQ from `since`; refetched each sync, saved to DIR/paper/bars/QQQ.json (kept if a fetch fails)."""
+    p = f"{d}/bars/{HEDGE}.json"
+    js = None
+    try:
+        import ipo_hedge
+        js = {"closes": ipo_hedge.fetch_etf(HEDGE, since)["closes"], "adjusted": True}
+    except Exception as e:
+        print(f"  {HEDGE} adjusted fetch failed ({repr(e)[:80]}), trying raw bars", flush=True)
+        b = fetch_bars(HEDGE, since)
+        if b.get("bars"):
+            js = {"closes": [[x[0], x[4]] for x in b["bars"]], "adjusted": False}
+    if js and js["closes"]:
+        save(p, js)
+    js = load(p, {"closes": []})
+    rows = done_bars([[c[0], 0, 0, 0, c[1], 0] for c in js["closes"]])  # no partial-day close while US is open
+    return {r[0]: r[4] for r in rows}
+
+
+def px_on(closes, day):
+    """close on `day` exactly (None if QQQ has no close that day yet)."""
+    return closes.get(day) if day else None
+
+
+def hedge_update(p, q):
+    if p.get("state") not in ("open", "closed") or not p.get("entry_date"):
+        return
+    if p.get("h_exit_px") is not None:
+        return  # hedge leg closed: frozen
+    # re-read both prices each sync: adjusted closes are restated after every QQQ dividend, entry and mark move together
+    v0 = px_on(q, p["entry_date"])
+    if v0 is not None:
+        p["h_entry_px"] = v0
+    end = p.get("exit_date") if p["state"] == "closed" else p.get("mark_date")
+    v = px_on(q, end)
+    if v is not None:
+        p["h_mark_date"], p["h_mark_px"] = end, v
+        if p["state"] == "closed":
+            p["h_exit_px"] = v
+
+
+def hedge_ret(p, hcost):
+    """QQQ leg return % to the exit / last mark, net of hcost; None until both prices exist on the right dates."""
+    end = p.get("exit_date") or p.get("mark_date")
+    if p.get("h_entry_px") is None or p.get("h_mark_date") != end or not p.get("h_mark_px"):
+        return None
+    return (p["h_mark_px"] / p["h_entry_px"] - 1) * 100 - hcost
+
+
+def hedged(v, p, hcost):
+    h = hedge_ret(p, hcost)
+    return None if v is None or h is None else v + h
+
+
 def cmd_sync(a):
     d = f"{a.dir}/paper"
     os.makedirs(f"{d}/bars", exist_ok=True)
@@ -218,6 +366,10 @@ def cmd_sync(a):
             n_new += 1
         if p["state"] in ("closed", "skipped"):
             continue
+        if read_t:  # 12-16 dashboard: latest IBKR fee / shares for every upcoming or open name, each sync
+            f = ib.get(r["t"])
+            p["borrow_now"] = {"read": read_t, "fee": f[0] if f else None, "avail": f[1] if f else None,
+                               "plus": f[2] if f else None, "listed": bool(f)}
         bp = f"{d}/bars/{k}.json"
         b = fetch_bars(r["t"], r["date"])
         if b.get("bars"):
@@ -259,13 +411,24 @@ def cmd_sync(a):
                 p["borrow"].append({"day": today, "read": read_t, "fee": f[0] if f else None,
                                     "avail": f[1] if f else None, "plus": f[2] if f else None})
         time.sleep(a.pace)
+    live = [p for p in book.values() if p["state"] in ("open", "closed") and p.get("entry_date")]
+    n_h = 0
+    if live:
+        since = (dt.date.fromisoformat(min(p["entry_date"] for p in live)) - dt.timedelta(days=5)).isoformat()
+        q = qqq_closes(d, since)
+        for p in live:
+            hedge_update(p, q)
+            n_h += hedge_ret(p, a.hcost) is not None
     save(f"{d}/book.json", book)
     st = [p["state"] for p in book.values()]
     msg = (f"{dt.datetime.utcnow():%Y-%m-%d %H:%M} UTC sync: candidates {len(cands)}, new {n_new}, entries {n_ent}, "
            f"exits {n_exit}; upcoming {st.count('upcoming')} open {st.count('open')} closed {st.count('closed')}; "
-           f"IBKR {'ok ' + str(len(ib)) + ' symbols' if read_t else 'FAILED'}")
+           f"IBKR {'ok ' + str(len(ib)) + ' symbols' if read_t else 'FAILED'}; {HEDGE} hedge priced {n_h}/{len(live)}")
     with open(f"{d}/sync.log", "a") as f:
         f.write(msg + "\n")
+    meta.update(last_sync=dt.datetime.utcnow().isoformat(timespec="seconds") + "Z", last_ibkr=read_t,
+                last_ibkr_n=len(ib), last_msg=msg)
+    save(f"{d}/meta.json", meta)
     print(msg)
 
 
@@ -298,14 +461,21 @@ def cmd_report(a):
             print(f"{'*' if p.get('pre_start') else ' '} {p['t']:<6} in {p['entry_date']} @ {p['entry_px']:.2f}  {end}  net b0 {fmt(net_at(p, 0))} b5 {fmt(net_at(p, 5))} "
                   f"real {fmt(net_real(p))}  max up {p.get('max_up_pct', 0):+.0f}%{'  LIQ' if p.get('liq') else ''}"
                   f"{'  (+50% stop would have hit)' if p.get('stop50_hit') else ''}  size ${p['notional']:,}{' adv-capped' if p.get('adv_capped') else ''}")
+            hr = hedge_ret(p, a.hcost)
+            hq = (f"{HEDGE} long ${p['notional']:,} in @ {p['h_entry_px']:.2f} -> {p.get('h_mark_px', 0):.2f} ({fmt(hr)})  hedged net b5 "
+                  f"{fmt(hedged(net_at(p, 5), p, a.hcost))} real {fmt(hedged(net_real(p), p, a.hcost))}"
+                  if hr is not None else f"{HEDGE} leg: not priced yet (QQQ close for {p.get('exit_date') or p.get('mark_date')} missing)")
             print(f"         {bor}")
+            print(f"         {hq}")
     start = load(f"{a.dir}/paper/meta.json", {}).get("start", "?")
     print(f"\nbook started {start}; '*' = entry day was before the start (price from bars, borrow read late)")
     alld = [p for p in ps if p["state"] == "closed"]
     for tag, done in (("forward", [p for p in alld if not p.get("pre_start")]), ("incl. *", alld)):
         if not done or (tag == "incl. *" and len(done) == len([p for p in alld if not p.get("pre_start")])):
             continue
-        for lbl, fn in (("b0", lambda p: net_at(p, 0)), ("b5", lambda p: net_at(p, 5)), ("real", net_real)):
+        for lbl, fn in (("b0", lambda p: net_at(p, 0)), ("b5", lambda p: net_at(p, 5)), ("real", net_real),
+                        ("QQQ-hedged b5", lambda p: hedged(net_at(p, 5), p, a.hcost)),
+                        ("QQQ-hedged real", lambda p: hedged(net_real(p), p, a.hcost))):
             xs = [v for v in (fn(p) for p in done) if v is not None]
             if xs:
                 print(f"closed {tag} {lbl}: n {len(xs)} mean {statistics.mean(xs):+.1f}% median {statistics.median(xs):+.1f}% "
@@ -339,13 +509,163 @@ def cmd_probe(a):
     t = a.ticker or "AAPL"
     b = fetch_bars(t, (dt.date.today() - dt.timedelta(days=90)).isoformat())
     print(f"bars {t}: {len(b.get('bars', []))} via {b.get('src')}; last {b['bars'][-1] if b.get('bars') else None}")
-    rt, ib = ibkr_read()
+    rt, ib = ibkr_read(verbose=True)
     print(f"IBKR: {'ok ' + str(len(ib)) + ' symbols at ' + rt if rt else 'FAILED'}; {t} -> {ib.get(t)}")
+
+
+# 12-16 Jerome: ANT is in the book from the start on every machine (the chat mangles its date + size on a command line)
+SEED = [{"t": "ANT", "date": "2026-11-19", "usd_m": 81000, "name": "Anthropic"}]
+
+
+def seed(d):
+    os.makedirs(d, exist_ok=True)
+    m = load(f"{d}/manual.json", [])
+    have = {(r["t"], r["date"]) for r in m}
+    add = [{"t": x["t"], "name": x["name"], "ex": "", "px": float("nan"), "sh": float("nan"), "usd": x["usd_m"] * 1e6,
+            "date": x["date"], "id": "manual"} for x in SEED if (x["t"], x["date"]) not in have]
+    if add:
+        save(f"{d}/manual.json", m + add)
+    return len(add)
+
+
+def _clean(v):
+    if isinstance(v, float) and v != v:
+        return None
+    if isinstance(v, dict):
+        return {k: _clean(x) for k, x in v.items()}
+    if isinstance(v, list):
+        return [_clean(x) for x in v]
+    return v
+
+
+def feed(dirpath, hcost=0.02, now=None):
+    """read-only dashboard payload from DIR/paper (book.json, meta.json, sync.log); no network."""
+    d = f"{dirpath}/paper"
+    book = load(f"{d}/book.json", {})
+    meta = load(f"{d}/meta.json", {})
+    rows = []
+    for k, p in book.items():
+        r = {x: p.get(x) for x in ("t", "name", "ipo", "usd_m", "state", "est_entry", "est_exit", "bars", "entry_date",
+                                   "entry_px", "mark_date", "mark_px", "exit_date", "exit_px", "notional", "adv_capped",
+                                   "max_up_pct", "liq", "stop50_hit", "pre_start", "why", "entry_borrow", "borrow_now",
+                                   "h_entry_px", "h_mark_px", "h_mark_date")}
+        r["key"] = k
+        bl = [b for b in p.get("borrow", []) if b.get("fee") is not None]
+        r["borrow_last"] = (p.get("borrow") or [None])[-1]
+        r["borrow_days"] = len(p.get("borrow", []))
+        if p["state"] in ("open", "closed") and p.get("entry_date"):
+            r["net_b0"], r["net_b5"], r["net_real"] = net_at(p, 0), net_at(p, 5), net_real(p)
+            r["qqq_ret"] = hedge_ret(p, hcost)
+            r["hedged_b5"], r["hedged_real"] = hedged(r["net_b5"], p, hcost), hedged(r["net_real"], p, hcost)
+            r["pnl_b5_usd"] = None if r["net_b5"] is None else round(r["net_b5"] / 100 * p["notional"], 2)
+            r["pnl_hedged_b5_usd"] = None if r["hedged_b5"] is None else round(r["hedged_b5"] / 100 * p["notional"], 2)
+            r["fee_avg"] = round(statistics.mean(b["fee"] for b in bl), 3) if bl else None
+        rows.append(r)
+    rows.sort(key=lambda r: (r.get("est_entry") or "", r["t"]))
+    done = [r for r in rows if r["state"] == "closed" and not r.get("pre_start")]
+    summ = {}
+    for lbl in ("net_b0", "net_b5", "net_real", "hedged_b5", "hedged_real"):
+        xs = [r[lbl] for r in done if r.get(lbl) is not None]
+        summ[lbl] = ({"n": len(xs), "mean": statistics.mean(xs), "median": statistics.median(xs),
+                      "win": sum(x > 0 for x in xs) / len(xs) * 100} if xs else {"n": 0})
+    opn = [r for r in rows if r["state"] == "open"]
+    try:
+        with open(f"{d}/sync.log") as f:
+            tail = f.read().splitlines()[-10:]
+    except OSError:
+        tail = []
+    now = time.time() if now is None else now
+    ls = meta.get("last_sync")
+    age = None
+    if ls:
+        try:
+            age = now - dt.datetime.fromisoformat(ls.rstrip("Z")).replace(tzinfo=dt.timezone.utc).timestamp()
+        except ValueError:
+            pass
+    return _clean({
+        "rule": {"min_usd_m": 500, "entry": "short at day-63 close", "exit": "cover at day-126 close", "stop": None,
+                 "hedge": f"long {HEDGE}, same $", "hedge_cost_pct": hcost, "backtest_mean_pct": BT_MEAN,
+                 "backtest_note": "205 trades 2019-26, 95% range +3.0..+13.9% at 5%/yr borrow"},
+        "meta": meta, "sync_age_s": age, "log": tail, "rows": rows, "closed_forward": summ,
+        "open_n": len(opn), "open_notional": sum(r.get("notional") or 0 for r in opn),
+        "open_pnl_b5_usd": sum(r.get("pnl_b5_usd") or 0 for r in opn),
+        "open_pnl_hedged_b5_usd": (sum(r["pnl_hedged_b5_usd"] for r in opn if r.get("pnl_hedged_b5_usd") is not None)
+                                   if any(r.get("pnl_hedged_b5_usd") is not None for r in opn) else None),
+        "built_ts": now})
+
+
+def cmd_serve(a, block=True):
+    """read-only feed on [::]:PORT/api/feed (Fly private network only; the app has no public service)."""
+    import http.server, threading
+    cache = {"t": 0, "body": b"{}"}
+    lock = threading.Lock()
+
+    class H(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            if self.path.split("?")[0] not in ("/api/feed", "/health"):
+                self.send_error(404); return
+            with lock:
+                if time.time() - cache["t"] > 20:
+                    try:
+                        cache["body"] = json.dumps(feed(a.dir, a.hcost)).encode()
+                    except Exception as e:  # noqa: BLE001 (never kill the server on a bad read mid-write)
+                        cache["body"] = json.dumps({"error": repr(e)[:200]}).encode()
+                    cache["t"] = time.time()
+                body = cache["body"] if self.path.startswith("/api/feed") else b'{"ok":true}'
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *x):
+            pass
+
+    import socket
+
+    class Srv(http.server.ThreadingHTTPServer):
+        address_family = socket.AF_INET6  # Fly private network (.internal) is IPv6
+        daemon_threads = True
+    try:
+        srv = Srv(("::", a.port), H)
+    except OSError:  # no IPv6 here (a laptop / sandbox): plain IPv4
+        Srv.address_family = socket.AF_INET
+        srv = Srv(("0.0.0.0", a.port), H)
+    print(f"serving {a.dir}/paper feed on [::]:{a.port}/api/feed", flush=True)
+    if block:
+        srv.serve_forever()
+    else:
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+    return srv
+
+
+def cmd_run(a):
+    """Fly machine loop: seed ANT, serve the feed, sync now and then every day at --at UTC (default 23:15 = 10:15
+    Melbourne AEDT, after the US close; Tue-Sat Melbourne = Mon-Fri UTC). A failed sync retries in 30 min."""
+    n = seed(f"{a.dir}/paper")
+    print(f"seeded {n} manual IPO(s)", flush=True)
+    cmd_serve(a, block=False)
+    hh, mm = (int(x) for x in a.at.split(":"))
+    last_ok = None
+    while True:
+        now = dt.datetime.utcnow()
+        due = now.replace(hour=hh, minute=mm, second=0, microsecond=0)
+        if last_ok is None or (now >= due and last_ok < due):  # last_ok = time of the last good sync
+            try:
+                cmd_sync(a)
+                last_ok = now
+            except Exception as e:  # noqa: BLE001
+                print(f"{now:%Y-%m-%d %H:%M} UTC sync FAILED: {e!r}"[:300], flush=True)
+                with open(f"{a.dir}/paper/sync.log", "a") as f:
+                    f.write(f"{now:%Y-%m-%d %H:%M} UTC sync FAILED: {e!r}"[:300] + "\n")
+                time.sleep(1800)
+                continue
+        time.sleep(60)
 
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("cmd", choices=["sync", "report", "add", "probe"])
+    ap.add_argument("cmd", choices=["sync", "report", "add", "probe", "serve", "run", "seed", "feed"])
     ap.add_argument("args", nargs="*")
     ap.add_argument("--dir", default=os.path.expanduser("~/ipo"))
     ap.add_argument("--min-usd", type=float, default=500)
@@ -354,16 +674,26 @@ def main():
     ap.add_argument("--size", type=float, default=10, help="% of NAV per trade")
     ap.add_argument("--adv-pct", type=float, default=2.0)
     ap.add_argument("--pace", type=float, default=2.0, help="seconds between bar fetches")
+    ap.add_argument("--hcost", type=float, default=0.02, help="QQQ hedge round-trip cost %%")
     ap.add_argument("--name", default="")
+    ap.add_argument("--port", type=int, default=8091, help="serve/run: feed port")
+    ap.add_argument("--at", default="23:15", help="run: daily sync time UTC")
     a = ap.parse_args()
+    if a.cmd == "seed":
+        return print(f"seeded {seed(a.dir + '/paper')} manual IPO(s)")
+    if a.cmd == "feed":
+        return print(json.dumps(feed(a.dir, a.hcost), indent=1)[:4000])
     if a.cmd == "add":
         if len(a.args) != 3:
             ap.error("add T DATE USD_M")
         a.t, a.date, a.usd_m = a.args[0], a.args[1], float(a.args[2])
         return cmd_add(a)
     a.ticker = a.args[0] if a.args else None
-    {"sync": cmd_sync, "report": cmd_report, "probe": cmd_probe}[a.cmd](a)
+    {"sync": cmd_sync, "report": cmd_report, "probe": cmd_probe, "serve": cmd_serve, "run": cmd_run}[a.cmd](a)
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except KeyboardInterrupt:  # 12-16: Fly stops machines with SIGINT; exit quietly, saves are atomic
+        print("stopped (SIGINT)", flush=True)

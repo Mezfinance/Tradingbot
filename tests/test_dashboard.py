@@ -1003,3 +1003,18 @@ def test_drift_feed_is_fetched_and_goes_stale_with_last_data(cfg):
     board.fetch_drift(get=down)
     assert board.drift["stale"] and board.drift["books"][0]["label"] == "BOTH" and "machine updating" in board.drift["error"]
     assert board.live.snapshot()[1]["drift_enabled"] is True
+
+
+def test_ipo_feed_is_fetched_and_goes_stale_with_last_data(cfg):
+    """12-16: the mzfq-ipo paper book (ipo_paper.py run) feeds the IPO shorts tab; a failure keeps the last data."""
+    cfg.ipo_feed_url = "http://mzfq-ipo.internal:8091/api/feed"
+    board = dash.Dashboard(Journal(":memory:"), cfg)
+    board.fetch_ipo(get=lambda url: {"rows": [{"t": "ANT", "state": "upcoming"}], "meta": {}})
+    assert board.ipo["rows"][0]["t"] == "ANT" and board.ipo["stale"] is False and board.ipo_ver == 1
+
+    def down(url):
+        raise ConnectionError("machine updating")
+    board.fetch_ipo(get=down)
+    assert board.ipo["stale"] and board.ipo["rows"][0]["t"] == "ANT" and "machine updating" in board.ipo["error"]
+    assert board.live.snapshot()[1]["ipo_enabled"] is True
+    assert 'id="v-ipo"' in dash.PAGE and "renderIpo" in dash.PAGE
