@@ -102,19 +102,21 @@ def stage_export(a):
         keys.sort()
         key = a.key or keys[-1][0]
         print(f"free disk {shutil.disk_usage(a.out).free/1e9:.1f} GB; downloading {key}", flush=True)
-        gz = db + ".gz"
-        c.download_file(b, key, gz)
-        with gzip.open(gz, "rb") as src, open(db + ".tmp", "wb") as dst:
+        # stream S3 -> gunzip -> file: no .gz copy on disk (peak disk = db size only), constant RAM
+        body = c.get_object(Bucket=b, Key=key)["Body"]
+        with gzip.GzipFile(fileobj=body) as src, open(db + ".tmp", "wb") as dst:
             shutil.copyfileobj(src, dst, 1 << 22)
         os.replace(db + ".tmp", db)
-        os.unlink(gz)
+        print(f"watch.db {os.path.getsize(db)/1e9:.2f} GB", flush=True)
     con = sqlite3.connect(db)
     con.row_factory = sqlite3.Row
     cols = {r[1] for r in con.execute("PRAGMA table_info(watch_launch_live)")}
     want = [c for c in ("pool", "lp_mint", "token_mint", "creator", "create_ts", "notified_ts", "sol_at_decide",
                         "peak_sol", "liq_usd", "pulled_ts", "sol_vault", "token_vault", "score", "rw", "status",
                         "feat") if c in cols]
-    n, lines, days = 0, [], {}
+    n, days = 0, {}
+    tmp = os.path.join(a.out, "pools.jsonl.gz.tmp")
+    fo = gzip.open(tmp, "wt")
     for r in con.execute("SELECT %s FROM watch_launch_live" % ",".join(want)):
         d = dict(r)
         d["t0"] = d.get("create_ts") or d.get("notified_ts")
@@ -124,11 +126,12 @@ def stage_export(a):
             d["feat"] = json.loads(d["feat"]) if d.get("feat") else {}
         except ValueError:
             d["feat"] = {}
-        lines.append(json.dumps(d, separators=(",", ":")))
+        fo.write(json.dumps(d, separators=(",", ":")) + "\n")
         days[time.strftime("%Y-%m-%d", time.gmtime(d["t0"]))] = days.get(
             time.strftime("%Y-%m-%d", time.gmtime(d["t0"])), 0) + 1
         n += 1
-    atomic_write_gz(os.path.join(a.out, "pools.jsonl.gz"), lines)
+    fo.close()
+    os.replace(tmp, os.path.join(a.out, "pools.jsonl.gz"))
     print(f"hand-made pools: {n} over {len(days)} days ({min(days)} .. {max(days)}); "
           f"median/day {sorted(days.values())[len(days)//2]}", flush=True)
     print("wrote", os.path.join(a.out, "pools.jsonl.gz"), flush=True)
