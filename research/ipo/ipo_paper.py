@@ -25,11 +25,19 @@ Commands:
   report                open, closed and upcoming positions, totals vs the backtest (+8.9%/trade at 5% borrow)
   add T DATE USD_M      add an IPO by hand (e.g. if the calendar misses it): add ANT 2026-11-19 81000
   probe                 one calendar month, one bar fetch and one IBKR read, raw replies (check before the first sync)
+
+QQQ hedge (12-16, Jerome said yes after ipo_hedge.py: equal-dollar QQQ took the $10M 1x book from Sharpe ~0.8 to 1.19):
+every position also carries a paper LONG QQQ leg of the same notional, opened at the QQQ close on the short's entry date
+and closed at the QQQ close on its exit date (marked at the short's mark date while open). QQQ closes are dividend-
+adjusted when curl_cffi is installed (ipo_hedge.fetch_etf), else raw closes from the bar sources; DIR/paper/bars/QQQ.json.
+Hedged net = short net + QQQ return - --hcost (0.02% round trip). Looked up by date, so a late sync books the same prices.
 """
 import argparse, datetime as dt, ftplib, io, json, os, statistics, sys, time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import ipo_short as S  # noqa: E402
+
+HEDGE = "QQQ"
 
 ENTRY_BAR, EXIT_BAR = 62, 125  # close of trading day 63 / 126
 BT_MEAN = 8.9                  # backtest $500M+ d63close 6m no stop, 5% borrow (12-15 OOS run)
@@ -194,6 +202,60 @@ def net_real(p):
     return max(-1.0, g - 0.003 - cost) * 100
 
 
+def qqq_closes(d, since):
+    """{date: close} for QQQ from `since`; refetched each sync, saved to DIR/paper/bars/QQQ.json (kept if a fetch fails)."""
+    p = f"{d}/bars/{HEDGE}.json"
+    js = None
+    try:
+        import ipo_hedge
+        js = {"closes": ipo_hedge.fetch_etf(HEDGE, since)["closes"], "adjusted": True}
+    except Exception as e:
+        print(f"  {HEDGE} adjusted fetch failed ({repr(e)[:80]}), trying raw bars", flush=True)
+        b = fetch_bars(HEDGE, since)
+        if b.get("bars"):
+            js = {"closes": [[x[0], x[4]] for x in b["bars"]], "adjusted": False}
+    if js and js["closes"]:
+        save(p, js)
+    js = load(p, {"closes": []})
+    rows = done_bars([[c[0], 0, 0, 0, c[1], 0] for c in js["closes"]])  # no partial-day close while US is open
+    return {r[0]: r[4] for r in rows}
+
+
+def px_on(closes, day):
+    """close on `day` exactly (None if QQQ has no close that day yet)."""
+    return closes.get(day) if day else None
+
+
+def hedge_update(p, q):
+    if p.get("state") not in ("open", "closed") or not p.get("entry_date"):
+        return
+    if p.get("h_exit_px") is not None:
+        return  # hedge leg closed: frozen
+    # re-read both prices each sync: adjusted closes are restated after every QQQ dividend, entry and mark move together
+    v0 = px_on(q, p["entry_date"])
+    if v0 is not None:
+        p["h_entry_px"] = v0
+    end = p.get("exit_date") if p["state"] == "closed" else p.get("mark_date")
+    v = px_on(q, end)
+    if v is not None:
+        p["h_mark_date"], p["h_mark_px"] = end, v
+        if p["state"] == "closed":
+            p["h_exit_px"] = v
+
+
+def hedge_ret(p, hcost):
+    """QQQ leg return % to the exit / last mark, net of hcost; None until both prices exist on the right dates."""
+    end = p.get("exit_date") or p.get("mark_date")
+    if p.get("h_entry_px") is None or p.get("h_mark_date") != end or not p.get("h_mark_px"):
+        return None
+    return (p["h_mark_px"] / p["h_entry_px"] - 1) * 100 - hcost
+
+
+def hedged(v, p, hcost):
+    h = hedge_ret(p, hcost)
+    return None if v is None or h is None else v + h
+
+
 def cmd_sync(a):
     d = f"{a.dir}/paper"
     os.makedirs(f"{d}/bars", exist_ok=True)
@@ -259,11 +321,19 @@ def cmd_sync(a):
                 p["borrow"].append({"day": today, "read": read_t, "fee": f[0] if f else None,
                                     "avail": f[1] if f else None, "plus": f[2] if f else None})
         time.sleep(a.pace)
+    live = [p for p in book.values() if p["state"] in ("open", "closed") and p.get("entry_date")]
+    n_h = 0
+    if live:
+        since = (dt.date.fromisoformat(min(p["entry_date"] for p in live)) - dt.timedelta(days=5)).isoformat()
+        q = qqq_closes(d, since)
+        for p in live:
+            hedge_update(p, q)
+            n_h += hedge_ret(p, a.hcost) is not None
     save(f"{d}/book.json", book)
     st = [p["state"] for p in book.values()]
     msg = (f"{dt.datetime.utcnow():%Y-%m-%d %H:%M} UTC sync: candidates {len(cands)}, new {n_new}, entries {n_ent}, "
            f"exits {n_exit}; upcoming {st.count('upcoming')} open {st.count('open')} closed {st.count('closed')}; "
-           f"IBKR {'ok ' + str(len(ib)) + ' symbols' if read_t else 'FAILED'}")
+           f"IBKR {'ok ' + str(len(ib)) + ' symbols' if read_t else 'FAILED'}; {HEDGE} hedge priced {n_h}/{len(live)}")
     with open(f"{d}/sync.log", "a") as f:
         f.write(msg + "\n")
     print(msg)
@@ -298,14 +368,21 @@ def cmd_report(a):
             print(f"{'*' if p.get('pre_start') else ' '} {p['t']:<6} in {p['entry_date']} @ {p['entry_px']:.2f}  {end}  net b0 {fmt(net_at(p, 0))} b5 {fmt(net_at(p, 5))} "
                   f"real {fmt(net_real(p))}  max up {p.get('max_up_pct', 0):+.0f}%{'  LIQ' if p.get('liq') else ''}"
                   f"{'  (+50% stop would have hit)' if p.get('stop50_hit') else ''}  size ${p['notional']:,}{' adv-capped' if p.get('adv_capped') else ''}")
+            hr = hedge_ret(p, a.hcost)
+            hq = (f"{HEDGE} long ${p['notional']:,} in @ {p['h_entry_px']:.2f} -> {p.get('h_mark_px', 0):.2f} ({fmt(hr)})  hedged net b5 "
+                  f"{fmt(hedged(net_at(p, 5), p, a.hcost))} real {fmt(hedged(net_real(p), p, a.hcost))}"
+                  if hr is not None else f"{HEDGE} leg: not priced yet (QQQ close for {p.get('exit_date') or p.get('mark_date')} missing)")
             print(f"         {bor}")
+            print(f"         {hq}")
     start = load(f"{a.dir}/paper/meta.json", {}).get("start", "?")
     print(f"\nbook started {start}; '*' = entry day was before the start (price from bars, borrow read late)")
     alld = [p for p in ps if p["state"] == "closed"]
     for tag, done in (("forward", [p for p in alld if not p.get("pre_start")]), ("incl. *", alld)):
         if not done or (tag == "incl. *" and len(done) == len([p for p in alld if not p.get("pre_start")])):
             continue
-        for lbl, fn in (("b0", lambda p: net_at(p, 0)), ("b5", lambda p: net_at(p, 5)), ("real", net_real)):
+        for lbl, fn in (("b0", lambda p: net_at(p, 0)), ("b5", lambda p: net_at(p, 5)), ("real", net_real),
+                        ("QQQ-hedged b5", lambda p: hedged(net_at(p, 5), p, a.hcost)),
+                        ("QQQ-hedged real", lambda p: hedged(net_real(p), p, a.hcost))):
             xs = [v for v in (fn(p) for p in done) if v is not None]
             if xs:
                 print(f"closed {tag} {lbl}: n {len(xs)} mean {statistics.mean(xs):+.1f}% median {statistics.median(xs):+.1f}% "
@@ -354,6 +431,7 @@ def main():
     ap.add_argument("--size", type=float, default=10, help="% of NAV per trade")
     ap.add_argument("--adv-pct", type=float, default=2.0)
     ap.add_argument("--pace", type=float, default=2.0, help="seconds between bar fetches")
+    ap.add_argument("--hcost", type=float, default=0.02, help="QQQ hedge round-trip cost %%")
     ap.add_argument("--name", default="")
     a = ap.parse_args()
     if a.cmd == "add":
