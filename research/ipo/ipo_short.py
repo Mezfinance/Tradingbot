@@ -7,14 +7,14 @@ Prices: Yahoo daily bars (split-adjusted). Runs on the Mac (stdlib only); the sa
 Stages (each checkpoints per month / per ticker with .tmp + os.replace; a rerun skips what is saved):
   probe                     one month of the calendar + one ticker's bars, prints the raw fields
   cal   --from 2019-01 --to 2026-11     -> DIR/cal/YYYY-MM.json
-  bars                      -> DIR/bars/<TICKER>.json  (first 120 trading days after pricing)
+  bars                      -> DIR/bars/<TICKER>.json  (first --nbars (260) trading days after pricing)
   report [--cost 0.3] [--out report.txt]
   perps  [--perp-since 2024-01-01]  which IPO tickers have a Bybit / Gate / Hyperliquid perp (12-14: Jerome ruled
          crypto stock perps out; kept for reference)
   sources-probe / iborrow / shvol / si-probe / si / ftd / threshold   free borrow evidence, see ipo_borrow.py
 
 Entries (trading day index from the first bar): d1open (first trade; usually NOT shortable, reference only),
-d1close, d2open, d3close, d5close, d10close. Holds H = 5/10/21/42/63 trading days (~1w/2w/1m/2m/3m), exit at the
+d1close, d2open, d3close, d5close, d10close. Holds H = 5/10/21/42/63/84/105/126 trading days (~1w/2w/1m/2m/3m/4m/5m/6m), exit at the
 close H days after the entry day. Net = short return - round-trip cost - borrow (annual % x calendar days / 365),
 borrow rows 0 / 20 / 50 / 100 % a year. Liquidation: high >= 2x entry anywhere in the hold -> -100%.
 A ticker whose bars stop inside the hold (delisted / acquired) closes at its last close (counted, 'ended').
@@ -39,8 +39,12 @@ NQ_HIST = ("https://api.nasdaq.com/api/quote/{t}/historical?assetclass=stocks&fr
            "&limit=500")
 YAHOO_DEAD = {"n": 0}  # consecutive Yahoo failures; after 3 the run goes straight to Nasdaq
 ENTRIES = [("d1open", 0, "o"), ("d1close", 0, "c"), ("d2open", 1, "o"), ("d3close", 2, "c"),
-           ("d5close", 4, "c"), ("d10close", 9, "c")]
-HOLDS = [5, 10, 21, 42, 63]
+           ("d5close", 4, "c"), ("d10close", 9, "c"),
+           # later entries (Jerome 12-15): 1 month, 3 months, just before / after the usual 180-day lock-up
+           ("d21close", 20, "c"), ("d63close", 62, "c"), ("d120close", 119, "c"), ("d130close", 129, "c")]
+HOLDS = [5, 10, 21, 42, 63, 84, 105, 126]
+NB = {'n': 260, 'win': 387}  # bars kept per IPO / calendar days fetched (H126 from d130close needs 256)
+YAHOO_SRCS = ('ycffi', 'yahoo', 'ycrumb')
 BORROWS = [0, 20, 50, 100]
 NAVS = [300e3, 1e6, 3e6, 10e6, 30e6, 100e6]
 SPAC = re.compile(r"acqui|merger|blank check|spac\b", re.I)
@@ -152,14 +156,14 @@ def _yahoo_parse(js):
         if None in (o, h, l, c):
             continue
         bars.append([dt.datetime.fromtimestamp(x, dt.timezone.utc).date().isoformat(), o, h, l, c, v or 0])
-    return {"bars": bars[:120], "tz": (r.get("meta") or {}).get("exchangeTimezoneName")}
+    return {"bars": bars[:NB['n']], "tz": (r.get("meta") or {}).get("exchangeTimezoneName")}
 
 
 def ycrumb_bars(t, date, verbose=False):
     y = _ycrumb(verbose)
     d0 = dt.date.fromisoformat(date)
     p1 = int(dt.datetime(d0.year, d0.month, d0.day).timestamp()) - 3 * 86400
-    url = BAR_URL.format(host="query1.finance.yahoo.com", t=t.replace(".", "-"), p1=p1, p2=p1 + 200 * 86400)
+    url = BAR_URL.format(host="query1.finance.yahoo.com", t=t.replace(".", "-"), p1=p1, p2=p1 + NB['win'] * 86400)
     url += "&crumb=" + urllib.request.quote(y["crumb"])
     if verbose:
         print("  ycrumb:", url[:140], flush=True)
@@ -191,7 +195,7 @@ def ycffi_bars(t, date, verbose=False):
             pass
     d0 = dt.date.fromisoformat(date)
     p1 = int(dt.datetime(d0.year, d0.month, d0.day).timestamp()) - 3 * 86400
-    url = BAR_URL.format(host="query2.finance.yahoo.com", t=t.replace(".", "-"), p1=p1, p2=p1 + 200 * 86400)
+    url = BAR_URL.format(host="query2.finance.yahoo.com", t=t.replace(".", "-"), p1=p1, p2=p1 + NB['win'] * 86400)
     if verbose:
         print("  ycffi:", url[:140], flush=True)
     try:
@@ -218,7 +222,7 @@ def ycffi_bars(t, date, verbose=False):
 def stooq_bars(t, date, verbose=False):
     d0 = dt.date.fromisoformat(date)
     url = (f"https://stooq.com/q/d/l/?s={t.lower().replace('.', '-')}.us&i=d"
-           f"&d1={(d0 - dt.timedelta(days=3)):%Y%m%d}&d2={(d0 + dt.timedelta(days=200)):%Y%m%d}")
+           f"&d1={(d0 - dt.timedelta(days=3)):%Y%m%d}&d2={(d0 + dt.timedelta(days=NB['win'])):%Y%m%d}")
     if verbose:
         print("  stooq:", url, flush=True)
     raw = get_raw(url, timeout=15, headers={"Accept": "text/csv,*/*"})
@@ -233,14 +237,14 @@ def stooq_bars(t, date, verbose=False):
             bars.append([f[0], float(f[1]), float(f[2]), float(f[3]), float(f[4]), float(f[5]) if len(f) > 5 and f[5] else 0])
         except ValueError:
             continue
-    return {"bars": bars[:120], "src": "stooq"} if bars else {"bars": [], "err": "no_result", "src": "stooq"}
+    return {"bars": bars[:NB['n']], "src": "stooq"} if bars else {"bars": [], "err": "no_result", "src": "stooq"}
 
 
 def nasdaq_bars(t, date, verbose=False):
     """Fallback daily bars from Nasdaq's quote history (raw prices, not split-adjusted; listed tickers only)."""
     d0 = dt.date.fromisoformat(date)
     url = NQ_HIST.format(t=t.replace(".", "-"), d1=(d0 - dt.timedelta(days=3)).isoformat(),
-                         d2=(d0 + dt.timedelta(days=200)).isoformat())
+                         d2=(d0 + dt.timedelta(days=NB['win'])).isoformat())
     if verbose:
         print("  nasdaq:", url, flush=True)
     raw = get_raw(url, timeout=15, headers={"Origin": "https://www.nasdaq.com", "Referer": "https://www.nasdaq.com/"})
@@ -262,7 +266,7 @@ def nasdaq_bars(t, date, verbose=False):
             continue
         bars.append([d, o, h, l, c, v or 0])
     bars.sort()
-    return {"bars": bars[:120], "src": "nasdaq"} if bars else {"bars": [], "err": "no_result", "src": "nasdaq"}
+    return {"bars": bars[:NB['n']], "src": "nasdaq"} if bars else {"bars": [], "err": "no_result", "src": "nasdaq"}
 
 
 TIINGO_URL = "https://api.tiingo.com/tiingo/daily/{t}/prices?startDate={d1}&endDate={d2}&format=json"
@@ -276,7 +280,7 @@ def tiingo_bars(t, date, verbose=False):
         raise SystemExit("tiingo needs a free key: export TIINGO_KEY=... (read -rs TIINGO_KEY; export TIINGO_KEY)")
     d0 = dt.date.fromisoformat(date)
     url = TIINGO_URL.format(t=urllib.parse.quote(t.replace(".", "-").lower()),
-                            d1=(d0 - dt.timedelta(days=3)).isoformat(), d2=(d0 + dt.timedelta(days=200)).isoformat())
+                            d1=(d0 - dt.timedelta(days=3)).isoformat(), d2=(d0 + dt.timedelta(days=NB['win'])).isoformat())
     if verbose:
         print("  tiingo:", url, flush=True)
     try:
@@ -294,7 +298,7 @@ def tiingo_bars(t, date, verbose=False):
         return {"bars": [], "err": str(rows)[:120], "src": "tiingo"}
     bars = [[r["date"][:10], r["open"], r["high"], r["low"], r["close"], r.get("volume") or 0]
             for r in rows if None not in (r.get("open"), r.get("high"), r.get("low"), r.get("close"))]
-    return ({"bars": bars[:120], "src": "tiingo"} if bars
+    return ({"bars": bars[:NB['n']], "src": "tiingo"} if bars
             else {"bars": [], "err": "no_rows", "src": "tiingo"})
 
 
@@ -341,7 +345,7 @@ def fetch_bars(t, date, verbose=False):
 def yahoo_bars(t, date, verbose=False):
     d0 = dt.date.fromisoformat(date)
     p1 = int(dt.datetime(d0.year, d0.month, d0.day).timestamp()) - 3 * 86400
-    p2 = p1 + 200 * 86400
+    p2 = p1 + NB['win'] * 86400
     js, err = None, None
     for host in YAHOO_HOSTS:
         url = BAR_URL.format(host=host, t=t.replace(".", "-"), p1=p1, p2=p2)
@@ -367,7 +371,7 @@ def yahoo_bars(t, date, verbose=False):
         if None in (o, h, l, c):
             continue
         bars.append([dt.datetime.fromtimestamp(x, dt.timezone.utc).date().isoformat(), o, h, l, c, v or 0])
-    return {"bars": bars[:120], "tz": (r.get("meta") or {}).get("exchangeTimezoneName"), "src": "yahoo"}
+    return {"bars": bars[:NB['n']], "tz": (r.get("meta") or {}).get("exchangeTimezoneName"), "src": "yahoo"}
 
 
 SOURCE_ORDER = ["ycffi", "yahoo", "ycrumb", "stooq", "nasdaq"]
@@ -442,13 +446,20 @@ def cmd_bars(a):
     def _need(r):
         p = f"{a.dir}/bars/{r['t']}_{r['date']}.json"
         if not os.path.exists(p):
-            return not a.refill
+            return not (a.refill or a.extend)
+        if a.extend:
+            try: b = json.load(open(p))
+            except Exception: return False
+            same = (b.get("src") == pick) or (b.get("src") in YAHOO_SRCS and pick in YAHOO_SRCS)
+            return same and len(b.get("bars") or []) >= b.get("nb", 120) and b.get("nb", 120) < NB["n"]
         if not a.refill:
             return False
         try: b = json.load(open(p))
         except Exception: return True
         return not b.get("bars") and b.get("src") != pick  # empty and not already tried on this source
     todo = [r for r in U if _need(r)]
+    if a.extend:
+        print(f"extend: refetch files capped below {NB['n']} bars from source {pick}", flush=True)
     if a.refill:
         print("refill: only saved files with no bars, not yet tried on", pick, flush=True)
     print(f"universe {len(U)} non-SPAC, to fetch {len(todo)}", flush=True)
@@ -477,6 +488,12 @@ def cmd_bars(a):
             continue
         except Exception as e:
             print("ERR", r["t"], repr(e)[:120], flush=True); time.sleep(sleep); i += 1; continue
+        if a.extend:
+            prev = json.load(open(f"{a.dir}/bars/{r['t']}_{r['date']}.json"))
+            if len(b["bars"]) < len(prev["bars"]):
+                print(time.strftime("%H:%M:%S"), f"{r['t']} extend gave {len(b['bars'])} < {len(prev['bars'])} bars: kept old", flush=True)
+                i += 1; time.sleep(sleep); continue
+        b["nb"] = NB["n"]
         if a.refill and not b["bars"]:
             prev = json.load(open(f"{a.dir}/bars/{r['t']}_{r['date']}.json"))
             b["err"] = f"{prev.get('src', '?')}: {prev.get('err', '')[:60]} | {pick}: {b.get('err', '')[:60]}"
@@ -523,6 +540,8 @@ def trade(r, bars, ent, H, cost, borrow):
     e = bars[i][1] if fld == "o" else bars[i][4]
     j = i + H; ended = False
     if j >= len(bars):
+        if len(bars) >= r.get("nb", 120):
+            return None  # file stops at the fetch cap, not a delisting: hold not covered
         last = dt.date.fromisoformat(bars[-1][0])
         if (dt.date.today() - last).days < 10:
             return None  # still trading, hold not finished
@@ -559,9 +578,10 @@ def cmd_report(a):
         p = f"{a.dir}/bars/{r['t']}_{r['date']}.json"
         if not os.path.exists(p):
             continue
-        bars = json.load(open(p))["bars"]
+        js = json.load(open(p)); bars = js["bars"]
         if not bars:
             nob += 1; continue
+        r["nb"] = js.get("nb", 120)
         if not (0 <= (dt.date.fromisoformat(bars[0][0]) - dt.date.fromisoformat(r["date"])).days <= 7):
             mism += 1; continue
         r["bars"] = bars
@@ -590,13 +610,13 @@ def cmd_report(a):
             P(line(f"{ent[0]} H{H}", s, boot(trs, "net") if s else None) +
               (f"  liq {sum(t['liq'] for t in trs)} ended {sum(t['ended'] for t in trs)}" if s else ""))
     P("\n== BORROW (annual %) on realistic entries")
-    for e in ("d2open", "d3close", "d5close"):
-        for H in (5, 21):
+    for e in ("d2open", "d3close", "d5close", "d21close", "d63close", "d120close", "d130close"):
+        for H in (5, 21, 63, 126):
             for b in BORROWS:
                 xs = [t["g"] if t["liq"] else t["net"] - b / 100 * t["days"] / 365 for t in grid[(e, H)]]
                 xs = [max(-1.0, x) for x in xs]
                 P(line(f"{e} H{H} b{b}%", stats(xs)))
-    focus = [(e, H) for e in ("d1close", "d3close") for H in (5, 21)]
+    focus = [(e, H) for e in ("d1close", "d3close", "d63close", "d120close") for H in (5, 21, 126)]
     for e, H in focus:
         trs = grid[(e, H)]
         P(f"\n== {e} H{H}: by half-year")
@@ -738,11 +758,14 @@ def main():
     ap.add_argument("--cool-max", type=float, default=3600, help="bars: longest 429 wait")
     ap.add_argument("--start-wait", type=float, default=0, help="bars: seconds to wait before the first request")
     ap.add_argument("--src", default=None, help="bars source: ycffi | yahoo | ycrumb | stooq | nasdaq | tiingo (default: probe's pick)")
+    ap.add_argument("--extend", action="store_true", help="bars: refetch files cut at an older bar cap (120) to --nbars, same source family only")
+    ap.add_argument("--nbars", type=int, default=260, help="bars kept per IPO (260 covers H126 from d130close)")
     ap.add_argument("--refill", action="store_true", help="bars: refetch only saved files with no bars (e.g. --src tiingo for tickers Yahoo purged)")
     ap.add_argument("--probe-ticker", default="RDDT")
     ap.add_argument("--probe-date", default="2024-03-20")
     ap.add_argument("--rps", type=float, default=1.0, help="requests per second for iborrow")
     a = ap.parse_args()
+    NB["n"] = a.nbars; NB["win"] = int(a.nbars * 1.45) + 10
     os.makedirs(a.dir, exist_ok=True)
     a.out = a.out or f"{a.dir}/report.txt"
     fns = {"probe": cmd_probe, "cal": cmd_cal, "bars": cmd_bars, "report": cmd_report, "perps": cmd_perps, "tprobe": cmd_tprobe}

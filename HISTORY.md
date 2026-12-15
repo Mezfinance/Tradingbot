@@ -2,6 +2,10 @@
 
 Full dated status history of this repo, moved verbatim out of CLAUDE.md on 2026-11-28 to keep CLAUDE.md small. Newest entries first. Add detailed entries here; keep only a short summary in CLAUDE.md "Current state".
 
+## 2026-12-15 22:25 UTC: IPO shorts, first report + 6-month holds / later entries
+
+First report (Jerome's Mac, Yahoo + Tiingo bars): 1,655 non-SPAC, 1,449 with bars, 123 no bars, 83 ticker mismatch. Grid at 0 borrow: best d2open H5 +1.6% mean / +0.7% med, 53% win, 90% [+0.3,+3.0]; most cells' 90% ranges straddle 0; long holds have high medians (+8-10% at H63) but means ~0 from 200+ liquidations at +100%. Borrow: d2open H21 +1.1% at 0%, -2.8% at 50%/yr. d1close H5 half-years mixed (2019-20 and 2024 negative, 2022-23 strongly positive). Small deals (< $100M) +1.9%, $1B+ -4.9%; day-1 pop 50%+ +2.6%. Jerome asked for holds up to 6 months and later entries (day 21, day 63, around the 180-day lock-up): HOLDS 84/105/126, ENTRIES d21close/d63close/d120close/d130close, bars to 260 per IPO via `bars --extend` (refetch only files cut at 120). ipo_short.py md5 c43d3c1e. Mock-tested (extend, capped vs ended).
+
 ## 2026-12-15 ~04:35 UTC: shortbook live halt cause + manual BNB row
 
 live_why showed `live_halt` set 12-13 02:41 UTC (NAV read $151 while Bybit funds moved to the copy-trading master), so paper #9 BNB (B upbit, 04:05 UTC) wasn't copied. The key was already on the master (live-check: Bybit $811 ISOLATED_MARGIN, copytrading both; Gate $301); Jerome ran `live-resume` 04:30 UTC (halt null, re-armed). He opened BNB by hand on the master (-0.25 BNB @ 428.53, $107.13, 1x isolated). `research/listings/live_addmanual.py` records it as paper #9's live row so the mirror covers it with the paper close. Lesson: moving money between accounts can trip the $750 NAV floor halt; `live-resume` clears it.
