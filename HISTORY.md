@@ -2,6 +2,10 @@
 
 Full dated status history of this repo, moved verbatim out of CLAUDE.md on 2026-11-28 to keep CLAUDE.md small. Newest entries first. Add detailed entries here; keep only a short summary in CLAUDE.md "Current state".
 
+## 2026-12-15 ~01:15 UTC: race to borrow, borrow-rate spikes vs funding (carrybook/ratefund.py)
+
+Jerome (00:41): if the positive side doesn't work, measure when coins stopped being borrowable and what funding did then, to model when to borrow ahead of deeper negative funding. No exchange publishes borrowable-supply history (only point-in-time pools); our logs: poollog 48 h Binance 12-08..10, borrow_log/borrow_scan ~5 h. Proxy = the borrow RATE, which venues raise as utilisation climbs. `carrybook/ratefund.py` (md5 686f095b, stdlib, read-only): `fetch` universe = Bybit USDT perps >= $500k/day with a borrowable base, Bybit funding 180 d, then for coins whose 24 h settled trail reached <= -0.3%/d Bybit signed interest-rate-history (hourly, 29 d windows) + Binance interestRateHistory (daily, limit 100); per-file resume. `report`: 4 h grid, F trail, ratio = rate / prior-week median; F x ratio table; SPIKE / SPIKE x5 / TREND / BOTH signals one per coin per 48 h with uplift vs same-F baseline and halves; mean F path -72..+72 h around events. Runs on shortbook-paper /data/carry/rf. Results pending.
+
 ## 2026-12-15 ~00:55 UTC: positive-funding carry on every venue + cheap-spot reversion rerun (no borrow)
 
 Jerome: 'I know you assumed the positive side doesn't make much. Pull the data' + 'and perp spot reversion from that side too'. What existed: 12-03 `research/carry/backtest.py` (Bybit unhedged, positive side ~10 events/mo at 1%/d) and `basis_check.py` (hedged, Bybit spot, positive side loses), both only at entry >= 1%/d on Bybit; basisrev 12-08 tape verify split the no-short-spot side out at -$37/d (vs +$637/d borrow side); `study.py --side long-spot` (12-12, md5 b8ada067) never run (helper data gone).
