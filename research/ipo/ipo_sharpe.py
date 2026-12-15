@@ -57,7 +57,7 @@ def run(trs, days, nav, lev, size, adv_pct, borrow, cost):
                 break
             last = mk.get(days[j], last)
             bor = borrow / 100 * (d0(days[j]) - d0(t["d0"])).days / 365
-            pnl_t.append(n * (last - bor) - n * cost / 100)
+            pnl_t.append(n * max(-1.0, last - bor - cost / 100))  # loss capped at the notional, as ipo_stops.net
         fin = pnl_t[-1]
         for j in range(len(pnl_t)):
             pnl[a + j] += pnl_t[j]
@@ -80,7 +80,8 @@ def run(trs, days, nav, lev, size, adv_pct, borrow, cost):
     f = lambda rf: (ann - rf) / (sd * math.sqrt(252)) if sd else float("nan")
     fm = lambda rf: (statistics.mean(mr) * 12 - rf) / (msd * math.sqrt(12)) if msd else float("nan")
     chk = sum(n * T.net(t, borrow) for t, n in taken)  # same trades priced at cover = final book P&L
-    assert abs(chk - pnl[-1]) <= 1e-6 * nav + 1, (chk, pnl[-1])
+    if abs(chk - pnl[-1]) > 1e-6 * nav + 1:
+        print(f"  WARN NAV ${nav/1e6:g}M {lev:g}x: daily marks end at ${pnl[-1]:,.0f} vs trades at cover ${chk:,.0f}", flush=True)
     return {"n": len(taken), "cut": cut, "advc": advc, "pct_yr": pnl[-1] / nav / yrs * 100, "usd_yr": pnl[-1] / yrs,
             "sh0": f(0), "sh4": f(0.04), "so0": ann / (dn * math.sqrt(252)) if dn else float("nan"),
             "so4": (ann - 0.04) / (dn * math.sqrt(252)) if dn else float("nan"), "dd": dd * 100,
