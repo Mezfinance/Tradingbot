@@ -2,6 +2,10 @@
 
 Full dated status history of this repo, moved verbatim out of CLAUDE.md on 2026-11-28 to keep CLAUDE.md small. Newest entries first. Add detailed entries here; keep only a short summary in CLAUDE.md "Current state".
 
+## 2026-12-15 ~04:35 UTC: shortbook live halt cause + manual BNB row
+
+live_why showed `live_halt` set 12-13 02:41 UTC (NAV read $151 while Bybit funds moved to the copy-trading master), so paper #9 BNB (B upbit, 04:05 UTC) wasn't copied. The key was already on the master (live-check: Bybit $811 ISOLATED_MARGIN, copytrading both; Gate $301); Jerome ran `live-resume` 04:30 UTC (halt null, re-armed). He opened BNB by hand on the master (-0.25 BNB @ 428.53, $107.13, 1x isolated). `research/listings/live_addmanual.py` records it as paper #9's live row so the mirror covers it with the paper close. Lesson: moving money between accounts can trip the $750 NAV floor halt; `live-resume` clears it.
+
 ## 2026-12-15 ~04:40 UTC: shortbook live mirror missed a paper short, diagnostic
 
 Jerome: the live trader didn't open the latest shortbook trade (paper is open), suspects the API. `research/listings/live_why.py` (read only) prints the live switches, each recent paper short's live row (a `failed` row's note holds the venue's error) or why there is none, and live/loop events around each entry. Possible causes from the code: NAV read failed (`live_error` step nav: key/permission/IP, e.g. after the copy-trading account switch), `open_short` raised (failed row), `live_halt` set, copy-check skip, or the book missed the 30-min lag window. Fix proposed after Jerome's output; nothing live changed.
