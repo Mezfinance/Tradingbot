@@ -15,6 +15,7 @@ fires only when the price we would actually pay is at or below it.
   stop mc  --stop-mc 300k                   sell everything once a sell would fill at or below this market cap
                                            (no more buys after any stop)
   time     --time-stop-h 72                sell half if no take-profit hit within 72 h of the first buy (0 = off)
+  now      --buy-now-sol 1                 one buy of 1 SOL at the current price (once; impact guard applies)
   insiders --insider-exit                  sell everything when a watched top holder sells >= 25% of its bag
                                            (without the flag it only logs an ALERT)
 
@@ -77,6 +78,10 @@ def new_state():
     return {"levels": {}, "tokens_bought": 0, "tokens_sold": 0, "usd_spent": 0.0, "usd_got": 0.0,
             "entry_mc": None, "first_buy_ts": None, "tps": {}, "time_stop_done": False, "exit_all": None,
             "insider_base": {}, "attempts": {}}
+
+
+def st_usd(st):
+    return st.get("usd_spent", 0.0)
 
 
 def held(st):
@@ -327,6 +332,12 @@ def main(argv):
     time_stop_h = float(args.get("--time-stop-h", "0"))
     insider_exit = bool(args.get("--insider-exit"))
     armed = bool(args.get("--fire")) and os.environ.get("CONFIRM") == "1"
+    if "--buy-now-sol" in args:                       # one market buy of X SOL now (level far above any price)
+        sol_now = float(args["--buy-now-sol"])
+        usd_now = sol_now * sol_usd()
+        buys.append((1e12, usd_now))
+        max_usd = max(max_usd, st_usd(load_state()) + usd_now * 1.01)
+        print("buy-now: %.4f SOL = $%.2f at the live SOL price" % (sol_now, usd_now), flush=True)
     if (buys or above) and max_usd <= 0:
         sys.exit("ABORT: --max-usd is required with --buy")
     if max_usd > HARD_MAX_USD:
