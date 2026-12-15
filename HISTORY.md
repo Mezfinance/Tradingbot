@@ -2,6 +2,11 @@
 
 Full dated status history of this repo, moved verbatim out of CLAUDE.md on 2026-11-28 to keep CLAUDE.md small. Newest entries first. Add detailed entries here; keep only a short summary in CLAUDE.md "Current state".
 
+## 2026-12-15 ~04:20 UTC: dip book sell routes + lasttrade context
+
+- Jerome asked whether the sell uses Helius staked + Sender like the buy: yes (executor RPC + staked + Sender swqos on the first send, same signed tx resent every 0.2 s for 0.8 s on all three; remainder sell executor + staked only). Gaps: no fee escalation (sell at base cu), no re-sign, wall-clock GAP_DELAY_S timing, resends stop after 0.8 s.
+- lasttrade.py md5 8c5e6205: prints the full trades-log row and 14 log lines after every pool match (the `[sell] blind <sig> resent N -> status` line names the sig, not the pool), to tell 'sell sent late' from 'sent on time, lost on fee' for the slot-5 rug. Nothing built for the fix yet.
+
 ## 2026-12-14 ~02:20 UTC: dip book slot-5 rug, lasttrade/trace_trade fixes
 
 - lasttrade.py picked the last landed row (#47 G7XEYTkK, +1.66% hold 2), not the slot-5 rug Jerome stopped the runner for. Now (md5 7f643f8f) it prints the current run's trade table (rows after the last n_trades=1, flags hold >= 5 and true_net < -5%), then traces the hold >= 5 trade, else the worst bal_delta_lam; `--pool PREFIX` still overrides.

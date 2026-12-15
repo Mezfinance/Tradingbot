@@ -39,10 +39,12 @@ r = rows[-1]
 keys = ("pool", "sig_slot", "send_slot", "buy_slot", "sig_to_buy", "land_slots", "hold_slots", "attempt", "exit_path",
         "late_buy", "true_net", "gross", "bal_delta_lam", "n_trades", "net_sol_run", "ts")
 print("ROW", {k: r.get(k) for k in keys}, flush=True)
+print("FULL ROW", json.dumps(r, sort_keys=True), flush=True)
 logs = sorted(glob.glob(os.path.join(D, "dip-measure*.log")), key=os.path.getmtime)[-2:]
-out = subprocess.run(["grep", "-a", "-h", r["pool"][:8]] + logs, capture_output=True, text=True).stdout.splitlines()
+# -A 14: the [sell] blind ... resent N -> status line names the sig, not the pool (12-15)
+out = subprocess.run(["grep", "-a", "-h", "-A", "14", r["pool"][:8]] + logs, capture_output=True, text=True).stdout.splitlines()
 print("== runner log lines for %s (%d)" % (r["pool"][:8], len(out)), flush=True)
-for l in out[-30:]:
+for l in out[-80:]:
     print(l, flush=True)
 print("== on-chain trace", flush=True)
 sys.stdout.flush()
