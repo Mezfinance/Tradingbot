@@ -2,6 +2,10 @@
 
 Full dated status history of this repo, moved verbatim out of CLAUDE.md on 2026-11-28 to keep CLAUDE.md small. Newest entries first. Add detailed entries here; keep only a short summary in CLAUDE.md "Current state".
 
+## 2026-12-15 22:35 UTC: IPO shorts, day-21 / day-63 entries with a 6-month exit (supersedes 22:25 layout)
+
+Jerome: 'I didn't ask for later holds', 'I want to enter at day 21 and day 63 and exit by 6 months', 'just use the study data we have'. `research/ipo/ipo_short.py` md5 22026712: HOLDS back to 5/10/21/42/63 plus `6m` = fixed exit at the close of bar 125 (trading day 126 after listing, `EXIT6M`); a capped 120-bar file exits at its last bar (~day 120, ~5.7 months), a delisted file closes at its last bar ('ended'), a recent IPO still short of the exit is skipped. ENTRIES = d1open..d10close + d21close + d63close (d120close/d130close dropped). Borrow table entries d2open/d3close/d5close/d21close/d63close x H5/H21/H63/H6m; half-year + split + capacity focus d1close/d3close/d21close/d63close x H5/H21/H6m. No refetch needed: Jerome stops the extend run and reruns `report` on ~/ipo. Synthetic test: 260-, 120- and 60-bar files, d63close skips 60-bar files, 60-bar files 'ended'.
+
 ## 2026-12-15 22:25 UTC: IPO shorts, first report + 6-month holds / later entries
 
 First report (Jerome's Mac, Yahoo + Tiingo bars): 1,655 non-SPAC, 1,449 with bars, 123 no bars, 83 ticker mismatch. Grid at 0 borrow: best d2open H5 +1.6% mean / +0.7% med, 53% win, 90% [+0.3,+3.0]; most cells' 90% ranges straddle 0; long holds have high medians (+8-10% at H63) but means ~0 from 200+ liquidations at +100%. Borrow: d2open H21 +1.1% at 0%, -2.8% at 50%/yr. d1close H5 half-years mixed (2019-20 and 2024 negative, 2022-23 strongly positive). Small deals (< $100M) +1.9%, $1B+ -4.9%; day-1 pop 50%+ +2.6%. Jerome asked for holds up to 6 months and later entries (day 21, day 63, around the 180-day lock-up): HOLDS 84/105/126, ENTRIES d21close/d63close/d120close/d130close, bars to 260 per IPO via `bars --extend` (refetch only files cut at 120). ipo_short.py md5 c43d3c1e. Mock-tested (extend, capped vs ended).

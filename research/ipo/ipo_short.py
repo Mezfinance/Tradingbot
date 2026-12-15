@@ -14,8 +14,9 @@ Stages (each checkpoints per month / per ticker with .tmp + os.replace; a rerun 
   sources-probe / iborrow / shvol / si-probe / si / ftd / threshold   free borrow evidence, see ipo_borrow.py
 
 Entries (trading day index from the first bar): d1open (first trade; usually NOT shortable, reference only),
-d1close, d2open, d3close, d5close, d10close. Holds H = 5/10/21/42/63/84/105/126 trading days (~1w/2w/1m/2m/3m/4m/5m/6m), exit at the
-close H days after the entry day. Net = short return - round-trip cost - borrow (annual % x calendar days / 365),
+d1close, d2open, d3close, d5close, d10close, d21close, d63close. Holds H = 5/10/21/42/63 trading days (~1w/2w/1m/2m/3m), exit at the
+close H days after the entry day; H6m = fixed exit ~6 months after listing (close of trading day 126 = bar 125;
+a file cut at the fetch cap before that exits at its last bar, ~day 120). Net = short return - round-trip cost - borrow (annual % x calendar days / 365),
 borrow rows 0 / 20 / 50 / 100 % a year. Liquidation: high >= 2x entry anywhere in the hold -> -100%.
 A ticker whose bars stop inside the hold (delisted / acquired) closes at its last close (counted, 'ended').
 Ticker-reuse guard: the first bar must fall within 7 calendar days of the priced date, else MISMATCH (dropped).
@@ -41,9 +42,10 @@ YAHOO_DEAD = {"n": 0}  # consecutive Yahoo failures; after 3 the run goes straig
 ENTRIES = [("d1open", 0, "o"), ("d1close", 0, "c"), ("d2open", 1, "o"), ("d3close", 2, "c"),
            ("d5close", 4, "c"), ("d10close", 9, "c"),
            # later entries (Jerome 12-15): 1 month, 3 months, just before / after the usual 180-day lock-up
-           ("d21close", 20, "c"), ("d63close", 62, "c"), ("d120close", 119, "c"), ("d130close", 129, "c")]
-HOLDS = [5, 10, 21, 42, 63, 84, 105, 126]
-NB = {'n': 260, 'win': 387}  # bars kept per IPO / calendar days fetched (H126 from d130close needs 256)
+           ("d21close", 20, "c"), ("d63close", 62, "c")]
+HOLDS = [5, 10, 21, 42, 63, "6m"]
+EXIT6M = 125  # bar index of the fixed 6-month exit (trading day 126 after listing)
+NB = {'n': 260, 'win': 387}  # bars kept per IPO / calendar days fetched (old files: 120 bars, enough for the 6m exit)
 YAHOO_SRCS = ('ycffi', 'yahoo', 'ycrumb')
 BORROWS = [0, 20, 50, 100]
 NAVS = [300e3, 1e6, 3e6, 10e6, 30e6, 100e6]
@@ -538,7 +540,14 @@ def trade(r, bars, ent, H, cost, borrow):
     if len(bars) <= i:
         return None
     e = bars[i][1] if fld == "o" else bars[i][4]
-    j = i + H; ended = False
+    if H == "6m":
+        j = EXIT6M; ended = False
+        if j >= len(bars) and len(bars) >= r.get("nb", 120):
+            j = len(bars) - 1  # capped file (old 120-bar fetch): exit at its last bar, ~day 120
+        if j <= i:
+            return None
+    else:
+        j = i + H; ended = False
     if j >= len(bars):
         if len(bars) >= r.get("nb", 120):
             return None  # file stops at the fetch cap, not a delisting: hold not covered
@@ -610,13 +619,13 @@ def cmd_report(a):
             P(line(f"{ent[0]} H{H}", s, boot(trs, "net") if s else None) +
               (f"  liq {sum(t['liq'] for t in trs)} ended {sum(t['ended'] for t in trs)}" if s else ""))
     P("\n== BORROW (annual %) on realistic entries")
-    for e in ("d2open", "d3close", "d5close", "d21close", "d63close", "d120close", "d130close"):
-        for H in (5, 21, 63, 126):
+    for e in ("d2open", "d3close", "d5close", "d21close", "d63close"):
+        for H in (5, 21, 63, "6m"):
             for b in BORROWS:
                 xs = [t["g"] if t["liq"] else t["net"] - b / 100 * t["days"] / 365 for t in grid[(e, H)]]
                 xs = [max(-1.0, x) for x in xs]
                 P(line(f"{e} H{H} b{b}%", stats(xs)))
-    focus = [(e, H) for e in ("d1close", "d3close", "d63close", "d120close") for H in (5, 21, 126)]
+    focus = [(e, H) for e in ("d1close", "d3close", "d21close", "d63close") for H in (5, 21, "6m")]
     for e, H in focus:
         trs = grid[(e, H)]
         P(f"\n== {e} H{H}: by half-year")
@@ -759,7 +768,7 @@ def main():
     ap.add_argument("--start-wait", type=float, default=0, help="bars: seconds to wait before the first request")
     ap.add_argument("--src", default=None, help="bars source: ycffi | yahoo | ycrumb | stooq | nasdaq | tiingo (default: probe's pick)")
     ap.add_argument("--extend", action="store_true", help="bars: refetch files cut at an older bar cap (120) to --nbars, same source family only")
-    ap.add_argument("--nbars", type=int, default=260, help="bars kept per IPO (260 covers H126 from d130close)")
+    ap.add_argument("--nbars", type=int, default=260, help="bars kept per IPO (120 is enough for the 6-month exit)")
     ap.add_argument("--refill", action="store_true", help="bars: refetch only saved files with no bars (e.g. --src tiingo for tickers Yahoo purged)")
     ap.add_argument("--probe-ticker", default="RDDT")
     ap.add_argument("--probe-date", default="2024-03-20")
