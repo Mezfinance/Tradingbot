@@ -16,7 +16,7 @@ USD: BTC / SOL hourly closes from Binance's public market-data API; BROK price f
 Steps (resumable, every page / tx saved to DIR as it lands, .tmp + os.replace):
   python3 brokliq.py run [--dir ~/brokliq] [--max-calls 40000] [--scan-max 20000]
   python3 brokliq.py report [--dir ~/brokliq]          (offline; reads the saved data)
-Key: HELIUS_KEY / HELIUS_MAIN_KEY / HELIUS_API_KEY env, else the api-key in sandwich.RPC (box executor url).
+Key: HELIUS_KEY / HELIUS_MAIN_KEY env, else the api-key in sandwich.RPC (box executor url = main key), else HELIUS_API_KEY.
 Stdlib only. Read-only: no transactions are sent.
 """
 import json, os, sys, time, urllib.parse, urllib.request
@@ -63,16 +63,18 @@ def http_json(url, payload=None, timeout=30):
 
 
 def helius_key():
-    for k in ("HELIUS_KEY", "HELIUS_MAIN_KEY", "HELIUS_API_KEY"):
+    for k in ("HELIUS_KEY", "HELIUS_MAIN_KEY"):
         if os.environ.get(k):
             return os.environ[k], k
-    try:
+    try:                                  # box executor url = the main key (same as brokbuy.py)
         import sandwich as S
         q = urllib.parse.parse_qs(urllib.parse.urlparse(str(getattr(S, "RPC", "") or "")).query)
         if q.get("api-key"):
             return q["api-key"][0], "sandwich.RPC"
     except Exception:
         pass
+    if os.environ.get("HELIUS_API_KEY"):
+        return os.environ["HELIUS_API_KEY"], "HELIUS_API_KEY"
     sys.exit("ABORT: no Helius key (set HELIUS_KEY, or run on the box with PYTHONPATH=/root/ls)")
 
 
