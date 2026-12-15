@@ -2,6 +2,10 @@
 
 Full dated status history of this repo, moved verbatim out of CLAUDE.md on 2026-11-28 to keep CLAUDE.md small. Newest entries first. Add detailed entries here; keep only a short summary in CLAUDE.md "Current state".
 
+## 2026-12-15 22:55 UTC: IPO shorts, $1B+ deals only
+
+Coordinator: in the 6-month report $1B+ deals were the best bucket (d63close H6m +10.5% mean / +14.7% median / 72% win, d21close +9.2%, before borrow, n 92, ~12/yr; big IPOs usually borrow at ~1-5%/yr). Jerome 'yes' to the stop/borrow/by-year test on $1B+ only. `ipo_stops.py` md5 d92d3d24: `--entries`, `--borrows`, `--key-borrow` flags; fix: the 5-day ADV window read bars[i-4:i+1], empty for entries before bar 4 (d3close book skipped every trade), now bars[max(0,i-4):i+1]. Run: `--min-usd 1000 --entries d3close,d21close,d63close --borrows 0,2,5,10,20 --key-borrow 5 --out ~/ipo/stops_1b.txt`.
+
 ## 2026-12-15 22:50 UTC: IPO shorts follow-up: big deals, late entry, 6-month exit, stops
 
 Coordinator read of the 6-month report: 6-month exits only +1-2%/trade mean (median +12-15% but ~1 in 5 doubles), negative at 20%/yr borrow, capacity lines needed 7-20x NAV open, regime swings (2021-22 big, 2019H2-2020 and 2025H1 -15..-30%/trade); lead = d63close H6m (157 liqs, about half) with deals >= $100M positive (+5..+10%). Jerome: 'sure, let's test that one'. New `research/ipo/ipo_stops.py` md5 95fcb543 (reads saved bars only): deals >= $100M, d21close / d63close -> 6-month exit, stops none/+30/+50/+75 (gap through the stop fills at the open), borrow 0/20/50, bootstrap, half-years, per-year + leave-one-year-out, 1x-NAV book (open notional capped at NAV) $0.3M-$100M, worst 10 -> ~/ipo/stops.txt. Synthetic test only.

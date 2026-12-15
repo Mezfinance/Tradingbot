@@ -24,9 +24,11 @@ import sys
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import ipo_short as S  # noqa: E402
 
+ENTRIES_ALL = {"d2open": None, "d3close": 2, "d5close": 4, "d10close": 9, "d21close": 20, "d63close": 62}
 ENTRIES = [("d21close", 20), ("d63close", 62)]
 STOPS = [None, 0.30, 0.50, 0.75]
 BORROWS = [0, 20, 50]
+KEYB = 20  # borrow used for the year / leave-one-year-out table
 EXIT = S.EXIT6M  # bar 125
 
 
@@ -79,7 +81,7 @@ def trade(r, i, stop, cost):
             break
     g = max(-1.0, (e - x) / e)
     days = (dt.date.fromisoformat(bars[k][0]) - dt.date.fromisoformat(bars[i][0])).days
-    adv = statistics.median([b[4] * b[5] for b in bars[i - 4:i + 1]] or [0])
+    adv = statistics.median([b[4] * b[5] for b in bars[max(0, i - 4):i + 1]] or [0])
     return {"g": g, "c": cost / 100, "days": days, "hit": hit, "ended": ended, "date": r["date"],
             "d0": bars[i][0], "d1": bars[k][0], "adv": adv, "t": r["t"]}
 
@@ -124,12 +126,19 @@ def main():
     ap.add_argument("--size", type=float, default=10, help="% of NAV per trade")
     ap.add_argument("--adv-pct", type=float, default=2.0)
     ap.add_argument("--out", default=None)
+    ap.add_argument("--entries", default="d21close,d63close", help="close entries: d3close,d5close,d10close,d21close,d63close")
+    ap.add_argument("--borrows", default="0,20,50", help="borrow rows, %%/yr")
+    ap.add_argument("--key-borrow", type=float, default=20, help="borrow for the half-year (2nd), year and LOYO tables")
     a = ap.parse_args()
+    global ENTRIES, BORROWS, KEYB
+    ENTRIES = [(e, ENTRIES_ALL[e]) for e in a.entries.split(",") if ENTRIES_ALL.get(e) is not None]
+    BORROWS = [float(x) for x in a.borrows.split(",")]
+    KEYB = a.key_borrow
     out = a.out or f"{a.dir}/stops.txt"
     data = load(a.dir, a.min_usd)
     L = []
     P = L.append
-    P(f"IPO short follow-up  deal >= ${a.min_usd:.0f}M, entry d21close/d63close, exit ~6 months (bar {EXIT}), "
+    P(f"IPO short follow-up  deal >= ${a.min_usd:.0f}M, entry {'/'.join(e for e, _ in ENTRIES)}, exit ~6 months (bar {EXIT}), "
       f"cost {a.cost}%  {S.time.strftime('%Y-%m-%d %H:%M UTC', S.time.gmtime())}")
     P(f"IPOs with bars: {len(data)}  ({data[0]['date'] if data else '-'} .. {data[-1]['date'] if data else '-'})")
     res = {}
@@ -142,15 +151,15 @@ def main():
             xs = [net(t, b) for t in trs]
             st = S.stats(xs)
             if not st:
-                P(f"  {en} {lbl_stop(s)} b{b}%  n 0"); continue
+                P(f"  {en} {lbl_stop(s)} b{b:g}%  n 0"); continue
             for t, x in zip(trs, xs):
                 t["_n"] = x
             rng = S.boot(trs, "_n")
-            P(S.line(f"{en} {lbl_stop(s):<11} b{b}%", st, rng) +
+            P(S.line(f"{en} {lbl_stop(s):<11} b{b:g}%", st, rng) +
               f"  stops {sum(t['hit'] for t in trs)} ended {sum(t['ended'] for t in trs)}")
         P("")
-    for b in (0, 20):
-        P(f"\n== HALF-YEARS (borrow {b}%/yr): mean net % (n)")
+    for b in sorted({BORROWS[0], KEYB}):
+        P(f"\n== HALF-YEARS (borrow {b:g}%/yr): mean net % (n)")
         hs = sorted({S.half(t["date"]) for trs in res.values() for t in trs})
         P("  " + f"{'':<24}" + "".join(f"{h:>13}" for h in hs))
         for (en, s), trs in res.items():
@@ -160,11 +169,11 @@ def main():
             cells = "".join(f"{statistics.mean(by[h])*100:+7.1f}({len(by[h]):>3})" if h in by else f"{'-':>13}" for h in hs)
             pos = sum(statistics.mean(v) > 0 for v in by.values())
             P(f"  {en + ' ' + lbl_stop(s):<24}{cells}   {pos}/{len(by)} halves > 0")
-    P("\n== YEARS + LEAVE-ONE-YEAR-OUT (borrow 20%/yr): per-year mean (n) | mean of all OTHER years")
+    P(f"\n== YEARS + LEAVE-ONE-YEAR-OUT (borrow {KEYB:g}%/yr): per-year mean (n) | mean of all OTHER years")
     for (en, s), trs in res.items():
         by = {}
         for t in trs:
-            by.setdefault(t["date"][:4], []).append(net(t, 20))
+            by.setdefault(t["date"][:4], []).append(net(t, KEYB))
         parts, loyo = [], []
         for y in sorted(by):
             rest = [x for yy, v in by.items() if yy != y for x in v]
@@ -174,18 +183,19 @@ def main():
         P(f"  {en + ' ' + lbl_stop(s):<24} worst LOYO {min(loyo)*100 if loyo else float('nan'):+.1f}%   " + "  ".join(parts))
     P(f"\n== BOOK: fixed NAV, {a.size:.0f}% NAV per trade capped at {a.adv_pct}% of 5-day median $ vol, "
       f"total open notional <= 1x NAV, P&L at cover (simple, not compounded)")
-    for b in (0, 20, 50):
-        P(f"  -- borrow {b}%/yr")
+    for b in BORROWS:
+        P(f"  -- borrow {b:g}%/yr")
         for (en, s), trs in res.items():
             row = []
             for nav in S.NAVS:
                 py, tk, cut, sk, dd = book(trs, b, nav, a.size, a.adv_pct)
                 row.append(f"${nav/1e6:g}M {py/nav*100:+6.1f}%/yr dd{dd*100:+5.0f}% ({tk} tk, {cut} cut, {sk} skip)")
             P(f"  {en + ' ' + lbl_stop(s):<24} " + " | ".join(row))
-    P("\n== WORST 10 (d63close, stop +50%, borrow 20%)")
-    trs = sorted(res[("d63close", 0.50)], key=lambda t: net(t, 20))[:10]
+    wk = (ENTRIES[-1][0], 0.50)
+    P(f"\n== WORST 10 ({wk[0]}, stop +50%, borrow {KEYB:g}%)")
+    trs = sorted(res[wk], key=lambda t: net(t, KEYB))[:10]
     for t in trs:
-        P(f"  {t['t']:<6} IPO {t['date']} in {t['d0']} out {t['d1']} {net(t, 20)*100:+6.1f}% "
+        P(f"  {t['t']:<6} IPO {t['date']} in {t['d0']} out {t['d1']} {net(t, KEYB)*100:+6.1f}% "
           f"{'STOP' if t['hit'] else ('ended' if t['ended'] else '')}")
     txt = "\n".join(L)
     print(txt)
