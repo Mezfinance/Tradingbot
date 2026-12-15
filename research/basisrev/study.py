@@ -235,6 +235,8 @@ def do_pair(base, kind, ma, ra, ca, qa, mb, rb, cb, qb, only=None):
     hs = (sa["hs"] if sa else ma["hs_tk"]) + (sb["hs"] if sb else mb["hs_tk"])
     spread = 2 * hs if not math.isnan(hs) else 0.01
     cap = size_cap(sa, sb, a.slip_cap / 100, a.max_usd)
+    if (not sa or not sb) and a.flat_usd:
+        cap = min(a.flat_usd, a.max_usd)  # no order books yet: fixed size for $/day (no depth check)
     half_idx = n // 2
     name = f"{base} {ma['m']}/{mb['m']}"
     borrow_ok_a = base in a.borrow.get(ma["m"].split("_")[0], ())
@@ -363,6 +365,7 @@ def main():
     ap.add_argument("--borrow-pd", type=float, default=0.44, help="%%/day borrow on a short spot leg (carry study median)")
     ap.add_argument("--slip-cap", type=float, default=0.5, help="%% of size the 4-side book walk may cost")
     ap.add_argument("--max-usd", type=float, default=100_000)
+    ap.add_argument("--flat-usd", type=float, default=0, help="size for pairs with no book snapshot (0 = skip $ for them); for runs before books are fetched")
     ap.add_argument("--min-n", type=int, default=30)
     ap.add_argument("--top", type=int, default=25)
     ap.add_argument("--save-trades", default="")
