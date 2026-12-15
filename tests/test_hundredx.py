@@ -50,7 +50,7 @@ def make_db(path, n=400, seed=3):
 
 def test_export_outcome_report(tmp_path, capsys):
     winners = make_db(tmp_path / "watch.db")
-    hx.main(["export", "--out", str(tmp_path), "--db", str(tmp_path / "watch.db"), "--ages", "60"])
+    hx.main(["export", "--out", str(tmp_path), "--db", str(tmp_path / "watch.db"), "--ages", "60", "--chunk-days", "5"])
     rows = [json.loads(x) for x in gzip.open(tmp_path / "rows_60.jsonl.gz", "rt")]
     assert rows and all(r["mint"].endswith("pump") for r in rows)
     with open(tmp_path / "outcomes.jsonl", "w") as fh:
@@ -66,10 +66,26 @@ def test_export_outcome_report(tmp_path, capsys):
     assert "buy" in out.split("RULES picked on H1")[1].split("\n")[3]  # planted factor is the top rule
 
     # pre-graduation checkpoint: curve rows, outcome read on the graduated pool
-    hx.main(["export", "--out", str(tmp_path), "--db", str(tmp_path / "watch.db"), "--ages", "15", "--curve-only"])
+    hx.main(["export", "--out", str(tmp_path), "--db", str(tmp_path / "watch.db"), "--ages", "15", "--curve-only", "--chunk-days", "5"])
     cur = [json.loads(x) for x in gzip.open(tmp_path / "rows_curve_15.jsonl.gz", "rt")]
     assert cur and all(r["graduated"] == 1 and r["out_pool"].startswith("P") for r in cur)
     hx.main(["report", "--dir", str(tmp_path), "--age", "15", "--universe", "curve", "--min-n", "10",
              "--mcap-lo", "20000"])
     out = capsys.readouterr().out
     assert "pre-graduation" in out and "later graduated" in out and "RULES picked on H2" in out
+
+
+def test_export_windows_match_whole_and_resume(tmp_path):
+    """Windowed export = one-window export (same rows), and a rerun skips finished windows."""
+    make_db(tmp_path / "watch.db")
+    a, b = tmp_path / "a", tmp_path / "b"
+    hx.main(["export", "--out", str(a), "--db", str(tmp_path / "watch.db"), "--ages", "60", "--chunk-days", "100"])
+    hx.main(["export", "--out", str(b), "--db", str(tmp_path / "watch.db"), "--ages", "60", "--chunk-days", "3"])
+    for f in ("rows_60.jsonl.gz", "rows_curve_60.jsonl.gz"):
+        ra = sorted(json.loads(x)["pool"] for x in gzip.open(a / f, "rt"))
+        rb = sorted(json.loads(x)["pool"] for x in gzip.open(b / f, "rt"))
+        assert ra == rb
+    assert len(list((b / "parts").iterdir())) > 4 and not list(b.glob("slim_*.db"))
+    (b / "rows_60.jsonl.gz").unlink()
+    hx.main(["export", "--out", str(b), "--db", str(tmp_path / "watch.db"), "--ages", "60", "--chunk-days", "3"])
+    assert (b / "rows_60.jsonl.gz").exists()

@@ -13,6 +13,11 @@ Stages (each resumable; every file written atomically or appended line by line):
   export   (Fly helper, needs /app + bucket secrets) newest watch.db backup -> DIR/rows_<age>.jsonl.gz
            (graduation pools only, one row per mint, features + p0/mcap0/liq0 + 24 h labels)
            python hx.py export --out /tmp/hx [--ages 60,1440] [--since-days N] [--key watch/watch-...db.gz]
+           [--chunk-days 7] [--warmup-days 3]: 12-15 the whole-DB build was OOM-killed on an 8 GB helper (4.9 GB
+           watch.db), so each 7-day window of pool creation times runs in its own process on a slim copy of the DB
+           (window pools + same-mint pools + --warmup-days of look-back history), writes DIR/parts/*_wNN files
+           atomically and deletes its slim copy; a rerun skips finished windows; parts are joined at the end.
+           Look-back features (developer record, theme heat) see --warmup-days of history, not the whole file.
            also DIR/rows_curve_<age>.jsonl.gz = PRE-graduation checkpoint (12-15, Jerome): pump.fun bonding-curve
            pools (the watcher kept a stable 20% sample of curves) at <age> min after the curve was created whose
            market cap then was >= --curve-min-mcap (default $20k; graduation is ~$70k), tagged graduated 0/1;
@@ -36,6 +41,8 @@ import math
 import os
 import random
 import shutil
+import sqlite3
+import subprocess
 import sys
 import time
 import urllib.error
@@ -128,58 +135,164 @@ def stage_export(a):
     days = max(1.0, (hi - lo) / DAY)
     print(f"graduation pools (first per mint): {len(grads)} = {len(grads)/days:.0f}/day; by dex {by_dex}", flush=True)
 
-    since = (hi - a.since_days * DAY) if a.since_days else None
-    grad_of = {m: v[0] for m, v in first_pool.items()}
-    shared = {}
-    for age in [int(x) for x in a.ages.split(",")]:
-        cpath = os.path.join(a.out, f"rows_curve_{age}.jsonl.gz")
-        path = os.path.join(a.out, f"rows_{age}.jsonl.gz")
-        if os.path.exists(cpath) and (a.curve_only or os.path.exists(path)):
-            print(f"age {age}: {cpath} exists, skipped", flush=True)
-            continue
-        t0 = time.time()
-        rows = wa.build_dataset(store, age, shared=shared, since=since)
-        snaps = shared["snaps"]
-        cur = []
-        for r in rows:
-            if r.get("dex") != "pump-fun":
-                continue
-            d = snaps[r["pool"]][age][1]
-            mc = d.get("mcap") or d.get("fdv")
-            try:
-                mc = float(mc)
-            except (TypeError, ValueError):
-                continue
-            if mc < a.curve_min_mcap:
-                continue
-            r["p0"], r["mcap0"], r["liq0"] = d.get("price"), mc, d.get("liq")
-            r["out_pool"] = grad_of.get(r["mint"]) or r["pool"]
-            r["graduated"] = int(r["mint"] in grad_of)
-            cur.append(json.dumps(r, default=str))
-        atomic_write_gz(cpath, cur)
-        ng = sum('"graduated": 1' in x for x in cur)
-        print(f"age {age}: {len(cur)} curve pools >= ${a.curve_min_mcap:,.0f} at {age} min, {ng} later graduated "
-              f"-> {cpath} ({time.time()-t0:.0f} s)", flush=True)
-        if a.curve_only:
-            continue
-        if os.path.exists(path):
-            print(f"age {age}: {path} exists, skipped (delete it to rebuild)", flush=True)
-            continue
-        out = []
-        for r in rows:
-            if r["pool"] not in grads:
-                continue
-            d = snaps[r["pool"]][age][1]
-            r["p0"], r["mcap0"], r["liq0"] = d.get("price"), d.get("mcap") or d.get("fdv"), d.get("liq")
-            out.append(json.dumps(r, default=str))
-        atomic_write_gz(path, out)
-        print(f"age {age}: {len(rows)} rows, {len(out)} graduations -> {path} "
-              f"({os.path.getsize(path)/1e6:.1f} MB, {time.time()-t0:.0f} s)", flush=True)
-    # the pool list for the outcome stage (all graduations, whatever age they have rows at)
+    # pool list for the outcome stage (all graduations) + grad_of for the window workers
     plist = os.path.join(a.out, "grads.jsonl.gz")
     atomic_write_gz(plist, [json.dumps({"pool": p, "mint": m, "dex": d, "created_ts": t})
                             for m, (p, d, t) in first_pool.items()])
+    now = wa.data_now(store)
+    store.db.close()
+    del store, first_pool, grads, pad_mints
+    ages = [int(x) for x in a.ages.split(",")]
+    start = (hi - a.since_days * DAY) if a.since_days else lo
+    step = a.chunk_days * DAY
+    wins = []
+    w0 = start
+    while w0 <= hi:
+        wins.append((len(wins), w0, min(w0 + step, hi + 1)))
+        w0 += step
+    print(f"{len(wins)} windows of {a.chunk_days:g} days (each in its own process; finished parts are kept, "
+          f"a rerun resumes); {mem()}", flush=True)
+    for k, w0, w1 in wins:
+        if all(os.path.exists(f) for age in ages for f in part_files(a.out, k, age, a.curve_only)):
+            print(f"window {k}: done earlier, skipped", flush=True)
+            continue
+        cmd = [sys.executable, "-u", os.path.abspath(__file__), "export-window", "--src", db, "--out", a.out,
+               "--k", str(k), "--lo", repr(w0), "--hi", repr(w1), "--now", repr(now), "--ages", a.ages,
+               "--curve-min-mcap", repr(a.curve_min_mcap), "--warmup-days", repr(a.warmup_days)] + (["--curve-only"] if a.curve_only else [])
+        t0 = time.time()
+        rc = subprocess.call(cmd)
+        if rc != 0:
+            why = ("killed by signal 9: almost always OUT OF MEMORY; rerun the same command with a smaller "
+                   "--chunk-days (finished windows are kept)") if rc in (-9, 137) else f"exit code {rc}"
+            raise SystemExit(f"window {k} failed after {time.time()-t0:.0f} s: {why}")
+    for age in ages:
+        for kind in (["curve"] if a.curve_only else ["curve", "grad"]):
+            final = os.path.join(a.out, f"rows_curve_{age}.jsonl.gz" if kind == "curve" else f"rows_{age}.jsonl.gz")
+            n = 0
+
+            def lines():
+                nonlocal n
+                for k, _w0, _w1 in wins:
+                    f = part_files(a.out, k, age, False)[0 if kind == "curve" else 1]
+                    with gzip.open(f, "rt") as fh:
+                        for ln in fh:
+                            n += 1
+                            yield ln.rstrip("\n")
+            atomic_write_gz(final, lines())
+            print(f"age {age}: {n} {kind} rows -> {final} ({os.path.getsize(final)/1e6:.1f} MB)", flush=True)
     print(f"wrote {plist}\ndone", flush=True)
+
+
+def mem():
+    """Resident memory now and peak (Linux), for the log."""
+    try:
+        d = dict(ln.split(":", 1) for ln in open("/proc/self/status") if ":" in ln)
+        return f"RSS {int(d['VmRSS'].split()[0])/1e6:.2f} GB (peak {int(d['VmHWM'].split()[0])/1e6:.2f} GB)"
+    except (OSError, KeyError, ValueError):
+        return "RSS ?"
+
+
+def part_files(out, k, age, curve_only):
+    c = os.path.join(out, "parts", f"curve_{age}_w{k:02d}.jsonl.gz")
+    g = os.path.join(out, "parts", f"grad_{age}_w{k:02d}.jsonl.gz")
+    return [c] if curve_only else [c, g]
+
+
+def slim_db(src, dst, lo, hi):
+    """Copy of watch.db holding only pools created in [lo, hi) plus every other pool of the same mints (rows of
+    every table with a pool column); attention lists cut to [lo, hi + 3 days]; other tables copied whole.
+    build_dataset then loads one window instead of the whole 5 GB file."""
+    tmp = dst + ".tmp"
+    for f in (tmp, tmp + "-journal"):
+        if os.path.exists(f):
+            os.unlink(f)
+    con = sqlite3.connect(tmp)
+    con.execute("PRAGMA journal_mode=OFF")
+    con.execute("PRAGMA synchronous=OFF")
+    con.execute("ATTACH DATABASE ? AS s", (src,))
+    con.execute("CREATE TEMP TABLE wm AS SELECT DISTINCT mint FROM s.watch_pools "
+                "WHERE created_ts >= ? AND created_ts < ? AND mint IS NOT NULL", (lo, hi))
+    con.execute("CREATE TEMP TABLE pp(pool TEXT PRIMARY KEY)")
+    con.execute("INSERT OR IGNORE INTO pp SELECT pool FROM s.watch_pools WHERE created_ts >= ? AND created_ts < ?",
+                (lo, hi))
+    con.execute("INSERT OR IGNORE INTO pp SELECT pool FROM s.watch_pools WHERE mint IN (SELECT mint FROM wm)")
+    objs = con.execute("SELECT type, name, tbl_name, sql FROM s.sqlite_master WHERE sql IS NOT NULL").fetchall()
+    for typ, name, _tbl, sql in objs:
+        if typ != "table" or name.startswith("sqlite_"):
+            continue
+        con.execute(sql)
+        cols = [r[1] for r in con.execute(f'PRAGMA s.table_info("{name}")')]
+        if "pool" in cols:
+            con.execute(f'INSERT INTO main."{name}" SELECT * FROM s."{name}" WHERE pool IN (SELECT pool FROM pp)')
+        elif name == "watch_lists":
+            con.execute('INSERT INTO main.watch_lists SELECT * FROM s.watch_lists WHERE ts >= ? AND ts <= ?',
+                        (lo, hi + 3 * DAY))
+        else:
+            con.execute(f'INSERT INTO main."{name}" SELECT * FROM s."{name}"')
+        con.commit()
+    for typ, name, _tbl, sql in objs:
+        if typ == "index" and not name.startswith("sqlite_"):
+            con.execute(sql)
+    n = con.execute("SELECT COUNT(*) FROM pp").fetchone()[0]
+    con.commit()
+    con.execute("DETACH DATABASE s")
+    con.close()
+    os.replace(tmp, dst)
+    return n
+
+
+def stage_export_window(a):
+    """One window [lo, hi) of pool creation times, in its own process so its memory is returned at exit."""
+    sys.path.insert(0, "/app")
+    from tradingbot.watcher import WatchStore
+    from tradingbot import watch_analysis as wa
+    os.makedirs(os.path.join(a.out, "parts"), exist_ok=True)
+    k, lo, hi = a.k, a.lo, a.hi
+    tag = f"window {k} ({time.strftime('%m-%d', time.gmtime(lo))}..{time.strftime('%m-%d', time.gmtime(hi))})"
+    grad_of = {r["mint"]: r["pool"] for r in read_jsonl(os.path.join(a.out, "grads.jsonl.gz"))}
+    grads = set(grad_of.values())
+    slim = os.path.join(a.out, f"slim_w{k:02d}.db")
+    t0 = time.time()
+    if not os.path.exists(slim):  # look-back history (developer record, theme heat): --warmup-days before lo
+        n = slim_db(a.src, slim, lo - a.warmup_days * DAY, hi)
+        print(f"{tag}: slim db {os.path.getsize(slim)/1e9:.2f} GB, {n} pools ({time.time()-t0:.0f} s)", flush=True)
+    store = WatchStore(slim)
+    shared = {}
+    for age in [int(x) for x in a.ages.split(",")]:
+        files = part_files(a.out, k, age, a.curve_only)
+        if all(os.path.exists(f) for f in files):
+            continue
+        t1 = time.time()
+        rows = wa.build_dataset(store, age, now=a.now, shared=shared, since=lo - a.warmup_days * DAY)
+        rows = [r for r in rows if lo <= r["created_ts"] < hi]  # mint siblings outside the window belong elsewhere
+        snaps = shared["snaps"]
+        cur, out = [], []
+        for r in rows:
+            d = snaps[r["pool"]][age][1]
+            if r.get("dex") == "pump-fun":
+                mc = d.get("mcap") or d.get("fdv")
+                try:
+                    mc = float(mc)
+                except (TypeError, ValueError):
+                    continue
+                if mc < a.curve_min_mcap:
+                    continue
+                c = dict(r)
+                c["p0"], c["mcap0"], c["liq0"] = d.get("price"), mc, d.get("liq")
+                c["out_pool"] = grad_of.get(r["mint"]) or r["pool"]
+                c["graduated"] = int(r["mint"] in grad_of)
+                cur.append(json.dumps(c, default=str))
+            elif r["pool"] in grads:
+                r["p0"], r["mcap0"], r["liq0"] = d.get("price"), d.get("mcap") or d.get("fdv"), d.get("liq")
+                out.append(json.dumps(r, default=str))
+        if not a.curve_only:
+            atomic_write_gz(files[1], out)
+        atomic_write_gz(files[0], cur)  # written last: its presence marks the age done
+        print(f"{tag} age {age}: {len(rows)} rows, {len(out)} graduations, {len(cur)} curves >= "
+              f"${a.curve_min_mcap:,.0f} ({time.time()-t1:.0f} s, {mem()})", flush=True)
+    store.db.close()
+    if all(os.path.exists(f) for age in a.ages.split(",") for f in part_files(a.out, k, int(age), a.curve_only)):
+        os.unlink(slim)
 
 
 # ---------------------------------------------------------------- outcome (GeckoTerminal daily candles)
@@ -513,6 +626,19 @@ def main(argv=None):
     e.add_argument("--since-days", type=float, default=0)
     e.add_argument("--curve-min-mcap", type=float, default=20000)
     e.add_argument("--curve-only", action="store_true")
+    e.add_argument("--chunk-days", type=float, default=7, help="pool-creation window per process (memory)")
+    e.add_argument("--warmup-days", type=float, default=3, help="look-back history loaded before each window")
+    w = sub.add_parser("export-window")  # internal: one window, started by export
+    w.add_argument("--src", required=True)
+    w.add_argument("--out", required=True)
+    w.add_argument("--k", type=int, required=True)
+    w.add_argument("--lo", type=float, required=True)
+    w.add_argument("--hi", type=float, required=True)
+    w.add_argument("--now", type=float, required=True)
+    w.add_argument("--ages", required=True)
+    w.add_argument("--curve-min-mcap", type=float, default=20000)
+    w.add_argument("--curve-only", action="store_true")
+    w.add_argument("--warmup-days", type=float, default=3)
     o = sub.add_parser("outcome")
     o.add_argument("--dir", default="/tmp/hx")
     o.add_argument("--pace", type=float, default=2.2)
@@ -533,7 +659,7 @@ def main(argv=None):
     a = ap.parse_args(argv)
     if a.cmd == "report" and a.fee is None:
         a.fee = 0.036 if a.universe == "curve" else 0.02  # pump.fun curve fees measured 12-05: 1.93% buy + 1.66% sell
-    {"export": stage_export, "outcome": stage_outcome, "report": stage_report}[a.cmd](a)
+    {"export": stage_export, "export-window": stage_export_window, "outcome": stage_outcome, "report": stage_report}[a.cmd](a)
 
 
 if __name__ == "__main__":
