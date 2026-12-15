@@ -2,6 +2,10 @@
 
 Full dated status history of this repo, moved verbatim out of CLAUDE.md on 2026-11-28 to keep CLAUDE.md small. Newest entries first. Add detailed entries here; keep only a short summary in CLAUDE.md "Current state".
 
+## 2026-12-15 22:40 UTC: IPO LONG report
+
+Jerome: 'what about longs, can we see what happens there in a separate report?'. `ipo_short.py` md5 29a9c467: `report --side long` flips every trade to a 1x cash long on the same entries/holds/H6m, net = (exit - entry)/entry - 0.3% cost, no borrow, no liquidation (floor -100%), borrow table and iBorrowDesk/FINRA sections skipped, written to DIR/report_long.txt (short report.txt untouched). Synthetic check: long = -short - cost per cell.
+
 ## 2026-12-15 22:35 UTC: IPO shorts, day-21 / day-63 entries with a 6-month exit (supersedes 22:25 layout)
 
 Jerome: 'I didn't ask for later holds', 'I want to enter at day 21 and day 63 and exit by 6 months', 'just use the study data we have'. `research/ipo/ipo_short.py` md5 22026712: HOLDS back to 5/10/21/42/63 plus `6m` = fixed exit at the close of bar 125 (trading day 126 after listing, `EXIT6M`); a capped 120-bar file exits at its last bar (~day 120, ~5.7 months), a delisted file closes at its last bar ('ended'), a recent IPO still short of the exit is skipped. ENTRIES = d1open..d10close + d21close + d63close (d120close/d130close dropped). Borrow table entries d2open/d3close/d5close/d21close/d63close x H5/H21/H63/H6m; half-year + split + capacity focus d1close/d3close/d21close/d63close x H5/H21/H6m. No refetch needed: Jerome stops the extend run and reruns `report` on ~/ipo. Synthetic test: 260-, 120- and 60-bar files, d63close skips 60-bar files, 60-bar files 'ended'.

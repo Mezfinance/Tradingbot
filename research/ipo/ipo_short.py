@@ -44,6 +44,7 @@ ENTRIES = [("d1open", 0, "o"), ("d1close", 0, "c"), ("d2open", 1, "o"), ("d3clos
            # later entries (Jerome 12-15): 1 month, 3 months, just before / after the usual 180-day lock-up
            ("d21close", 20, "c"), ("d63close", 62, "c")]
 HOLDS = [5, 10, 21, 42, 63, "6m"]
+SIDE = {"long": False}  # report --side long flips every trade to a 1x cash long
 EXIT6M = 125  # bar index of the fixed 6-month exit (trading day 126 after listing)
 NB = {'n': 260, 'win': 387}  # bars kept per IPO / calendar days fetched (old files: 120 bars, enough for the 6m exit)
 YAHOO_SRCS = ('ycffi', 'yahoo', 'ycrumb')
@@ -559,9 +560,12 @@ def trade(r, bars, ent, H, cost, borrow):
     hi = max([b[2] for b in path] or [e])
     x = bars[j][4]
     days = (dt.date.fromisoformat(bars[j][0]) - dt.date.fromisoformat(bars[i][0])).days
+    adv = statistics.median([b[4] * b[5] for b in bars[i:i + 5]])
+    if SIDE["long"]:  # 1x cash long: no liquidation, no borrow, loss floor -100%
+        g = (x - e) / e
+        return {"g": g, "net": max(-1.0, g - cost / 100), "ended": ended, "liq": False, "adv": adv, "days": days}
     g = -1.0 if hi >= 2 * e else (e - x) / e
     net = max(-1.0, g - cost / 100 - borrow / 100 * days / 365)
-    adv = statistics.median([b[4] * b[5] for b in bars[i:i + 5]])
     return {"g": g, "net": net, "ended": ended, "liq": hi >= 2 * e, "adv": adv, "days": days}
 
 
@@ -598,9 +602,10 @@ def cmd_report(a):
         data.append(r)
     out = []
     P = out.append
-    P(f"IPO short backtest  {time.strftime('%Y-%m-%d %H:%M UTC', time.gmtime())}")
+    P(f"IPO {'LONG' if SIDE['long'] else 'short'} backtest  {time.strftime('%Y-%m-%d %H:%M UTC', time.gmtime())}")
     P(f"universe non-SPAC {len(U)}; with bars {len(data)}; no bars {nob}; ticker mismatch {mism}; "
-      f"cost {a.cost}% round trip; 1x, +100% = liquidated")
+      f"cost {a.cost}% round trip; " + ("LONG 1x cash, no borrow, no liquidation" if SIDE["long"]
+                                          else "SHORT 1x, +100% = liquidated"))
     sel = [r for r in data if (r["usd"] != r["usd"] or r["usd"] >= a.min_usd * 1e6) and
            (r["px"] != r["px"] or r["px"] >= a.min_px)]
     P(f"filter: deal >= ${a.min_usd:.0f}M (or unknown), offer >= ${a.min_px}: {len(sel)} IPOs, "
@@ -618,8 +623,8 @@ def cmd_report(a):
             s = stats([t["net"] for t in trs])
             P(line(f"{ent[0]} H{H}", s, boot(trs, "net") if s else None) +
               (f"  liq {sum(t['liq'] for t in trs)} ended {sum(t['ended'] for t in trs)}" if s else ""))
-    P("\n== BORROW (annual %) on realistic entries")
-    for e in ("d2open", "d3close", "d5close", "d21close", "d63close"):
+    P("\n== BORROW (annual %) on realistic entries" + (": n/a for longs" if SIDE["long"] else ""))
+    for e in (() if SIDE["long"] else ("d2open", "d3close", "d5close", "d21close", "d63close")):
         for H in (5, 21, 63, "6m"):
             for b in BORROWS:
                 xs = [t["g"] if t["liq"] else t["net"] - b / 100 * t["days"] / 365 for t in grid[(e, H)]]
@@ -668,8 +673,11 @@ def cmd_report(a):
                 cur += n; pk = max(pk, cur)
             P(f"    NAV ${nav/1e6:>6.1f}M  ${pnl/ys/1e3:>8.0f}k/yr  = {pnl/ys/nav*100:+6.1f}%/yr (simple)  "
               f"peak open notional {pk/nav*100:.0f}% of NAV")
-    import ipo_borrow
-    ipo_borrow.report_extra(a, sel, grid, P, line, stats, boot, trade)
+    if SIDE["long"]:
+        P("  (long report: no borrow)")
+    else:
+        import ipo_borrow
+        ipo_borrow.report_extra(a, sel, grid, P, line, stats, boot, trade)
     txt = "\n".join(out)
     print(txt)
     tmp = a.out + ".tmp"
@@ -762,6 +770,8 @@ def main():
     ap.add_argument("--min-px", type=float, default=0, help="min offer price $")
     ap.add_argument("--adv-pct", type=float, default=2.0)
     ap.add_argument("--out", default=None)
+    ap.add_argument("--side", choices=["short", "long"], default="short",
+                    help="report only: long = same grid as 1x cash longs (cost, no borrow), default file report_long.txt")
     ap.add_argument("--perp-since", default="2024-01-01")
     ap.add_argument("--cool", type=float, default=600, help="bars: seconds to wait after a 429 (doubles)")
     ap.add_argument("--cool-max", type=float, default=3600, help="bars: longest 429 wait")
@@ -776,7 +786,8 @@ def main():
     a = ap.parse_args()
     NB["n"] = a.nbars; NB["win"] = int(a.nbars * 1.45) + 10
     os.makedirs(a.dir, exist_ok=True)
-    a.out = a.out or f"{a.dir}/report.txt"
+    SIDE["long"] = a.side == "long"
+    a.out = a.out or f"{a.dir}/report{'_long' if SIDE['long'] else ''}.txt"
     fns = {"probe": cmd_probe, "cal": cmd_cal, "bars": cmd_bars, "report": cmd_report, "perps": cmd_perps, "tprobe": cmd_tprobe}
     fns.update({n: borrow_stage(n) for n in BORROW_STAGES})
     fns[a.stage](a)
