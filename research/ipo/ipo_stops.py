@@ -31,6 +31,7 @@ STOPS = [None, 0.30, 0.50, 0.75]
 BORROWS = [0, 20, 50]
 KEYB = 20  # borrow used for the year / leave-one-year-out table
 EXIT = S.EXIT6M  # bar 125
+CAP_NAVS = [1e6, 2e6, 3e6, 5e6, 10e6, 20e6, 30e6, 50e6, 100e6]
 
 
 def load(d, min_usd, max_usd=0):
@@ -220,6 +221,22 @@ def main():
                 py, tk, cut, sk, dd = book(trs, b, nav, a.size, a.adv_pct)
                 row.append(f"${nav/1e6:g}M {py/nav*100:+6.1f}%/yr dd{dd*100:+5.0f}% ({tk} tk, {cut} cut, {sk} skip)")
             P(f"  {en + ' ' + lbl_stop(s):<24} " + " | ".join(row))
+    # capacity: how far NAV can grow before the ADV cap cuts per-trade size (room cap ignored here)
+    P(f"\n== CAPACITY (full edge = trades sized at {a.size:.0f}% NAV, not cut by the {a.adv_pct}% ADV cap; borrow {KEYB:g}%/yr)")
+    P("   adv-cut = share of trades the ADV cap cuts; fill = summed ADV-capped size / summed wanted size;")
+    P("   $/yr = 1x-NAV book P&L per year (room cap on), %/yr of NAV")
+    for (en, s), trs in res.items():
+        if s is not None and s != 0.50:
+            continue
+        P(f"  {en} {lbl_stop(s)}  n {len(trs)}")
+        for nav in CAP_NAVS:
+            want = a.size / 100 * nav
+            caps = [min(want, a.adv_pct / 100 * t["adv"]) for t in trs]
+            ac = sum(c < want for c in caps)
+            fill = sum(caps) / (want * len(trs)) if trs else 0
+            py, tk, cut, sk, dd = book(trs, KEYB, nav, a.size, a.adv_pct)
+            P(f"    ${nav/1e6:>5g}M  adv-cut {ac/max(1,len(trs))*100:5.1f}%  fill {fill*100:5.1f}%  "
+              f"${py/1e6:6.2f}M/yr {py/nav*100:+6.1f}%/yr dd{dd*100:+5.0f}%")
     wk = (ENTRIES[-1][0], 0.50)
     P(f"\n== WORST 10 ({wk[0]}, stop +50%, borrow {KEYB:g}%)")
     trs = sorted(res[wk], key=lambda t: net(t, KEYB))[:10]

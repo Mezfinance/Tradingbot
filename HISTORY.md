@@ -2,6 +2,10 @@
 
 Full dated status history of this repo, moved verbatim out of CLAUDE.md on 2026-11-28 to keep CLAUDE.md small. Newest entries first. Add detailed entries here; keep only a short summary in CLAUDE.md "Current state".
 
+## 2026-12-15 23:50 UTC: IPO shorts, $500M+ passes; capacity section
+
+OOS result (via coordinator): $500M-1B bucket alone +8.5%/trade, 95% [+2.3, +14.2]; all deals >= $500M: 205 trades (~26/yr), +8.9%, 95% [+3.0, +13.9] at 5% borrow (d63close, 6-month exit, no stop); $1.5B row dips but overlaps. Jerome: go on a forward paper book for $500M+ IPOs (log live IBKR borrow at each entry) and asked the full-edge capacity. `ipo_stops.py` (md5 d179886a) adds CAPACITY: per NAV $1M..$100M the share of trades cut by the 2% ADV cap, fill ratio (ADV-capped size / wanted size), $/yr and %/yr of the 1x-NAV book, at the key borrow. Note the 1x-NAV room cap binds before ADV at small NAV (~26 trades/yr x 6-month hold x 10% NAV = ~130% wanted).
+
 ## 2026-12-15 23:45 UTC: IPO shorts, out-of-sample deal-size checks
 
 $1B+ result (Jerome's Mac, via coordinator): d63close, 6-month exit, no stop, 5% borrow: +9.4% mean, +13.6% median, 71% win, 95% [+1.8, +16.3], P(mean>0) 99%, leave-one-year-out worst +5.3%, 10/15 halves positive, +6% at 20% borrow, 1x-NAV book ~+11%/yr DD -26% to ~$10M; 92 trades (~12/yr). $1B was picked after seeing results (best of ~60 rows), so Jerome approved out-of-sample checks: `ipo_stops.py --max-usd` (md5 ef8138e5) caps deal size for a bucket test; runs = $500M-1B alone, then floors $500M / $800M / $1.5B / $2B, entries d21/d63close, borrows 0/5/20 (stop rows none/30/50/75 print by default). Synthetic check passed.
