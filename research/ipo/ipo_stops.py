@@ -33,13 +33,15 @@ KEYB = 20  # borrow used for the year / leave-one-year-out table
 EXIT = S.EXIT6M  # bar 125
 
 
-def load(d, min_usd):
+def load(d, min_usd, max_usd=0):
     out = []
     for r in S.universe(d):
         if r["spac"]:
             continue
         if not (r["usd"] == r["usd"] and r["usd"] >= min_usd * 1e6):
-            continue  # unknown deal size is left out here
+            continue
+        if max_usd and r["usd"] >= max_usd * 1e6:
+            continue  # bucket cap (--max-usd)
         p = f"{d}/bars/{r['t']}_{r['date']}.json"
         if not os.path.exists(p):
             continue
@@ -143,6 +145,7 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--dir", default=os.path.expanduser("~/ipo"))
     ap.add_argument("--min-usd", type=float, default=100, help="min deal size $M (unknown size left out)")
+    ap.add_argument("--max-usd", type=float, default=0, help="deal size below this $M (0 = no cap; bucket test)")
     ap.add_argument("--cost", type=float, default=0.3)
     ap.add_argument("--size", type=float, default=10, help="% of NAV per trade")
     ap.add_argument("--adv-pct", type=float, default=2.0)
@@ -156,10 +159,10 @@ def main():
     BORROWS = [float(x) for x in a.borrows.split(",")]
     KEYB = a.key_borrow
     out = a.out or f"{a.dir}/stops.txt"
-    data = load(a.dir, a.min_usd)
+    data = load(a.dir, a.min_usd, a.max_usd)
     L = []
     P = L.append
-    P(f"IPO short follow-up  deal >= ${a.min_usd:.0f}M, entry {'/'.join(e for e, _ in ENTRIES)}, exit ~6 months (bar {EXIT}), "
+    P(f"IPO short follow-up  deal >= ${a.min_usd:.0f}M{(' and < $%.0fM' % a.max_usd) if a.max_usd else ''}, entry {'/'.join(e for e, _ in ENTRIES)}, exit ~6 months (bar {EXIT}), "
       f"cost {a.cost}%  {S.time.strftime('%Y-%m-%d %H:%M UTC', S.time.gmtime())}")
     P(f"IPOs with bars: {len(data)}  ({data[0]['date'] if data else '-'} .. {data[-1]['date'] if data else '-'})")
     res = {}
