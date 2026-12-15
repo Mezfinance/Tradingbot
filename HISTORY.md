@@ -2,6 +2,10 @@
 
 Full dated status history of this repo, moved verbatim out of CLAUDE.md on 2026-11-28 to keep CLAUDE.md small. Newest entries first. Add detailed entries here; keep only a short summary in CLAUDE.md "Current state".
 
+## 2026-12-15 ~02:30 UTC: cheap-spot study on partial bars (study.py --flat-usd)
+
+Jerome: run the long-spot study on what ~/br already has (Bybit, Binance, MEXC done; Bitget/OKX partial; no books yet) beside the fetch chain. study.py reads only bar files that exist (written atomically) and works without books.jsonl.gz, but size cap = 0 for every pair without a book, so $/day was 0. New `--flat-usd X` (md5 b05a99de) sizes those pairs at X for $/day; spread falls back to the universe ticker half-spread; no depth check, so $/day is an upper bound. Per-trade %, halves and walk-forward are unaffected.
+
 ## 2026-12-15 ~01:32 UTC: positive-funding carry RESULT: dead
 
 posfund (120 d, 623 coins, 7 venues, spot priced on 2,394 of 7,096 trades at 0.03%/d): median net is negative at every bar (-0.20..-0.38%), win 18-38% below 0.5%/d. Best cell 0.1%/d all venues: +0.18% mean, 34% win, fixed $10k book $3.9/day (+14%/yr), but without UP/ESPORTS/CAT -$3.4/day; on Jerome's venues $2.8/day, ex-top3 -$2.3. 0.2%/d and up: first half positive, second half negative (0.5%/d second half basis -4.17%, -$20/d). Funding paid +0.2-0.4% per trade, and fees plus spot spread take ~0.4%; the positive basis mean comes from a few coins. Positive side closed; don't re-propose. Pending: cheap-spot reversion (study_long.out), ratefund.
