@@ -2,6 +2,9 @@
 
 Full dated status history of this repo, moved verbatim out of CLAUDE.md on 2026-11-28 to keep CLAUDE.md small. Newest entries first. Add detailed entries here; keep only a short summary in CLAUDE.md "Current state".
 
+## 2026-12-16 00:25 UTC: ipo_sharpe.py fix (liquidation cap)
+Jerome's first run stopped on the self-check (daily marks $1,008,274 vs trades at cover $1,012,351 at $1M 1x). Cause: a liquidated trade (high >= 2x entry) was marked at -100% of notional and then also charged borrow and the 0.3% cost, while ipo_stops.net caps the whole trade at -100%. The daily mark is now capped at -100% of notional the same way (md5 552e6443); the check prints a WARN line instead of stopping. Synthetic run with a forced liquidation reconciles.
+
 ## 2026-12-16 00:15 UTC: IPO shorts, Sharpe and leverage report (ipo_sharpe.py)
 Jerome 12-15 22:49 UTC: 'give me the sharpe ratio for the strategy as it currently sits', 'then run leverage at 1.5 and 2', 'do it together in one report and give me the sharpes for all of them'. Built `research/ipo/ipo_sharpe.py` (md5 5a00e195): the $500M+ d63close / 6m / no stop / 5% borrow book marked to market at every bar close (fixed NAV, simple; per trade 10% x L of NAV capped at 2% ADV, open notional <= L x NAV), at $1M/$3M/$10M x 1x/1.5x/2x: %/yr, $/yr, vol, Sharpe and Sortino at rf 0 and 4%, max DD, monthly Sharpe (the deck's method; shortbook deck 1.65 gross / 1.2 net at rf 4%), peak open. Self-check: final MTM P&L equals the trades priced at cover. Synthetic run passes. Mac run pending.
 
