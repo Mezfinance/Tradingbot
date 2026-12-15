@@ -2,6 +2,10 @@
 
 Full dated status history of this repo, moved verbatim out of CLAUDE.md on 2026-11-28 to keep CLAUDE.md small. Newest entries first. Add detailed entries here; keep only a short summary in CLAUDE.md "Current state".
 
+## 2026-12-16 ~10:15 AEDT (23:15 UTC 12-15): IBKR borrow read fixed to ftp2
+
+Jerome: 'we need live borrow'. Cause of every failed read: ftp3.interactivebrokers.com no longer answers (others report the same; working scripts use ftp2.interactivebrokers.com, user shortstock, usa.txt + usa.txt.md5). ipo_paper.py (md5 2fd52929) tries ftp2 then ftp3 (IPO_IBKR_HOSTS), each by IPv4 ftplib / curl -4 / ftplib name, then the Fly dump; ibkr_log.py (md5 4dcb2085) and ipo_borrow.py sources-probe (md5 c2dbb7ac) put ftp2 first. Fallbacks if ftp2 also fails from the Mac: Hetzner box curl, then IBKR TWS/Client Portal API (needs an account).
+
 ## 2026-12-16 01:25 UTC: IBKR borrow read via Fly
 Jerome's re-probe: DNS fine (206.106.137.27) but ftplib OSError 51 and curl -4 'Failed to connect port 21' = his network blocks FTP. ibkr_log.py (md5 9c8fdbaf) gains `dump` (one fresh usa.txt read, gzip+base64 between markers); ipo_paper.py (md5 7ea78351) adds route 4: `fly ssh console -a mzfq-drift -C 'python3 /data/ibkr/ibkr_log.py dump'` (env IPO_IBKR_FLY / IPO_IBKR_FLY_SCRIPT; '' skips). Simulated with a fake fly binary (folded base64, banner line) -> parsed fee/avail. Needs the new ibkr_log.py on the machine; whether the 30-min logger is still running there is unchecked (a machine restart stops it).
 

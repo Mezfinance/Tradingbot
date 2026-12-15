@@ -1,7 +1,7 @@
 """IBKR shortable-shares / borrow-fee logger (12-14, Jerome: log IBKR's free daily borrow file going forward, so new
 IPOs get a real fee + availability history from day 1). Read-only, stdlib, public FTP (user 'shortstock', no password).
 
-Every --every seconds (default 1800) it downloads usa.txt from ftp3.interactivebrokers.com and:
+Every --every seconds (default 1800) it downloads usa.txt from ftp2.interactivebrokers.com (ftp3 fallback) and:
   * DIR/daily/YYYYMMDD.tsv.gz   latest snapshot of the UTC day, every symbol: SYM, FEE (%/yr), REBATE, AVAILABLE
                                 (rewritten atomically on each read, so the file holds the day's last read)
   * DIR/seen.json               symbol -> first UTC date seen; the first read is the baseline (marked 'base')
@@ -15,7 +15,8 @@ Dump (12-16, Jerome's Mac can't reach FTP port 21): `dump` = one fresh usa.txt r
 '=====USA.TXT.GZ.B64=====' markers, so ipo_paper.py on the Mac can fetch it with `fly ssh console -C`.""" 
 import argparse, ftplib, gzip, io, json, os, sys, time
 
-HOST, USER, FILE = "ftp3.interactivebrokers.com", "shortstock", "usa.txt"
+HOSTS = [h for h in os.environ.get("IBKR_HOSTS", "ftp2.interactivebrokers.com,ftp3.interactivebrokers.com").split(",") if h]  # 12-16: ftp3 dead
+USER, FILE = "shortstock", "usa.txt"
 
 
 def save_bytes(path, data):
@@ -30,8 +31,18 @@ def save_json(path, obj):
 
 
 def fetch():
+    errs = []
+    for h in HOSTS:
+        try:
+            return fetch_host(h)
+        except Exception as e:
+            errs.append(f"{h} {e!r}"[:120])
+    raise OSError("; ".join(errs))
+
+
+def fetch_host(host):
     buf = io.BytesIO()
-    ftp = ftplib.FTP(HOST, timeout=60)
+    ftp = ftplib.FTP(host, timeout=60)
     try:
         ftp.login(USER, "")
         ftp.retrbinary("RETR " + FILE, buf.write)

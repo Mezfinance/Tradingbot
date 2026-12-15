@@ -226,7 +226,7 @@ def cmd_sources_probe(a, U):
         code, txt, _ = _req(NQTH.format(d=d), tries=2, timeout=20)
         print(f"  nasdaqth{d}.txt HTTP {code}; {txt.splitlines()[0][:80]!r}" if code == 200 and txt else f"  {d} HTTP {code}")
     print("== 5. Wayback snapshots of IBKR's usa.txt")
-    for u in ("ftp3.interactivebrokers.com/usa.txt", "ftp.interactivebrokers.com/usa.txt"):
+    for u in ("ftp2.interactivebrokers.com/usa.txt", "ftp3.interactivebrokers.com/usa.txt", "ftp.interactivebrokers.com/usa.txt"):
         code, txt, _ = _req(WAYBACK.format(u=u), tries=2, timeout=30)
         try:
             n = max(0, len(json.loads(txt)) - 1) if code == 200 and txt.strip() else 0

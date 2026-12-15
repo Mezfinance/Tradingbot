@@ -6,7 +6,7 @@ Rule (the backtest lead, research/ipo/ipo_stops.py): every non-SPAC US IPO with 
 (bar 125, ~6 months); no stop (a +50% stop is tracked as information only). Paper size per trade = --size % of
 --nav, capped at --adv-pct % of the 5-day median dollar volume ending at the entry bar.
 
-Borrow: IBKR's public shortable file (ftp3.interactivebrokers.com usa.txt, same source as ibkr_log.py) is read on
+Borrow: IBKR's public shortable file (ftp2.interactivebrokers.com usa.txt, same source as ibkr_log.py) is read on
 every `sync`: at entry the fee (%/yr) and shares available are stored with the read time and the lag in days from
 the entry close (entry is booked from bars, so a late sync still books the right price; only the borrow read is
 late). While a position is open every sync appends one borrow row per UTC day; net P&L is shown at 0 / 5% and at
@@ -71,7 +71,8 @@ def trading_day(date, n):
         d += dt.timedelta(days=1)
 
 
-IBKR_HOST = "ftp3.interactivebrokers.com"
+# 12-16: ftp3 no longer answers (Mac OSError 51, Fly 113); ftp2 is the live host. IPO_IBKR_HOSTS overrides.
+IBKR_HOSTS = [h for h in os.environ.get("IPO_IBKR_HOSTS", "ftp2.interactivebrokers.com,ftp3.interactivebrokers.com").split(",") if h]
 
 
 def _ftp_get(host, verbose):
@@ -90,22 +91,19 @@ def _ftp_get(host, verbose):
     return buf.getvalue()
 
 
-def _fetch_usa(verbose=False):
-    """usa.txt bytes, trying (1) ftplib to each IPv4 address of the host, (2) curl -4 (handles EPSV/PASV quirks),
-    (3) ftplib by hostname, (4) Fly: `fly ssh console -a $IPO_IBKR_FLY (mzfq-drift) -C 'python3 /data/ibkr/ibkr_log.py dump'`
-    (set IPO_IBKR_FLY='' to skip). 12-16: Jerome's Mac got OSError 51 'Network is unreachable' on the plain ftplib call."""
+def _fetch_host(host, errs, verbose):
+    """usa.txt from one host: ftplib per IPv4 address, curl -4, ftplib by name; None if all fail."""
     import socket, subprocess
-    errs = []
     try:
-        v4 = sorted({ai[4][0] for ai in socket.getaddrinfo(IBKR_HOST, 21, socket.AF_INET, socket.SOCK_STREAM)})
+        v4 = sorted({ai[4][0] for ai in socket.getaddrinfo(host, 21, socket.AF_INET, socket.SOCK_STREAM)})
     except Exception as e:
         v4 = []; errs.append(f"dns v4 {e!r}"[:90])
     if verbose:
         try:
-            allv = sorted({ai[4][0] for ai in socket.getaddrinfo(IBKR_HOST, 21)})
+            allv = sorted({ai[4][0] for ai in socket.getaddrinfo(host, 21)})
         except Exception as e:
             allv = [repr(e)[:60]]
-        print(f"  IBKR host {IBKR_HOST}: v4 {v4} all {allv}", flush=True)
+        print(f"  IBKR host {host}: v4 {v4} all {allv}", flush=True)
     for ip in v4[:3]:
         try:
             data = _ftp_get(ip, verbose)
@@ -115,7 +113,7 @@ def _fetch_usa(verbose=False):
             errs.append(f"ftplib {ip} {e!r}"[:90])
             if verbose: print(f"  IBKR ftplib via {ip} failed: {e!r}"[:140], flush=True)
     try:
-        r = subprocess.run(["curl", "-4", "-s", "-S", "--max-time", "90", f"ftp://shortstock:@{IBKR_HOST}/usa.txt"],
+        r = subprocess.run(["curl", "-4", "-s", "-S", "--max-time", "90", f"ftp://shortstock:@{host}/usa.txt"],
                            capture_output=True, timeout=120)
         if r.returncode == 0 and r.stdout:
             if verbose: print(f"  IBKR curl -4: {len(r.stdout)} bytes", flush=True)
@@ -125,9 +123,23 @@ def _fetch_usa(verbose=False):
     except Exception as e:
         errs.append(f"curl {e!r}"[:90])
     try:
-        return _ftp_get(IBKR_HOST, verbose)
+        return _ftp_get(host, verbose)
     except Exception as e:
-        errs.append(f"ftplib host {e!r}"[:90])
+        errs.append(f"ftplib {host} {e!r}"[:90])
+        if verbose: print(f"  IBKR ftplib {host} failed: {e!r}"[:140], flush=True)
+    return None
+
+
+def _fetch_usa(verbose=False):
+    """usa.txt bytes, trying (1) ftplib to each IPv4 address of the host, (2) curl -4 (handles EPSV/PASV quirks),
+    (3) ftplib by hostname, (4) Fly: `fly ssh console -a $IPO_IBKR_FLY (mzfq-drift) -C 'python3 /data/ibkr/ibkr_log.py dump'`
+    (set IPO_IBKR_FLY='' to skip). 12-16: Jerome's Mac got OSError 51 'Network is unreachable' on the plain ftplib call."""
+    import subprocess
+    errs = []
+    for host in IBKR_HOSTS:
+        data = _fetch_host(host, errs, verbose)
+        if data:
+            return data
     # (4) 12-16: Jerome's network blocks port 21 -> read it on Fly (ibkr_log.py dump) over `fly ssh console`
     app = os.environ.get("IPO_IBKR_FLY", "mzfq-drift")
     script = os.environ.get("IPO_IBKR_FLY_SCRIPT", "/data/ibkr/ibkr_log.py")
