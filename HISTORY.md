@@ -2,6 +2,10 @@
 
 Full dated status history of this repo, moved verbatim out of CLAUDE.md on 2026-11-28 to keep CLAUDE.md small. Newest entries first. Add detailed entries here; keep only a short summary in CLAUDE.md "Current state".
 
+## 2026-12-15 ~01:32 UTC: positive-funding carry RESULT: dead
+
+posfund (120 d, 623 coins, 7 venues, spot priced on 2,394 of 7,096 trades at 0.03%/d): median net is negative at every bar (-0.20..-0.38%), win 18-38% below 0.5%/d. Best cell 0.1%/d all venues: +0.18% mean, 34% win, fixed $10k book $3.9/day (+14%/yr), but without UP/ESPORTS/CAT -$3.4/day; on Jerome's venues $2.8/day, ex-top3 -$2.3. 0.2%/d and up: first half positive, second half negative (0.5%/d second half basis -4.17%, -$20/d). Funding paid +0.2-0.4% per trade, and fees plus spot spread take ~0.4%; the positive basis mean comes from a few coins. Positive side closed; don't re-propose. Pending: cheap-spot reversion (study_long.out), ratefund.
+
 ## 2026-12-15 ~01:15 UTC: race to borrow, borrow-rate spikes vs funding (carrybook/ratefund.py)
 
 Jerome (00:41): if the positive side doesn't work, measure when coins stopped being borrowable and what funding did then, to model when to borrow ahead of deeper negative funding. No exchange publishes borrowable-supply history (only point-in-time pools); our logs: poollog 48 h Binance 12-08..10, borrow_log/borrow_scan ~5 h. Proxy = the borrow RATE, which venues raise as utilisation climbs. `carrybook/ratefund.py` (md5 686f095b, stdlib, read-only): `fetch` universe = Bybit USDT perps >= $500k/day with a borrowable base, Bybit funding 180 d, then for coins whose 24 h settled trail reached <= -0.3%/d Bybit signed interest-rate-history (hourly, 29 d windows) + Binance interestRateHistory (daily, limit 100); per-file resume. `report`: 4 h grid, F trail, ratio = rate / prior-week median; F x ratio table; SPIKE / SPIKE x5 / TREND / BOTH signals one per coin per 48 h with uplift vs same-F baseline and halves; mean F path -72..+72 h around events. Runs on shortbook-paper /data/carry/rf. Results pending.
