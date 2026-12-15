@@ -156,3 +156,50 @@ def test_stop_mc(tmp_path):
     st = b.new_state(); st.update(tokens_bought=1000, entry_mc=800000.0, first_buy_ts=1)
     assert b.sell_plan(st, [], 0, 0, 10, 310000, (), 300000) is None
     assert b.sell_plan(st, [], 0, 0, 10, 295000, (), 300000) == ("stop", 1000)
+
+
+def test_buy_now_sol(tmp_path, monkeypatch):
+    """--buy-now-sol 1: one buy of ~1 SOL at the current price on the first armed tick, never a second."""
+    b = load(tmp_path)
+    ch = FakeChain()
+    ch.mc = 1100000.0
+    su = 60.0
+    price = lambda: ch.mc / ch.supply
+
+    def quote(inp, out, amount):
+        if out == b.USDC:
+            return {"outAmount": str(int(su * 1e6)), "inAmount": str(amount)}
+        if inp == b.SOL:
+            tok = amount / 1e9 * su / price() * 1e6
+            return {"inputMint": "SOL", "inAmount": str(amount), "outAmount": str(int(tok)), "priceImpactPct": "0.01"}
+        sol = amount / 1e6 * price() / su * 1e9
+        return {"inputMint": "BROK", "inAmount": str(amount), "outAmount": str(int(sol)), "priceImpactPct": "0.01"}
+
+    class Stop(Exception):
+        pass
+
+    ticks = {"n": 0}
+
+    def sleep(_):
+        ticks["n"] += 1
+        if ticks["n"] >= 3:
+            raise Stop()
+
+    monkeypatch.setattr(b, "jup_quote", quote)
+    monkeypatch.setattr(b, "Chain", lambda: ch)
+    monkeypatch.setattr(b.time, "sleep", sleep)
+    monkeypatch.setenv("CONFIRM", "1")
+    try:
+        b.main(["--buy-now-sol", "1", "--fire"])
+    except Stop:
+        pass
+    assert len(ch.sent) == 1 and int(ch.sent[0]["inAmount"]) == 10 ** 9
+    st = b.load_state()
+    assert abs(st["usd_spent"] - 60) < 0.5 and list(st["levels"]) == ["1000000000000"]
+    # rerun of the same command (restart): no second buy
+    ticks["n"] = 0
+    try:
+        b.main(["--buy-now-sol", "1", "--fire"])
+    except Stop:
+        pass
+    assert len(ch.sent) == 1

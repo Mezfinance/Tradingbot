@@ -2,6 +2,10 @@
 
 Full dated status history of this repo, moved verbatim out of CLAUDE.md on 2026-11-28 to keep CLAUDE.md small. Newest entries first. Add detailed entries here; keep only a short summary in CLAUDE.md "Current state".
 
+## 2026-12-15 01:45 UTC: brokbuy --buy-now-sol (Jerome: buy 1 SOL of BROK)
+
+Jerome asked the box to buy 1 SOL worth of BROK now (old $500 ladder not re-armed). `brokbuy.py` (md5 92a25f9d) gained `--buy-now-sol X`: one buy of X SOL at the current price as a limit level at a $1T market cap (fires on the first tick), USD from the live SOL price at start, same impact guard (5%), staked send, no Jito; state key 1000000000000 so a restart never buys again. Run with its own BROK_STATE/BROK_LOG (prev2/brok1sol-*) so the position is separate from the old dry-run state. Exits optional (old flags: --tp-mc 3m/8m/20m/37m 25% each, --stop-mc 300k, --insider-exit); asked Jerome. Test `test_buy_now_sol` (6/6 brokbuy tests pass).
+
 ## 2026-12-15 ~01:32 UTC: positive-funding carry RESULT: dead
 
 posfund (120 d, 623 coins, 7 venues, spot priced on 2,394 of 7,096 trades at 0.03%/d): median net is negative at every bar (-0.20..-0.38%), win 18-38% below 0.5%/d. Best cell 0.1%/d all venues: +0.18% mean, 34% win, fixed $10k book $3.9/day (+14%/yr), but without UP/ESPORTS/CAT -$3.4/day; on Jerome's venues $2.8/day, ex-top3 -$2.3. 0.2%/d and up: first half positive, second half negative (0.5%/d second half basis -4.17%, -$20/d). Funding paid +0.2-0.4% per trade, and fees plus spot spread take ~0.4%; the positive basis mean comes from a few coins. Positive side closed; don't re-propose. Pending: cheap-spot reversion (study_long.out), ratefund.
