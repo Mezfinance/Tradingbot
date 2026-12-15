@@ -36,6 +36,14 @@ def make_db(path, n=400, seed=3):
             st.execute("INSERT INTO watch_snaps(pool, age_min, ts, data) VALUES(?,?,?,?)",
                        (f"P{i}", age, created + age * 60, json.dumps(snap(1.0, buyers))))
         winners[f"P{i}"] = win
+        if i % 10:  # its bonding-curve pool, 2 h before graduation (a stable 20% sample in the real watcher)
+            cc = created - 7200
+            st.execute("INSERT INTO watch_pools(pool, mint, dex, name, created_ts, seen_ts, first, ohlcv, closed) "
+                       "VALUES(?,?,?,?,?,?,?,?,1)", (f"C{i}", mint, "pump-fun", "X / SOL", cc, cc,
+                                                     json.dumps(snap(0.5, buyers)), "[]"))
+            for age in (5, 15):
+                st.execute("INSERT INTO watch_snaps(pool, age_min, ts, data) VALUES(?,?,?,?)",
+                           (f"C{i}", age, cc + age * 60, json.dumps({**snap(0.5, buyers), "mcap": 30000.0})))
     st.db.commit()
     return winners
 
@@ -56,3 +64,12 @@ def test_export_outcome_report(tmp_path, capsys):
     out = capsys.readouterr().out
     assert "BASE RATES" in out and "RULES picked on H1" in out and "SHUFFLED-LABEL" in out
     assert "buy" in out.split("RULES picked on H1")[1].split("\n")[3]  # planted factor is the top rule
+
+    # pre-graduation checkpoint: curve rows, outcome read on the graduated pool
+    hx.main(["export", "--out", str(tmp_path), "--db", str(tmp_path / "watch.db"), "--ages", "15", "--curve-only"])
+    cur = [json.loads(x) for x in gzip.open(tmp_path / "rows_curve_15.jsonl.gz", "rt")]
+    assert cur and all(r["graduated"] == 1 and r["out_pool"].startswith("P") for r in cur)
+    hx.main(["report", "--dir", str(tmp_path), "--age", "15", "--universe", "curve", "--min-n", "10",
+             "--mcap-lo", "20000"])
+    out = capsys.readouterr().out
+    assert "pre-graduation" in out and "later graduated" in out and "RULES picked on H2" in out

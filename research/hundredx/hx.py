@@ -13,11 +13,17 @@ Stages (each resumable; every file written atomically or appended line by line):
   export   (Fly helper, needs /app + bucket secrets) newest watch.db backup -> DIR/rows_<age>.jsonl.gz
            (graduation pools only, one row per mint, features + p0/mcap0/liq0 + 24 h labels)
            python hx.py export --out /tmp/hx [--ages 60,1440] [--since-days N] [--key watch/watch-...db.gz]
+           also DIR/rows_curve_<age>.jsonl.gz = PRE-graduation checkpoint (12-15, Jerome): pump.fun bonding-curve
+           pools (the watcher kept a stable 20% sample of curves) at <age> min after the curve was created whose
+           market cap then was >= --curve-min-mcap (default $20k; graduation is ~$70k), tagged graduated 0/1;
+           their outcome is read on the graduated pool when the coin graduated, else on the curve pool
+           (python hx.py export --out /tmp/hx --ages 5,15,60 --curve-only rebuilds just these)
   outcome  (anywhere with internet) GeckoTerminal daily candles per pool -> DIR/outcomes.jsonl (append, resumes)
            python hx.py outcome --dir /tmp/hx [--pace 2.2]
   report   (stdlib) base rates, univariate lift, single + paired threshold rules picked on one time half and
            scored on the other (both directions), and the trade result after costs for the best rules
-           python hx.py report --dir /tmp/hx [--age 60] [--label 100] [--horizon td]
+           python hx.py report --dir /tmp/hx [--age 60] [--label 100] [--horizon td] [--universe grad|curve]
+                                [--mcap-lo X --mcap-hi Y]  (checkpoint market-cap band, e.g. the $100k-$1M zone)
 
 Label = best CLOSE after the checkpoint >= label x the checkpoint price (closes, not wicks: one print in a thin
 pool is a trade nobody else could sell into). Horizons: 7 (7 days), 30 (30 days, only pools old enough), td (to the
@@ -123,15 +129,42 @@ def stage_export(a):
     print(f"graduation pools (first per mint): {len(grads)} = {len(grads)/days:.0f}/day; by dex {by_dex}", flush=True)
 
     since = (hi - a.since_days * DAY) if a.since_days else None
+    grad_of = {m: v[0] for m, v in first_pool.items()}
     shared = {}
     for age in [int(x) for x in a.ages.split(",")]:
+        cpath = os.path.join(a.out, f"rows_curve_{age}.jsonl.gz")
         path = os.path.join(a.out, f"rows_{age}.jsonl.gz")
-        if os.path.exists(path):
-            print(f"age {age}: {path} exists, skipped (delete it to rebuild)", flush=True)
+        if os.path.exists(cpath) and (a.curve_only or os.path.exists(path)):
+            print(f"age {age}: {cpath} exists, skipped", flush=True)
             continue
         t0 = time.time()
         rows = wa.build_dataset(store, age, shared=shared, since=since)
         snaps = shared["snaps"]
+        cur = []
+        for r in rows:
+            if r.get("dex") != "pump-fun":
+                continue
+            d = snaps[r["pool"]][age][1]
+            mc = d.get("mcap") or d.get("fdv")
+            try:
+                mc = float(mc)
+            except (TypeError, ValueError):
+                continue
+            if mc < a.curve_min_mcap:
+                continue
+            r["p0"], r["mcap0"], r["liq0"] = d.get("price"), mc, d.get("liq")
+            r["out_pool"] = grad_of.get(r["mint"]) or r["pool"]
+            r["graduated"] = int(r["mint"] in grad_of)
+            cur.append(json.dumps(r, default=str))
+        atomic_write_gz(cpath, cur)
+        ng = sum('"graduated": 1' in x for x in cur)
+        print(f"age {age}: {len(cur)} curve pools >= ${a.curve_min_mcap:,.0f} at {age} min, {ng} later graduated "
+              f"-> {cpath} ({time.time()-t0:.0f} s)", flush=True)
+        if a.curve_only:
+            continue
+        if os.path.exists(path):
+            print(f"age {age}: {path} exists, skipped (delete it to rebuild)", flush=True)
+            continue
         out = []
         for r in rows:
             if r["pool"] not in grads:
@@ -163,14 +196,14 @@ def gt_daily(pool, mint, timeout=20):
 def stage_outcome(a):
     rows_files = [f for f in os.listdir(a.dir) if f.startswith("rows_") and f.endswith(".jsonl.gz")]
     want = {}
-    for f in rows_files:  # only pools that have a feature row somewhere
+    for f in sorted(rows_files, key=lambda f: "curve" in f):  # graduations first, then curve rows
         for r in read_jsonl(os.path.join(a.dir, f)):
-            want[r["pool"]] = r["mint"]
+            want.setdefault(r.get("out_pool") or r["pool"], r["mint"])
     path = os.path.join(a.dir, "outcomes.jsonl")
     done = set()
     if os.path.exists(path):
         done = {r["pool"] for r in read_jsonl(path) if r.get("status") in ("ok", "404", "empty")}
-    todo = [(p, m) for p, m in sorted(want.items()) if p not in done]
+    todo = [(p, m) for p, m in want.items() if p not in done]
     print(f"pools with rows {len(want)}, done {len(done)}, to fetch {len(todo)} "
           f"(~{len(todo)*a.pace/3600:.1f} h at {a.pace} s)", flush=True)
     cool, errs = 60, 0
@@ -227,7 +260,15 @@ def q(xs, p):
 
 
 def build(a):
-    rows = read_jsonl(os.path.join(a.dir, f"rows_{a.age}.jsonl.gz"))
+    name = f"rows_curve_{a.age}.jsonl.gz" if a.universe == "curve" else f"rows_{a.age}.jsonl.gz"
+    rows = read_jsonl(os.path.join(a.dir, name))
+    if a.mcap_lo or a.mcap_hi:
+        def mc(r):
+            try:
+                return float(r.get("mcap0") or 0)
+            except (TypeError, ValueError):
+                return 0.0
+        rows = [r for r in rows if mc(r) >= a.mcap_lo and (not a.mcap_hi or mc(r) <= a.mcap_hi)]
     oc = {}
     op = os.path.join(a.dir, "outcomes.jsonl")
     if os.path.exists(op):
@@ -243,7 +284,7 @@ def build(a):
         if not p0 > 0:
             continue
         ck = r["created_ts"] + a.age * 60
-        o = oc.get(r["pool"])
+        o = oc.get(r.get("out_pool") or r["pool"])
         r["_has_daily"] = bool(o and o.get("status") in ("ok", "empty", "404"))
         fetched = o["t"] if o else ck + DAY
         r["_age_days"] = (fetched - ck) / DAY
@@ -263,7 +304,7 @@ def feats(rows, min_cov):
     names = {}
     for r in rows:
         for k, v in r.items():
-            if k in SKIP_KEYS or k.startswith(("_", "mh_", "mc_")) or isinstance(v, bool):
+            if k in SKIP_KEYS or k in ("graduated", "out_pool") or k.startswith(("_", "mh_", "mc_")) or isinstance(v, bool):
                 continue
             if isinstance(v, (int, float)) and math.isfinite(v):
                 names[k] = names.get(k, 0) + 1
@@ -304,7 +345,14 @@ def stage_report(a):
     rows.sort(key=lambda r: r["created_ts"])
     span = (rows[-1]["created_ts"] - rows[0]["created_ts"]) / DAY
     f = lambda t: time.strftime("%Y-%m-%d", time.gmtime(t))
-    print(f"=== 100x filter study: checkpoint {a.age} min after graduation, label close >= {L}x, horizon {H}")
+    what = "after the CURVE was created (pre-graduation)" if a.universe == "curve" else "after graduation"
+    band = f", checkpoint mcap ${a.mcap_lo:,.0f}..{'$'+format(a.mcap_hi, ',.0f') if a.mcap_hi else 'any'}" \
+        if (a.mcap_lo or a.mcap_hi) else ""
+    print(f"=== 100x filter study: checkpoint {a.age} min {what}{band}, label close >= {L}x, horizon {H}")
+    if a.universe == "curve":
+        g = sum(int(r.get("graduated") or 0) for r in rows)
+        print(f"curve pools: {len(rows)} (20% stable sample of pump.fun launches); later graduated {g} "
+              f"({100*g/max(1,len(rows)):.0f}%)")
     print(f"graduations with a checkpoint price: {len(rows)} ({f(rows[0]['created_ts'])} .. "
           f"{f(rows[-1]['created_ts'])}, {len(rows)/max(1,span):.0f}/day); daily candles joined for {nd} "
           f"({100*nd/len(rows):.0f}%), rest judged on the first 24 h only")
@@ -463,6 +511,8 @@ def main(argv=None):
     e.add_argument("--key")
     e.add_argument("--ages", default="60,1440")
     e.add_argument("--since-days", type=float, default=0)
+    e.add_argument("--curve-min-mcap", type=float, default=20000)
+    e.add_argument("--curve-only", action="store_true")
     o = sub.add_parser("outcome")
     o.add_argument("--dir", default="/tmp/hx")
     o.add_argument("--pace", type=float, default=2.2)
@@ -476,8 +526,13 @@ def main(argv=None):
     r.add_argument("--min-frac", type=float, default=0.03)
     r.add_argument("--pair-pool", type=int, default=20)
     r.add_argument("--size", type=float, default=500)
-    r.add_argument("--fee", type=float, default=0.02)
+    r.add_argument("--fee", type=float, default=None, help="round-trip fee (default 2%%; 3.6%% on the curve)")
+    r.add_argument("--universe", default="grad", choices=("grad", "curve"))
+    r.add_argument("--mcap-lo", type=float, default=0)
+    r.add_argument("--mcap-hi", type=float, default=0)
     a = ap.parse_args(argv)
+    if a.cmd == "report" and a.fee is None:
+        a.fee = 0.036 if a.universe == "curve" else 0.02  # pump.fun curve fees measured 12-05: 1.93% buy + 1.66% sell
     {"export": stage_export, "outcome": stage_outcome, "report": stage_report}[a.cmd](a)
 
 
