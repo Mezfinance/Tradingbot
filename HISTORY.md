@@ -2,6 +2,9 @@
 
 Full dated status history of this repo, moved verbatim out of CLAUDE.md on 2026-11-28 to keep CLAUDE.md small. Newest entries first. Add detailed entries here; keep only a short summary in CLAUDE.md "Current state".
 
+## 2026-12-16 00:40 UTC: IPO shorts, market hedge report (ipo_hedge.py)
+Jerome after the Sharpe report (0.5-0.8 at rf 4%, max DD -30..-58%, leverage only scales the DD): 'worth hedging the shorts' / 'and seeing what happens'. Built `research/ipo/ipo_hedge.py` (md5 9ecc5aed, Mac). `etf` fetches QQQ, IWM, SPY daily ADJUSTED closes (dividends count) in one Yahoo call each via curl_cffi -> ~/ipo/etf. `report` reruns ipo_sharpe's book ($500M+, short bar 62 close, 6m exit, no stop, 5%/yr borrow, 0.3% cost, 10% x L NAV <= 2% ADV, daily MTM) with each short paired with a long ETF leg over the same dates: b1 = equal dollars, bT = beta from the IPO's own daily returns vs the ETF over bars 1..62 (known at entry; clipped 0..3, < 20 days = 1). Hedge leg 0.02% round trip, no borrow. Prints per-trade hedged mean/median/win/95% month-block range/P(mean>0) and the book table per hedge (Sharpe rf 0/4, Sortino, max DD, monthly Sharpe, peak short/gross exposure, book beta to SPY). Margin room counts the short only by default (gross shown); `--gross-room` makes the hedge share L x NAV. Synthetic test: daily marks reconcile with trades at cover for every hedge; results pending Jerome's run.
+
 ## 2026-12-16 00:25 UTC: ipo_sharpe.py fix (liquidation cap)
 Jerome's first run stopped on the self-check (daily marks $1,008,274 vs trades at cover $1,012,351 at $1M 1x). Cause: a liquidated trade (high >= 2x entry) was marked at -100% of notional and then also charged borrow and the 0.3% cost, while ipo_stops.net caps the whole trade at -100%. The daily mark is now capped at -100% of notional the same way (md5 552e6443); the check prints a WARN line instead of stopping. Synthetic run with a forced liquidation reconciles.
 
