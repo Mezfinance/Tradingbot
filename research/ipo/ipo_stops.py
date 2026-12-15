@@ -17,6 +17,7 @@ trades taken / cut / skipped, max drawdown of realized P&L as % of NAV.
 """
 import argparse
 import datetime as dt
+import math
 import os
 import statistics
 import sys
@@ -86,6 +87,26 @@ def trade(r, i, stop, cost):
             "d0": bars[i][0], "d1": bars[k][0], "adv": adv, "t": r["t"]}
 
 
+def conf(trs, key, it=4000, seed=1):
+    """Month-block bootstrap of the mean (same method as ipo_short.boot): 90% and 95% ranges, share of resampled
+    means > 0, plus a plain t-stat of the trade returns and its two-sided p (normal approximation)."""
+    by = {}
+    for t in trs:
+        by.setdefault(t["date"][:7], []).append(t[key])
+    ks = list(by); rnd = S.random.Random(seed); ms = []
+    for _ in range(it):
+        xs = [x for k in (rnd.choice(ks) for _ in ks) for x in by[k]]
+        ms.append(statistics.mean(xs))
+    ms.sort()
+    q = lambda f: ms[min(it - 1, int(f * it))]
+    xs = [t[key] for t in trs]
+    n = len(xs); m = statistics.mean(xs); sd = statistics.stdev(xs) if n > 1 else 0.0
+    tst = m / (sd / n ** 0.5) if sd > 0 else 0.0
+    pv = 1 - math.erf(abs(tst) / 2 ** 0.5) if sd > 0 else 1.0
+    return {"lo90": q(0.05), "hi90": q(0.95), "lo95": q(0.025), "hi95": q(0.975),
+            "pgt0": sum(x > 0 for x in ms) / it, "t": tst, "p": pv}
+
+
 def net(t, b):
     return max(-1.0, t["g"] - t["c"] - b / 100 * t["days"] / 365)
 
@@ -145,7 +166,11 @@ def main():
     for en, i in ENTRIES:
         for s in STOPS:
             res[(en, s)] = [t for t in (trade(r, i, s, a.cost) for r in data) if t]
-    P("\n== GRID: entry x stop x borrow (%/yr)   [90% month-block bootstrap of the mean]")
+    P("\n== GRID: entry x stop x borrow (%/yr)")
+    P("   confidence: 90% / 95% = month-block bootstrap range of the mean; P(mean>0) = share of bootstrap means above 0;")
+    P("   t / p = plain t-stat of the trade returns, two-sided p (normal approx; trades overlap in time, so p is optimistic)")
+    ns = sorted({len(v) for v in res.values()})
+    P(f"   sample: {ns[0]}..{ns[-1]} trades per row vs the shortbook backtest's 239 (2-y) / 272 (4-y) trades")
     for (en, s), trs in res.items():
         for b in BORROWS:
             xs = [net(t, b) for t in trs]
@@ -154,9 +179,10 @@ def main():
                 P(f"  {en} {lbl_stop(s)} b{b:g}%  n 0"); continue
             for t, x in zip(trs, xs):
                 t["_n"] = x
-            rng = S.boot(trs, "_n")
-            P(S.line(f"{en} {lbl_stop(s):<11} b{b:g}%", st, rng) +
-              f"  stops {sum(t['hit'] for t in trs)} ended {sum(t['ended'] for t in trs)}")
+            c = conf(trs, "_n")
+            P(S.line(f"{en} {lbl_stop(s):<11} b{b:g}%", st, (c["lo90"], c["hi90"])) +
+              f" 95% [{c['lo95']*100:+.1f},{c['hi95']*100:+.1f}] P(mean>0) {c['pgt0']*100:3.0f}% "
+              f"t {c['t']:+.2f} p {c['p']:.3f}  stops {sum(t['hit'] for t in trs)} ended {sum(t['ended'] for t in trs)}")
         P("")
     for b in sorted({BORROWS[0], KEYB}):
         P(f"\n== HALF-YEARS (borrow {b:g}%/yr): mean net % (n)")

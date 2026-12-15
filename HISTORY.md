@@ -2,6 +2,10 @@
 
 Full dated status history of this repo, moved verbatim out of CLAUDE.md on 2026-11-28 to keep CLAUDE.md small. Newest entries first. Add detailed entries here; keep only a short summary in CLAUDE.md "Current state".
 
+## 2026-12-15 23:05 UTC: IPO stop test, confidence levels
+
+Jerome: 'give me the confidence level too here; the shortbook was built on about this amount of data'. `research/ipo/ipo_stops.py` (md5 7b1d340a) `conf()`: per grid row a month-block bootstrap (4,000 draws) of the mean gives the 90% and 95% ranges and P(mean > 0) = share of draws above 0; plus t = mean / (sd / sqrt n) and a two-sided normal p. p is optimistic because 6-month holds overlap in time (the month-block range is the honest one). Header prints n per row vs the shortbook backtest's 239 (2-y) / 272 (4-y) trades. Synthetic check passed. Run on the Mac: `--min-usd 1000 --entries d3close,d21close,d63close --borrows 0,2,5,10,20 --key-borrow 5 --out ~/ipo/stops_1b.txt`.
+
 ## 2026-12-15 22:55 UTC: IPO shorts, $1B+ deals only
 
 Coordinator: in the 6-month report $1B+ deals were the best bucket (d63close H6m +10.5% mean / +14.7% median / 72% win, d21close +9.2%, before borrow, n 92, ~12/yr; big IPOs usually borrow at ~1-5%/yr). Jerome 'yes' to the stop/borrow/by-year test on $1B+ only. `ipo_stops.py` md5 d92d3d24: `--entries`, `--borrows`, `--key-borrow` flags; fix: the 5-day ADV window read bars[i-4:i+1], empty for entries before bar 4 (d3close book skipped every trade), now bars[max(0,i-4):i+1]. Run: `--min-usd 1000 --entries d3close,d21close,d63close --borrows 0,2,5,10,20 --key-borrow 5 --out ~/ipo/stops_1b.txt`.
