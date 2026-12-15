@@ -2,6 +2,12 @@
 
 Full dated status history of this repo, moved verbatim out of CLAUDE.md on 2026-11-28 to keep CLAUDE.md small. Newest entries first. Add detailed entries here; keep only a short summary in CLAUDE.md "Current state".
 
+## 2026-12-15 ~00:55 UTC: positive-funding carry on every venue + cheap-spot reversion rerun (no borrow)
+
+Jerome: 'I know you assumed the positive side doesn't make much. Pull the data' + 'and perp spot reversion from that side too'. What existed: 12-03 `research/carry/backtest.py` (Bybit unhedged, positive side ~10 events/mo at 1%/d) and `basis_check.py` (hedged, Bybit spot, positive side loses), both only at entry >= 1%/d on Bybit; basisrev 12-08 tape verify split the no-short-spot side out at -$37/d (vs +$637/d borrow side); `study.py --side long-spot` (12-12, md5 b8ada067) never run (helper data gone).
+- Built `research/carry/posfund.py` (md5 79cb4ad2): reuses xfund's funding files + loader (~120 d, bybit/gate/mexc/okx/hl/bitget/binance). Each hour: S = venue with the highest settled 24 h trail; enter when trail_S >= X (0.03/0.1/0.2/0.5/1/2 %/d), exit < 0.5X or 30 d; funding = S's settlements after entry; `--price` = perp 1m opens (fundxv adapters) + spot 1m opens (S's own spot, else bybit/binance/okx/bitget; Gate spot 1m keeps ~7 d so not used), basis = spot return - perp return; costs perp 2x(taker + 0.05%) + spot 2x(0.1% + 0.05%). Two sets: all perp venues and perp on Jerome's venues. FIXED BOOK $10k, $1k/leg (5 slots, first come). `probe` checks the spot adapters. Test tests/test_posfund.py. Spot adapters unverified against the live APIs (sandbox blocked): probe first.
+- Cheap-spot reversion: basisrev fetch on the Mac (`--only` bybit/binance/okx/bitget/mexc spot+perp, binance_perp left out as untradable, Gate left out: 1m history ~7 d), then `study.py --kinds PS-same,PS-x --side long-spot --by-venue`.
+
 ## 2026-12-14 ~23:40 UTC: borrow/carry routes all closed (lendscan + xfund results)
 
 - lendscan (Jerome's Mac): 2,856 lending pools / 61 chains; only BERA (Berachain Dolomite, $34.8k, 39.9% APY), INIT (Echelon Initia, $379k, borrowed $1.31M, so tvlUsd likely = free liquidity) and ONDO (Morpho Ethereum, $259k). Zero pools for MEME, VANA, ZETA, STABLE, MMT, HNT, MOVE, BARD, EUL, BIGTIME, THE, ERA, ACE, BLUR, EVAA, HAEDAL, BTW, SIREN, GUA, DRIFT, ESPORTS, QNT.
