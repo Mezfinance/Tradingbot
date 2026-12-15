@@ -33,6 +33,8 @@ adjusted when curl_cffi is installed (ipo_hedge.fetch_etf), else raw closes from
 Hedged net = short net + QQQ return - --hcost (0.02% round trip). Looked up by date, so a late sync books the same prices.
 """
 import argparse, datetime as dt, ftplib, io, json, os, statistics, sys, time
+import warnings
+warnings.filterwarnings("ignore", category=DeprecationWarning)  # 12-16: py3.12 utcnow warnings looked like tracebacks in fly logs
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import ipo_short as S  # noqa: E402
@@ -691,4 +693,7 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except KeyboardInterrupt:  # 12-16: Fly stops machines with SIGINT; exit quietly, saves are atomic
+        print("stopped (SIGINT)", flush=True)

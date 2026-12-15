@@ -2,6 +2,10 @@
 
 Full dated status history of this repo, moved verbatim out of CLAUDE.md on 2026-11-28 to keep CLAUDE.md small. Newest entries first. Add detailed entries here; keep only a short summary in CLAUDE.md "Current state".
 
+## 2026-12-16 ~10:35 AEDT (23:35 UTC 12-15): mzfq-ipo first deploy: log noise fixed, IBKR failing from Fly sin
+
+First sync on Fly (sin): candidates 21, new 13, entries 11, exits 6, upcoming 2 / open 5 / closed 6, QQQ hedge 11/11, **IBKR FAILED**. The entries and exits are the designed catch-up: deals listed in the last ~200 days get booked from saved bars and flagged pre_start (meta.start = first sync day); report/feed forward stats leave them out. The 'traceback' lines were (1) Python 3.12 DeprecationWarnings for utcnow, which print their source line, and (2) a KeyboardInterrupt when Fly stopped the machine with its default SIGINT. ipo_paper md5 4453b9a6 silences the warnings and exits quietly on SIGINT. The Dockerfile installs curl, so the curl -4 FTP path (EPSV/PASV handling) exists on the machine; the slim image had no curl, which left only ftplib. IBKR cause pending: Jerome's probe output from the machine.
+
 ## 2026-12-16 ~10:25 AEDT (23:25 UTC 12-15): mzfq-ipo region syd -> sin
 
 `fly volumes create ipo_data -a mzfq-ipo -r syd` failed with 'region syd not found' (the app itself was created). `research/ipo/fly.toml` primary_region is now `sin`; the volume goes in sin. The supermeme dashboard (syd) still reads `http://mzfq-ipo.internal:8091/api/feed` over Fly's private network, which spans regions. Nothing else in the IPO deploy names a region. The app only reads IBKR/Nasdaq/Yahoo, so the Bybit limits on sin don't matter here.
