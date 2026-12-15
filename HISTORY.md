@@ -2,6 +2,10 @@
 
 Full dated status history of this repo, moved verbatim out of CLAUDE.md on 2026-11-28 to keep CLAUDE.md small. Newest entries first. Add detailed entries here; keep only a short summary in CLAUDE.md "Current state".
 
+## 2026-12-15 ~04:40 UTC: shortbook live mirror missed a paper short, diagnostic
+
+Jerome: the live trader didn't open the latest shortbook trade (paper is open), suspects the API. `research/listings/live_why.py` (read only) prints the live switches, each recent paper short's live row (a `failed` row's note holds the venue's error) or why there is none, and live/loop events around each entry. Possible causes from the code: NAV read failed (`live_error` step nav: key/permission/IP, e.g. after the copy-trading account switch), `open_short` raised (failed row), `live_halt` set, copy-check skip, or the book missed the 30-min lag window. Fix proposed after Jerome's output; nothing live changed.
+
 ## 2026-12-15 ~04:30 UTC: dip book slot-5 rug diagnosed, sellguard patch
 
 - lasttrade on #45 Cp67s2zf (run -0.236 SOL at that point): buy sent 073, landed 074 (first after the -60% dump); fullsell signed the whole bag (4.23T tokens) at the gap mark (~074-075); our next on-chain tx is the sell at 079 (pool already pulled at 078, 0.00003 SOL left), then a failed remainder at 080. So the sell went out on time and sat unlanded 4 slots; the old blind resend (same tx, base fee, 0.8 s) had stopped. Trade #9 GciA1jsY had the same hold-5/remainder pattern (2 of 47). Fire mid: h1 -1.0, h2 +6.5, h3 +9.4, pull h4. Jerome: 50%+ dips stay in (some of the best trades).
