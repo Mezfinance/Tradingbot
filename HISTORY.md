@@ -2,6 +2,10 @@
 
 Full dated status history of this repo, moved verbatim out of CLAUDE.md on 2026-11-28 to keep CLAUDE.md small. Newest entries first. Add detailed entries here; keep only a short summary in CLAUDE.md "Current state".
 
+## 2026-12-15 22:50 UTC: IPO shorts follow-up: big deals, late entry, 6-month exit, stops
+
+Coordinator read of the 6-month report: 6-month exits only +1-2%/trade mean (median +12-15% but ~1 in 5 doubles), negative at 20%/yr borrow, capacity lines needed 7-20x NAV open, regime swings (2021-22 big, 2019H2-2020 and 2025H1 -15..-30%/trade); lead = d63close H6m (157 liqs, about half) with deals >= $100M positive (+5..+10%). Jerome: 'sure, let's test that one'. New `research/ipo/ipo_stops.py` md5 95fcb543 (reads saved bars only): deals >= $100M, d21close / d63close -> 6-month exit, stops none/+30/+50/+75 (gap through the stop fills at the open), borrow 0/20/50, bootstrap, half-years, per-year + leave-one-year-out, 1x-NAV book (open notional capped at NAV) $0.3M-$100M, worst 10 -> ~/ipo/stops.txt. Synthetic test only.
+
 ## 2026-12-15 22:40 UTC: IPO LONG report
 
 Jerome: 'what about longs, can we see what happens there in a separate report?'. `ipo_short.py` md5 29a9c467: `report --side long` flips every trade to a 1x cash long on the same entries/holds/H6m, net = (exit - entry)/entry - 0.3% cost, no borrow, no liquidation (floor -100%), borrow table and iBorrowDesk/FINRA sections skipped, written to DIR/report_long.txt (short report.txt untouched). Synthetic check: long = -short - cost per cell.
