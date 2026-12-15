@@ -2,6 +2,9 @@
 
 Full dated status history of this repo, moved verbatim out of CLAUDE.md on 2026-11-28 to keep CLAUDE.md small. Newest entries first. Add detailed entries here; keep only a short summary in CLAUDE.md "Current state".
 
+## 2026-12-16 01:15 UTC: ipo_paper IBKR read fallbacks
+Jerome's probe: calendar and bars OK, IBKR read failed with OSError 51 'Network is unreachable' (ftplib to ftp3.interactivebrokers.com). ipo_paper.py (md5 63ef450f) now tries ftplib to each IPv4 address of the host, then `curl -4` (ftp://shortstock:@.../usa.txt), then ftplib by hostname; probe prints DNS results and each attempt.
+
 ## 2026-12-16 01:05 UTC: IPO hedge result + QQQ leg in the paper book
 ipo_hedge report (Jerome's run, read by the coordinator): equal-dollar QQQ is the best hedge: $10M at 1x +22.6%/yr, Sharpe 1.19 at rf 4%, max DD -17%, ~0 market beta (unhedged ~0.8 Sharpe, DD -30..-58%); 1.5x +30.8%, Sharpe 1.26, DD -25%. About 3 points per trade of the hedged gain is QQQ's own 2019-26 rise; gross exposure 2-3x NAV needs portfolio margin. Jerome said yes to logging the hedge in the paper book: ipo_paper.py (md5 0a6b4535) now books a paper long QQQ of the same notional per position at the QQQ close on the short's entry date, marks it at the short's mark date and closes it at the exit date (adjusted closes via ipo_hedge.fetch_etf, else raw closes; re-read each sync until closed since adjusted closes are restated after dividends; 0.02% round trip). Report shows the QQQ leg, hedged net b5/real per position and QQQ-hedged totals. Synthetic test: closed leg priced, open leg waits for the matching QQQ close.
 

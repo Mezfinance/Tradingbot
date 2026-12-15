@@ -71,22 +71,73 @@ def trading_day(date, n):
         d += dt.timedelta(days=1)
 
 
-def ibkr_read():
-    """-> (read_utc, {sym: (fee, avail, plus)}) or (None, {}) on failure."""
+IBKR_HOST = "ftp3.interactivebrokers.com"
+
+
+def _ftp_get(host, verbose):
     buf = io.BytesIO()
+    ftp = ftplib.FTP(timeout=60)
+    ftp.connect(host, 21, timeout=60)
     try:
-        ftp = ftplib.FTP("ftp3.interactivebrokers.com", timeout=60)
+        ftp.login("shortstock", "")
+        ftp.set_pasv(True)
+        ftp.retrbinary("RETR usa.txt", buf.write)
+    finally:
         try:
-            ftp.login("shortstock", "")
-            ftp.retrbinary("RETR usa.txt", buf.write)
-        finally:
-            try:
-                ftp.quit()
-            except Exception:
-                ftp.close()
+            ftp.quit()
+        except Exception:
+            ftp.close()
+    return buf.getvalue()
+
+
+def _fetch_usa(verbose=False):
+    """usa.txt bytes, trying (1) ftplib to each IPv4 address of the host, (2) curl -4 (handles EPSV/PASV quirks),
+    (3) ftplib by hostname. 12-16: Jerome's Mac got OSError 51 'Network is unreachable' on the plain ftplib call."""
+    import socket, subprocess
+    errs = []
+    try:
+        v4 = sorted({ai[4][0] for ai in socket.getaddrinfo(IBKR_HOST, 21, socket.AF_INET, socket.SOCK_STREAM)})
     except Exception as e:
-        print("IBKR read failed:", repr(e)[:150], flush=True)
+        v4 = []; errs.append(f"dns v4 {e!r}"[:90])
+    if verbose:
+        try:
+            allv = sorted({ai[4][0] for ai in socket.getaddrinfo(IBKR_HOST, 21)})
+        except Exception as e:
+            allv = [repr(e)[:60]]
+        print(f"  IBKR host {IBKR_HOST}: v4 {v4} all {allv}", flush=True)
+    for ip in v4[:3]:
+        try:
+            data = _ftp_get(ip, verbose)
+            if verbose: print(f"  IBKR ftplib via {ip}: {len(data)} bytes", flush=True)
+            return data
+        except Exception as e:
+            errs.append(f"ftplib {ip} {e!r}"[:90])
+            if verbose: print(f"  IBKR ftplib via {ip} failed: {e!r}"[:140], flush=True)
+    try:
+        r = subprocess.run(["curl", "-4", "-s", "-S", "--max-time", "90", f"ftp://shortstock:@{IBKR_HOST}/usa.txt"],
+                           capture_output=True, timeout=120)
+        if r.returncode == 0 and r.stdout:
+            if verbose: print(f"  IBKR curl -4: {len(r.stdout)} bytes", flush=True)
+            return r.stdout
+        errs.append(f"curl rc {r.returncode} {r.stderr[:80]!r}")
+        if verbose: print(f"  IBKR curl -4 failed: rc {r.returncode} {r.stderr[:120]!r}", flush=True)
+    except Exception as e:
+        errs.append(f"curl {e!r}"[:90])
+    try:
+        return _ftp_get(IBKR_HOST, verbose)
+    except Exception as e:
+        errs.append(f"ftplib host {e!r}"[:90])
+    raise OSError("; ".join(errs))
+
+
+def ibkr_read(verbose=False):
+    """-> (read_utc, {sym: (fee, avail, plus)}) or (None, {}) on failure."""
+    try:
+        data = _fetch_usa(verbose)
+    except Exception as e:
+        print("IBKR read failed:", str(e)[:400], flush=True)
         return None, {}
+    buf = io.BytesIO(data)
     hdr, out = None, {}
     for ln in buf.getvalue().decode("latin-1").splitlines():
         if ln.startswith("#SYM"):
@@ -416,7 +467,7 @@ def cmd_probe(a):
     t = a.ticker or "AAPL"
     b = fetch_bars(t, (dt.date.today() - dt.timedelta(days=90)).isoformat())
     print(f"bars {t}: {len(b.get('bars', []))} via {b.get('src')}; last {b['bars'][-1] if b.get('bars') else None}")
-    rt, ib = ibkr_read()
+    rt, ib = ibkr_read(verbose=True)
     print(f"IBKR: {'ok ' + str(len(ib)) + ' symbols at ' + rt if rt else 'FAILED'}; {t} -> {ib.get(t)}")
 
 
