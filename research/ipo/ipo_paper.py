@@ -92,7 +92,8 @@ def _ftp_get(host, verbose):
 
 def _fetch_usa(verbose=False):
     """usa.txt bytes, trying (1) ftplib to each IPv4 address of the host, (2) curl -4 (handles EPSV/PASV quirks),
-    (3) ftplib by hostname. 12-16: Jerome's Mac got OSError 51 'Network is unreachable' on the plain ftplib call."""
+    (3) ftplib by hostname, (4) Fly: `fly ssh console -a $IPO_IBKR_FLY (mzfq-drift) -C 'python3 /data/ibkr/ibkr_log.py dump'`
+    (set IPO_IBKR_FLY='' to skip). 12-16: Jerome's Mac got OSError 51 'Network is unreachable' on the plain ftplib call."""
     import socket, subprocess
     errs = []
     try:
@@ -127,6 +128,26 @@ def _fetch_usa(verbose=False):
         return _ftp_get(IBKR_HOST, verbose)
     except Exception as e:
         errs.append(f"ftplib host {e!r}"[:90])
+    # (4) 12-16: Jerome's network blocks port 21 -> read it on Fly (ibkr_log.py dump) over `fly ssh console`
+    app = os.environ.get("IPO_IBKR_FLY", "mzfq-drift")
+    script = os.environ.get("IPO_IBKR_FLY_SCRIPT", "/data/ibkr/ibkr_log.py")
+    if app:
+        try:
+            r = subprocess.run(["fly", "ssh", "console", "-a", app, "-C", f"python3 {script} dump"],
+                               capture_output=True, timeout=180)
+            out = r.stdout.decode("latin-1")
+            if "=====USA.TXT.GZ.B64=====" in out and "=====END=====" in out:
+                import base64, gzip
+                b64 = out.split("=====USA.TXT.GZ.B64=====", 1)[1].split("=====END=====", 1)[0]
+                data = gzip.decompress(base64.b64decode("".join(b64.split())))
+                if verbose: print(f"  IBKR via Fly {app}: {len(data)} bytes", flush=True)
+                return data
+            msg = (out.strip().splitlines() or [""])[-1][:100] + " " + r.stderr.decode("latin-1").strip()[-100:]
+            errs.append(f"fly {app}: {msg}")
+            if verbose: print(f"  IBKR via Fly {app} failed: rc {r.returncode} {msg}", flush=True)
+        except Exception as e:
+            errs.append(f"fly {e!r}"[:90])
+            if verbose: print(f"  IBKR via Fly failed: {e!r}"[:140], flush=True)
     raise OSError("; ".join(errs))
 
 

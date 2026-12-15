@@ -2,6 +2,9 @@
 
 Full dated status history of this repo, moved verbatim out of CLAUDE.md on 2026-11-28 to keep CLAUDE.md small. Newest entries first. Add detailed entries here; keep only a short summary in CLAUDE.md "Current state".
 
+## 2026-12-16 01:25 UTC: IBKR borrow read via Fly
+Jerome's re-probe: DNS fine (206.106.137.27) but ftplib OSError 51 and curl -4 'Failed to connect port 21' = his network blocks FTP. ibkr_log.py (md5 9c8fdbaf) gains `dump` (one fresh usa.txt read, gzip+base64 between markers); ipo_paper.py (md5 7ea78351) adds route 4: `fly ssh console -a mzfq-drift -C 'python3 /data/ibkr/ibkr_log.py dump'` (env IPO_IBKR_FLY / IPO_IBKR_FLY_SCRIPT; '' skips). Simulated with a fake fly binary (folded base64, banner line) -> parsed fee/avail. Needs the new ibkr_log.py on the machine; whether the 30-min logger is still running there is unchecked (a machine restart stops it).
+
 ## 2026-12-16 01:15 UTC: ipo_paper IBKR read fallbacks
 Jerome's probe: calendar and bars OK, IBKR read failed with OSError 51 'Network is unreachable' (ftplib to ftp3.interactivebrokers.com). ipo_paper.py (md5 63ef450f) now tries ftplib to each IPv4 address of the host, then `curl -4` (ftp://shortstock:@.../usa.txt), then ftplib by hostname; probe prints DNS results and each attempt.
 

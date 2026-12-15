@@ -10,7 +10,9 @@ Every --every seconds (default 1800) it downloads usa.txt from ftp3.interactiveb
   * DIR/log.txt                 one line per read
 AVAILABLE '>10000000' is stored as 10000000 with plus=1. Column positions come from the file's '#SYM|' header.
 Run (Fly mzfq-drift):  nohup python3 -u ibkr_log.py run --dir /data/ibkr > /data/ibkr/run.log 2>&1 &
-Check:                 python3 ibkr_log.py status --dir /data/ibkr"""
+Check:                 python3 ibkr_log.py status --dir /data/ibkr
+Dump (12-16, Jerome's Mac can't reach FTP port 21): `dump` = one fresh usa.txt read printed as gzip+base64 between
+'=====USA.TXT.GZ.B64=====' markers, so ipo_paper.py on the Mac can fetch it with `fly ssh console -C`.""" 
 import argparse, ftplib, gzip, io, json, os, sys, time
 
 HOST, USER, FILE = "ftp3.interactivebrokers.com", "shortstock", "usa.txt"
@@ -129,11 +131,21 @@ def cmd_status(d):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("cmd", choices=["run", "once", "status"])
+    ap.add_argument("cmd", choices=["run", "once", "status", "dump"])
     ap.add_argument("--dir", default="/data/ibkr")
     ap.add_argument("--every", type=int, default=1800)
     ap.add_argument("--track-days", type=int, default=120)
     a = ap.parse_args()
+    if a.cmd == "dump":
+        import base64
+        try:
+            data = fetch()
+        except Exception as e:
+            print("DUMP FAILED", repr(e)[:200]); sys.exit(1)
+        print("=====USA.TXT.GZ.B64=====")
+        print(base64.b64encode(gzip.compress(data)).decode())
+        print("=====END=====", flush=True)
+        return
     os.makedirs(a.dir, exist_ok=True)
     if a.cmd == "status":
         return cmd_status(a.dir)
