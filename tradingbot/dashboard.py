@@ -39,6 +39,7 @@ CHILD_TIMEOUT_S = 240
 SUMMARY_FILE = "dashboard-summary.json"
 KEEPALIVE_S = 15
 SHORTS_POLL_S = 30  # MZF Short Only feed (another Fly app) is read this often
+IPO_POLL_S = 120  # 12-16 IPO paper book: syncs once a day, the feed rebuilds every 20 s
 SHORTS_TIMEOUT_S = 8
 MARKET_POLL_S = 60  # the market monitor's hourly rows (watch.db market_hours) are re-read this often
 POOLS_POLL_S = 1   # the pool tracker re-assembles rows every second so status / entries / exits are real-time
@@ -842,6 +843,8 @@ class Dashboard:
         self.shorts_ver = 0
         self.drift: dict | None = None  # 12-09 MZFq funding drift paper books (mzfq-drift app feed)
         self.drift_ver = 0
+        self.ipo: dict | None = None  # 12-16 MZFq IPO short paper book (mzfq-ipo app feed)
+        self.ipo_ver = 0
         self.boxdip: dict | None = None  # 12-11 Hetzner box dip runner (shipped in by dipship.py, boxdip.feed)
         self.boxdip_ver = 0
         self._boxdip_sig = None
@@ -957,6 +960,10 @@ class Dashboard:
             while not self._stop.is_set():
                 self.fetch_drift()
                 self._stop.wait(SHORTS_POLL_S)
+        def ipo_loop():
+            while not self._stop.is_set():
+                self.fetch_ipo()
+                self._stop.wait(IPO_POLL_S)
         def boxdip_loop():
             while not self._stop.is_set():
                 try:
@@ -988,6 +995,8 @@ class Dashboard:
             threading.Thread(target=shorts_loop, name="dashboard-shorts", daemon=True).start()
         if self.cfg.drift_feed_url:
             threading.Thread(target=drift_loop, name="dashboard-drift", daemon=True).start()
+        if self.cfg.ipo_feed_url:
+            threading.Thread(target=ipo_loop, name="dashboard-ipo", daemon=True).start()
         threading.Thread(target=boxdip_loop, name="dashboard-boxdip", daemon=True).start()
         return self
 
@@ -1029,6 +1038,26 @@ class Dashboard:
             data = {**(self.drift or {}), "stale": True, "error": f"{type(exc).__name__}: {str(exc)[:120]}"}
         with self._lock:
             self.drift, self.drift_ver = data, self.drift_ver + 1
+
+    def fetch_ipo(self, get=None) -> None:
+        """12-16 MZFq IPO short paper book: the mzfq-ipo app's read-only feed (`ipo_paper.py run`) over Fly's private
+        network. A failure keeps the last good data and marks it stale."""
+        url = self.cfg.ipo_feed_url
+        if not url:
+            return
+        if get is None:
+            def get(u):
+                import httpx
+                resp = httpx.get(u, timeout=SHORTS_TIMEOUT_S)
+                resp.raise_for_status()
+                return resp.json()
+        try:
+            data = {**get(url), "fetched_ts": time.time(), "stale": False}
+        except Exception as exc:  # noqa: BLE001 (another app: may be stopped or restarting)
+            log.warning("dashboard: ipo feed %s failed: %s", url, exc)
+            data = {**(self.ipo or {}), "stale": True, "error": f"{type(exc).__name__}: {str(exc)[:120]}"}
+        with self._lock:
+            self.ipo, self.ipo_ver = data, self.ipo_ver + 1
 
     def fetch_shorts(self, get=None) -> None:
         """MZF Short Only: the shortbook app's read-only feed over Fly's private network. A failure keeps the
@@ -1238,6 +1267,10 @@ class Dashboard:
         if self.drift is not None:
             send("drift", self.drift)
             drift_ver = self.drift_ver
+        ipo_ver = 0
+        if self.ipo is not None:
+            send("ipo", self.ipo)
+            ipo_ver = self.ipo_ver
         boxdip_ver = 0
         if self.boxdip is not None:
             send("boxdip", self.boxdip)
@@ -1285,6 +1318,10 @@ class Dashboard:
             if self.drift_ver != drift_ver and self.drift is not None:
                 send("drift", self.drift)
                 drift_ver = self.drift_ver
+                sent = True
+            if self.ipo_ver != ipo_ver and self.ipo is not None:
+                send("ipo", self.ipo)
+                ipo_ver = self.ipo_ver
                 sent = True
             if self.boxdip_ver != boxdip_ver and self.boxdip is not None:
                 send("boxdip", self.boxdip)
@@ -1524,6 +1561,7 @@ class Live:
                 "now": time.time(), "cash": self.cfg.model_book_cash_usd, "stuck_after_s": STUCK_AFTER_S,
                 "shorts_enabled": bool(self.cfg.shortbook_feed_url),
                 "drift_enabled": bool(self.cfg.drift_feed_url),
+                "ipo_enabled": bool(self.cfg.ipo_feed_url),
                 "market_enabled": bool(self.cfg.market_monitor),
                 "books": [{"name": b, "hold_min": self.holds[b], "flag": self.flag_of[b], "family": family_of(b),
                            "cash": start_cash(self.cfg, b), "twin": self.twin[b]}
@@ -1677,7 +1715,7 @@ th.l,td.l{text-align:left}.stat .v.nm{font-size:26px;letter-spacing:-.02em}.tag.
 <span id="built" class="label muted"></span>
 <button id="signout" onclick="signOut()" title="Sign out of this device" style="padding:4px 10px;border:2px solid var(--rule);background:var(--surface);color:var(--ink);cursor:pointer;font:inherit;font-weight:700;font-size:12px">Sign out</button></div>
 </header>
-<nav class="tabs" aria-label="Programs"><a href="#/" data-v="programs">MZFq</a><a href="#/supermeme" data-v="supermeme" id="tab-meme">Supermeme</a><a href="#/shorts" data-v="shorts">MZF Short Only</a><a href="#/drift" data-v="drift">Funding drift</a><a href="#/dipbook" data-v="boxdip">Dip book</a></nav>
+<nav class="tabs" aria-label="Programs"><a href="#/" data-v="programs">MZFq</a><a href="#/supermeme" data-v="supermeme" id="tab-meme">Supermeme</a><a href="#/shorts" data-v="shorts">MZF Short Only</a><a href="#/drift" data-v="drift">Funding drift</a><a href="#/ipo" data-v="ipo">IPO shorts</a><a href="#/dipbook" data-v="boxdip">Dip book</a></nav>
 <nav class="tabs sub" id="subtabs" aria-label="Supermeme"><a href="#/supermeme" data-v="overview">Overview</a><a href="#/ledger" data-v="ledger">Trade ledger</a><a href="#/books" data-v="books">Books &amp; families</a><a href="#/market" data-v="market">Market</a><a href="#/wallets" data-v="wallets">Wallets</a><a href="#/pools" data-v="pools">Pool tracker</a><a href="#/settings" data-v="settings">Canary</a></nav>
 <main id="v-programs" hidden>
 <div><p class="label eyebrow">Quant programs · paper trading</p><h1>MZFq</h1>
@@ -1714,6 +1752,16 @@ th.l,td.l{text-align:left}.stat .v.nm{font-size:26px;letter-spacing:-.02em}.tag.
 <section class="card"><p class="label eyebrow">Positions</p><h2>Open trades</h2><div class="scroll"><table id="dr-open"></table></div></section>
 <section class="card"><p class="label eyebrow">Positions</p><h2>Closed trades</h2><p class="sub">Newest first, last 100.</p><div class="scroll"><table id="dr-closed"></table></div></section>
 <section class="card"><p class="label eyebrow">Skips</p><h2>Settlements not traded</h2><div class="scroll"><table id="dr-skips"></table></div></section>
+</main>
+<main id="v-ipo" hidden>
+<div><p class="label eyebrow"><a class="lk" href="#/">MZFq</a> · program · paper · equity borrow</p><h1>IPO shorts</h1>
+<p class="lead" id="ipo-about">US IPOs raising $500M or more: short at the day-63 close, cover at the day-126 close, no stop, each short paired with a long QQQ leg of the same dollars. Paper only, synced once a day after the US close (10:15 Melbourne). Borrow = IBKR's public shortable file (fee %/yr and shares available), read at every sync.</p></div>
+<div id="ipo-note"></div>
+<div class="stats" id="ipo-stats"></div>
+<section class="card"><p class="label eyebrow">Positions</p><h2>Open shorts</h2><p class="sub">Net = short return after 0.3% cost and borrow: b5 = 5%/yr flat, real = IBKR's logged fee each day. Hedged = net + the QQQ leg (0.02% cost).</p><div class="scroll"><table id="ipo-open"></table></div></section>
+<section class="card"><p class="label eyebrow">Pipeline</p><h2>Upcoming entries</h2><p class="sub">Dates estimated from the NYSE calendar; the entry is that day's US close. Borrow is the latest IBKR read.</p><div class="scroll"><table id="ipo-up"></table></div></section>
+<section class="card"><p class="label eyebrow">Positions</p><h2>Closed shorts</h2><p class="sub" id="ipo-csub"></p><div class="scroll"><table id="ipo-closed"></table></div></section>
+<section class="card"><p class="label eyebrow">Sync</p><h2>Sync log</h2><div class="scroll"><table id="ipo-log"></table></div></section>
 </main>
 <main id="v-boxdip" hidden>
 <div><p class="label eyebrow"><a class="lk" href="#/">MZFq</a> · program · Hetzner box dip runner · real money only when armed</p><h1>Dip book</h1>
@@ -1897,7 +1945,7 @@ const mean=a=>a.length?a.reduce((x,y)=>x+y,0)/a.length:null;
 /* mean trade weighted by size: total P&L / total cost (a plain average counts a $25 trade like a $250 one) */
 const wmean=tr=>{const c=tr.reduce((a,x)=>a+(x.cost||0),0);return c?100*tr.reduce((a,x)=>a+x.pnl,0)/c:null};
 const median=a=>{if(!a.length)return null;const b=[...a].sort((x,y)=>x-y),m=b.length>>1;return b.length%2?b[m]:(b[m-1]+b[m])/2};
-const S={drBook:0,drift:null,driftEnabled:false,shBook:"main",market:null,marketEnabled:false,shorts:null,shortsEnabled:false,pos:new Map(),launch:new Map(),books:[],fams:[],cash:10000,stuck:0,pc:[],lc:[],skew:0,health:null,extra:null,feints:[],canary:false,canaryHalted:false,wallets:null,pools:null,cset:null,csetLoading:false};
+const S={drBook:0,drift:null,driftEnabled:false,ipo:null,ipoEnabled:false,shBook:"main",market:null,marketEnabled:false,shorts:null,shortsEnabled:false,pos:new Map(),launch:new Map(),books:[],fams:[],cash:10000,stuck:0,pc:[],lc:[],skew:0,health:null,extra:null,feints:[],canary:false,canaryHalted:false,wallets:null,pools:null,cset:null,csetLoading:false};
 let sortKey="return_pct",sortDir=-1,win=21600,pending=false;
 const R={v:"overview",arg:null},LIM={ledger:200,b:200,f:200};
 const now=()=>Date.now()/1000-S.skew;
@@ -2074,7 +2122,12 @@ shorts+=`<div class="kv"><div><span>NAV $</span><b>${fmt(sh.nav,0)}</b></div><di
 Object.entries(strat.groups||{}).map(([g,v])=>`<tr><td>${esc(g)}</td><td>${v.open}</td><td>${v.closed}</td><td class="${cls(v.mean_pct)}">${sgn(v.mean_pct)}</td><td>${sgn(v.research_pct)}</td></tr>`).join("")+
 `</table></div>`}
 shorts+=`<p class="more"><a class="lk" href="#/shorts">Open MZF Short Only</a></p></section>`;
-$("progs").innerHTML=meme+shorts}
+const I=S.ipo,io=I&&I.rows?I.rows.filter(r=>r.state==="open"):[],iu=I&&I.rows?I.rows.filter(r=>r.state==="upcoming"):[],[ist,imsg]=ipoState();
+const ipo=`<section class="card prog"><p class="label eyebrow">Program · US equity shorts · paper</p><h2><a href="#/ipo">IPO shorts</a></h2>
+<p class="sub">Shorts US IPOs of $500M+ at day 63, covers at day 126, hedged with a long QQQ leg. Live IBKR borrow logged daily.</p>${ist==="ok"?"":`<p class="note">${esc(imsg)}</p>`}
+${I&&I.rows?`<div class="kv"><div><span>Open</span><b>${io.length}</b></div><div><span>Open P&amp;L b5 $</span><b class="${cls(I.open_pnl_b5_usd)}">${sgn(I.open_pnl_b5_usd,0,"")}</b></div><div><span>Hedged $</span><b class="${cls(I.open_pnl_hedged_b5_usd)}">${sgn(I.open_pnl_hedged_b5_usd,0,"")}</b></div><div><span>Upcoming</span><b>${iu.length}</b></div><div><span>Next entry</span><b>${iu.length?esc(iu[0].t)+" ~"+iu[0].est_entry:"-"}</b></div></div>`:""}
+<p class="more"><a class="lk" href="#/ipo">Open IPO shorts</a></p></section>`;
+$("progs").innerHTML=meme+shorts+ipo}
 const days=s=>s==null?"-":(s/86400).toFixed(1)+"d";
 function renderShortLev(){const V=S.shorts&&S.shorts.leverage;if(!V||!V.profiles){$("sh-lev").innerHTML=`<tr><td class="muted">${V&&V.error?esc(V.error):"No leverage profiles yet."}</td></tr>`;$("sh-levchart").innerHTML="";return}
 const n=(x,d=2)=>x==null?"-":fmt(x,d),bc=V.backtest_cols||[["Backtest Sharpe",""],["DD","%"],["1y median","+%"],["P(DD>30%)","%"]],
@@ -2123,6 +2176,31 @@ const t=now();$("dr-open").innerHTML=(b.open||[]).length?"<tr><th class=\"l\">Ve
 const hp=pe.length>0;$("dr-closed").innerHTML=(b.closes||[]).length?"<tr>"+(hp?"<th class=\"l\">Period</th>":"")+"<th class=\"l\">Closed (UTC)</th><th class=\"l\">Venue</th><th class=\"l\">Contract</th><th>Funding pred</th><th>Funding paid</th><th class=\"l\">Side</th><th>Size $</th><th>Net $</th><th>Net</th><th>Funding $</th><th>Run $</th><th>Fade $</th><th>Fees $</th><th>Late ms</th><th class=\"l\">Exit</th></tr>"+
 b.closes.map(r=>`<tr>${hp?`<td class="l"><span class="tag sm ${r.period==="recorder backfill"?"warn":""}">${esc(r.period||"")}</span></td>`:""}<td class="l mono">${when(r.t)}</td><td class="l">${esc(r.v)}</td><td class="l book">${esc(r.sym)}</td><td>${r.f==null?"-":sgn(r.f*100,3)}</td><td>${c.mode==="fade"?"-":r.f_paid==null?'<span class="muted">pending</span>':sgn(r.f_paid*100,3)}</td><td class="l">${drSide(r.side)}</td><td>${fmt(r.usd,0)}</td><td class="${cls(r.net)}">${sgn(r.net,2,"")}</td><td class="${cls(r.ret_pct)}">${sgn(r.ret_pct,2)}</td><td>${fmt(r.funding,2)}${r.funding_pred!=null&&Math.abs(r.funding_pred-r.funding)>0.005?` <span class="muted">(pred ${fmt(r.funding_pred,2)})</span>`:""}</td><td>${r.run_pnl==null?"-":sgn(r.run_pnl,2,"")}</td><td>${r.fade_pnl==null?"-":sgn(r.fade_pnl,2,"")}</td><td>${fmt(r.fees,2)}</td><td>${r.late_ms==null?"-":fmt(r.late_ms,0)}</td><td class="l">${esc(r.why||"")}</td></tr>`).join(""):'<tr><td class="muted">No closed trades yet.</td></tr>';
 const sk=Object.entries(b.skips||{});$("dr-skips").innerHTML=sk.length?"<tr><th class=\"l\">Reason</th><th>Count</th></tr>"+sk.map(([k,v])=>`<tr><td class="l">${esc(k)}</td><td>${v}</td></tr>`).join("")+`<tr><td class="l muted">errors / stops</td><td>${b.errors||0} / ${b.stops||0}</td></tr>`:'<tr><td class="muted">No skips.</td></tr>'}
+/* 12-16 MZFq IPO short paper book (mzfq-ipo feed) */
+function ipoState(){if(!S.ipoEnabled)return["off","Not connected: set TB_IPO_FEED_URL on the Supermeme app."];
+if(!S.ipo||!S.ipo.rows)return["wait",S.ipo&&S.ipo.error?`IPO feed unreachable: ${S.ipo.error}`:"Waiting for the IPO book's first update."];
+if(S.ipo.stale)return["stale",`Showing the last update from ${when(S.ipo.fetched_ts||S.ipo.built_ts)} UTC: the IPO feed is unreachable (${S.ipo.error||"no answer"}).`];
+if(S.ipo.sync_age_s!=null&&S.ipo.sync_age_s>30*3600)return["old",`Last sync ${fmt(S.ipo.sync_age_s/3600,0)} h ago: the daily sync may have stopped.`];return["ok",""]}
+const ipoBor=b=>{if(!b)return'<span class="muted">no read</span>';if(!b.listed)return'<span class="tag sm warn">not in IBKR file</span>';
+return`${b.fee==null?"-":fmt(b.fee,2,"%")} · ${b.avail==null?"-":fmt(b.avail,0)}${b.plus?"+":""}`};
+const ipoP=v=>v==null?"-":`<span class="${cls(v)}">${sgn(v)}</span>`;
+function renderIpo(){const[st,msg]=ipoState();$("ipo-note").innerHTML=st==="ok"?"":`<p class="note">${esc(msg)}</p>`;
+const I=S.ipo||{},rows=I.rows||[],M=I.meta||{},C=(I.closed_forward||{}),o=rows.filter(r=>r.state==="open"),u=rows.filter(r=>r.state==="upcoming"),c=rows.filter(r=>r.state==="closed");
+const cb=C.net_b5||{n:0},ch=C.hedged_b5||{n:0},bt=(I.rule||{}).backtest_mean_pct;
+tiles("ipo-stats",[["Open shorts",fmt(o.length,0),`$${fmt(I.open_notional||0,0)} short · $${fmt(I.open_notional||0,0)} QQQ long`,true],
+["Open P&amp;L, b5",`<span class="${cls(I.open_pnl_b5_usd)}">${sgn(I.open_pnl_b5_usd,0,"")}</span>`,`$ · hedged ${sgn(I.open_pnl_hedged_b5_usd,0," $")}`],
+["Closed (forward)",fmt(cb.n||0,0),cb.n?`mean ${sgn(cb.mean)} · median ${sgn(cb.median)} · win ${fmt(cb.win,0,"%")}`:`backtest +${bt}%/trade`],
+["Closed hedged",ch.n?`<span class="${cls(ch.mean)}">${sgn(ch.mean)}</span>`:"-",ch.n?`mean per trade, n ${ch.n}`:"none yet"],
+["Upcoming",fmt(u.length,0),u.length?`next entry ~${u[0].est_entry} (${esc(u[0].t)})`:""],
+["Last sync",M.last_sync?M.last_sync.slice(5,16).replace("T"," "):"-",`UTC · IBKR ${M.last_ibkr?fmt(M.last_ibkr_n,0)+" symbols":"FAILED"}`]]);
+$("ipo-open").innerHTML=o.length?'<tr><th class="l">Ticker</th><th class="l">Name</th><th>Deal $M</th><th class="l">Entry</th><th>Entry px</th><th class="l">Mark</th><th>Mark px</th><th>Size $</th><th>Net b0</th><th>Net b5</th><th>Net real</th><th>QQQ leg</th><th>Hedged b5</th><th>Hedged real</th><th>P&amp;L b5 $</th><th>Max up</th><th class="l">IBKR at entry</th><th class="l">IBKR now (fee · shares)</th><th class="l">Exit ~</th></tr>'+
+o.map(r=>`<tr><td class="l book">${esc(r.t)}${r.pre_start?" *":""}</td><td class="l">${esc((r.name||"").slice(0,26))}</td><td>${fmt(r.usd_m,0)}</td><td class="l mono">${r.entry_date}</td><td>${fmt(r.entry_px,2)}</td><td class="l mono">${r.mark_date||"-"}</td><td>${fmt(r.mark_px,2)}</td><td>${fmt(r.notional,0)}${r.adv_capped?' <span class="tag sm">ADV cap</span>':""}</td><td>${ipoP(r.net_b0)}</td><td>${ipoP(r.net_b5)}</td><td>${ipoP(r.net_real)}</td><td>${ipoP(r.qqq_ret)}</td><td>${ipoP(r.hedged_b5)}</td><td>${ipoP(r.hedged_real)}</td><td class="${cls(r.pnl_b5_usd)}">${sgn(r.pnl_b5_usd,0,"")}</td><td>${r.max_up_pct==null?"-":sgn(r.max_up_pct,0)}${r.liq?' <span class="tag sm neg">2x</span>':r.stop50_hit?' <span class="tag sm warn">+50%</span>':""}</td><td class="l">${ipoBor(r.entry_borrow)}</td><td class="l">${ipoBor(r.borrow_now||r.borrow_last)}</td><td class="l mono">${r.est_exit||"-"}</td></tr>`).join(""):'<tr><td class="muted">No open shorts.</td></tr>';
+$("ipo-up").innerHTML=u.length?'<tr><th class="l">Ticker</th><th class="l">Name</th><th class="l">IPO</th><th>Deal $M</th><th>Bars so far</th><th class="l">Entry ~</th><th class="l">Exit ~</th><th class="l">IBKR now (fee · shares)</th></tr>'+
+u.map(r=>`<tr><td class="l book">${esc(r.t)}</td><td class="l">${esc((r.name||"").slice(0,30))}</td><td class="l mono">${r.ipo}</td><td>${fmt(r.usd_m,0)}</td><td>${r.bars||0} / 63</td><td class="l mono">${r.est_entry||"-"}</td><td class="l mono">${r.est_exit||"-"}</td><td class="l">${ipoBor(r.borrow_now)}</td></tr>`).join(""):'<tr><td class="muted">No IPO in the pipeline.</td></tr>';
+$("ipo-csub").textContent=`Forward closes only in the totals ('*' = entered before the book started). Backtest: ${(I.rule||{}).backtest_note||""}.`;
+$("ipo-closed").innerHTML=c.length?'<tr><th class="l">Ticker</th><th class="l">Entry</th><th>Entry px</th><th class="l">Exit</th><th>Exit px</th><th>Size $</th><th>Net b0</th><th>Net b5</th><th>Net real</th><th>Avg fee</th><th>QQQ leg</th><th>Hedged b5</th><th>Hedged real</th><th>P&amp;L b5 $</th><th>Hedged $</th></tr>'+
+c.map(r=>`<tr><td class="l book">${esc(r.t)}${r.pre_start?" *":""}</td><td class="l mono">${r.entry_date}</td><td>${fmt(r.entry_px,2)}</td><td class="l mono">${r.exit_date}</td><td>${fmt(r.exit_px,2)}</td><td>${fmt(r.notional,0)}</td><td>${ipoP(r.net_b0)}</td><td>${ipoP(r.net_b5)}</td><td>${ipoP(r.net_real)}</td><td>${r.fee_avg==null?"-":fmt(r.fee_avg,2,"%")}</td><td>${ipoP(r.qqq_ret)}</td><td>${ipoP(r.hedged_b5)}</td><td>${ipoP(r.hedged_real)}</td><td class="${cls(r.pnl_b5_usd)}">${sgn(r.pnl_b5_usd,0,"")}</td><td class="${cls(r.pnl_hedged_b5_usd)}">${sgn(r.pnl_hedged_b5_usd,0,"")}</td></tr>`).join(""):'<tr><td class="muted">No closed shorts yet.</td></tr>';
+$("ipo-log").innerHTML=(I.log||[]).length?I.log.slice().reverse().map(l=>`<tr><td class="l mono">${esc(l)}</td></tr>`).join(""):'<tr><td class="muted">No syncs yet.</td></tr>'}
 /* 12-11 Hetzner box dip runner (boxdip.feed) */
 function renderBoxdip(){const B=S.boxdip;
 if(!B){$("bd-note").innerHTML='<p class="note">Waiting for the first box dip update.</p>';["bd-stats","bd-groups","bd-cap","bd-trades","bd-fires","bd-log"].forEach(i=>$(i).innerHTML="");return}
@@ -2235,7 +2313,7 @@ $("mk-hours").innerHTML="<tr><th>Hour</th>"+HC.map(([,l])=>`<th>${l}</th>`).join
 const imp=m.impaired||[];$("mk-imp").innerHTML=imp.length?`<p class="note">Greyed hours (!) are left out of the comparison, the flags, the band totals and the charts: the scorer itself was impaired, so their pools are a biased subset. `+imp.map(x=>`${when(x.hour).slice(0,8)}h: ${esc(x.why||"")}`).join(" · ")+"</p>":""}
 /* router */
 function route(){const h=decodeURIComponent(location.hash.replace(/^#\/?/,"")),[v,...rest]=h.split("/");const arg=rest.join("/");
-R.v=({dipbook:"boxdip",boxdip:"boxdip",supermeme:"overview",ledger:"ledger",books:"books",book:"book",family:"family",shorts:"shorts",drift:"drift",market:"market",wallets:"wallets",pools:"pools",settings:"settings"})[v]||"programs";R.arg=arg||null;LIM.b=LIM.f=200;
+R.v=({ipo:"ipo",dipbook:"boxdip",boxdip:"boxdip",supermeme:"overview",ledger:"ledger",books:"books",book:"book",family:"family",shorts:"shorts",drift:"drift",market:"market",wallets:"wallets",pools:"pools",settings:"settings"})[v]||"programs";R.arg=arg||null;LIM.b=LIM.f=200;
 for(const m of document.querySelectorAll("main"))m.hidden=m.id!=="v-"+R.v;
 const meme=["overview","ledger","books","book","family","market","wallets","pools","settings"].includes(R.v);$("subtabs").hidden=!meme;
 document.querySelectorAll(".tabs:not(.sub) a").forEach(a=>a.classList.toggle("on",a.dataset.v===(meme?"supermeme":R.v)));
@@ -2542,7 +2620,7 @@ function render(){renderHealth();renderFeints();
 // The pool tracker / wallets / market / shorts / canary settings views do NOT depend on the books list, so they
 // must render even before (or without) books -- gating them on S.books left the Pools tab blank when books were
 // empty while the probe card (its own poller) still showed. Only the book-heavy views wait for books.
-if(R.v==="pools")renderPools();else if(R.v==="wallets")renderWallets();else if(R.v==="market")renderMarket();else if(R.v==="shorts")renderShorts();else if(R.v==="drift")renderDrift();else if(R.v==="boxdip")renderBoxdip();else if(R.v==="settings")renderSettings();
+if(R.v==="pools")renderPools();else if(R.v==="wallets")renderWallets();else if(R.v==="market")renderMarket();else if(R.v==="shorts")renderShorts();else if(R.v==="drift")renderDrift();else if(R.v==="ipo")renderIpo();else if(R.v==="boxdip")renderBoxdip();else if(R.v==="settings")renderSettings();
 else if(!S.books.length){$("built").textContent="Updated "+new Date().toLocaleTimeString([],{hour12:false});return}
 else if(R.v==="programs")renderPrograms();else if(R.v==="ledger")renderLedger();else if(R.v==="books")renderFams();else if(R.v==="book")renderBook(R.arg);else if(R.v==="family")renderFamily(R.arg);else renderOverview();
 $("built").textContent="Updated "+new Date().toLocaleTimeString([],{hour12:false})}
@@ -2565,9 +2643,10 @@ function connect(){const es=new EventSource("api/stream");
 es.onopen=()=>{$("conn").innerHTML='<span class="dot"></span>Live';$("conn").className="tag lime"};
 es.onerror=()=>{$("conn").innerHTML='<span class="dot"></span>Reconnecting';$("conn").className="tag neg"};
 es.addEventListener("init",e=>{const d=JSON.parse(e.data);S.books=d.books;S.fams=d.families||[];S.cash=d.cash;S.stuck=d.stuck_after_s;S.pc=d.pos_cols;S.lc=d.launch_cols;
-S.shortsEnabled=!!d.shorts_enabled;S.driftEnabled=!!d.drift_enabled;S.marketEnabled=!!d.market_enabled;S.canary=!!d.canary;S.canaryHalted=!!d.canary_halted;S.pos.clear();S.launch.clear();S.health=d.health;merge(d);fillSelects();render()});
+S.shortsEnabled=!!d.shorts_enabled;S.driftEnabled=!!d.drift_enabled;S.ipoEnabled=!!d.ipo_enabled;S.marketEnabled=!!d.market_enabled;S.canary=!!d.canary;S.canaryHalted=!!d.canary_halted;S.pos.clear();S.launch.clear();S.health=d.health;merge(d);fillSelects();render()});
 es.addEventListener("shorts",e=>{S.shorts=JSON.parse(e.data);schedule()});
 es.addEventListener("drift",e=>{S.drift=JSON.parse(e.data);schedule()});
+es.addEventListener("ipo",e=>{S.ipo=JSON.parse(e.data);schedule()});
 es.addEventListener("boxdip",e=>{S.boxdip=JSON.parse(e.data);S.boxdipAt=Date.now()/1000;schedule()});
 es.addEventListener("market",e=>{S.market=JSON.parse(e.data);schedule()});
 es.addEventListener("wallets",e=>{S.wallets=JSON.parse(e.data);schedule()});

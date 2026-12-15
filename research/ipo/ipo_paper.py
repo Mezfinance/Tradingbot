@@ -364,6 +364,10 @@ def cmd_sync(a):
             n_new += 1
         if p["state"] in ("closed", "skipped"):
             continue
+        if read_t:  # 12-16 dashboard: latest IBKR fee / shares for every upcoming or open name, each sync
+            f = ib.get(r["t"])
+            p["borrow_now"] = {"read": read_t, "fee": f[0] if f else None, "avail": f[1] if f else None,
+                               "plus": f[2] if f else None, "listed": bool(f)}
         bp = f"{d}/bars/{k}.json"
         b = fetch_bars(r["t"], r["date"])
         if b.get("bars"):
@@ -420,6 +424,9 @@ def cmd_sync(a):
            f"IBKR {'ok ' + str(len(ib)) + ' symbols' if read_t else 'FAILED'}; {HEDGE} hedge priced {n_h}/{len(live)}")
     with open(f"{d}/sync.log", "a") as f:
         f.write(msg + "\n")
+    meta.update(last_sync=dt.datetime.utcnow().isoformat(timespec="seconds") + "Z", last_ibkr=read_t,
+                last_ibkr_n=len(ib), last_msg=msg)
+    save(f"{d}/meta.json", meta)
     print(msg)
 
 
@@ -504,9 +511,159 @@ def cmd_probe(a):
     print(f"IBKR: {'ok ' + str(len(ib)) + ' symbols at ' + rt if rt else 'FAILED'}; {t} -> {ib.get(t)}")
 
 
+# 12-16 Jerome: ANT is in the book from the start on every machine (the chat mangles its date + size on a command line)
+SEED = [{"t": "ANT", "date": "2026-11-19", "usd_m": 81000, "name": "Anthropic"}]
+
+
+def seed(d):
+    os.makedirs(d, exist_ok=True)
+    m = load(f"{d}/manual.json", [])
+    have = {(r["t"], r["date"]) for r in m}
+    add = [{"t": x["t"], "name": x["name"], "ex": "", "px": float("nan"), "sh": float("nan"), "usd": x["usd_m"] * 1e6,
+            "date": x["date"], "id": "manual"} for x in SEED if (x["t"], x["date"]) not in have]
+    if add:
+        save(f"{d}/manual.json", m + add)
+    return len(add)
+
+
+def _clean(v):
+    if isinstance(v, float) and v != v:
+        return None
+    if isinstance(v, dict):
+        return {k: _clean(x) for k, x in v.items()}
+    if isinstance(v, list):
+        return [_clean(x) for x in v]
+    return v
+
+
+def feed(dirpath, hcost=0.02, now=None):
+    """read-only dashboard payload from DIR/paper (book.json, meta.json, sync.log); no network."""
+    d = f"{dirpath}/paper"
+    book = load(f"{d}/book.json", {})
+    meta = load(f"{d}/meta.json", {})
+    rows = []
+    for k, p in book.items():
+        r = {x: p.get(x) for x in ("t", "name", "ipo", "usd_m", "state", "est_entry", "est_exit", "bars", "entry_date",
+                                   "entry_px", "mark_date", "mark_px", "exit_date", "exit_px", "notional", "adv_capped",
+                                   "max_up_pct", "liq", "stop50_hit", "pre_start", "why", "entry_borrow", "borrow_now",
+                                   "h_entry_px", "h_mark_px", "h_mark_date")}
+        r["key"] = k
+        bl = [b for b in p.get("borrow", []) if b.get("fee") is not None]
+        r["borrow_last"] = (p.get("borrow") or [None])[-1]
+        r["borrow_days"] = len(p.get("borrow", []))
+        if p["state"] in ("open", "closed") and p.get("entry_date"):
+            r["net_b0"], r["net_b5"], r["net_real"] = net_at(p, 0), net_at(p, 5), net_real(p)
+            r["qqq_ret"] = hedge_ret(p, hcost)
+            r["hedged_b5"], r["hedged_real"] = hedged(r["net_b5"], p, hcost), hedged(r["net_real"], p, hcost)
+            r["pnl_b5_usd"] = None if r["net_b5"] is None else round(r["net_b5"] / 100 * p["notional"], 2)
+            r["pnl_hedged_b5_usd"] = None if r["hedged_b5"] is None else round(r["hedged_b5"] / 100 * p["notional"], 2)
+            r["fee_avg"] = round(statistics.mean(b["fee"] for b in bl), 3) if bl else None
+        rows.append(r)
+    rows.sort(key=lambda r: (r.get("est_entry") or "", r["t"]))
+    done = [r for r in rows if r["state"] == "closed" and not r.get("pre_start")]
+    summ = {}
+    for lbl in ("net_b0", "net_b5", "net_real", "hedged_b5", "hedged_real"):
+        xs = [r[lbl] for r in done if r.get(lbl) is not None]
+        summ[lbl] = ({"n": len(xs), "mean": statistics.mean(xs), "median": statistics.median(xs),
+                      "win": sum(x > 0 for x in xs) / len(xs) * 100} if xs else {"n": 0})
+    opn = [r for r in rows if r["state"] == "open"]
+    try:
+        with open(f"{d}/sync.log") as f:
+            tail = f.read().splitlines()[-10:]
+    except OSError:
+        tail = []
+    now = time.time() if now is None else now
+    ls = meta.get("last_sync")
+    age = None
+    if ls:
+        try:
+            age = now - dt.datetime.fromisoformat(ls.rstrip("Z")).replace(tzinfo=dt.timezone.utc).timestamp()
+        except ValueError:
+            pass
+    return _clean({
+        "rule": {"min_usd_m": 500, "entry": "short at day-63 close", "exit": "cover at day-126 close", "stop": None,
+                 "hedge": f"long {HEDGE}, same $", "hedge_cost_pct": hcost, "backtest_mean_pct": BT_MEAN,
+                 "backtest_note": "205 trades 2019-26, 95% range +3.0..+13.9% at 5%/yr borrow"},
+        "meta": meta, "sync_age_s": age, "log": tail, "rows": rows, "closed_forward": summ,
+        "open_n": len(opn), "open_notional": sum(r.get("notional") or 0 for r in opn),
+        "open_pnl_b5_usd": sum(r.get("pnl_b5_usd") or 0 for r in opn),
+        "open_pnl_hedged_b5_usd": (sum(r["pnl_hedged_b5_usd"] for r in opn if r.get("pnl_hedged_b5_usd") is not None)
+                                   if any(r.get("pnl_hedged_b5_usd") is not None for r in opn) else None),
+        "built_ts": now})
+
+
+def cmd_serve(a, block=True):
+    """read-only feed on [::]:PORT/api/feed (Fly private network only; the app has no public service)."""
+    import http.server, threading
+    cache = {"t": 0, "body": b"{}"}
+    lock = threading.Lock()
+
+    class H(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            if self.path.split("?")[0] not in ("/api/feed", "/health"):
+                self.send_error(404); return
+            with lock:
+                if time.time() - cache["t"] > 20:
+                    try:
+                        cache["body"] = json.dumps(feed(a.dir, a.hcost)).encode()
+                    except Exception as e:  # noqa: BLE001 (never kill the server on a bad read mid-write)
+                        cache["body"] = json.dumps({"error": repr(e)[:200]}).encode()
+                    cache["t"] = time.time()
+                body = cache["body"] if self.path.startswith("/api/feed") else b'{"ok":true}'
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *x):
+            pass
+
+    import socket
+
+    class Srv(http.server.ThreadingHTTPServer):
+        address_family = socket.AF_INET6  # Fly private network (.internal) is IPv6
+        daemon_threads = True
+    try:
+        srv = Srv(("::", a.port), H)
+    except OSError:  # no IPv6 here (a laptop / sandbox): plain IPv4
+        Srv.address_family = socket.AF_INET
+        srv = Srv(("0.0.0.0", a.port), H)
+    print(f"serving {a.dir}/paper feed on [::]:{a.port}/api/feed", flush=True)
+    if block:
+        srv.serve_forever()
+    else:
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+    return srv
+
+
+def cmd_run(a):
+    """Fly machine loop: seed ANT, serve the feed, sync now and then every day at --at UTC (default 23:15 = 10:15
+    Melbourne AEDT, after the US close; Tue-Sat Melbourne = Mon-Fri UTC). A failed sync retries in 30 min."""
+    n = seed(f"{a.dir}/paper")
+    print(f"seeded {n} manual IPO(s)", flush=True)
+    cmd_serve(a, block=False)
+    hh, mm = (int(x) for x in a.at.split(":"))
+    last_ok = None
+    while True:
+        now = dt.datetime.utcnow()
+        due = now.replace(hour=hh, minute=mm, second=0, microsecond=0)
+        if last_ok is None or (now >= due and last_ok < due):  # last_ok = time of the last good sync
+            try:
+                cmd_sync(a)
+                last_ok = now
+            except Exception as e:  # noqa: BLE001
+                print(f"{now:%Y-%m-%d %H:%M} UTC sync FAILED: {e!r}"[:300], flush=True)
+                with open(f"{a.dir}/paper/sync.log", "a") as f:
+                    f.write(f"{now:%Y-%m-%d %H:%M} UTC sync FAILED: {e!r}"[:300] + "\n")
+                time.sleep(1800)
+                continue
+        time.sleep(60)
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("cmd", choices=["sync", "report", "add", "probe"])
+    ap.add_argument("cmd", choices=["sync", "report", "add", "probe", "serve", "run", "seed", "feed"])
     ap.add_argument("args", nargs="*")
     ap.add_argument("--dir", default=os.path.expanduser("~/ipo"))
     ap.add_argument("--min-usd", type=float, default=500)
@@ -517,14 +674,20 @@ def main():
     ap.add_argument("--pace", type=float, default=2.0, help="seconds between bar fetches")
     ap.add_argument("--hcost", type=float, default=0.02, help="QQQ hedge round-trip cost %%")
     ap.add_argument("--name", default="")
+    ap.add_argument("--port", type=int, default=8091, help="serve/run: feed port")
+    ap.add_argument("--at", default="23:15", help="run: daily sync time UTC")
     a = ap.parse_args()
+    if a.cmd == "seed":
+        return print(f"seeded {seed(a.dir + '/paper')} manual IPO(s)")
+    if a.cmd == "feed":
+        return print(json.dumps(feed(a.dir, a.hcost), indent=1)[:4000])
     if a.cmd == "add":
         if len(a.args) != 3:
             ap.error("add T DATE USD_M")
         a.t, a.date, a.usd_m = a.args[0], a.args[1], float(a.args[2])
         return cmd_add(a)
     a.ticker = a.args[0] if a.args else None
-    {"sync": cmd_sync, "report": cmd_report, "probe": cmd_probe}[a.cmd](a)
+    {"sync": cmd_sync, "report": cmd_report, "probe": cmd_probe, "serve": cmd_serve, "run": cmd_run}[a.cmd](a)
 
 
 if __name__ == "__main__":

@@ -2,6 +2,10 @@
 
 Full dated status history of this repo, moved verbatim out of CLAUDE.md on 2026-11-28 to keep CLAUDE.md small. Newest entries first. Add detailed entries here; keep only a short summary in CLAUDE.md "Current state".
 
+## 2026-12-16 ~10:40 AEDT (23:40 UTC 12-15): IPO paper book moves to Fly + IPO shorts tab on the MZFq dashboard
+
+Jerome: 'please run it from fly' and 'set it up on the MZFq Dashboard'. ftp2 worked from his Mac (20,027 symbols), so ftp3 was the only problem. New Fly app `mzfq-ipo` (syd, 512 MB, volume ipo_data, no public service) built from research/ipo/Dockerfile: `ipo_paper.py run` seeds ANT (2026-11-19, $81,000M) in code (the chat mangles that date + size on a command line), serves a read-only feed on [::]:8091/api/feed and syncs at start and daily at 23:15 UTC (10:15 Melbourne). Sync now logs `borrow_now` (latest IBKR fee + shares) for every upcoming/open name. Dashboard: `TB_IPO_FEED_URL` -> `Dashboard.fetch_ipo` -> tab 'IPO shorts' (open/upcoming/closed, b0/b5/real nets, QQQ leg, hedged nets and $, IBKR at entry and now, sync log) + an MZFq overview card; needs a supermeme deploy. Mac cron (if added) to be removed. ipo_paper md5 f86b1d65.
+
 ## 2026-12-16 ~10:15 AEDT (23:15 UTC 12-15): IBKR borrow read fixed to ftp2
 
 Jerome: 'we need live borrow'. Cause of every failed read: ftp3.interactivebrokers.com no longer answers (others report the same; working scripts use ftp2.interactivebrokers.com, user shortstock, usa.txt + usa.txt.md5). ipo_paper.py (md5 2fd52929) tries ftp2 then ftp3 (IPO_IBKR_HOSTS), each by IPv4 ftplib / curl -4 / ftplib name, then the Fly dump; ibkr_log.py (md5 4dcb2085) and ipo_borrow.py sources-probe (md5 c2dbb7ac) put ftp2 first. Fallbacks if ftp2 also fails from the Mac: Hetzner box curl, then IBKR TWS/Client Portal API (needs an account).
