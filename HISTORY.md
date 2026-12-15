@@ -2,6 +2,10 @@
 
 Full dated status history of this repo, moved verbatim out of CLAUDE.md on 2026-11-28 to keep CLAUDE.md small. Newest entries first. Add detailed entries here; keep only a short summary in CLAUDE.md "Current state".
 
+## 2026-12-16 ~10:25 AEDT (23:25 UTC 12-15): mzfq-ipo region syd -> sin
+
+`fly volumes create ipo_data -a mzfq-ipo -r syd` failed with 'region syd not found' (the app itself was created). `research/ipo/fly.toml` primary_region is now `sin`; the volume goes in sin. The supermeme dashboard (syd) still reads `http://mzfq-ipo.internal:8091/api/feed` over Fly's private network, which spans regions. Nothing else in the IPO deploy names a region. The app only reads IBKR/Nasdaq/Yahoo, so the Bybit limits on sin don't matter here.
+
 ## 2026-12-16 ~10:40 AEDT (23:40 UTC 12-15): IPO paper book moves to Fly + IPO shorts tab on the MZFq dashboard
 
 Jerome: 'please run it from fly' and 'set it up on the MZFq Dashboard'. ftp2 worked from his Mac (20,027 symbols), so ftp3 was the only problem. New Fly app `mzfq-ipo` (syd, 512 MB, volume ipo_data, no public service) built from research/ipo/Dockerfile: `ipo_paper.py run` seeds ANT (2026-11-19, $81,000M) in code (the chat mangles that date + size on a command line), serves a read-only feed on [::]:8091/api/feed and syncs at start and daily at 23:15 UTC (10:15 Melbourne). Sync now logs `borrow_now` (latest IBKR fee + shares) for every upcoming/open name. Dashboard: `TB_IPO_FEED_URL` -> `Dashboard.fetch_ipo` -> tab 'IPO shorts' (open/upcoming/closed, b0/b5/real nets, QQQ leg, hedged nets and $, IBKR at entry and now, sync log) + an MZFq overview card; needs a supermeme deploy. Mac cron (if added) to be removed. ipo_paper md5 f86b1d65.
