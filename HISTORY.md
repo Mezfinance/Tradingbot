@@ -2,6 +2,10 @@
 
 Full dated status history of this repo, moved verbatim out of CLAUDE.md on 2026-11-28 to keep CLAUDE.md small. Newest entries first. Add detailed entries here; keep only a short summary in CLAUDE.md "Current state".
 
+## 2026-12-15 ~02:35 UTC: cheap-spot perp-spot reversion DEAD (basisrev --side long-spot, partial data)
+
+Jerome ran `study.py --side long-spot --by-venue --flat-usd 1000` on the partial ~/br pull (379 bases, 1,327 markets, 14 d, no books). Gaps are tiny and fast: p99 0.11-0.27% against round-trip cost 0.18-0.45%, half-life ~0.5 min, minutes with |d| >= 0.5% are 0.00-0.03%. Bitget grid: mean and median negative in nearly every cell and the second half negative in every cell; the only positive cells have n 6-25 with half 2 negative (e.g. X2% H1440 n 11, +1.7 / -0.70). As predicted 12-12: anyone holding spot closes a cheap-spot gap within a minute. The missing Bitget/OKX coins and the book snapshots could only add depth caps (lower $/day), so the fetch chain can be killed. Jerome: 'nothing here I dont think'. With posfund also dead, the positive side (no borrow) is closed. Remaining open item in the thread: carrybook/ratefund.py race-to-borrow output.
+
 ## 2026-12-15 ~02:30 UTC: cheap-spot study on partial bars (study.py --flat-usd)
 
 Jerome: run the long-spot study on what ~/br already has (Bybit, Binance, MEXC done; Bitget/OKX partial; no books yet) beside the fetch chain. study.py reads only bar files that exist (written atomically) and works without books.jsonl.gz, but size cap = 0 for every pair without a book, so $/day was 0. New `--flat-usd X` (md5 b05a99de) sizes those pairs at X for $/day; spread falls back to the universe ticker half-spread; no depth check, so $/day is an upper bound. Per-trade %, halves and walk-forward are unaffected.
