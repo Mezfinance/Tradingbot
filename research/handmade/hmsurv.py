@@ -604,6 +604,62 @@ def stage_survive_helius(a):
           f"in {time.time()-t_start:.0f} s", flush=True)
 
 
+def stage_survive_check(a):
+    """False-death checks on surv_hel.jsonl (free, no calls): status counts (unread pools), how far the quote vault
+    fell (q / ref), hours from creation to the dead read, and the GeckoTerminal cross-check: a pool read dead at
+    24 h whose GT daily candles still show >= --gt-vol USD of volume on day 2 or later contradicts the read (pool
+    still trading). Prints the contradictions and a sample of dead pools with GeckoTerminal links."""
+    pools = {p["pool"]: p for p in read_jsonl(os.path.join(a.dir, "pools.jsonl.gz"))}
+    recs = [r for r in read_jsonl(os.path.join(a.dir, "surv_hel.jsonl"))]
+    gt = {r["pool"]: r["c"] for r in read_jsonl(os.path.join(a.dir, "outcomes.jsonl")) if r.get("c")}
+    st = {}
+    for r in recs:
+        k = r.get("status") + ("/alive" if r.get("alive") else "/dead" if r.get("status") == "ok" else "")
+        st[k] = st.get(k, 0) + 1
+    print(f"surv_hel rows {len(recs)}: " + ", ".join(f"{k} {v}" for k, v in sorted(st.items(), key=lambda x: -x[1])))
+    errs = [r.get("why", "") for r in recs if r.get("status") == "error"]
+    if errs:
+        print("  errors e.g.: " + " | ".join(sorted(set(e[:80] for e in errs))[:3]))
+    ok = [r for r in recs if r.get("status") == "ok"]
+    dead = [r for r in ok if not r.get("alive")]
+    alive = [r for r in ok if r.get("alive")]
+    fr = sorted(r["q"] / r["ref"] for r in dead if r.get("ref"))
+    if fr:
+        cut = lambda x: sum(1 for v in fr if v < x) / len(fr) * 100
+        print(f"dead pools: quote left / scorer SOL: under 0.1% {cut(.001):.0f}%, under 1% {cut(.01):.0f}%, "
+              f"under 5% {cut(.05):.0f}%; median {q(fr, .5):.2g}")
+    hrs = [(r["t_tx"] - pools[r["pool"]]["t0"]) / 3600 for r in dead if r.get("t_tx") and r["pool"] in pools]
+    if hrs:
+        print(f"  hours from creation to the dead read (last tx before 24 h, upper bound on the pull): median "
+              f"{q(hrs, .5):.1f}, p25 {q(hrs, .25):.1f}, p75 {q(hrs, .75):.1f}")
+    sols = [r["ref"] for r in ok]
+    print(f"scorer SOL (ref) median {q(sols, .5):.1f}; alive pools: " +
+          ", ".join(f"{r['pool'][:10]} q {r['q']:.1f}/{r['ref']:.1f}" for r in alive[:10]))
+    # GeckoTerminal cross-check
+    chk, bad = 0, []
+    for r in dead:
+        c = gt.get(r["pool"])
+        p = pools.get(r["pool"])
+        if not c or not p:
+            continue
+        chk += 1
+        d2 = int(p["t0"]) // DAY * DAY + 2 * DAY
+        v = sum(float(x[5] or 0) for x in c if x[0] >= d2)
+        if v >= a.gt_vol:
+            bad.append((r, v))
+    print(f"GT cross-check: {chk} dead pools have GT candles; {len(bad)} still show >= ${a.gt_vol:,.0f} volume from "
+          f"day 2 on (possible false deaths)")
+    for r, v in sorted(bad, key=lambda x: -x[1])[:15]:
+        print(f"  {r['pool']} q {r['q']:.3g} / ref {r['ref']:.1f} SOL, GT vol day2+ ${v:,.0f}  "
+              f"https://www.geckoterminal.com/solana/pools/{r['pool']}")
+    print("sample dead pools (check by hand on GeckoTerminal / Solscan):")
+    for r in sorted(dead, key=lambda r: r["pool"])[:8]:
+        p = pools.get(r["pool"], {})
+        print(f"  {r['pool']} q {r['q']:.3g} / ref {r['ref']:.1f} SOL, dead read "
+              f"{(r['t_tx'] - p.get('t0', r['t_tx'])) / 3600:.1f} h after creation  "
+              f"https://www.geckoterminal.com/solana/pools/{r['pool']}")
+
+
 def stage_outcome_helius(a):
     """Same daily path as `outcome` from Helius (main key HELIUS_API_KEY, getTransactionsForAddress 10 credits/call,
     --max-credits hard stop) -> DIR/outcomes_hel.jsonl; resumes on it. Pools GeckoTerminal already fetched ok keep
@@ -901,12 +957,16 @@ def main(argv=None):
     sv.add_argument("--sample", type=int, default=0, help="first N pools in hash order (fair sample); 0 = all")
     sv.add_argument("--verbose", action="store_true", help="one line per pool")
     sv.add_argument("--debug", default="", help="comma-separated pool prefixes: verbose, nothing written")
+    sc = sp.add_parser("survive-check")
+    sc.add_argument("--dir", default="/tmp/hm")
+    sc.add_argument("--gt-vol", type=float, default=1000)
     r = sp.add_parser("report")
     r.add_argument("--dir", default="/tmp/hm")
     r.add_argument("--fee", type=float, default=0.02)
     a = ap.parse_args(argv)
     {"export": stage_export, "chain": stage_chain, "outcome": stage_outcome,
      "outcome-helius": stage_outcome_helius, "survive-helius": stage_survive_helius,
+     "survive-check": stage_survive_check,
      "report": stage_report}[a.cmd](a)
 
 

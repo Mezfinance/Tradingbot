@@ -191,3 +191,20 @@ def test_survive_helius_reserve_check(tmp_path, monkeypatch):
     chain = {r["pool"]: r for r in hmsurv.read_jsonl(os.path.join(d, "chain.jsonl"))}
     assert hmsurv.apply_surv(chain, str(d)) == 1
     assert [p["pool"] for p in hmsurv.survivors(pools, chain, 24)] == ["P6"]
+
+
+def test_survive_check_flags_gt_volume(tmp_path, capsys):
+    d = tmp_path
+    t0 = 1_760_000_000
+    with gzip.open(d / "pools.jsonl.gz", "wt") as f:
+        for i in (1, 2):
+            f.write(json.dumps({"pool": f"Q{i}", "t0": t0}) + "\n")
+    with open(d / "surv_hel.jsonl", "w") as f:
+        f.write(json.dumps({"pool": "Q1", "status": "ok", "alive": False, "q": 1e-9, "ref": 40, "t_tx": t0 + 7200}) + "\n")
+        f.write(json.dumps({"pool": "Q2", "status": "ok", "alive": False, "q": 0.5, "ref": 40, "t_tx": t0 + 3600}) + "\n")
+    d0 = t0 // DAY * DAY
+    with open(d / "outcomes.jsonl", "w") as f:
+        f.write(json.dumps({"pool": "Q2", "status": "ok", "c": [[d0 + k * DAY, 1, 1, 1, 1, 5000] for k in range(5)]}) + "\n")
+    hmsurv.main(["survive-check", "--dir", str(d)])
+    out = capsys.readouterr().out
+    assert "1 still show" in out and "Q2" in out and "ok/dead 2" in out

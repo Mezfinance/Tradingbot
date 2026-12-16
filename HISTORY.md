@@ -4,6 +4,10 @@ Full dated status history of this repo, moved verbatim out of CLAUDE.md on 2026-
 
 
 
+## 2026-12-16 ~06:05 UTC — hmsurv survivor sample: ~0.5% real
+
+survive-helius --sample 1000 on helper 84ed23ea03d938, first 600 pools (511 read ok): 2 alive at 24 h (0.4-0.6%), projecting ~170-260 real 24 h survivors of the 44,009 chain-stage ones (~3-5 per day over the window). Jerome: 'it's definitely right' (he expected a couple of hundred a day at most). Added `survive-check` (md5 7110ae27, free): unread-pool counts, how far dead pools' quote vault fell vs scorer SOL, hours to the dead read, and a GT cross-check (dead pools with GT volume >= $1k from day 2 = possible false deaths). Next: full survive-helius (~0.48M credits, ~1.5 h), then outcome-helius only on the real survivors (~250 pools, ~30k credits), then report.
+
 ## 2026-12-16 ~06:00 UTC — hmsurv: survivor set inflated by misdated deaths; reserve check
 
 The second hmsurv `outcome-helius` debug (after the 05:40 vault fix) still read dust: pool DszTpy1yRa quote 4e-09 SOL / token 0.006 from day 0, every sample call returning the same txs from 2026-11-03 10:45 UTC. The pool had been pulled within hours of creation; its last txs are post-pull strays. The chain stage dates a withdrawn pool's death by the LP mint's last signature and a drained pool's by the pool's last signature, so such pools pass `survivors(..., 24)`: 44,009 'survivors' over the ~2-month watch window (~800/day). Jerome: most hand-made pools rug within hours; real 24 h survivors should be a couple of hundred a day at most. Also the debug run crashed on os.fsync of /dev/null (EINVAL).
