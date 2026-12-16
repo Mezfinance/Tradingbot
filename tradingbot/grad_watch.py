@@ -29,6 +29,7 @@ Summary: python grad_watch.py summary grad-events.jsonl [--sol 0.5,1,2] [--fee-b
 """
 from __future__ import annotations
 
+import gc
 import json
 import os
 import queue
@@ -142,17 +143,43 @@ class GradWatch:
         self._verify = []              # (due, event)
         self._t_us = []                # per-tx microseconds inside on_tx, this minute
         self._last_summary = clock()
+        # 12-16 the first box minute line showed hook max 30,599 us (mean 2.8). To tell our code from the process's
+        # own pauses: a gc callback times every collection (any thread), and each hook call over SLOW_US records
+        # whether a collection ran inside it.
+        self._gc_seq, self._gc_t0, self._gc_ms, self._gc_max = 0, None, [], (0.0, None)
+        self._slow = []                # (us, gc ran inside, gc ms inside, n instructions)
+        gc.callbacks.append(self._gc_cb)
+
+    SLOW_US = 5000
+
+    def _gc_cb(self, phase, info):
+        if phase == "start":
+            self._gc_t0 = time.perf_counter()
+        elif self._gc_t0 is not None:
+            ms = (time.perf_counter() - self._gc_t0) * 1000
+            self._gc_t0 = None
+            self._gc_seq += 1
+            self._gc_ms.append(ms)
+            self._last_gc_ms = ms
+            if ms > self._gc_max[0]:
+                self._gc_max = (ms, info.get("generation"))
 
     # -- stream thread ---------------------------------------------------------------------------------------
     def on_tx(self, slot, account_keys, instructions, fee_payer=None):
         t0 = time.perf_counter()
+        g0 = self._gc_seq
         try:
             self._on_tx(slot, account_keys, instructions, fee_payer)
         except Exception as e:         # never break the consumer's thread
             self.n["errors"] += 1
             if self.n["errors"] <= 5:
                 self.q.put(("log", "[grad] error %r" % (e,)))
-        self._t_us.append((time.perf_counter() - t0) * 1e6)
+        us = (time.perf_counter() - t0) * 1e6
+        self._t_us.append(us)
+        if us > self.SLOW_US:
+            gcd = self._gc_seq != g0
+            self._slow.append((round(us), gcd, round(getattr(self, "_last_gc_ms", 0.0), 1) if gcd else 0.0,
+                               len(instructions or ())))
 
     def _on_tx(self, slot, account_keys, instructions, fee_payer):
         now = self.clock()
@@ -225,6 +252,12 @@ class GradWatch:
                 sum(t) / len(t), ts[min(len(ts) - 1, int(0.99 * len(ts)))], ts[-1], len(t))
         else:
             tim = "hook: no txs this minute"
+        slow, self._slow = self._slow, []
+        gcs, self._gc_ms = self._gc_ms, []
+        gmax, self._gc_max = self._gc_max, (0.0, None)
+        tim += " | slow>%dms %d (gc inside %d%s) | gc %d runs, max %.1f ms gen %s" % (
+            self.SLOW_US // 1000, len(slow), sum(1 for x in slow if x[1]),
+            (", worst " + "/".join(str(v) for v in max(slow))) if slow else "", len(gcs), gmax[0], gmax[1])
         self.q.put(("log", "[grad] migrations %d (unreadable %d, closed %d) verify ok %d bad %d unknown %d | %s" % (
             self.n["migrations"], self.n["migrate_unreadable"], self.n["closed"], self.n["verify_ok"],
             self.n["verify_bad"], self.n["verify_unknown"], tim)))
@@ -293,18 +326,22 @@ def check_migration_tx(tx, ev):
     out["ok"] = not bad
     out["why"] = "; ".join(bad) or None
     out["sig"] = ((tx.get("transaction") or {}).get("signatures") or [None])[0]
+    out["tried"], out["slot_sigs"] = tx.get("_tried"), tx.get("_slot_sigs")
     return out
 
 
-def make_fetch_tx(rpc_url, timeout=10):
-    """pool -> getTransaction of its oldest signature (pages back up to 5 x 1000 signatures)."""
+def make_fetch_tx(rpc_url, timeout=10, max_tries=12):
+    """pool -> getTransaction of its MIGRATION tx: the signatures in the pool's oldest slot (paging back up to
+    5 x 1000), fetched one by one until one carries the pump program. getSignaturesForAddress doesn't order txs
+    inside one slot, so the last signature in the list is often a slot-C sniper swap, not the migration (12-16:
+    13 of 19 first verify rows bad). The returned tx carries '_tried' (txs fetched) and '_slot_sigs'."""
     def call(method, params):
         body = json.dumps({"jsonrpc": "2.0", "id": 1, "method": method, "params": params}).encode()
         req = urllib.request.Request(rpc_url, data=body, headers={"Content-Type": "application/json"})
         return json.load(urllib.request.urlopen(req, timeout=timeout)).get("result")
 
     def fetch(pool):
-        before, oldest = None, None
+        before, allsigs = None, []
         for _ in range(5):
             opts = {"limit": 1000, "commitment": "confirmed"}
             if before:
@@ -312,14 +349,29 @@ def make_fetch_tx(rpc_url, timeout=10):
             sigs = call("getSignaturesForAddress", [pool, opts]) or []
             if not sigs:
                 break
-            oldest = sigs[-1]["signature"]
+            allsigs = sigs
             if len(sigs) < 1000:
                 break
-            before = oldest
-        if not oldest:
+            before = sigs[-1]["signature"]
+        if not allsigs:
             return None
-        return call("getTransaction", [oldest, {"encoding": "json", "commitment": "confirmed",
-                                                "maxSupportedTransactionVersion": 0}])
+        first_slot = min(s.get("slot") or 0 for s in allsigs)
+        cands = [s["signature"] for s in reversed(allsigs) if s.get("slot") == first_slot and not s.get("err")]
+        first = None
+        for i, sig in enumerate(cands[:max_tries]):
+            tx = call("getTransaction", [sig, {"encoding": "json", "commitment": "confirmed",
+                                               "maxSupportedTransactionVersion": 0}])
+            if not tx:
+                continue
+            first = first or tx
+            msg = (tx.get("transaction") or {}).get("message") or {}
+            keys = [k if isinstance(k, str) else k.get("pubkey") for k in msg.get("accountKeys") or []]
+            if PUMP in keys:
+                tx["_tried"], tx["_slot_sigs"] = i + 1, len(cands)
+                return tx
+        if first is not None:
+            first["_tried"], first["_slot_sigs"] = min(len(cands), max_tries), len(cands)
+        return first
     return fetch
 
 
