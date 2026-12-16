@@ -158,3 +158,35 @@ def test_tx_fees_and_follow_fees():
     w.on_tx(100, skeys, [ixs[1], sw], "s")
     ev = w.open["POOL"]
     assert ev["follow"][0][8:] == [2_000_000, None, 0] and ev["fees"] == [0, None, 0]
+
+
+def test_fetch_tx_picks_the_migration_among_same_slot_sigs(monkeypatch):
+    import io
+    import json as _j
+    sigs = [{"signature": "later", "slot": 101}, {"signature": "mig", "slot": 100},
+            {"signature": "snipe", "slot": 100}]          # list newest first; same-slot order not guaranteed
+    txs = {"snipe": {"slot": 100, "transaction": {"message": {"accountKeys": ["P", gw.PUMP_AMM]}}},
+           "mig": {"slot": 100, "transaction": {"message": {"accountKeys": ["M", gw.PUMP]}}}}
+    calls = []
+
+    def fake_open(req, timeout=None):
+        body = _j.loads(req.data)
+        calls.append(body["method"])
+        res = sigs if body["method"] == "getSignaturesForAddress" else txs[body["params"][0]]
+        return io.BytesIO(_j.dumps({"result": res}).encode())
+    monkeypatch.setattr(gw.urllib.request, "urlopen", fake_open)
+    tx = gw.make_fetch_tx("https://x")("POOL")
+    assert gw.PUMP in tx["transaction"]["message"]["accountKeys"]
+    assert tx["_tried"] == 2 and tx["_slot_sigs"] == 2
+
+
+def test_slow_hook_and_gc_in_summary_line():
+    logs = []
+    w = gw.GradWatch(lambda r: None, log=logs.append, clock=lambda: 0.0)
+    w._slow.append((30599, True, 29.8, 4))
+    w._gc_ms.append(29.8)
+    w._gc_max = (29.8, 2)
+    w._t_us = [1.0, 30599.0]
+    w._maybe_summary(10**6)
+    line = w.q.get_nowait()[1]
+    assert "slow>5ms 1 (gc inside 1, worst 30599/True/29.8/4)" in line and "max 29.8 ms gen 2" in line
