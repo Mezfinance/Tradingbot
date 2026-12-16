@@ -8,6 +8,10 @@ whether the flows file's reading (uiAmount) matches the raw amounts.
 
     python research/creationbuy/gradcheck.py --flows flows-grad.jsonl --suspect 3 > gradcheck.out
     python research/creationbuy/gradcheck.py POOL [POOL ...]
+
+12-16 bundle check (Jerome's jump-check: the first row after the migration is a big fixed-size buy): per pool also
+prints signers, fee, Jito tip, top-level programs, then migration tx vs first buy: same tx, shared signers, cp
+ratio, and both txs' positions in slot C's block (getBlock signatures, 1 credit; --no-block skips it).
 """
 from __future__ import annotations
 
@@ -32,8 +36,22 @@ def show_tx(tx, pool, n):
     meta = tx.get("meta") or {}
     keys = he._keys(tx)
     sig = ((tx.get("transaction") or {}).get("signatures") or ["?"])[0]
+    raw_keys = ((tx.get("transaction") or {}).get("message") or {}).get("accountKeys") or []
+    signers = [k["pubkey"] for k in raw_keys if isinstance(k, dict) and k.get("signer")]
+    lp0, lp1 = meta.get("preBalances") or [], meta.get("postBalances") or []
+    tip = sum(lp1[i] - lp0[i] for i, k in enumerate(keys)
+              if k in he.JITO_TIP_ACCOUNTS and i < len(lp0) and i < len(lp1)) / 1e9
+    progs = []
+    for line in meta.get("logMessages") or []:
+        if line.endswith(" invoke [1]"):
+            pg = line.split()[1]
+            if pg not in progs:
+                progs.append(pg)
     print(f"  tx {n}: slot {tx.get('slot')}  payer {keys[0] if keys else '?'}  err {meta.get('err')}")
     print(f"    https://solscan.io/tx/{sig}")
+    print(f"    signers: {', '.join(signers) or '?'}")
+    print(f"    fee {(meta.get('fee') or 0) / 1e9:.6f} SOL  jito tip {tip:.6f} SOL")
+    print(f"    top-level programs: {', '.join(progs[:8])}")
     print(f"    instructions: {', '.join(he.instructions(tx)[:10])}")
     pre = {(b.get('accountIndex'), b.get('mint')): b for b in meta.get("preTokenBalances") or []}
     post = {(b.get('accountIndex'), b.get('mint')): b for b in meta.get("postTokenBalances") or []}
@@ -60,6 +78,44 @@ def show_tx(tx, pool, n):
     big = sorted(((keys[i], (lp1[i] - lp0[i]) / 1e9) for i in range(min(len(keys), len(lp0), len(lp1)))),
                  key=lambda x: -abs(x[1]))[:4]
     print("    biggest native SOL (lamport) changes: " + ", ".join(f"{k[:10]} {v:+.3f}" for k, v in big))
+    pool_sol = sum(r[5] for r in rows if r[0] == pool and r[2] == WSOL)
+    pool_tok = sum(r[5] for r in rows if r[0] == pool and r[2] != WSOL)
+    return {"sig": sig, "slot": tx.get("slot"), "payer": keys[0] if keys else None, "signers": signers,
+            "tip": tip, "sol": pool_sol, "tok": pool_tok, "err": meta.get("err")}
+
+
+def bundle_check(hl, pool, infos, do_block=True):
+    """Migration tx vs the first big buy behind it: same tx? same signer? Jito tip? position in the block."""
+    ok = [x for x in infos if not x["err"]]
+    mig = next((x for x in ok if x["tok"] > 1e8 and x["sol"] > 10), None)
+    if mig is None:
+        print("  VERDICT: no migration add found in the first txs")
+        return
+    after = ok[ok.index(mig) + 1:]
+    big = next((x for x in after if x["sol"] > 1 and x["tok"] < 0), None)
+    print(f"  migration {mig['sig'][:16]} slot {mig['slot']} payer {str(mig['payer'])[:12]}"
+          f" pool +{mig['sol']:.4f} SOL / {mig['tok']:+.4g} tok")
+    if big is None:
+        print("  VERDICT: no buy after the migration in the first txs")
+        return
+    x0, y0 = mig["sol"], mig["tok"]
+    cp = y0 - x0 * y0 / (x0 + big["sol"])
+    print(f"  first buy {big['sig'][:16]} slot {big['slot']} payer {str(big['payer'])[:12]}"
+          f" +{big['sol']:.4f} SOL / {big['tok']:+.4g} tok  cp ratio {-big['tok'] / cp:.3f}  tip {big['tip']:.6f}")
+    shared = sorted(set(mig["signers"]) & set(big["signers"]))
+    print(f"  same tx: {big['sig'] == mig['sig']}  same slot: {big['slot'] == mig['slot']}"
+          f"  shared signers: {', '.join(s[:12] for s in shared) or 'none'}")
+    if do_block and big["slot"] == mig["slot"]:
+        res = hl._rpc("getBlock", [mig["slot"], {"encoding": "json", "transactionDetails": "signatures",
+                                                 "rewards": False, "maxSupportedTransactionVersion": 1}], 1)
+        sigs = (res or {}).get("signatures") or []
+        if mig["sig"] in sigs and big["sig"] in sigs:
+            i, j = sigs.index(mig["sig"]), sigs.index(big["sig"])
+            print(f"  block position: migration #{i}, buy #{j} of {len(sigs)} (gap {j - i - 1} txs between)")
+        else:
+            print(f"  block position: not found (getBlock returned {len(sigs)} signatures)")
+    print("  read: same tx or shared signer = part of the migration flow (no front-run); adjacent with a Jito tip"
+          " = a bundle someone sends right behind the migration (a race we would join)")
 
 
 def main(argv=None):
@@ -68,6 +124,7 @@ def main(argv=None):
     ap.add_argument("--flows", nargs="+")
     ap.add_argument("--suspect", type=int, default=3, help="with --flows: check the N biggest suspect pools")
     ap.add_argument("--ntx", type=int, default=4)
+    ap.add_argument("--no-block", action="store_true", help="skip the getBlock position read (1 credit/pool)")
     a = ap.parse_args(argv)
     pools = list(a.pools)
     if a.flows and not pools:
@@ -89,8 +146,8 @@ def main(argv=None):
     for pool in pools:
         txs, _r, ok = hl.history_from_start(pool, 5, 1)
         print(f"\n=== pool {pool}  (https://solscan.io/account/{pool})  fetched {len(txs)} txs ok {ok}")
-        for n, tx in enumerate(txs[:a.ntx]):
-            show_tx(tx, pool, n)
+        infos = [show_tx(tx, pool, n) for n, tx in enumerate(txs[:a.ntx])]
+        bundle_check(hl, pool, infos, not a.no_block)
     print(f"\ncredits used ~{hl.credits_used}")
     return 0
 
