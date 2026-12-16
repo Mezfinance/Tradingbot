@@ -202,3 +202,29 @@ def test_dipcapital_reads_the_deposit_from_the_tx_and_refuses_repeats(tmp_path, 
     dc.main(["show", "--ledger", led, "--wallet", "DIPW"])
     out = capsys.readouterr().out
     assert "capital in 1.830000 SOL" in out and "-0.888400 SOL" in out
+
+
+def test_per_run_stats_pulls_landing_and_holds(tmp_path, monkeypatch):
+    """12-16 (Jerome): per run = trades, mean, win, pulls (trigger trap on the fire, or a 90%+ loss), land slot, holds."""
+    monkeypatch.setenv("TB_BOXDIP_TOKEN", "t0k")
+    d = str(tmp_path / "bd")
+    fires = [{"kind": "dip_mid", "pool": "P1", "slot": 100, "mid_net": 0.02, "trap": False},
+             {"kind": "dip_mid", "pool": "P2", "slot": 201, "mid_net": -1.0, "trap": True}]   # executor slot off by 1
+    _post(d, "t0k", name="fires", ident="1-f", start=0, data="".join(json.dumps(r) + "\n" for r in fires))
+    tr = [{"ts": 1, "landed": True, "n_trades": 1, "pool": "P1", "sig_slot": 100, "true_net": 0.04, "sig_to_buy": 1,
+           "land_slots": 1, "hold_slots": 3, "lam": 3e8, "bal_delta_lam": 1e7},
+          {"ts": 2, "landed": True, "n_trades": 2, "pool": "P2", "sig_slot": 200, "true_net": -0.3, "sig_to_buy": 2,
+           "land_slots": 2, "hold_slots": 4, "lam": 1e8, "bal_delta_lam": -3e7},
+          {"ts": 3, "landed": False, "pool": "P3"},
+          {"ts": 4, "landed": True, "n_trades": 1, "pool": "P4", "sig_slot": 9, "true_net": -0.95, "sig_to_buy": 1,
+           "hold_slots": 3, "lam": 2e8, "bal_delta_lam": -2e8},                             # run 2, no mid row
+          {"ts": 5, "landed": True, "n_trades": 2, "pool": "P5", "sig_slot": 9, "true_net": 0.1, "hold_slots": 6}]
+    _post(d, "t0k", name="trades", ident="2-t", start=0, data="".join(json.dumps(r) + "\n" for r in tr))
+    f = boxdip.feed(d)
+    r1, r2 = f["runs"]
+    assert r1["n"] == 2 and abs(r1["mean_pct"] - (-13.0)) < 1e-9 and r1["win_pct"] == 50 and r1["dropped"] == 1
+    assert r1["pulls"] == 1 and r1["pull_known"] == 2 and r1["pull_pct"] == 50
+    assert r1["land_n"] == 1.5 and r1["land_n1_pct"] == 50 and r1["holds"] == {"3": 1, "4": 1}
+    assert abs(r1["size_sol"] - 0.2) < 1e-9
+    assert r2["pulls"] == 1 and r2["pull_known"] == 2 and r2["holds"] == {"3": 1, "5+": 1}
+    assert f["run_all"]["n"] == 4 and f["run_all"]["pulls"] == 2
