@@ -27,10 +27,17 @@ class FakeH:
     def tx_at(self, pool, lte=None, desc=True, limit=5):
         self.calls += 1
         self.credits += 10
-        return [x for x in self.txs if lte is None or x["blockTime"] <= lte][:limit]
+        xs = [x for x in self.txs if lte is None or x["blockTime"] <= lte]
+        return (xs if desc else xs[::-1])[:limit]
 
 
-def test_hel_daily_and_pull():
+def pool_acct(vaults):
+    """Stand-in for the getAccountInfo read of the pool account: {pool: (token vault, quote vault, kind, mint)}."""
+    return lambda hx, h, pool: vaults.get(pool)
+
+
+def test_hel_daily_and_pull(monkeypatch):
+    monkeypatch.setattr(hmsurv, "pool_account_vaults", pool_acct({}))  # account gone: export vaults used
     hx = hmsurv._hx()
     t0 = 1_760_000_000 // DAY * DAY + 3600
     p = {"pool": "P1", "token_mint": "M1", "token_vault": "TV", "sol_vault": "SV", "t0": t0}
@@ -74,10 +81,10 @@ def test_report_prefers_helius(tmp_path):
         f.write(json.dumps({"pool": "P0", "status": "ok", "c": hl}) + "\n")
     hmsurv.main(["report", "--dir", str(d)])
     out = open(d / "report.txt").read() if os.path.exists(d / "report.txt") else ""
-    assert "daily closes: Helius 1 pools, GeckoTerminal 3" in out
+    assert "daily closes: Helius 1 pools, GeckoTerminal 3 (of 4 GT)" in out
 
 
-def test_same_or_missing_vault_never_prices_1():
+def test_same_or_missing_vault_never_prices_1(monkeypatch):
     """12-16 probe: every pool read px 1.0 (same / unresolved account on both sides): such vaults are rejected and
     the pool's own token + quote balances are used instead; lookup-table accounts resolve via loadedAddresses."""
     hx = hmsurv._hx()
@@ -91,6 +98,96 @@ def test_same_or_missing_vault_never_prices_1():
         for i, b in enumerate(x["meta"]["postTokenBalances"]):
             b["accountIndex"] = i + 1
         txs.append(x)
+    monkeypatch.setattr(hmsurv, "pool_account_vaults", pool_acct({}))
+    assert hmsurv.hel_daily(hx, FakeH(txs), p, t0 + 5 * DAY, {})["status"] == "novault"  # never prices SV/SV
+    monkeypatch.setattr(hmsurv, "pool_account_vaults", pool_acct({"P2": ("TV", "SV", "SOL", "M2")}))
     rec = hmsurv.hel_daily(hx, FakeH(txs), p, t0 + 5 * DAY, {})
+    assert rec["vsrc"] == "pool account"
     r = [x[4] / rec["c"][0][4] for x in rec["c"]]
     assert abs(r[1] - 4) < 0.01 and abs(r[3] - 16) < 0.05, r
+
+
+def test_pulled_on_day0_reads_dead_not_dust_path(monkeypatch):
+    """12-16 debug: a pool pulled hours after creation, with stray txs later, read 4e-09 SOL / 0.006 tokens as its
+    day-0 'reference' and priced a dust path. The opening reserves are the reference now: day 0 closes 0, t_dead set,
+    and the pool-account vaults win over swapped / dust export columns."""
+    hx = hmsurv._hx()
+    t0 = 1_760_000_000 // DAY * DAY + 3600
+    p = {"pool": "P3", "token_mint": "M3", "token_vault": "SV", "sol_vault": "TV", "t0": t0}  # export swapped
+    txs = [tx(t0 + 60 * j, "P3", "M3", "TV", "SV", 1e6, 40 + j) for j in range(5)]
+    txs += [tx(t0 + 3 * 3600 + 60 * j, "P3", "M3", "TV", "SV", 0.006, 4e-9) for j in range(4)]  # after the pull
+    txs += [tx(t0 + 11 * DAY, "P3", "M3", "TV", "SV", 0.22, 2.5e-5)]  # stray tx days later
+    monkeypatch.setattr(hmsurv, "pool_account_vaults", pool_acct({"P3": ("TV", "SV", "SOL", "M3")}))
+    lines = []
+    rec = hmsurv.hel_daily(hx, FakeH(txs), p, t0 + 20 * DAY, {}, log=lines.append)
+    assert rec["status"] == "ok" and rec["c"] == [[t0 // DAY * DAY, 0.0, 0.0, 0.0, 0.0, 0]]
+    assert rec["t_dead"] == t0 + 3 * 3600 + 180 and rec["q0"] == 44
+    assert any("vaults from pool account" in ln for ln in lines) and any("DEAD" in ln for ln in lines)
+
+
+def test_pool_account_vaults_layout(monkeypatch):
+    """Pumpswap pool account: base mint 43, quote mint 75, base vault 139, quote vault 171; WSOL side = quote."""
+    import base64
+    import io
+    hx = hmsurv._hx()
+    keys = {o: bytes([o % 251 + 1]) * 32 for o in (11, 43, 75, 107, 139, 171)}
+    alph = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz"
+    n = 0
+    for ch in WSOL:
+        n = n * 58 + alph.index(ch)
+    wsol = n.to_bytes(32, "big")
+    raw = bytearray(211)
+    for o, b in keys.items():
+        raw[o:o + 32] = b
+    raw[75:107] = wsol  # quote = WSOL
+
+    class H:
+        url, lock, credits, calls = "https://x.invalid/", __import__("threading").Lock(), 0, 0
+
+    def fake_open(req, timeout=0):
+        return io.BytesIO(json.dumps({"result": {"value": {"owner": hmsurv.PUMPSWAP,
+                                                            "data": [base64.b64encode(bytes(raw)).decode()]}}}).encode())
+    monkeypatch.setattr(hmsurv.urllib.request, "urlopen", fake_open)
+    tv, qv, kind, mint = hmsurv.pool_account_vaults(hx, H(), "POOL")
+    assert (tv, qv, kind) == (hmsurv.b58(keys[139]), hmsurv.b58(keys[171]), "SOL") and mint == hmsurv.b58(keys[43])
+    raw[43:75], raw[75:107] = wsol, keys[43]  # base = WSOL: token side swaps
+    tv, qv, kind, mint = hmsurv.pool_account_vaults(hx, H(), "POOL")
+    assert (tv, qv) == (hmsurv.b58(keys[171]), hmsurv.b58(keys[139])) and mint == hmsurv.b58(keys[43])
+
+
+def test_survive_helius_reserve_check(tmp_path, monkeypatch):
+    """Chain stage says both pools survived 24 h (death = last signature days later); the reserve read at
+    creation + 24 h finds P5 drained (dead) and P6 alive; apply_surv drops P5 from the survivor set."""
+    d = tmp_path
+    t0 = 1_760_000_000
+    pools = [{"pool": f"P{i}", "token_mint": f"M{i}", "t0": t0, "sol_at_decide": 30, "peak_sol": 60, "feat": {}}
+             for i in (5, 6)]
+    with gzip.open(d / "pools.jsonl.gz", "wt") as f:
+        for p in pools:
+            f.write(json.dumps(p) + "\n")
+    with open(d / "chain.jsonl", "w") as f:
+        f.write(json.dumps({"pool": "P5", "t_read": t0 + 20 * DAY, "state": "withdrawn", "death_ts": t0 + 5 * DAY}) + "\n")
+        f.write(json.dumps({"pool": "P6", "t_read": t0 + 20 * DAY, "state": "alive"}) + "\n")
+    txs = {"P5": [tx(t0 + 60, "P5", "M5", "T5", "S5", 1e6, 30), tx(t0 + 3600, "P5", "M5", "T5", "S5", 0.01, 4e-9),
+                  tx(t0 + 5 * DAY, "P5", "M5", "T5", "S5", 0.2, 2e-5)],
+           "P6": [tx(t0 + 60, "P6", "M6", "T6", "S6", 1e6, 30), tx(t0 + 20 * 3600, "P6", "M6", "T6", "S6", 5e5, 70)]}
+
+    class H(FakeH):
+        def __init__(self, rps, cap):
+            super().__init__([])
+            import threading
+            self.lock = threading.Lock()
+
+        def tx_at(self, pool, lte=None, desc=True, limit=5):
+            self.txs = sorted(txs[pool], key=lambda x: -x["blockTime"])
+            return FakeH.tx_at(self, pool, lte, desc, limit)
+    hx = hmsurv._hx()
+    monkeypatch.setattr(hx, "Hel", H)
+    monkeypatch.setattr(hmsurv, "pool_account_vaults",
+                        pool_acct({"P5": ("T5", "S5", "SOL", "M5"), "P6": ("T6", "S6", "SOL", "M6")}))
+    hmsurv.main(["survive-helius", "--dir", str(d), "--workers", "1"])
+    recs = {r["pool"]: r for r in hmsurv.read_jsonl(os.path.join(d, "surv_hel.jsonl"))}
+    assert recs["P5"]["alive"] is False and recs["P5"]["t_tx"] == t0 + 3600 and recs["P6"]["alive"] is True
+    chain = {r["pool"]: r for r in hmsurv.read_jsonl(os.path.join(d, "chain.jsonl"))}
+    assert hmsurv.apply_surv(chain, str(d)) == 1
+    assert [p["pool"] for p in hmsurv.survivors(pools, chain, 24)] == ["P6"]

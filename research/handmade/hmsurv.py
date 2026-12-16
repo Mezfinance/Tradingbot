@@ -314,6 +314,7 @@ def survivors(pools, chain, min_age_h):
 def stage_outcome(a):
     pools = read_jsonl(os.path.join(a.dir, "pools.jsonl.gz"))
     chain = {r["pool"]: r for r in read_jsonl(os.path.join(a.dir, "chain.jsonl"))}
+    print(f"reserve check (surv_hel.jsonl) moved {apply_surv(chain, a.dir)} pools to dead", flush=True)
     want = survivors(pools, chain, a.min_age_h)
     path = os.path.join(a.dir, "outcomes.jsonl")
     done = {r["pool"] for r in read_jsonl(path) if r.get("status") in ("ok", "404", "empty")}
@@ -373,78 +374,103 @@ def _hx():
     return hx
 
 
-def hel_daily(hx, h, p, now, sol, max_day=None):
-    """Daily closes (UTC day start, O=H=L=C, USD) rebuilt from the pool's vault balances on Helius, in the same
-    shape as GeckoTerminal's ohlcv_list: close = SOL per token at the last tx before the day's end x that day's
-    SOL/USD close. Daily for the first 15 days after creation, then every 2 days to 30, every 4 after (the report's
-    entries are days 1/3/7, peaks read the later closes). Close 0 once the quote reserve is under DEAD_FRAC or the
-    reserve product under DEAD_K_FRAC of the creation day's (LP pull / drain); the path stops there."""
-    pool = p["pool"]
-    lasts = h.tx_at(pool)
-    if not lasts:
-        return {"status": "empty", "c": []}
-    def infer(txs):
-        """Vaults from the tx balances: the pool account's own token + quote accounts (pumpswap pools own their
-        vaults); token mint from the export if it is a real non-quote mint, else the pool's non-quote balance."""
-        mint = p.get("token_mint")
-        for t in txs:
-            v = hx.find_vaults(t, pool, mint) if mint and mint not in hx.QUOTES else None
-            if v and v[0] != v[1]:
-                return v
-            own = [b for b in hx._bal(t) if b["owner"] == pool and b["acct"]]
-            tok = [b for b in own if b["mint"] not in hx.QUOTES]
-            quo = [b for b in own if b["mint"] in hx.QUOTES]
-            if tok and quo:
-                return (max(tok, key=lambda b: b["amt"])["acct"], max(quo, key=lambda b: b["amt"])["acct"],
-                        hx.QUOTES[max(quo, key=lambda b: b["amt"])["mint"]])
+def pool_account_vaults(hx, h, pool):
+    """(token vault, quote vault, quote kind, token mint) read from the pumpswap pool account itself (getAccountInfo,
+    1 credit): base mint at 43, quote mint at 75, base vault at 139, quote vault at 171 (the layout stage_chain
+    reads). The authoritative vault pair (12-16: the export / tx-balance guesses read dust on probe pools). None if
+    the account is gone, isn't a pumpswap pool, or neither side is a quote mint."""
+    body = json.dumps({"jsonrpc": "2.0", "id": 1, "method": "getAccountInfo",
+                       "params": [pool, {"encoding": "base64"}]}).encode()
+    for attempt in range(5):
+        with h.lock:
+            h.credits += 1
+            h.calls += 1
+        try:
+            req = urllib.request.Request(h.url, data=body, headers={"Content-Type": "application/json"})
+            with urllib.request.urlopen(req, timeout=30) as r:
+                res = json.loads(r.read())
+            break
+        except Exception as e:  # noqa: BLE001 (network / 429: retry)
+            if attempt == 4:
+                raise RuntimeError(f"getAccountInfo failed: {type(e).__name__}") from None
+            time.sleep(2 * (attempt + 1))
+    v = (res.get("result") or {}).get("value")
+    if not v or v.get("owner") != PUMPSWAP:
         return None
-    vaults = None
-    tv, sv = p.get("token_vault"), p.get("sol_vault")
-    if tv and sv and tv != sv:
-        vaults = (tv, sv, "SOL")
-        if not any(hx.vault_px(t, vaults) for t in lasts):
-            vaults = None  # columns may be swapped or missing: fall back to the tx balances
-    if vaults is None:
-        vaults = infer(lasts)
-    if h.debug:
-        print(f"  {pool}: export vaults token {tv} sol {sv} mint {p.get('token_mint')}; using {vaults}", flush=True)
-        for t in lasts[:1]:
-            for b in hx._bal(t):
-                print(f"    newest tx {t.get('blockTime')} bal acct {b['acct']} owner {b['owner']} mint "
-                      f"{b['mint']} amt {b['amt']:.6g}", flush=True)
-    seen = [(float("inf"), lasts)]
+    raw = base64.b64decode(v["data"][0])
+    if len(raw) < 211:
+        return None
+    k = lambda o: b58(raw[o:o + 32])
+    base, quote, bv, qv = k(43), k(75), k(139), k(171)
+    if quote in hx.QUOTES and base not in hx.QUOTES:
+        return bv, qv, hx.QUOTES[quote], base
+    if base in hx.QUOTES and quote not in hx.QUOTES:
+        return qv, bv, hx.QUOTES[base], quote
+    return None
 
-    def pick(txs):
-        for t in txs:
-            if (t.get("meta") or {}).get("err") is None and vaults and hx.vault_px(t, vaults) is not None:
-                return t
-        return None
+
+def hel_daily(hx, h, p, now, sol, max_day=None, log=None):
+    """Daily closes (UTC day start, O=H=L=C, USD) rebuilt from the pool's vault balances on Helius, in the same
+    shape as GeckoTerminal's ohlcv_list: close = quote per token at the last tx before the day's end x that day's
+    SOL/USD close. Daily for the first 15 days after creation, then every 2 days to 30, every 4 after (the report's
+    entries are days 1/3/7, peaks read the later closes).
+    Vaults come from the pool account (`pool_account_vaults`); the export's vault columns are only a fallback.
+    Reference = the pool's opening reserves (its first txs, oldest first) and then the running peak of every read,
+    so a pool drained before the first day's end reads close 0 on day 0 (12-16: the chain stage dates a drained /
+    withdrawn pool's death by its LAST signature, so pulled pools with later stray txs pass the 24 h survivor
+    filter; with the reference taken at the first day-end read they never looked dead). Close 0 once the quote
+    reserve is under DEAD_FRAC or the reserve product under DEAD_K_FRAC of the reference; the path stops there and
+    `t_dead` = blockTime of the first dead read (upper bound on the pull time)."""
+    say = log if log is not None else (lambda s: None)
+    pool = p["pool"]
+    src = "pool account"
+    pv = pool_account_vaults(hx, h, pool)
+    if pv:
+        vaults, mint = pv[:3], pv[3]
+    else:
+        tv, sv = p.get("token_vault"), p.get("sol_vault")
+        vaults, mint, src = ((tv, sv, "SOL") if tv and sv and tv != sv else None), p.get("token_mint"), "export"
+    say(f"  {pool}: vaults from {src}: token {vaults and vaults[0]} quote {vaults and vaults[1]} "
+        f"({vaults and vaults[2]}), mint {mint}; export token_vault {p.get('token_vault')} sol_vault "
+        f"{p.get('sol_vault')} mint {p.get('token_mint')}")
+    if vaults is None:
+        return {"status": "novault", "c": []}
+    good = lambda x: (x.get("meta") or {}).get("err") is None and hx.vault_px(x, vaults) is not None
+    first = h.tx_at(pool, desc=False)
+    if not first:
+        return {"status": "empty", "c": []}
+    lasts = h.tx_at(pool)
+    opening = [x for x in first if good(x) and hx.vault_px(x, vaults)[1] > 0]
+    for x in (first[:2] + lasts[:1]):
+        for b_ in hx._bal(x):
+            say(f"    tx {x.get('blockTime')} bal acct {b_['acct']} owner {b_['owner']} mint {b_['mint']} "
+                f"amt {b_['amt']:.6g}{'  <- VAULT' if b_['acct'] in vaults[:2] else ''}")
+    if not opening:
+        say("    no opening tx holds both vaults")
+        return {"status": "novault", "c": []}
+    _, q_open, t_open = hx.vault_px(opening[-1], vaults)
+    say(f"    opening tx {opening[-1].get('blockTime')} quote {q_open:.6g} token {t_open:.6g}")
+    seen = [(float("inf"), lasts)]
 
     def at(t):  # newest good tx <= t, answered from an earlier result when t falls inside it (no call)
         for lte, res in seen:
             ok = [x for x in res if x.get("blockTime") is not None]
             if lte >= t and ok and ok[-1]["blockTime"] < t:
-                c = [x for x in ok if x["blockTime"] <= t and (x.get("meta") or {}).get("err") is None
-                     and hx.vault_px(x, vaults) is not None]
+                c = [x for x in ok if x["blockTime"] <= t and good(x)]
                 if c:
                     return c[0]
         res = h.tx_at(pool, lte=t)
         seen.append((t, res))
-        if vaults is None:
-            return None
-        return pick(res)
-    t_last = float(lasts[0].get("blockTime") or now)
-    if vaults is None:  # newest txs don't show the vaults: try txs from the first day
-        vaults = infer(h.tx_at(pool, lte=p["t0"] + DAY))
-    if vaults is None:
-        return {"status": "novault", "c": []}
+        return next((x for x in res if good(x)), None)
+    t_last = float((lasts[0] if lasts else first[-1]).get("blockTime") or now)
     kind = vaults[2]
     d0 = int(p["t0"]) // DAY * DAY
     span = (min(t_last, now) - d0) / DAY
     if max_day:
         span = min(span, max_day)
     ks = [0] + [k for k in hx.sample_days(span) if k <= span]
-    ref, c = {}, []
+    ref = {"q": q_open, "k": q_open * t_open}
+    c, t_dead = [], None
     for k in ks:
         d = d0 + k * DAY
         te = min(d + DAY - 1, now)
@@ -452,17 +478,130 @@ def hel_daily(hx, h, p, now, sol, max_day=None):
         if tx is None:
             continue
         px, qres, tres = hx.vault_px(tx, vaults)
-        if h.debug:
-            print(f"    day {k} tx {tx.get('blockTime')} px {px:.6g} quote {qres:.6g} token {tres:.6g}", flush=True)
-        if not ref:
-            ref = {"q": qres, "k": qres * tres}
-        if px <= 0 or qres < hx.DEAD_FRAC * ref["q"] or qres * tres < hx.DEAD_K_FRAC * ref["k"]:
+        dead = px <= 0 or qres < hx.DEAD_FRAC * ref["q"] or qres * tres < hx.DEAD_K_FRAC * ref["k"]
+        say(f"    day {k} tx {tx.get('blockTime')} px {px:.6g} quote {qres:.6g} token {tres:.6g} "
+            f"(ref quote {ref['q']:.6g}){'  DEAD' if dead else ''}")
+        if dead:
             c.append([d, 0.0, 0.0, 0.0, 0.0, 0])
+            t_dead = int(tx.get("blockTime") or te)
             break
+        ref = {"q": max(ref["q"], qres), "k": max(ref["k"], qres * tres)}
         cl = px * hx._qusd(kind, d, sol)
         c.append([d, cl, cl, cl, cl, 0])
     return {"status": "ok" if c else "empty", "c": c, "quote": kind, "t_last": int(t_last),
-            "q0": round(ref.get("q", 0), 4)}
+            "q0": round(q_open, 4), "t_dead": t_dead, "vsrc": src}
+
+
+def apply_surv(chain, d):
+    """Fold DIR/surv_hel.jsonl (stage survive-helius) into the chain records: a pool whose quote vault held under
+    DEAD_FRAC of its scorer SOL at its last tx before the cut-off is dead by then (death_ts = that tx's time, an
+    upper bound), whatever the chain stage dated. 12-16 Jerome: most hand-made pools rug within hours; the chain
+    stage dates a drained / withdrawn pool by its LAST signature (stray txs, LP-mint closes), so 44,009 'survived
+    24 h'. Returns the number of pools moved."""
+    n = 0
+    for r in read_jsonl(os.path.join(d, "surv_hel.jsonl")):
+        cr = chain.get(r["pool"])
+        if cr is None or r.get("status") != "ok" or r.get("alive"):
+            continue
+        td = r.get("t_tx")
+        if cr["state"] == "alive" or not cr.get("death_ts") or (td and td < cr["death_ts"]):
+            cr.update(state=cr["state"] if cr["state"] != "alive" else "drained", death_ts=td,
+                      death_src="helius_reserve")
+            n += 1
+    return n
+
+
+def stage_survive_helius(a):
+    """Reserve check of the survivor set: for each chain-stage survivor (>= --min-age-h), the pool's quote vault
+    (vaults from the pool account) at its newest tx at or before creation + min-age, vs the scorer's SOL (max of
+    sol_at_decide and peak_sol; opening reserves when those are missing or the quote isn't SOL). alive = still
+    >= DEAD_FRAC of it. One getTransactionsForAddress (10 credits) + one getAccountInfo (1) per pool.
+    --sample N = N pools in hash order (a fair sample: the survivor share is known long before the full pass).
+    Writes DIR/surv_hel.jsonl (resumes; outcome-helius / outcome / report read it through apply_surv)."""
+    from concurrent.futures import ThreadPoolExecutor
+    import hashlib
+    import threading
+    hx = _hx()
+    pools = read_jsonl(os.path.join(a.dir, "pools.jsonl.gz"))
+    chain = {r["pool"]: r for r in read_jsonl(os.path.join(a.dir, "chain.jsonl"))}
+    want = survivors(pools, chain, a.min_age_h)
+    want.sort(key=lambda p: hashlib.md5(p["pool"].encode()).hexdigest())
+    path = os.path.join(a.dir, "surv_hel.jsonl")
+    prev = {r["pool"]: r for r in read_jsonl(path) if r.get("status") in ("ok", "novault", "empty")}
+    pick = want[:a.sample] if a.sample else want
+    if a.debug:
+        pre = [x for x in a.debug.split(",") if x]
+        pick = [p for p in want if any(p["pool"].startswith(x) for x in pre)]
+    todo = [p for p in pick if p["pool"] not in prev or a.debug]
+    cut = a.min_age_h * 3600
+    h, lock, t_start = hx.Hel(a.rps, a.max_credits), threading.Lock(), time.time()
+    h.debug = bool(a.debug)
+    st = {"n": 0, "ok": 0, "alive": 0}
+    for r in prev.values():
+        if r["pool"] in {p["pool"] for p in pick} and r.get("status") == "ok":
+            st["ok"] += 1
+            st["alive"] += bool(r.get("alive"))
+    print(f"chain-stage survivors >= {a.min_age_h} h: {len(want)}; checking {len(pick)} "
+          f"({'sample' if a.sample else 'all'}), done {len(pick) - len(todo)}, to read {len(todo)}; ~11 credits/pool",
+          flush=True)
+
+    def one(p):
+        pool, lines = p["pool"], []
+        rec = {"pool": pool, "t": int(time.time())}
+        try:
+            pv = pool_account_vaults(hx, h, pool)
+            if pv:
+                vaults, rec["vsrc"] = pv[:3], "pool account"
+            else:
+                tv, sv = p.get("token_vault"), p.get("sol_vault")
+                vaults, rec["vsrc"] = ((tv, sv, "SOL") if tv and sv and tv != sv else None), "export"
+            if vaults is None:
+                rec["status"] = "novault"
+            else:
+                good = lambda x: (x.get("meta") or {}).get("err") is None and hx.vault_px(x, vaults) is not None
+                res = h.tx_at(pool, lte=p["t0"] + cut)
+                tx = next((x for x in res if good(x)), None)
+                ref = max(p.get("sol_at_decide") or 0, p.get("peak_sol") or 0) if vaults[2] == "SOL" else 0
+                if tx is not None and ref <= 0:
+                    op = next((x for x in reversed(h.tx_at(pool, desc=False)) if good(x)), None)
+                    ref = hx.vault_px(op, vaults)[1] if op else 0
+                if tx is None or ref <= 0:
+                    rec["status"] = "empty"
+                else:
+                    _, q, tk = hx.vault_px(tx, vaults)
+                    rec.update(status="ok", q=round(q, 6), ref=round(ref, 4), t_tx=int(tx.get("blockTime") or 0),
+                               alive=q >= hx.DEAD_FRAC * ref, kind=vaults[2])
+                lines.append(f"  {pool[:10]} vaults {rec['vsrc']} {vaults[:2]} tx {tx and tx.get('blockTime')} "
+                             f"(cut {int(p['t0'] + cut)}) quote {rec.get('q')} ref {rec.get('ref')} -> "
+                             f"{'ALIVE' if rec.get('alive') else 'dead' if rec['status'] == 'ok' else rec['status']}")
+        except Exception as e:  # noqa: BLE001 (one bad pool must not stop the run; retried next run)
+            rec.update(status="error", why=f"{type(e).__name__}: {e}"[:200])
+            lines.append(f"  ERROR {pool[:10]} {rec['why']}")
+        with lock:
+            if a.debug or a.verbose:
+                for ln in lines:
+                    print(ln, flush=True)
+            if not a.debug:
+                fh.write(json.dumps(rec, separators=(",", ":")) + "\n")
+                fh.flush()
+            st["n"] += 1
+            st["ok"] += rec["status"] == "ok"
+            st["alive"] += bool(rec.get("alive"))
+            n = st["n"]
+            if n % 200 == 0 or n == len(todo):
+                if not a.debug:
+                    os.fsync(fh.fileno())
+                sh = st["alive"] / max(st["ok"], 1)
+                print(f"  {n}/{len(todo)} {time.strftime('%H:%M:%S')}  read ok {st['ok']}  alive at "
+                      f"{a.min_age_h:g} h {st['alive']} ({sh*100:.1f}% -> ~{sh*len(want):,.0f} of {len(want):,} "
+                      f"chain-stage survivors)  credits {h.credits:,}", flush=True)
+    with open(path if not a.debug else os.devnull, "a") as fh:
+        with ThreadPoolExecutor(a.workers) as ex:
+            list(ex.map(one, todo))
+    sh = st["alive"] / max(st["ok"], 1)
+    print(f"survive-helius done: {st['alive']} of {st['ok']} read pools alive at {a.min_age_h:g} h ({sh*100:.1f}%); "
+          f"projected {sh*len(want):,.0f} real survivors of {len(want):,}; credits {h.credits:,} "
+          f"in {time.time()-t_start:.0f} s", flush=True)
 
 
 def stage_outcome_helius(a):
@@ -474,6 +613,7 @@ def stage_outcome_helius(a):
     hx = _hx()
     pools = read_jsonl(os.path.join(a.dir, "pools.jsonl.gz"))
     chain = {r["pool"]: r for r in read_jsonl(os.path.join(a.dir, "chain.jsonl"))}
+    print(f"reserve check (surv_hel.jsonl) moved {apply_surv(chain, a.dir)} pools to dead", flush=True)
     want = survivors(pools, chain, a.min_age_h)
     gt_ok = {r["pool"] for r in read_jsonl(os.path.join(a.dir, "outcomes.jsonl")) if r.get("status") == "ok"}
     path = os.path.join(a.dir, "outcomes_hel.jsonl")
@@ -494,13 +634,16 @@ def stage_outcome_helius(a):
     stats = {"n": 0, "ok": 0}
     with open(path if not a.debug else os.devnull, "a") as fh:
         def one(p):
+            lines = []
             try:
-                rec = hel_daily(hx, h, p, now, sol)
+                rec = hel_daily(hx, h, p, now, sol, log=lines.append if a.debug else None)
             except Exception as e:  # noqa: BLE001 (one bad pool must not stop the run; retried next run)
                 rec = {"status": "error", "c": [], "why": f"{type(e).__name__}: {e}"[:300]}
                 print(f"  ERROR {p['pool'][:10]} {rec['why']}", file=sys.stderr, flush=True)
             rec.update(pool=p["pool"], t=int(now), src="helius")
             with lock:
+                for ln in lines:  # one pool's trace printed together (workers interleaved it before)
+                    print(ln, flush=True)
                 fh.write(json.dumps(rec, separators=(",", ":")) + "\n")
                 fh.flush()
                 stats["n"] += 1
@@ -508,10 +651,12 @@ def stage_outcome_helius(a):
                 n = stats["n"]
                 if a.debug or a.probe:
                     cs = rec["c"]
-                    print(f"  {p['pool'][:10]} {rec['status']} {len(cs)} closes, q0 {rec.get('q0')} SOL: "
+                    print(f"  {p['pool'][:10]} {rec['status']} {len(cs)} closes, opening quote {rec.get('q0')}, "
+                          f"vaults {rec.get('vsrc')}, dead {rec.get('t_dead')}: "
                           f"{[round(x[4] / cs[0][4], 3) if cs and cs[0][4] else 0 for x in cs][:20]}", flush=True)
                 if n % 50 == 0 or n == len(todo):
-                    os.fsync(fh.fileno())
+                    if not a.debug:  # debug writes to /dev/null: fsync there raises EINVAL (12-16)
+                        os.fsync(fh.fileno())
                     rate = n / max(time.time() - t0, 1) * 3600
                     print(f"  {n}/{len(todo)} {time.strftime('%H:%M:%S')}  ok {stats['ok']}  {rate:,.0f}/h  "
                           f"~{(len(todo)-n)/max(rate,1e-9):.1f} h left  credits {h.credits:,} "
@@ -558,9 +703,17 @@ def stage_report(a):
     chain = {r["pool"]: r for r in read_jsonl(os.path.join(a.dir, "chain.jsonl"))}
     outc = {r["pool"]: r["c"] for r in read_jsonl(os.path.join(a.dir, "outcomes.jsonl")) if r.get("c")}
     n_gt = len(outc)
-    hel = {r["pool"]: r["c"] for r in read_jsonl(os.path.join(a.dir, "outcomes_hel.jsonl"))
-           if r.get("status") == "ok" and r.get("c")}
-    src_line = f"daily closes: Helius {len(hel)} pools, GeckoTerminal {len(set(outc) - set(hel))} (of {n_gt} GT)"
+    hel_recs = [r for r in read_jsonl(os.path.join(a.dir, "outcomes_hel.jsonl")) if r.get("status") == "ok" and r.get("c")]
+    hel = {r["pool"]: r["c"] for r in hel_recs}
+    n_surv = apply_surv(chain, a.dir)
+    n_hdead = 0
+    for r in hel_recs:  # Helius dates a pull from the vaults; the chain stage's death_ts is the last signature
+        td, cr = r.get("t_dead"), chain.get(r["pool"])
+        if td and cr and (cr["state"] == "alive" or not cr.get("death_ts") or td < cr["death_ts"]):
+            cr.update(state=cr["state"] if cr["state"] != "alive" else "drained", death_ts=td, death_src="helius")
+            n_hdead += 1
+    src_line = (f"daily closes: Helius {len(hel)} pools, GeckoTerminal {len(set(outc) - set(hel))} (of {n_gt} GT); "
+                f"death time moved earlier by Helius on {n_hdead} pools, by the 24 h reserve check on {n_surv}")
     outc.update(hel)  # Helius wins where both exist
     pools = [p for p in pools if p["pool"] in chain]
     pools.sort(key=lambda p: p["t0"])
@@ -739,12 +892,22 @@ def main(argv=None):
     oh.add_argument("--redo-gt", action="store_true", help="refetch pools GT already has (default: keep GT)")
     oh.add_argument("--probe", type=int, default=0, help="first N pools only, closes printed")
     oh.add_argument("--debug", default="", help="comma-separated pool prefixes: verbose, nothing written")
+    sv = sp.add_parser("survive-helius")
+    sv.add_argument("--dir", default="/tmp/hm")
+    sv.add_argument("--min-age-h", type=float, default=24)
+    sv.add_argument("--rps", type=float, default=8)
+    sv.add_argument("--workers", type=int, default=8)
+    sv.add_argument("--max-credits", type=int, default=600000)
+    sv.add_argument("--sample", type=int, default=0, help="first N pools in hash order (fair sample); 0 = all")
+    sv.add_argument("--verbose", action="store_true", help="one line per pool")
+    sv.add_argument("--debug", default="", help="comma-separated pool prefixes: verbose, nothing written")
     r = sp.add_parser("report")
     r.add_argument("--dir", default="/tmp/hm")
     r.add_argument("--fee", type=float, default=0.02)
     a = ap.parse_args(argv)
     {"export": stage_export, "chain": stage_chain, "outcome": stage_outcome,
-     "outcome-helius": stage_outcome_helius, "report": stage_report}[a.cmd](a)
+     "outcome-helius": stage_outcome_helius, "survive-helius": stage_survive_helius,
+     "report": stage_report}[a.cmd](a)
 
 
 if __name__ == "__main__":
