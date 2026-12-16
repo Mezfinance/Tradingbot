@@ -2,6 +2,10 @@
 
 Full dated status history of this repo, moved verbatim out of CLAUDE.md on 2026-11-28 to keep CLAUDE.md small. Newest entries first. Add detailed entries here; keep only a short summary in CLAUDE.md "Current state".
 
+### 2026-12-16 ~21:40 UTC: graduation snipe, grsample read + exits/timing tools
+
+grsample (199 real migrations, ~2.1k credits): first buy behind the migration = separate wallet at block gap 0 in 72 (36%, median 64.4 SOL, 50 Jito-tipped; behind-migration gross +472% mean / +227% median, behind that buy +2.5% / +0.9%), separate next slot+ 46 (dust), separate gap>0 45 (dust, +4%), same wallet as the cranker 27 (median 41.5 SOL, +349% / +123%, behind it +1.9% / +0.2%), none 9. Top cranker 9C4nRvhh 50/199. Read: the behind-migration gain is the big buyer's own impact (~64 SOL into a ~67 SOL vault); the spot behind it is flat. pump IDL: migrate/migrate_v2 single signer `user` = permissionless. gradcheck md5 fdd5ab52: `--exits` (big buyers' own P&L, free) and `--timing` (curve completion -> migration, failed rival migrate attempts, leaders, Jito bundle ids). Results pending.
+
 ### 2026-12-16 ~21:25 UTC: graduation snipe, who takes the spot behind the migration
 
 gradcheck on 3 pools (Jerome 21:12): CamKDx1Z migration cranked by 2KSLV7, which buys 148.4 SOL in the very next tx of the block (#121 -> #122); 6hKydrMA cranked by 3Es2, next tx 24Lr buys 59.4047 SOL with a 0.0001 SOL Jito tip (#36 -> #37); 4YLnUbgH cranked by 9CYm with 6nGQ co-signing (tip 0.000015), next tx 6nGQ buys 221.5 SOL (#94 -> #95). All gap 0. Different wallets crank MigrateV2, so the crank looks open to anyone and the buyer cranks it (or bundles right behind it) to take the first spot; the big jump in gradsnipe's 'behind migration' row is that buyer's own trade. cp ratio: tokens out match a quote reserve of ~85.2 SOL (the curve's real SOL before migration, 85.005) instead of the 67.4 in the vault (unverified explanation). gradcheck md5 56c0185e: `--sample N` quantifies the classes over a fair sample of the 1,700. Sent Jerome a 200-pool run (~2.2k credits).
@@ -42,10 +46,6 @@ Jerome's gradsnipe.out (244 of 300 pools with a creation tx, 130 >= 20 SOL at en
 ### 2026-12-16 ~13:20 UTC: graduation snipe test (creation_buy --holds)
 Jerome: "does sniping the graduation work?" Nothing earlier priced it: hx rows start 60 min after graduation, the creation-slot test (12-06) was hand-made pools only, and the 12-04 gradflows file (300 graduated pools, first 180 s per tx, `/data/gradflows/flows-grad.jsonl`, Jerome's Mac) was only used for clock buys. `research/creationbuy/creation_buy.py` (md5 30b65321) gained `--holds` (one report per hold; default 2 = old output). Graduation pools: the migration tx is the deposit into empty vaults, so `N best` = right behind the migration, `N+1` = front of the next slot. Mac run `--holds 2,3,4,10,25,75,150 > gradsnipe.out`. Results pending. A send fee of ~0.0025 SOL is ~0.6% extra on the 0.5%-of-pool row (~85 SOL pools).
 
-
-## 2026-12-16 ~21:40 UTC: graduation snipe, grsample read + exits/timing tools
-
-grsample (199 real migrations, ~2.1k credits): first buy behind the migration = separate wallet at block gap 0 in 72 (36%, median 64.4 SOL, 50 Jito-tipped; behind-migration gross +472% mean / +227% median, behind that buy +2.5% / +0.9%), separate next slot+ 46 (dust), separate gap>0 45 (dust, +4%), same wallet as the cranker 27 (median 41.5 SOL, +349% / +123%, behind it +1.9% / +0.2%), none 9. Top cranker 9C4nRvhh 50/199. Read: the behind-migration gain is the big buyer's own impact (~64 SOL into a ~67 SOL vault); the spot behind it is flat. pump IDL: migrate/migrate_v2 single signer `user` = permissionless. gradcheck md5 fdd5ab52: `--exits` (big buyers' own P&L, free) and `--timing` (curve completion -> migration, failed rival migrate attempts, leaders, Jito bundle ids). Results pending.
 
 ## 2026-12-16 ~12:35 UTC: 100x / 10x filter study RESULT (hx.py, Helius outcomes): no filter, CLOSED
 
