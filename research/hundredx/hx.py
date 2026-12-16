@@ -29,6 +29,13 @@ Stages (each resumable; every file written atomically or appended line by line):
            curve pools that never graduated), pseudo-random fetch order (report on a partial run = fair sample;
            report drops unfetched rows unless --keep-unfetched), adaptive pace, --shard k/n splits pools across
            machines/IPs (each writes outcomes_s<k>of<n>.jsonl; copy them into one DIR, every outcomes*.jsonl is read)
+  outcome-helius (12-16, Jerome: GT throttled to ~240 pools/h per IP) the same daily path from Helius (MAIN key in
+           env HELIUS_API_KEY): per pool the newest tx, the tx at the checkpoint (vault balances = anchor price), then
+           the last tx before each sample time (daily to day 14, every 2 days to 30, every 4 after) up to the pool's
+           last activity; closes = p0 x on-chain price ratio (x SOL/USD ratio, Coinbase daily), close 0 once the quote
+           side is < $500 (pulled); O=H=L=C so ladder/high numbers become close-based (conservative). 10 credits a
+           call, ~2-10 calls a pool; --max-credits hard stop; writes outcomes_hel*.jsonl; report prefers it (--src)
+           python hx.py outcome-helius --dir /tmp/hx [--probe 20] [--rps 8 --workers 8] [--max-credits 3000000]
   report   (stdlib) base rates, univariate lift, single + paired threshold rules picked on one time half and
            scored on the other (both directions), and the trade result after costs for the best rules
            python hx.py report --dir /tmp/hx [--age 60] [--label 100] [--horizon td] [--universe grad|curve]
@@ -402,6 +409,275 @@ def stage_outcome(a):
     print("done", flush=True)
 
 
+# ---------------------------------------------------------------- outcome from Helius (12-16, GT 429s)
+SOL_MINT = "So11111111111111111111111111111111111111112"
+QUOTES = {SOL_MINT: "SOL", "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v": "USD",
+          "Es9vMFrzaCERmJfrF4H2FYD4KCoNkY11McCe8BenwNYB": "USD"}
+HEL_CREDITS = 10  # getTransactionsForAddress, as booked by tradingbot/data/helius.py (HISTORY_CREDITS_PER_100)
+DEAD_USD = 500.0  # quote side of the pool worth less than this = pulled / dead: close 0, stop sampling
+
+
+def sample_days(span_days):
+    """Day offsets after the checkpoint to sample: daily to 14, every 2 days to 30, every 4 after."""
+    out, k = [], 1
+    while k <= span_days:
+        out.append(k)
+        k += 1 if k < 14 else (2 if k < 30 else 4)
+    return out
+
+
+class Hel:
+    """Minimal Helius JSON-RPC client (key from env HELIUS_API_KEY = the MAIN key; never printed or logged)."""
+
+    def __init__(self, rps, max_credits):
+        import threading
+        self.key = os.environ.get("HELIUS_API_KEY", "")
+        if not self.key:
+            raise SystemExit("HELIUS_API_KEY not set (main key: run on the Fly helper or the box)")
+        self.url = "https://mainnet.helius-rpc.com/?api-key=" + self.key
+        self.gap, self.lock, self.next_t = 1.0 / rps, threading.Lock(), 0.0
+        self.credits, self.calls, self.max_credits, self.r429 = 0, 0, max_credits, 0
+
+    def tx_at(self, pool, lte=None, desc=True):
+        """Newest tx touching `pool` at or before `lte` (or ever). None = no tx, raises on failure."""
+        opts = {"transactionDetails": "full", "sortOrder": "desc" if desc else "asc", "limit": 1,
+                "maxSupportedTransactionVersion": 1, "encoding": "jsonParsed"}
+        if lte is not None:
+            opts["filters"] = {"blockTime": {"lte": int(lte)}}
+        body = json.dumps({"jsonrpc": "2.0", "id": 1, "method": "getTransactionsForAddress",
+                           "params": [pool, opts]}).encode()
+        for attempt in range(8):
+            with self.lock:
+                if self.max_credits and self.credits + HEL_CREDITS > self.max_credits:
+                    raise SystemExit(f"credit cap {self.max_credits:,} reached")
+                now = time.time()
+                wait = self.next_t - now
+                self.next_t = max(now, self.next_t) + self.gap
+                self.credits += HEL_CREDITS
+                self.calls += 1
+            if wait > 0:
+                time.sleep(wait)
+            try:
+                req = urllib.request.Request(self.url, data=body, headers={"Content-Type": "application/json"})
+                with urllib.request.urlopen(req, timeout=30) as r:
+                    res = json.loads(r.read())
+            except urllib.error.HTTPError as e:
+                if e.code == 429:
+                    with self.lock:
+                        self.r429 += 1
+                        self.gap = min(self.gap * 1.3, 2.0)
+                    time.sleep(2 * (attempt + 1))
+                    continue
+                if e.code in (401, 402, 403):
+                    raise SystemExit(f"Helius HTTP {e.code} (key or credits)")
+                time.sleep(3 * (attempt + 1))
+                continue
+            except Exception:  # noqa: BLE001 (network: retry)
+                time.sleep(3 * (attempt + 1))
+                continue
+            if "error" in res:
+                time.sleep(2 * (attempt + 1))
+                continue
+            data = (res.get("result") or {}).get("data") or []
+            return data[0] if data else None
+        raise RuntimeError("helius call failed 8 times")
+
+
+def _bal(tx):
+    keys = [k.get("pubkey") if isinstance(k, dict) else k
+            for k in ((tx.get("transaction") or {}).get("message") or {}).get("accountKeys") or []]
+    out = []
+    for b in (tx.get("meta") or {}).get("postTokenBalances") or []:
+        i = b.get("accountIndex")
+        out.append({"acct": keys[i] if isinstance(i, int) and i < len(keys) else None, "owner": b.get("owner"),
+                    "mint": b.get("mint"), "amt": float((b.get("uiTokenAmount") or {}).get("uiAmount") or 0)})
+    return out
+
+
+def find_vaults(tx, pool, mint):
+    """(token vault, quote vault, quote kind) from one tx's token balances: the owner holding both the token and a
+    quote mint, preferring the pool account itself (pumpswap) over a shared authority (Raydium CPMM), largest
+    token balance otherwise."""
+    bal = _bal(tx)
+    best = None
+    for owner in {b["owner"] for b in bal if b["mint"] == mint}:
+        tok = [b for b in bal if b["owner"] == owner and b["mint"] == mint]
+        quo = [b for b in bal if b["owner"] == owner and b["mint"] in QUOTES]
+        if not tok or not quo:
+            continue
+        t, qq = max(tok, key=lambda b: b["amt"]), max(quo, key=lambda b: b["amt"])
+        score = (owner == pool, t["amt"])
+        if best is None or score > best[0]:
+            best = (score, t["acct"], qq["acct"], QUOTES[qq["mint"]])
+    return best[1:] if best else None
+
+
+def vault_px(tx, vaults):
+    """(quote per token, quote reserve) after this tx, None if a vault isn't in it."""
+    tv, qv, _ = vaults
+    got = {b["acct"]: b["amt"] for b in _bal(tx)}
+    if tv not in got or qv not in got:
+        return None
+    t, qq = got[tv], got[qv]
+    return (qq / t if t > 0 else 0.0), qq
+
+
+def sol_usd_daily():
+    """{utc day start: SOL/USD close} from Coinbase public daily candles (300 per call); {} on failure."""
+    out, end = {}, int(time.time())
+    try:
+        for _ in range(2):
+            start = end - 299 * DAY
+            url = ("https://api.exchange.coinbase.com/products/SOL-USD/candles?granularity=86400"
+                   f"&start={time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime(start))}"
+                   f"&end={time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime(end))}")
+            req = urllib.request.Request(url, headers={"User-Agent": "research"})
+            with urllib.request.urlopen(req, timeout=20) as r:
+                for t, lo, hi, op, cl, v in json.loads(r.read()):
+                    out[int(t) // DAY * DAY] = float(cl)
+            end = start
+    except Exception as e:  # noqa: BLE001
+        print(f"SOL/USD candles failed ({type(e).__name__}): SOL-quoted closes not re-priced in USD", flush=True)
+    return out
+
+
+def _qusd(kind, t, sol):
+    if kind != "SOL" or not sol:
+        return 1.0
+    d = int(t) // DAY * DAY
+    for back in range(0, 5 * DAY, DAY):  # today's candle may not exist yet
+        if d - back in sol:
+            return sol[d - back]
+    return 1.0
+
+
+def hel_path(h, pool, mint, ck, p0, now, sol):
+    """Daily-boundary closes after the checkpoint rebuilt from the pool's vault balances (O=H=L=C, so the report's
+    high-based numbers become close-based = conservative). Closes are p0 x on-chain price ratio vs the checkpoint
+    (x the SOL/USD ratio for SOL-quoted pools), so they are in the same units as the 24 h label."""
+    last = h.tx_at(pool)
+    if last is None:
+        return {"status": "empty", "c": []}
+    anchor = h.tx_at(pool, lte=ck)
+    vaults = (find_vaults(anchor, pool, mint) if anchor else None) or find_vaults(last, pool, mint)
+    if not vaults:
+        return {"status": "novault", "c": []}
+    kind = vaults[2]
+    a = vault_px(anchor, vaults) if anchor else None
+    if a and a[0] > 0:  # scaled: p0 x on-chain ratio (removes any GT vs on-chain price offset)
+        q0, mode = a[0] * _qusd(kind, ck, sol), "ratio"
+    else:  # pool younger than the checkpoint (a curve row's later graduated pool): plain USD price
+        q0, mode = p0, "usd"
+    t_last = float(last.get("blockTime") or now)
+
+    def close(tx, t):
+        v = vault_px(tx, vaults)
+        if v is None:
+            return None
+        px, qres = v
+        qu = _qusd(kind, t, sol)
+        if qres * (qu if (kind != "SOL" or sol) else 130.0) < DEAD_USD:  # no SOL/USD data: assume ~$130
+            return 0.0
+        return p0 * px * qu / q0
+    c = []
+    for k in sample_days((min(t_last, now) - ck) / DAY):
+        t = ck + k * DAY
+        tx = h.tx_at(pool, lte=t)
+        if tx is None:
+            continue
+        cl = close(tx, t)
+        if cl is None:
+            continue
+        c.append([int(t), cl, cl, cl, cl, 0])
+        if cl == 0:
+            break
+    if t_last > ck and (not c or (c[-1][4] > 0 and t_last > c[-1][0])):
+        cl = close(last, t_last)
+        if cl is not None:
+            c.append([int(t_last), cl, cl, cl, cl, 0])
+    return {"status": "ok", "c": c, "quote": kind, "t_last": int(t_last), "mode": mode}
+
+
+def stage_outcome_helius(a):
+    """Same outcome as `outcome` (daily path to today) from Helius instead of GeckoTerminal. Writes
+    DIR/outcomes_hel.jsonl (or _hel_s<k>of<n>); resumes on its own file(s) only; report prefers these records."""
+    from concurrent.futures import ThreadPoolExecutor
+    import threading
+    rows_files = sorted((f for f in os.listdir(a.dir) if f.startswith("rows_") and f.endswith(".jsonl.gz")),
+                        key=lambda f: "curve" in f)
+    want, skip_all = {}, {}
+    for f in rows_files:
+        for r in read_jsonl(os.path.join(a.dir, f)):
+            p = r.get("out_pool") or r["pool"]
+            p0 = r.get("p0")
+            try:
+                p0 = float(p0)
+            except (TypeError, ValueError):
+                p0 = 0.0
+            ck = r["created_ts"] + int(r.get("age") or 60) * 60
+            if p0 > 0 and p not in want:  # the pool's own graduation row anchors it (grad files are read first)
+                want[p] = (r["mint"], ck, p0)
+            why = no_fetch(r)
+            skip_all[p] = (skip_all.get(p, why) and why)
+    skipped = {p for p, w in skip_all.items() if w}
+    n_shard, k_shard = 1, 0
+    if a.shard:
+        k_shard, n_shard = (int(x) for x in a.shard.split("/"))
+    path = os.path.join(a.dir, "outcomes_hel.jsonl" if n_shard == 1 else f"outcomes_hel_s{k_shard}of{n_shard}.jsonl")
+    done = set()
+    for f in outcome_files(a.dir):
+        if os.path.basename(f).startswith("outcomes_hel"):
+            done |= {r["pool"] for r in read_jsonl(f) if r.get("status") in ("ok", "empty", "novault", "noanchor")}
+    todo = [(p, *v) for p, v in want.items() if p not in done and p not in skipped and hkey(p) % n_shard == k_shard]
+    todo.sort(key=lambda x: hkey(x[0]) // n_shard)
+    gt = {}
+    if a.probe:  # probe on pools GT already fetched first, so both sources can be compared line by line
+        for f in outcome_files(a.dir):
+            if not os.path.basename(f).startswith("outcomes_hel"):
+                gt.update({r["pool"]: r["c"] for r in read_jsonl(f) if r.get("status") == "ok" and r.get("c")})
+        todo.sort(key=lambda x: x[0] not in gt)
+        todo = todo[:a.probe]
+    print(f"pools {len(want)}; settled by the 24 h label {len(skipped)}; done {len(done)}; to fetch {len(todo)}; "
+          f"rps {a.rps}, workers {a.workers}, credit cap {a.max_credits:,}", flush=True)
+    sol = sol_usd_daily()
+    print(f"SOL/USD days {len(sol)}", flush=True)
+    h, now, lock, t0 = Hel(a.rps, a.max_credits), time.time(), threading.Lock(), time.time()
+    stats = {"n": 0, "ok": 0}
+    with open(path, "a") as fh:
+        def one(item):
+            pool, mint, ck, p0 = item
+            try:
+                rec = hel_path(h, pool, mint, ck, p0, now, sol)
+            except RuntimeError as e:
+                rec = {"status": "error", "c": [], "why": str(e)}
+            rec.update(pool=pool, t=now, src="helius")
+            with lock:
+                fh.write(json.dumps(rec, separators=(",", ":")) + "\n")
+                fh.flush()
+                stats["n"] += 1
+                stats["ok"] += rec["status"] == "ok"
+                n = stats["n"]
+                if a.probe:
+                    mc = max([x[4] / p0 for x in rec["c"]] or [0])
+                    print(f"  {pool[:10]} {rec['status']} quote {rec.get('quote')} {len(rec['c'])} closes, "
+                          f"best close {mc:.2f}x p0, last {rec['c'][-1][4]/p0 if rec['c'] else 0:.3f}x", flush=True)
+                    g = [x for x in gt.get(pool, []) if x[0] > ck]
+                    if g:
+                        print(f"      GT: {len(g)} daily candles, best close {max(float(x[4]) for x in g)/p0:.2f}x, "
+                              f"last {float(g[-1][4])/p0:.3f}x", flush=True)
+                if n % 100 == 0 or n == len(todo):
+                    os.fsync(fh.fileno())
+                    el = time.time() - t0
+                    rate = n / max(el, 1) * 3600
+                    print(f"  {n}/{len(todo)} {time.strftime('%H:%M:%S')}  ok {stats['ok']}  {rate:,.0f}/h  "
+                          f"~{(len(todo)-n)/max(rate,1e-9):.1f} h left  credits {h.credits:,} "
+                          f"(~{h.credits/n:.0f}/pool, ~{h.credits/n*len(todo)/1e6:.2f}M projected)  429s {h.r429}",
+                          flush=True)
+        with ThreadPoolExecutor(a.workers) as ex:
+            list(ex.map(one, todo))
+    print(f"done; credits {h.credits:,} in {h.calls:,} calls", flush=True)
+
+
 # ---------------------------------------------------------------- report
 def wilson_lo(k, n, z=1.64):
     if n == 0:
@@ -427,8 +703,11 @@ def build(a):
                 return 0.0
         rows = [r for r in rows if mc(r) >= a.mcap_lo and (not a.mcap_hi or mc(r) <= a.mcap_hi)]
     oc = {}
-    for op in outcome_files(a.dir):
-        for r in read_jsonl(op):
+    for op in sorted(outcome_files(a.dir), key=lambda f: os.path.basename(f).startswith("outcomes_hel")):
+        is_hel = os.path.basename(op).startswith("outcomes_hel")
+        if (a.src == "gt" and is_hel) or (a.src == "helius" and not is_hel):
+            continue
+        for r in read_jsonl(op):  # Helius files are read last, so a Helius path wins over a GT one
             if r.get("status") in ("ok", "empty", "404") or r["pool"] not in oc:
                 oc[r["pool"]] = r
     out, n_all, n_miss = [], 0, 0
@@ -696,6 +975,13 @@ def main(argv=None):
     o.add_argument("--pace", type=float, default=2.2, help="starting seconds between calls (adapts on 429)")
     o.add_argument("--min-pace", type=float, default=2.0)
     o.add_argument("--shard", default="", help="k/n: this machine fetches pools with hash %% n == k")
+    hz = sub.add_parser("outcome-helius")
+    hz.add_argument("--dir", default="/tmp/hx")
+    hz.add_argument("--rps", type=float, default=8, help="Helius calls per second (shared by the workers)")
+    hz.add_argument("--workers", type=int, default=8)
+    hz.add_argument("--max-credits", type=int, default=3_000_000, help="hard stop (10 credits per call)")
+    hz.add_argument("--shard", default="")
+    hz.add_argument("--probe", type=int, default=0, help="only the first N pools, one line each")
     r = sub.add_parser("report")
     r.add_argument("--dir", default="/tmp/hx")
     r.add_argument("--age", type=int, default=60)
@@ -710,11 +996,13 @@ def main(argv=None):
     r.add_argument("--universe", default="grad", choices=("grad", "curve"))
     r.add_argument("--mcap-lo", type=float, default=0)
     r.add_argument("--mcap-hi", type=float, default=0)
+    r.add_argument("--src", default="any", choices=("any", "helius", "gt"), help="daily-path source (any = Helius wins)")
     r.add_argument("--keep-unfetched", action="store_true", help="keep rows without daily candles (24 h label only)")
     a = ap.parse_args(argv)
     if a.cmd == "report" and a.fee is None:
         a.fee = 0.036 if a.universe == "curve" else 0.02  # pump.fun curve fees measured 12-05: 1.93% buy + 1.66% sell
-    {"export": stage_export, "export-window": stage_export_window, "outcome": stage_outcome, "report": stage_report}[a.cmd](a)
+    {"export": stage_export, "export-window": stage_export_window, "outcome": stage_outcome,
+     "outcome-helius": stage_outcome_helius, "report": stage_report}[a.cmd](a)
 
 
 if __name__ == "__main__":

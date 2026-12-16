@@ -113,3 +113,58 @@ def test_outcome_shards_skip_and_partial_report(tmp_path, monkeypatch, capsys):
     hx.main(["report", "--dir", str(tmp_path), "--age", "60", "--min-n", "5"])
     out = capsys.readouterr().out
     assert f"{len(first) + 1}/{len(rows)} rows" in out
+
+
+def _fake_tx(t, pool, mint, tok, sol):
+    keys = [{"pubkey": "payer"}, {"pubkey": "TV" + pool}, {"pubkey": "QV" + pool}, {"pubkey": "other"}]
+    bal = [{"accountIndex": 1, "owner": pool, "mint": mint, "uiTokenAmount": {"uiAmount": tok}},
+           {"accountIndex": 2, "owner": pool, "mint": hx.SOL_MINT, "uiTokenAmount": {"uiAmount": sol}},
+           {"accountIndex": 3, "owner": "payer", "mint": mint, "uiTokenAmount": {"uiAmount": 5.0}}]
+    return {"blockTime": t, "transaction": {"message": {"accountKeys": keys}}, "meta": {"postTokenBalances": bal}}
+
+
+def test_outcome_helius_path_and_report(tmp_path, monkeypatch, capsys):
+    make_db(tmp_path / "watch.db")
+    hx.main(["export", "--out", str(tmp_path), "--db", str(tmp_path / "watch.db"), "--ages", "60", "--chunk-days", "5"])
+    rows = [json.loads(x) for x in gzip.open(tmp_path / "rows_60.jsonl.gz", "rt")]
+    rows = [r for r in rows if not r.get("rugged")]
+    assert rows
+    seen = []
+
+    class FakeHel:
+        def __init__(self, rps, cap):
+            self.credits, self.calls, self.r429 = 0, 0, 0
+
+        def tx_at(self, pool, lte=None, desc=True):
+            self.calls += 1
+            self.credits += 10
+            seen.append(pool)
+            r = next(x for x in rows if x["pool"] == pool)
+            ck = r["created_ts"] + 3600
+            last = ck + 20 * hx.DAY  # pool active 20 days
+            t = min(lte, last) if lte is not None else last
+            k = max(0.0, (t - ck) / hx.DAY)
+            return _fake_tx(t, pool, r["mint"], 1e6 / (1 + k), 100.0)  # price x(1+k): 21x by day 20
+    monkeypatch.setattr(hx, "Hel", FakeHel)
+    monkeypatch.setattr(hx, "sol_usd_daily", lambda: {})
+    monkeypatch.setattr(hx.time, "time", lambda: rows[-1]["created_ts"] + 60 * hx.DAY)
+    hx.main(["outcome-helius", "--dir", str(tmp_path), "--workers", "2"])
+    recs = [json.loads(x) for x in open(tmp_path / "outcomes_hel.jsonl")]
+    assert {r["pool"] for r in recs} >= {r["pool"] for r in rows}
+    r0 = next(r for r in recs if r["pool"] == rows[0]["pool"])
+    p0 = float(rows[0]["p0"])
+    assert r0["status"] == "ok" and r0["mode"] == "ratio"
+    assert abs(max(c[4] for c in r0["c"]) / p0 - 21) < 0.5  # last activity day 20 -> 21x, sampled + final point
+    assert all(c[0] <= rows[0]["created_ts"] + 3600 + 20 * hx.DAY for c in r0["c"])  # nothing past last activity
+    n = len(seen)
+    hx.main(["outcome-helius", "--dir", str(tmp_path)])  # resume: nothing refetched
+    assert len(seen) == n
+    capsys.readouterr()
+    hx.main(["report", "--dir", str(tmp_path), "--age", "60", "--min-n", "5", "--label", "10", "--src", "helius"])
+    assert "100x filter study" in capsys.readouterr().out
+
+
+def test_sample_days():
+    d = hx.sample_days(60)
+    assert d[:14] == list(range(1, 15)) and 16 in d and 30 in d and 34 in d and max(d) <= 60
+    assert hx.sample_days(0.5) == []
