@@ -2,6 +2,11 @@
 
 Full dated status history of this repo, moved verbatim out of CLAUDE.md on 2026-11-28 to keep CLAUDE.md small. Newest entries first. Add detailed entries here; keep only a short summary in CLAUDE.md "Current state".
 
+
+## 2026-12-16 ~13:05 AEDT (02:05 UTC): hmsurv outcome adapts its pace to GeckoTerminal 429s
+
+On helper 84ed23ea03d938 the outcome stage logged "429: waiting 60 s" over and over: the wait reset after every success, so it ran at about one pool per minute (one success, then a 429 straight after), because the Fly egress IP is shared and GT's free limit is per IP. `research/handmade/hmsurv.py` md5 04f3f69a: each 429 also raises the steady pace x1.5 (cap `--max-pace` 20 s), and 100 clean calls in a row bring it back down 10%. Progress lines print the pace. Resumes from outcomes.jsonl. Tested offline with a forced 429 on every third call.
+
 ## 2026-12-15 23:55 UTC: hundredx export OOM fix (windows, checkpoint, resume)
 
 Jerome's hx export on helper 287e0e0c705358 (performance-2x 8 GB, 4.9 GB watch.db 10-14..12-13, 31,417 graduations = 524/day) died silently right after the graduation count, at the first `build_dataset` call, which loads every snapshot, price path and enrich row of the whole file at once: out of memory. `research/hundredx/hx.py` (md5 21024620) export now splits pool creation times into `--chunk-days` 7 windows; each runs as its own process (`export-window`) on a slim DB copy (pools created in the window + `--warmup-days` 3 before, plus every pool of the same mints; other pool-keyed tables cut to them; watch_lists to the window + 3 days; mint/time tables copied whole), writes DIR/parts/curve_<age>_wNN / grad_<age>_wNN atomically, deletes its slim copy; a rerun skips finished windows and reuses DIR/watch.db; a -9 exit is reported as out of memory; RSS logged per age. Parts are joined into rows_<age> / rows_curve_<age> at the end (outcome/report unchanged). Change in meaning: look-back features (developer record, theme heat) now see 3 days of history instead of the whole file. Test: windowed export gives the same pools as one window, rerun resumes.
