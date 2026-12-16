@@ -21,6 +21,12 @@ tips), first-buy size, behind-migration and behind-the-first-buy hold-4 gross pe
 top crankers / buyers / pairs, separate buyers that also crank elsewhere.
 
     python gradcheck.py --flows flows-grad2.jsonl --sample 200 --out grsample.jsonl > grsample.out
+
+12-16 --holds OUT (Jerome: the big first buyers hold past the 180 s flows window): per big first buyer in the
+--timing rows, its token account's own history to --span-h (24) after the buy: real sells, transfers out and the
+wallet's SOL change -> sold-out P&L, still-holding P&L at the last trade price. ~11-31 credits per buyer.
+
+    python gradcheck.py --holds grholds.jsonl --timing-rows grtiming.jsonl > grholds.out
 """
 from __future__ import annotations
 
@@ -469,8 +475,152 @@ def timing_report(rows):
         print(f"  Jito: migration in a bundle {mb}, first buy in a bundle {bb}, SAME bundle {same}, lookup errors {er}")
         for c in sorted({r.get("cls") for r in jb}, key=str):
             g = [r for r in jb if r.get("cls") == c]
-            print(f"    {str(c):12s} n {len(g)}  same bundle "
-                  f"{sum(1 for r in g if r.get('mig_bundle') and r.get('mig_bundle') == r.get('big_bundle'))}")
+            ok_b = [r for r in g if r.get("mig_bundle") and not str(r["mig_bundle"]).startswith("err")
+                    and not str(r.get("big_bundle")).startswith("err")]
+            print(f"    {str(c):12s} n {len(g)}  both looked up {len(ok_b)}  same bundle "
+                  f"{sum(1 for r in ok_b if r.get('mig_bundle') == r.get('big_bundle'))}"
+                  f"  lookup errors {sum(1 for r in g if str(r.get('mig_bundle')).startswith('err'))}")
+
+
+def _owned_delta(tx, owner, mint):
+    """(token change, SOL change incl. fees / tips / WSOL) of `owner` in one tx; token change over every account
+    of `mint` owned by `owner`."""
+    meta = tx.get("meta") or {}
+    keys = he._keys(tx)
+    sol = 0.0
+    if owner in keys:
+        i = keys.index(owner)
+        pre, post = meta.get("preBalances") or [], meta.get("postBalances") or []
+        if i < len(pre) and i < len(post):
+            sol += (post[i] - pre[i]) / 1e9
+    tok = 0.0
+    for side, sign in (("preTokenBalances", -1), ("postTokenBalances", 1)):
+        for b in meta.get(side) or []:
+            if b.get("owner") != owner:
+                continue
+            v = _amt(b)[3] or 0.0
+            if b.get("mint") == mint:
+                tok += sign * v
+            elif b.get("mint") == WSOL:
+                sol += sign * v
+    return tok, sol
+
+
+def hold_rows(trows, out, hl, min_buy=10.0, span_h=24.0, max_pages=3):
+    """ON CHAIN per big first buyer (buy >= min_buy SOL, rows from --timing): find its token account for the mint
+    in the first-buy tx (1 credit), then that account's own history oldest first (getTransactionsForAddress, 10
+    credits per 100 txs, up to max_pages) to span_h after the migration: every later buy / sell / transfer of
+    that token by the buyer and its SOL change (fees and tips included). Resumes from `out`."""
+    import json
+    done = {}
+    if os.path.exists(out):
+        for line in open(out):
+            try:
+                x = json.loads(line)
+                done[x["pool"]] = x
+            except ValueError:
+                pass
+    todo = [r for r in trows if r.get("big_sig") and r.get("buyer") and (r.get("buy_sol") or 0) >= min_buy
+            and r["pool"] not in done]
+    print(f"{len(todo)} big buyers to read, {len(done)} saved in {out}", flush=True)
+    for j, r in enumerate(todo):
+        rec = {"pool": r["pool"], "cls": r.get("cls"), "buyer": r["buyer"], "buy_sol": r.get("buy_sol")}
+        t = hl._rpc("getTransaction", [r["big_sig"], {"encoding": "jsonParsed", "maxSupportedTransactionVersion": 1}],
+                    1)
+        keys = he._keys(t) if t else []
+        acct = mint = None
+        for b in ((t or {}).get("meta") or {}).get("postTokenBalances") or []:
+            if b.get("owner") == r["buyer"] and b.get("mint") != WSOL and (_amt(b)[3] or 0) > 0:
+                acct, mint = keys[b["accountIndex"]], b.get("mint")
+                break
+        if not acct:
+            rec["why"] = "no token account of the buyer in the first-buy tx"
+        else:
+            t0 = (t or {}).get("blockTime") or 0
+            rec.update(acct=acct, mint=mint, t0=t0)
+            txs, tok_net, sol_net, legs, last_px, complete = [], 0.0, 0.0, [], None, False
+            opts = {"transactionDetails": "full", "sortOrder": "asc", "limit": 100,
+                    "maxSupportedTransactionVersion": 1, "encoding": "jsonParsed",
+                    "filters": {"blockTime": {"gte": int(t0) - 5, "lte": int(t0 + span_h * 3600)}}}
+            for _p in range(max_pages):
+                res = hl._rpc("getTransactionsForAddress", [acct, opts], 10)
+                if res is None:
+                    rec["why"] = "history call failed"
+                    break
+                page = res.get("data") or []
+                txs += page
+                tok = res.get("paginationToken")
+                if not tok or not page:
+                    complete = True
+                    break
+                opts["paginationToken"] = tok
+            for x in txs:
+                if (x.get("meta") or {}).get("err"):
+                    continue
+                dt, ds = _owned_delta(x, r["buyer"], mint)
+                if abs(dt) < 1e-9 and abs(ds) < 1e-6:
+                    continue
+                kind = ("buy" if dt > 0 and ds < -1e-4 else "sell" if dt < 0 and ds > 1e-4
+                        else "xfer_out" if dt < 0 else "xfer_in" if dt > 0 else "sol_only")
+                if kind in ("buy", "sell") and dt:
+                    last_px = abs(ds / dt)
+                legs.append([(x.get("blockTime") or t0) - t0, kind, dt, ds])
+                tok_net += dt
+                sol_net += ds
+            got = sum(l[2] for l in legs if l[1] in ("buy", "xfer_in"))
+            rec.update(n_tx=len(txs), complete=complete, legs=legs[:60], n_legs=len(legs),
+                       got=got, bag=max(0.0, tok_net), sol_net=sol_net,
+                       sol_in=-sum(l[3] for l in legs if l[1] == "buy"),
+                       sol_out=sum(l[3] for l in legs if l[1] == "sell"),
+                       xfer_out=-sum(l[2] for l in legs if l[1] == "xfer_out"),
+                       last_px=last_px)
+        with open(out, "a") as f:
+            f.write(json.dumps(rec) + "\n")
+        done[r["pool"]] = rec
+        if (j + 1) % 10 == 0:
+            print(f"  {j + 1}/{len(todo)}  credits ~{hl.credits_used}", flush=True)
+    return list(done.values())
+
+
+def hold_report(rows, span_h=24.0):
+    import statistics
+    ok = [r for r in rows if r.get("got") and r.get("sol_in")]
+    print(f"\n=== BIG FIRST BUYERS' REAL EXITS, on chain to {span_h:g} h after their buy ({len(ok)} buyers of "
+          f"{len(rows)}; skipped: " + ", ".join(sorted({str(r.get('why')) for r in rows if r.get('why')})) + ")")
+    print("  SOL = the buyer wallet's own SOL change in every tx touching its token account (fees, Jito tips and"
+          " WSOL included); 'sold out' = bag left < 2% with no tokens moved to another wallet; the rest of a bag is"
+          " marked at its last trade price (no impact, upper bound). A bot that batches other trades into the same"
+          " tx blurs its SOL figure.")
+    for c in sorted({r.get("cls") for r in ok}, key=str):
+        g = [r for r in ok if r.get("cls") == c]
+        so = [r for r in g if r["bag"] < 0.02 * r["got"] and r["xfer_out"] < 0.02 * r["got"]]
+        xo = [r for r in g if r["xfer_out"] >= 0.02 * r["got"]]
+        rest = [r for r in g if r not in so and r not in xo]
+        print(f"  {str(c):12s} n {len(g):3d}  buy SOL median {statistics.median([r['sol_in'] for r in g]):7.2f}")
+        if so:
+            pc = [r["sol_net"] / r["sol_in"] for r in so]
+            tt = [max(l[0] for l in r["legs"] if l[1] == "sell") / 60 for r in so if any(l[1] == "sell" for l in r["legs"])]
+            print(f"      sold out          n {len(so):3d}  P&L % of buy mean {100 * statistics.mean(pc):+7.1f}%"
+                  f" median {100 * statistics.median(pc):+7.1f}%  win {100 * sum(p > 0 for p in pc) / len(pc):3.0f}%"
+                  f"  SOL mean {statistics.mean([r['sol_net'] for r in so]):+8.2f}"
+                  f"  minutes to last sell median {statistics.median(tt) if tt else '-'}")
+        if rest:
+            pc = [(r["sol_net"] + r["bag"] * (r["last_px"] or 0)) / r["sol_in"] for r in rest]
+            print(f"      still holding     n {len(rest):3d}  P&L % incl. bag at last trade price mean "
+                  f"{100 * statistics.mean(pc):+7.1f}% median {100 * statistics.median(pc):+7.1f}%"
+                  f"  bag left median {100 * statistics.median([r['bag'] / r['got'] for r in rest]):5.1f}%"
+                  f"  history cut (> pages) {sum(not r.get('complete') for r in rest)}")
+        if xo:
+            print(f"      moved tokens out  n {len(xo):3d}  (to another wallet: P&L not readable here)")
+        allp = [(r["sol_net"] + r["bag"] * (r["last_px"] or 0)) / r["sol_in"] for r in g if r not in xo]
+        if allp:
+            print(f"      all but moved-out  P&L % mean {100 * statistics.mean(allp):+7.1f}% median "
+                  f"{100 * statistics.median(allp):+7.1f}%  win {100 * sum(p > 0 for p in allp) / len(allp):3.0f}%")
+    byw = {}
+    for r in ok:
+        byw.setdefault(r["buyer"], []).append(r["sol_net"] + r["bag"] * (r["last_px"] or 0))
+    print("  top buyer wallets (pools, P&L SOL incl. marked bag): " + ", ".join(
+        f"{w[:8]} {len(v)} {sum(v):+.1f}" for w, v in sorted(byw.items(), key=lambda x: -len(x[1]))[:10]))
 
 
 def main(argv=None):
@@ -485,8 +635,21 @@ def main(argv=None):
     ap.add_argument("--exits", action="store_true", help="FREE: big first buyers' own P&L from --flows + --out rows")
     ap.add_argument("--timing", default="", help="ON CHAIN: curve completion -> migration per --out row, saved here")
     ap.add_argument("--jito", action="store_true", help="with --timing: look up Jito bundle ids (bundles.jito.wtf)")
+    ap.add_argument("--holds", default="", help="ON CHAIN: big first buyers' real sells to --span-h, saved here")
+    ap.add_argument("--timing-rows", default="grtiming.jsonl", help="with --holds: rows written by --timing")
+    ap.add_argument("--span-h", type=float, default=24.0)
     a = ap.parse_args(argv)
     pools = list(a.pools)
+    if a.holds:
+        import json
+        key = os.environ.get("HELIUS_API_KEY", "")
+        if not key:
+            raise SystemExit("HELIUS_API_KEY is not set (main key only)")
+        hl = he.Helius(api_key=key)
+        trows = [json.loads(x) for x in open(a.timing_rows) if x.strip()]
+        hold_report(hold_rows(trows, a.holds, hl, span_h=a.span_h), a.span_h)
+        print(f"\ncredits used this run ~{hl.credits_used}")
+        return 0
     if a.exits or a.timing:
         import json
         recs = [json.loads(x) for x in open(a.out) if x.strip()]

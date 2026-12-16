@@ -2,6 +2,10 @@
 
 Full dated status history of this repo, moved verbatim out of CLAUDE.md on 2026-11-28 to keep CLAUDE.md small. Newest entries first. Add detailed entries here; keep only a short summary in CLAUDE.md "Current state".
 
+### 2026-12-16 ~21:50 UTC: graduation snipe timing read + gradcheck --holds
+
+Timing (199 pools, 2,812 credits): completing buy -> migration lag 0 slots in 118/179 (1: 21, 2: 28), so crankers fire in the completion slot; 9C4nRvhh (49) lag median 2; completing payer == cranker 28, never the big buyer; failed txs on the curve between completion and migration in 79/179 pools (max 39; payers 7DMeV5Nd 10, EP7J1yod 5, ...) = a crowded crank race. getSlotLeaders fails for past epochs (leader line empty). Jito: migration and first buy in the SAME bundle 98 of 121 looked up (78 lookup errors); the per-class line (same wallet 27/27, separate 131/163) counted two lookup errors as one bundle and is fixed in md5 a6ba52e1 (rerun --timing = 0 credits). Exits in the window (corrected): same wallet n 20 median buy 104 SOL, separate n 65 67 SOL; both hold ~100% of the bag past ~180 s; dumping the bag at once = -5.4% / -3.5% median, bag at the last price +86% / +66%. New `--holds OUT --timing-rows grtiming.jsonl [--span-h 24]`: per big first buyer its token account's history (getTransaction 1 + getTransactionsForAddress 10/100 txs, up to 3 pages) -> real sells, transfers out, wallet SOL change incl. fees/tips -> sold-out P&L, still-holding P&L at the last trade price. Decides close vs race.
+
 ### 2026-12-16 ~21:45 UTC: gradcheck --exits fix
 
 Jerome's first --exits read was wrong for the same-wallet class (bag left -112%, -100% P&L): the cranker's own migration seed row (pool +67 SOL / +2.07e8 tokens) was counted as its buy. md5 8f82c8a3 counts swaps only (buy = SOL in + tokens out, sell = the reverse), adds a no-impact mark (bag at the last price) and a fully-sold-in-window row. Separate class read (65 pools) was unaffected: 10/65 sold anything in the ~180 s window, bag marked into the last reserves -3.5% median. grtiming.out was never created: the timing step had not started; rerun.
