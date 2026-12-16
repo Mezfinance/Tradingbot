@@ -179,7 +179,7 @@ def size_trade(rows, k, exit_slot, S, cost=cb.COST):
 EPS_SOL = 1e-4
 
 
-def render_sizes(pools, hold, fixed_sol, per_day, sol_usd):
+def render_sizes(pools, hold, fixed_sol, per_day, sol_usd, max_drift=0.01):
     """Size sweep ANCHORED to the real path (12-16 fix): return at size S = the real gross (as the position
     table) + [replay(S) - replay(tiny)] (the size effect from the constant-product replay) - 1% - fixed/S.
     The first sweep used the raw replay, which on real rows drifted from the real reserves (behind migration
@@ -190,6 +190,7 @@ def render_sizes(pools, hold, fixed_sol, per_day, sol_usd):
          "  entry                  " + "".join(f"{S:>14g} SOL" for S in SIZES)]
     spots = ["behind migration"] + [f"behind outside #{k}" for k in POSITIONS] + ["N+0.25", "N+0.5"]
     by = {sp: {S: [] for S in SIZES} for sp in spots}
+    byc = {sp: {S: [] for S in SIZES} for sp in spots}  # pools whose replay drift <= max_drift (+ pulls)
     drift = {sp: [] for sp in spots}
     for pool, ts, rows, info in pools:
         ci, C, mig = info["ci"], info["C"], info["payer"]
@@ -209,18 +210,22 @@ def render_sizes(pools, hold, fixed_sol, per_day, sol_usd):
             if g <= -0.999:
                 for S in SIZES:
                     by[sp][S].append(-S - fixed_sol)
+                    byc[sp][S].append(-S - fixed_sol)
                 continue
             r0 = size_trade(rows, k, C + hold - 1, EPS_SOL, cost=0.0)
             if r0 is None:
                 continue
             r0 /= EPS_SOL
             drift[sp].append(r0 - g)
+            clean = abs(r0 - g) <= max_drift
             for S in SIZES:
                 rs = size_trade(rows, k, C + hold - 1, S, cost=0.0)
                 if rs is None:
                     continue
                 ret = max(-1.0, g + (rs / S - r0) - cb.COST)
                 by[sp][S].append(ret * S - fixed_sol)
+                if clean:
+                    byc[sp][S].append(ret * S - fixed_sol)
     for sp in spots:
         if not by[sp][SIZES[0]]:
             continue
@@ -236,6 +241,15 @@ def render_sizes(pools, hold, fixed_sol, per_day, sol_usd):
             L.append(f"  {'':22s}  replay drift vs real path (tiny size): median {100 * _q([abs(x) for x in d], .5):.2f} "
                      f"pts, mean {100 * statistics.fmean(d):+.2f} pts, pools > 1 pt off "
                      f"{cb._pct(d, lambda x: abs(x) > 0.01)}")
+        c = byc[sp]
+        if c[SIZES[0]] and len(c[SIZES[0]]) < n:
+            L.append(f"  {'drift <= ' + format(100 * max_drift, 'g') + ' pt only':22s} "
+                     + "".join(f"  mean {statistics.fmean(c[S]):+8.3f}" for S in SIZES) + f"   n {len(c[SIZES[0]])}")
+            L.append(f"  {'':22s} " + "".join(f"  med  {statistics.median(c[S]):+8.3f}" for S in SIZES))
+            L.append(f"  {'':22s} " + "".join(f"  %    {100 * statistics.fmean(c[S]) / S:+8.1f}" for S in SIZES))
+            if per_day:
+                L.append(f"  {'':22s} " + "".join(f"  $/d {statistics.fmean(c[S]) * per_day * sol_usd:+9.0f}"
+                                                   for S in SIZES))
     L.append("  (mean/med = SOL profit per trade after costs; % = mean / stake; $/d = mean x migrations/day)")
     return L
 
@@ -364,6 +378,8 @@ def main(argv=None):
                     help="pump-suffix pumpswap pools per day in watch.db (fetch_grad --dry-run count / days)")
     ap.add_argument("--sol-usd", type=float, default=57.0)
     ap.add_argument("--fixed-sol", type=float, default=0.0025, help="fixed send cost per round trip (SOL)")
+    ap.add_argument("--max-drift", type=float, default=0.01,
+                    help="size sweep: also print each spot on pools whose replay drifts <= this from the real path")
     ap.add_argument("--pos-hold", type=int, default=4, help="hold for the in-slot position table (0 = off)")
     a = ap.parse_args(argv)
     holds = [int(x) for x in a.holds.split(",") if x.strip()]
@@ -424,7 +440,7 @@ def main(argv=None):
     tmed = statistics.median(ts for _, ts, _, _ in pools)
     if a.pos_hold:
         L += render_positions(pools, slotcs, a.pos_hold, a.fixed_sol, per_day, a.sol_usd, tmed) + [""]
-        L += render_sizes(pools, a.pos_hold, a.fixed_sol, per_day, a.sol_usd) + [""]
+        L += render_sizes(pools, a.pos_hold, a.fixed_sol, per_day, a.sol_usd, a.max_drift) + [""]
     for h in holds:
         L.append(f"######## hold {h} slots (~{h * cb.SLOT_S:.1f} s)")
         for name in ENTRIES:
