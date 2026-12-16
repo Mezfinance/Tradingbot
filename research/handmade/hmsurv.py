@@ -893,6 +893,112 @@ def stage_curve_report(a):
                        ("second half", [r for r in ok_r if r["t0"] >= t_mid])):
         if rows:
             table(rows, f"SURVIVAL {half} (by creation time)")
+    shd = {r["pool"]: r for r in read_jsonl(os.path.join(a.dir, "surv_hel.jsonl"))}
+
+    def read_at(r, age):  # newest read at or before age (alive reads only; None if dead by then)
+        if not alive_at(r, age):
+            return None
+        xs = [x for x in r["reads"] if x[0] <= age]
+        return xs[-1] if xs else None
+
+    # WHO IS ALIVE AT 24 H in the random sample: liquidity left, trading, and how the other checks saw them
+    a24 = [r for r in ok_r if alive_at(r, 1440)]
+    if a24:
+        qs = [(read_at(r, 1440) or [0, 0, 0, 0])[3] for r in a24 if r.get("kind") == "SOL"]
+        quiet = sum(1 for r in a24 if (read_at(r, 360) or [0, -1])[1] == (read_at(r, 1440) or [0, -2])[1])
+        quiet7 = sum(1 for r in a24 if alive_at(r, 10080) and
+                     (read_at(r, 1440) or [0, -1])[1] == (read_at(r, 10080) or [0, -2])[1])
+        cs = {}
+        for r in a24:
+            c = chain.get(r["pool"])
+            k = ("chain: " + (c["state"] if c else "no record") +
+                 (" (counted as a 24 h survivor)" if c and c.get("pool") and survivors([{"pool": r["pool"],
+                  "t0": r["t0"]}], chain, 24) else ""))
+            s_ = shd.get(r["pool"])
+            k += "; survive-helius: " + ("not checked" if not s_ else ("alive" if s_.get("alive") else s_["status"]
+                                         if s_["status"] != "ok" else "dead"))
+            cs[k] = cs.get(k, 0) + 1
+        print(f"\nWHO IS ALIVE AT 24 H (random sample: {len(a24)} pools)")
+        if qs:
+            print(f"  quote left at 24 h (SOL pools, n {len(qs)}): median {q(qs, .5):.3g} SOL, p25 {q(qs, .25):.3g}, "
+                  f"p75 {q(qs, .75):.3g}; under 1 SOL {sum(x < 1 for x in qs)}, under 5 SOL {sum(x < 5 for x in qs)}")
+        stale = sum(1 for r in a24 if (read_at(r, 1440) or [1440])[0] < 1440)
+        print(f"  newest read before 24 h (no readable tx found at the later ages, so 'alive' = not seen dead): "
+              f"{stale} of {len(a24)}")
+        print(f"  no trade between 6 h and 24 h (same last tx): {quiet} of {len(a24)}; no trade 24 h -> 7 d: {quiet7} "
+              f"of {sum(alive_at(r, 10080) for r in a24)} alive at 7 d")
+        for k, v in sorted(cs.items(), key=lambda kv: -kv[1]):
+            print(f"  {v:>5}  {k}")
+
+    # BUY EVERY POOL ALIVE AT X, random sample only (no reweighting, pulls after entry incl. after 24 h = -100%)
+    sizes = [float(x) for x in a.sizes.split(",") if x]
+    mins = [float(x) for x in a.min_sol.split(",") if x]
+    entries = [60, 120, 180, 240, 360, 480, 720, 1080, 1440]
+
+    def basket(rows, g, ex, mn):
+        out = []
+        for r in rows:
+            e = read_at(r, g)
+            if e is None or (mn and (r.get("kind") != "SOL" or e[3] < mn)):
+                continue
+            if not e[2]:
+                continue
+            x = read_at(r, ex)
+            if x is None:  # pulled between entry and exit
+                out.append((0.0, [-1.0] * len(sizes), False))
+                continue
+            mult = x[2] / e[2]
+            sized = []
+            for S in sizes:
+                if r.get("kind") != "SOL" or not e[3] or not x[3]:
+                    sized.append(None)
+                    continue
+                t_e, t_x = e[3] / e[2], x[3] / x[2]
+                n_tok = t_e * S / (e[3] + S) * (1 - a.fee / 2)
+                got = x[3] * n_tok / (t_x + n_tok) * (1 - a.fee / 2)
+                sized.append(got / S - 1)
+            out.append((mult, sized, x[1] == e[1]))
+        return out
+
+    def line(lbl, res):
+        if not res:
+            return
+        ms = sorted(m for m, _, _ in res)
+        net = [m * (1 - a.fee) - 1 for m in ms]
+        ex3 = net[:-3] if len(net) > 3 else net
+        pulled = sum(1 for m in ms if m == 0)
+        sz = []
+        for j in range(len(sizes)):
+            v = [s[j] for _, s, _ in res if s[j] is not None]
+            sz.append(f"{sum(v)/len(v)*100:+7.1f}%" if v else "      -")
+        print(f"  {lbl:>7} {len(res):>5} {pulled/len(res)*100:6.1f}% {sum(1 for _, _, qt in res if qt)/len(res)*100:6.1f}% "
+              f"{q(ms, .5):7.2f} {sum(m > 1 + a.fee for m in ms)/len(ms)*100:6.1f}% {sum(net)/len(net)*100:+8.1f}% "
+              f"{sum(ex3)/len(ex3)*100:+8.1f}% {max(ms):8.2f}  " + " ".join(sz))
+
+    hdr = (f"  {'entry':>7} {'n':>5} {'pulled':>7} {'no trd':>7} {'med x':>7} {'win':>7} {'mean':>9} {'ex-top3':>9} "
+           f"{'best x':>8}  " + " ".join(f"{('@' + format(S, 'g') + ' SOL'):>8}" for S in sizes))
+    print(f"\nBUY EVERY POOL ALIVE AT AGE X, RANDOM SAMPLE ONLY (no reweighting; pulled before the exit, also after "
+          f"24 h, = -100%; fee {a.fee*100:g}% round trip; 'no trd' = no trade between entry and exit, i.e. the price "
+          f"never moved; '@ S SOL' = mean return buying S SOL into the pool's real reserves and selling into the exit "
+          f"reserves, SOL pools only)")
+    for mn in mins:
+        for ex, exl in ((1440, "24 h"), (4320, "3 d"), (10080, "7 d")):
+            print(f"\n  exit at {exl}, entry quote >= {mn:g} SOL" if mn else f"\n  exit at {exl}, any liquidity")
+            print(hdr)
+            for g in entries:
+                if g <= ex:
+                    line(_fmt_age(g), basket(ok_r, g, ex, mn))
+    for half, rows in (("first half", [r for r in ok_r if r["t0"] < t_mid]),
+                       ("second half", [r for r in ok_r if r["t0"] >= t_mid])):
+        for mn in mins:
+            print(f"\n  {half}: exit at 7 d, " + (f"entry quote >= {mn:g} SOL" if mn else "any liquidity"))
+            print(hdr)
+            for g in entries:
+                line(_fmt_age(g), basket(rows, g, 10080, mn))
+    if not a.weighted:
+        print("\n  Untouched pools: our own buy is outside money an operator can react to (CLAUDE.md), so these are "
+              "hypotheses only. --weighted adds the old reweighted table (survivor stratum, see HISTORY 12-16).")
+        return
     surv = [r for r in recs.values() if r["status"] == "ok" and alive_at(r, 1440)]
     print(f"\nBUY EVERY POOL ALIVE AT AGE X (24 h survivors read: {len(surv)}; random-sample S used as weights; "
           f"fee {a.fee*100:g}% round trip; quote terms)")
@@ -901,7 +1007,7 @@ def stage_curve_report(a):
         print(f"  {'entry':>7} {'P(alive 24h)':>13} {'surv med x':>11} {'surv mean x':>12} {'basket mean':>12} "
               f"{'n surv':>7}")
         for g in ages:
-            if g > 1440 or not S[g]:
+            if g == 0 or g > 1440 or not S[g]:
                 continue
             ms = []
             for r in surv:
@@ -1228,6 +1334,9 @@ def main(argv=None):
     cr = sp.add_parser("curve-report")
     cr.add_argument("--dir", default="/tmp/hm")
     cr.add_argument("--fee", type=float, default=0.02)
+    cr.add_argument("--sizes", default="0.1,0.5,2", help="SOL per buy for the impact columns")
+    cr.add_argument("--min-sol", default="0,5,20", help="entry quote reserve floors (SOL) for the buy tables")
+    cr.add_argument("--weighted", action="store_true", help="also print the old survivor-stratum reweighted table")
     sc = sp.add_parser("survive-check")
     sc.add_argument("--dir", default="/tmp/hm")
     sc.add_argument("--gt-vol", type=float, default=1000)

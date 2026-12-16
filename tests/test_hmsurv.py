@@ -250,6 +250,9 @@ def test_survive_curve_and_report(tmp_path, monkeypatch, capsys):
     hmsurv.main(["curve-report", "--dir", str(d)])
     out = capsys.readouterr().out
     assert "random sample" in out and "WHEN PULLS HAPPEN" in out and "BUY EVERY POOL ALIVE" in out
+    assert "WHO IS ALIVE AT 24 H (random sample: 1 pools)" in out and "RANDOM SAMPLE ONLY" in out
+    row = next(ln for ln in out.split("exit at 7 d, any liquidity")[1].splitlines() if ln.strip().startswith("6 h"))
+    assert row.split()[2] == "1" and "+527.2%" in row  # C alone alive at 6 h: 6.4x by day 7, fee 2%
     line = next(ln for ln in out.splitlines() if ln.strip().startswith("2 h ") and "%" in ln)
     assert "50.00%" in line  # D dead by 2 min, A by 1 h; B and C alive at 2 h
     assert "pulled by 120 s:       1  100.0%" in out
