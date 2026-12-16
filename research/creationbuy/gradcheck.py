@@ -240,6 +240,224 @@ def sample_report(recs):
           + ", ".join(f"{k[:8]} {v}" for k, v in sorted(both.items(), key=lambda x: -x[1])[:10]))
 
 
+PUMP = "6EF8rrecthR5Dkzon8Nwu78hRvfCKubJ14M5uBEwF6P"
+MIGRATE_DISC = {"9beae792ec9ea21e": 3, "bbcb121fceedfe29": 4}  # discriminator -> bonding_curve account index
+_B58 = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz"
+
+
+def b58decode(s):
+    n = 0
+    for c in s:
+        n = n * 58 + _B58.index(c)
+    out = n.to_bytes((n.bit_length() + 7) // 8, "big") if n else b""
+    return b"\0" * (len(s) - len(s.lstrip("1"))) + out
+
+
+def bonding_curve_of(tx):
+    """The bonding curve account of a pump.fun migrate / migrate_v2 top-level instruction (IDL account order)."""
+    msg = (tx.get("transaction") or {}).get("message") or {}
+    keys = he._keys(tx)
+    for ix in msg.get("instructions") or []:
+        pid = ix.get("programId") or (keys[ix["programIdIndex"]] if "programIdIndex" in ix else None)
+        if pid != PUMP:
+            continue
+        try:
+            disc = b58decode(ix.get("data") or "")[:8].hex()
+        except ValueError:
+            continue
+        if disc in MIGRATE_DISC:
+            accs = ix.get("accounts") or []
+            accs = [a if isinstance(a, str) else keys[a] for a in accs]
+            i = MIGRATE_DISC[disc]
+            return accs[i] if i < len(accs) else None
+    return None
+
+
+def exits_report(flows, recs, min_buy=10.0):
+    """FREE (flows file only): what each big first buyer behind a migration does with its bag inside the window.
+    Realised = SOL its sells took out - SOL its buys put in; the rest of the bag is marked by selling it into the
+    pool's last reserves (constant product, 1% fee) = what it could still get."""
+    import collections
+    import statistics
+    import gradsnipe as gs
+    want = {r["pool"]: r for r in recs if r.get("ok") and r.get("buyer") and (r.get("buy_sol") or 0) >= min_buy}
+    out = []
+    for pool, _ts, rows, _sc in gs.load(flows):
+        r = want.get(pool)
+        if r is None:
+            continue
+        C = r["C"]
+        mine = [x for x in rows if gs._ok(x) and x[gs._PAYER] == r["buyer"]]
+        if not mine:
+            continue
+        sol_in = sum(x[gs._SOLD] for x in mine if (x[gs._SOLD] or 0) > 0)
+        sol_out = -sum(x[gs._SOLD] for x in mine if (x[gs._SOLD] or 0) < 0)
+        bag = -sum(x[gs._TOKD] or 0 for x in mine)
+        last = next((x for x in reversed(rows) if gs._ok(x) and x[gs._SOLA] and x[gs._TOKA]), None)
+        mark = 0.0
+        if bag > 0 and last is not None:
+            X, Y = last[gs._SOLA], last[gs._TOKA]
+            mark = 0.99 * X * bag / (Y + bag)
+        sells = [x for x in mine if (x[gs._SOLD] or 0) < 0]
+        first_sell = (sells[0][gs._SLOT] - C) if sells else None
+        last_slot = (rows[-1][gs._SLOT] - C) if rows else None
+        out.append(dict(pool=pool, cls=r.get("cls"), gap=r.get("gap"), buyer=r["buyer"], sol_in=sol_in,
+                        sol_out=sol_out, mark=mark, bag_left=bag / max(1e-9, -sum(x[gs._TOKD] or 0 for x in mine
+                                                                                   if (x[gs._TOKD] or 0) < 0)),
+                        real=sol_out - sol_in, total=sol_out + mark - sol_in, first_sell=first_sell,
+                        n_sells=len(sells), window=last_slot))
+    print(f"\n=== BIG FIRST BUYERS' OWN P&L (first buy >= {min_buy:g} SOL, {len(out)} pools; flows window only)")
+    print("  realised = sells - buys; total = realised + rest of the bag sold into the last reserves (1% fee)")
+    for c in sorted({o["cls"] for o in out}):
+        g = [o for o in out if o["cls"] == c]
+        fs = [o["first_sell"] for o in g if o["first_sell"] is not None]
+        tot = [o["total"] for o in g]
+        pct = [o["total"] / o["sol_in"] for o in g if o["sol_in"] > 0]
+        print(f"  {c:12s} n {len(g):3d}  SOL in median {statistics.median([o['sol_in'] for o in g]):7.2f}"
+              f"  total P&L mean {statistics.mean(tot):+8.3f} SOL median {statistics.median(tot):+8.3f}"
+              f"  as % of buy mean {100 * statistics.mean(pct):+6.1f}% median {100 * statistics.median(pct):+6.1f}%"
+              f"  win {100 * sum(t > 0 for t in tot) / len(tot):3.0f}%")
+        print(f"      sold any in window {len(fs):3d}/{len(g)}  first sell slot after C median "
+              f"{statistics.median(fs) if fs else '-'}  p25 {sorted(fs)[len(fs) // 4] if fs else '-'}"
+              f"  bag left at window end median {100 * statistics.median([o['bag_left'] for o in g]):5.1f}%"
+              f"  realised median {statistics.median([o['real'] for o in g]):+8.3f}")
+    byw = collections.defaultdict(list)
+    for o in out:
+        byw[o["buyer"]].append(o["total"])
+    print("  top buyer wallets (pools, total P&L SOL): " + ", ".join(
+        f"{w[:8]} {len(v)} {sum(v):+.1f}" for w, v in sorted(byw.items(), key=lambda x: -len(x[1]))[:10]))
+    worst = sorted(out, key=lambda o: o["total"])[:5]
+    print("  worst 5: " + ", ".join(f"{o['pool'][:8]} {o['total']:+.1f}" for o in worst))
+    return out
+
+
+def timing_rows(recs, out, hl, n_failed=4, jito=False):
+    """ON CHAIN per sampled pool: the tx that completed the bonding curve (last successful sig on the curve before
+    the migration), its slot vs the migration slot, its payer vs the cranker / big buyer, failed migrate attempts
+    on the curve in between (= rival crankers) and their payers, slot leaders of both slots, Jito bundle ids of
+    the migration and the first buy (bundles.jito.wtf, optional). Resumes from `out`."""
+    import json
+    import time
+    import urllib.request
+    done = {}
+    if os.path.exists(out):
+        for line in open(out):
+            try:
+                x = json.loads(line)
+                done[x["pool"]] = x
+            except ValueError:
+                pass
+    todo = [r for r in recs if r.get("ok") and r["pool"] not in done]
+    print(f"{len(todo)} pools to read, {len(done)} saved in {out}", flush=True)
+
+    def gtx(sig):
+        return hl._rpc("getTransaction", [sig, {"encoding": "jsonParsed", "maxSupportedTransactionVersion": 1}], 1)
+
+    def bundle(sig):
+        if not jito:
+            return None
+        try:
+            req = urllib.request.Request(f"https://bundles.jito.wtf/api/v1/bundles/transaction/{sig}",
+                                         headers={"User-Agent": "research-client"})
+            with urllib.request.urlopen(req, timeout=10) as f:
+                d = json.loads(f.read() or b"null")
+            time.sleep(1.0)
+            if isinstance(d, list) and d:
+                return d[0].get("bundle_id")
+            return None
+        except Exception as e:  # noqa: BLE001
+            return f"err {type(e).__name__}"
+
+    for j, r in enumerate(todo):
+        rec = {"pool": r["pool"], "cls": r.get("cls"), "gap": r.get("gap"), "cranker": r.get("cranker"),
+               "buyer": r.get("buyer"), "buy_sol": r.get("buy_sol")}
+        txs, _r, _ok = hl.history_from_start(r["pool"], 5, 1)
+        infos = [(tx, tx_info(tx, r["pool"])) for tx in txs[:12]]
+        okx = [(t, x) for t, x in infos if not x["err"]]
+        mig = next(((t, x) for t, x in okx if x["tok"] > 1e8 and x["sol"] > 10), None)
+        if mig is None:
+            rec["why"] = "no migration"
+        else:
+            mtx, mx = mig
+            rest = okx[okx.index(mig) + 1:]
+            big = next((x for t, x in rest if x["sol"] > 1e-3 and x["tok"] < 0), None)
+            rec.update(mig_sig=mx["sig"], mig_slot=mx["slot"], big_sig=big["sig"] if big else None)
+            bc = bonding_curve_of(mtx)
+            rec["curve"] = bc
+            if bc:
+                sigs = hl._rpc("getSignaturesForAddress", [bc, {"before": mx["sig"], "limit": 40}], 1) or []
+                fails = [s for s in sigs if s.get("err")]
+                good = next((s for s in sigs if not s.get("err")), None)
+                rec["n_failed_before"] = len(fails)
+                rec["failed_slots"] = [s.get("slot") for s in fails[:10]]
+                fp = []
+                for s in fails[:n_failed]:
+                    t = gtx(s["signature"])
+                    k = he._keys(t) if t else []
+                    fp.append(k[0] if k else None)
+                rec["failed_payers"] = fp
+                if good:
+                    t = gtx(good["signature"])
+                    k = he._keys(t) if t else []
+                    rec.update(done_sig=good["signature"], done_slot=good.get("slot"),
+                               done_payer=k[0] if k else None,
+                               done_ix=he.instructions(t)[:4] if t else None,
+                               lag=mx["slot"] - (good.get("slot") or mx["slot"]))
+                    s0 = min(good.get("slot") or mx["slot"], mx["slot"])
+                    ld = hl._rpc("getSlotLeaders", [s0, mx["slot"] - s0 + 1], 1) or []
+                    rec["leaders"] = [x[:8] for x in ld]
+            rec["mig_bundle"] = bundle(mx["sig"])
+            rec["big_bundle"] = bundle(big["sig"]) if big else None
+        with open(out, "a") as f:
+            f.write(json.dumps(rec) + "\n")
+        done[r["pool"]] = rec
+        if (j + 1) % 20 == 0:
+            print(f"  {j + 1}/{len(todo)}  credits ~{hl.credits_used}", flush=True)
+    return list(done.values())
+
+
+def timing_report(rows):
+    import collections
+    import statistics
+    ok = [r for r in rows if r.get("lag") is not None]
+    print(f"\n=== CURVE COMPLETION -> MIGRATION ({len(ok)} pools with a completing tx found of {len(rows)})")
+    lags = [r["lag"] for r in ok]
+    if not lags:
+        return
+    hist = collections.Counter(min(x, 10) for x in lags)
+    print("  slots from completing buy to migration: " + ", ".join(f"{k if k < 10 else '10+'}: {v}"
+                                                                  for k, v in sorted(hist.items())))
+    print(f"  median {statistics.median(lags)}  mean {statistics.mean(lags):.1f}")
+    same_leader = [r for r in ok if r.get("leaders") and len(set(r["leaders"])) == 1]
+    print(f"  completion and migration under the same leader: {len(same_leader)}/{len(ok)}")
+    print(f"  completing payer == cranker {sum(r.get('done_payer') == r.get('cranker') for r in ok)}"
+          f"  == big first buyer {sum(r.get('done_payer') == r.get('buyer') for r in ok if r.get('buyer'))}")
+    fails = [r.get("n_failed_before") or 0 for r in ok]
+    print(f"  failed txs on the curve between completion and migration: pools with any "
+          f"{sum(f > 0 for f in fails)}/{len(ok)}, median {statistics.median(fails)}, max {max(fails)}")
+    fp = collections.Counter(p for r in ok for p in (r.get("failed_payers") or []) if p)
+    print("  failed-attempt payers (rival crankers?): " + ", ".join(f"{k[:8]} {v}" for k, v in fp.most_common(10)))
+    cr = collections.Counter(r.get("cranker") for r in ok)
+    for c, n in cr.most_common(5):
+        g = [r["lag"] for r in ok if r.get("cranker") == c]
+        print(f"  cranker {str(c)[:8]} n {n:3d}  lag median {statistics.median(g)}  "
+              f"0-slot {sum(x == 0 for x in g)}  1-slot {sum(x == 1 for x in g)}")
+    dp = collections.Counter(r.get("done_payer") for r in ok)
+    print("  top completing payers: " + ", ".join(f"{str(k)[:8]} {v}" for k, v in dp.most_common(8)))
+    jb = [r for r in rows if r.get("mig_bundle") or r.get("big_bundle")]
+    if jb:
+        same = sum(1 for r in jb if r.get("mig_bundle") and r.get("mig_bundle") == r.get("big_bundle")
+                   and not str(r["mig_bundle"]).startswith("err"))
+        mb = sum(1 for r in jb if r.get("mig_bundle") and not str(r["mig_bundle"]).startswith("err"))
+        bb = sum(1 for r in jb if r.get("big_bundle") and not str(r["big_bundle"]).startswith("err"))
+        er = sum(1 for r in jb if str(r.get("mig_bundle")).startswith("err"))
+        print(f"  Jito: migration in a bundle {mb}, first buy in a bundle {bb}, SAME bundle {same}, lookup errors {er}")
+        for c in sorted({r.get("cls") for r in jb}, key=str):
+            g = [r for r in jb if r.get("cls") == c]
+            print(f"    {str(c):12s} n {len(g)}  same bundle "
+                  f"{sum(1 for r in g if r.get('mig_bundle') and r.get('mig_bundle') == r.get('big_bundle'))}")
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("pools", nargs="*")
@@ -249,8 +467,26 @@ def main(argv=None):
     ap.add_argument("--no-block", action="store_true", help="skip the getBlock position read (1 credit/pool)")
     ap.add_argument("--sample", type=int, default=0, help="with --flows: fair sample of N real migrations, summary")
     ap.add_argument("--out", default="grsample.jsonl", help="--sample rows (resumes)")
+    ap.add_argument("--exits", action="store_true", help="FREE: big first buyers' own P&L from --flows + --out rows")
+    ap.add_argument("--timing", default="", help="ON CHAIN: curve completion -> migration per --out row, saved here")
+    ap.add_argument("--jito", action="store_true", help="with --timing: look up Jito bundle ids (bundles.jito.wtf)")
     a = ap.parse_args(argv)
     pools = list(a.pools)
+    if a.exits or a.timing:
+        import json
+        recs = [json.loads(x) for x in open(a.out) if x.strip()]
+        if a.exits:
+            if not a.flows:
+                raise SystemExit("--exits needs --flows")
+            exits_report(a.flows, recs)
+        if a.timing:
+            key = os.environ.get("HELIUS_API_KEY", "")
+            if not key:
+                raise SystemExit("HELIUS_API_KEY is not set (main key only)")
+            hl = he.Helius(api_key=key)
+            timing_report(timing_rows(recs, a.timing, hl, jito=a.jito))
+            print(f"\ncredits used this run ~{hl.credits_used}")
+        return 0
     if a.sample:
         if not a.flows:
             raise SystemExit("--sample needs --flows")
