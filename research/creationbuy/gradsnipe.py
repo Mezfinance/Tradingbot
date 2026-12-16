@@ -176,12 +176,21 @@ def size_trade(rows, k, exit_slot, S, cost=cb.COST):
     return out * (1.0 - cost) - S
 
 
+EPS_SOL = 1e-4
+
+
 def render_sizes(pools, hold, fixed_sol, per_day, sol_usd):
-    L = [f"######## size sweep by entry spot, hold {hold}: our buy shifts every later fill and our exit (constant "
-         f"product), 1% round trip, {fixed_sol:g} SOL fixed; snipers assumed NOT to react to our size",
+    """Size sweep ANCHORED to the real path (12-16 fix): return at size S = the real gross (as the position
+    table) + [replay(S) - replay(tiny)] (the size effect from the constant-product replay) - 1% - fixed/S.
+    The first sweep used the raw replay, which on real rows drifted from the real reserves (behind migration
+    +68% vs +27% real at ~0.5 SOL); the drift is printed per spot so it stays visible."""
+    L = [f"######## size sweep by entry spot, hold {hold}: real-path return + constant-product size effect (our buy "
+         f"stays in the pool, shifts later fills and our exit), 1% round trip, {fixed_sol:g} SOL fixed; snipers "
+         f"assumed NOT to react to our size",
          "  entry                  " + "".join(f"{S:>14g} SOL" for S in SIZES)]
     spots = ["behind migration"] + [f"behind outside #{k}" for k in POSITIONS] + ["N+0.25", "N+0.5"]
     by = {sp: {S: [] for S in SIZES} for sp in spots}
+    drift = {sp: [] for sp in spots}
     for pool, ts, rows, info in pools:
         ci, C, mig = info["ci"], info["C"], info["payer"]
         cidx = [i for i in range(ci + 1, len(rows)) if _ok(rows[i]) and rows[i][_SLOT] == C]
@@ -193,10 +202,25 @@ def render_sizes(pools, hold, fixed_sol, per_day, sol_usd):
         ks["N+0.25"] = cidx[-(-len(cidx) // 4) - 1] if cidx else ci
         ks["N+0.5"] = cidx[(len(cidx) + 1) // 2 - 1] if cidx else ci
         for sp, k in ks.items():
+            tr = trade(rows, k, C + hold - 1, False)
+            if tr is None:
+                continue
+            g = tr[0]
+            if g <= -0.999:
+                for S in SIZES:
+                    by[sp][S].append(-S - fixed_sol)
+                continue
+            r0 = size_trade(rows, k, C + hold - 1, EPS_SOL, cost=0.0)
+            if r0 is None:
+                continue
+            r0 /= EPS_SOL
+            drift[sp].append(r0 - g)
             for S in SIZES:
-                v = size_trade(rows, k, C + hold - 1, S)
-                if v is not None:
-                    by[sp][S].append(v - fixed_sol)
+                rs = size_trade(rows, k, C + hold - 1, S, cost=0.0)
+                if rs is None:
+                    continue
+                ret = max(-1.0, g + (rs / S - r0) - cb.COST)
+                by[sp][S].append(ret * S - fixed_sol)
     for sp in spots:
         if not by[sp][SIZES[0]]:
             continue
@@ -207,6 +231,11 @@ def render_sizes(pools, hold, fixed_sol, per_day, sol_usd):
         if per_day:
             L.append(f"  {'':22s} " + "".join(f"  $/d {statistics.fmean(by[sp][S]) * per_day * sol_usd:+9.0f}"
                                                for S in SIZES))
+        d = drift[sp]
+        if d:
+            L.append(f"  {'':22s}  replay drift vs real path (tiny size): median {100 * _q([abs(x) for x in d], .5):.2f} "
+                     f"pts, mean {100 * statistics.fmean(d):+.2f} pts, pools > 1 pt off "
+                     f"{cb._pct(d, lambda x: abs(x) > 0.01)}")
     L.append("  (mean/med = SOL profit per trade after costs; % = mean / stake; $/d = mean x migrations/day)")
     return L
 
