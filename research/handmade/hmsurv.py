@@ -383,16 +383,35 @@ def hel_daily(hx, h, p, now, sol, max_day=None):
     lasts = h.tx_at(pool)
     if not lasts:
         return {"status": "empty", "c": []}
+    def infer(txs):
+        """Vaults from the tx balances: the pool account's own token + quote accounts (pumpswap pools own their
+        vaults); token mint from the export if it is a real non-quote mint, else the pool's non-quote balance."""
+        mint = p.get("token_mint")
+        for t in txs:
+            v = hx.find_vaults(t, pool, mint) if mint and mint not in hx.QUOTES else None
+            if v and v[0] != v[1]:
+                return v
+            own = [b for b in hx._bal(t) if b["owner"] == pool and b["acct"]]
+            tok = [b for b in own if b["mint"] not in hx.QUOTES]
+            quo = [b for b in own if b["mint"] in hx.QUOTES]
+            if tok and quo:
+                return (max(tok, key=lambda b: b["amt"])["acct"], max(quo, key=lambda b: b["amt"])["acct"],
+                        hx.QUOTES[max(quo, key=lambda b: b["amt"])["mint"]])
+        return None
     vaults = None
-    if p.get("token_vault") and p.get("sol_vault"):
-        vaults = (p["token_vault"], p["sol_vault"], "SOL")
+    tv, sv = p.get("token_vault"), p.get("sol_vault")
+    if tv and sv and tv != sv:
+        vaults = (tv, sv, "SOL")
         if not any(hx.vault_px(t, vaults) for t in lasts):
             vaults = None  # columns may be swapped or missing: fall back to the tx balances
     if vaults is None:
-        for t in lasts:
-            vaults = hx.find_vaults(t, pool, p.get("token_mint"))
-            if vaults:
-                break
+        vaults = infer(lasts)
+    if h.debug:
+        print(f"  {pool}: export vaults token {tv} sol {sv} mint {p.get('token_mint')}; using {vaults}", flush=True)
+        for t in lasts[:1]:
+            for b in hx._bal(t):
+                print(f"    newest tx {t.get('blockTime')} bal acct {b['acct']} owner {b['owner']} mint "
+                      f"{b['mint']} amt {b['amt']:.6g}", flush=True)
     seen = [(float("inf"), lasts)]
 
     def pick(txs):
@@ -415,11 +434,8 @@ def hel_daily(hx, h, p, now, sol, max_day=None):
             return None
         return pick(res)
     t_last = float(lasts[0].get("blockTime") or now)
-    if vaults is None:  # newest txs don't show the vaults: try a tx from the first day
-        for t in h.tx_at(pool, lte=p["t0"] + DAY):
-            vaults = hx.find_vaults(t, pool, p.get("token_mint"))
-            if vaults:
-                break
+    if vaults is None:  # newest txs don't show the vaults: try txs from the first day
+        vaults = infer(h.tx_at(pool, lte=p["t0"] + DAY))
     if vaults is None:
         return {"status": "novault", "c": []}
     kind = vaults[2]
@@ -436,6 +452,8 @@ def hel_daily(hx, h, p, now, sol, max_day=None):
         if tx is None:
             continue
         px, qres, tres = hx.vault_px(tx, vaults)
+        if h.debug:
+            print(f"    day {k} tx {tx.get('blockTime')} px {px:.6g} quote {qres:.6g} token {tres:.6g}", flush=True)
         if not ref:
             ref = {"q": qres, "k": qres * tres}
         if px <= 0 or qres < hx.DEAD_FRAC * ref["q"] or qres * tres < hx.DEAD_K_FRAC * ref["k"]:

@@ -75,3 +75,22 @@ def test_report_prefers_helius(tmp_path):
     hmsurv.main(["report", "--dir", str(d)])
     out = open(d / "report.txt").read() if os.path.exists(d / "report.txt") else ""
     assert "daily closes: Helius 1 pools, GeckoTerminal 3" in out
+
+
+def test_same_or_missing_vault_never_prices_1():
+    """12-16 probe: every pool read px 1.0 (same / unresolved account on both sides): such vaults are rejected and
+    the pool's own token + quote balances are used instead; lookup-table accounts resolve via loadedAddresses."""
+    hx = hmsurv._hx()
+    t0 = 1_760_000_000 // DAY * DAY + 3600
+    p = {"pool": "P2", "token_mint": WSOL, "token_vault": "SV", "sol_vault": "SV", "t0": t0}
+    txs = []
+    for k in range(4):
+        x = tx(t0 + k * DAY, "P2", "M2", "TV", "SV", 1e6 / (k + 1), 50 * (k + 1))
+        x["transaction"]["message"]["accountKeys"] = ["PAYER"]  # vaults only in the lookup table
+        x["meta"]["loadedAddresses"] = {"writable": ["TV", "SV"], "readonly": []}
+        for i, b in enumerate(x["meta"]["postTokenBalances"]):
+            b["accountIndex"] = i + 1
+        txs.append(x)
+    rec = hmsurv.hel_daily(hx, FakeH(txs), p, t0 + 5 * DAY, {})
+    r = [x[4] / rec["c"][0][4] for x in rec["c"]]
+    assert abs(r[1] - 4) < 0.01 and abs(r[3] - 16) < 0.05, r

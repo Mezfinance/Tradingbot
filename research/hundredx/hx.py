@@ -507,8 +507,16 @@ class Hel:
 
 
 def _bal(tx):
-    keys = [k.get("pubkey") if isinstance(k, dict) else k
-            for k in ((tx.get("transaction") or {}).get("message") or {}).get("accountKeys") or []]
+    """Post token balances with their account address. accountIndex counts the message's static keys and then the
+    lookup-table addresses (meta.loadedAddresses writable, then readonly) when the message lists only static keys:
+    12-16 hmsurv probe, hand-made pool vaults sat in a lookup table, every balance read acct None and the price was
+    None/None = 1.0 on every pool."""
+    msg = (tx.get("transaction") or {}).get("message") or {}
+    keys = [k.get("pubkey") if isinstance(k, dict) else k for k in msg.get("accountKeys") or []]
+    la = (tx.get("meta") or {}).get("loadedAddresses") or {}
+    loaded = list(la.get("writable") or []) + list(la.get("readonly") or [])
+    if loaded and not set(loaded) & set(keys):
+        keys = keys + loaded
     out = []
     for b in (tx.get("meta") or {}).get("postTokenBalances") or []:
         i = b.get("accountIndex")
@@ -539,6 +547,7 @@ def find_vaults(tx, pool, mint):
     token balance otherwise."""
     bal = _bal(tx)
     best = None
+    bal = [b for b in bal if b["acct"]]  # an unresolved account can't be read again later
     for owner in {b["owner"] for b in bal if b["mint"] == mint}:
         tok = [b for b in bal if b["owner"] == owner and b["mint"] == mint]
         quo = [b for b in bal if b["owner"] == owner and b["mint"] in QUOTES]
@@ -554,8 +563,8 @@ def find_vaults(tx, pool, mint):
 def vault_px(tx, vaults):
     """(quote per token, quote reserve, token reserve) after this tx, None if a vault isn't in it."""
     tv, qv, _ = vaults
-    got = {b["acct"]: b["amt"] for b in _bal(tx)}
-    if tv not in got or qv not in got:
+    got = {b["acct"]: b["amt"] for b in _bal(tx) if b["acct"]}
+    if not tv or not qv or tv == qv or tv not in got or qv not in got:
         return None
     t, qq = got[tv], got[qv]
     return (qq / t if t > 0 else 0.0), qq, t

@@ -3,6 +3,11 @@
 Full dated status history of this repo, moved verbatim out of CLAUDE.md on 2026-11-28 to keep CLAUDE.md small. Newest entries first. Add detailed entries here; keep only a short summary in CLAUDE.md "Current state".
 
 
+
+## 2026-12-16 ~05:40 UTC — hmsurv Helius probe fix
+
+The first `outcome-helius` probe on hmsurv (20 pools) read q0 0.0 SOL and the same close series on every pool = the SOL/USD path, i.e. vault price 1.0 every day: the vault pair resolved to the same (or no) account on both sides. hmsurv md5 6bdad222: refuses a vault pair with tv == qv or a missing address, falls back to the pool account's own token + quote balances (token mint from the export only if it isn't a quote mint), `--debug` prints the export vaults, the chosen vaults, the newest tx balances and every day's read. hx.py md5 fc558df7: `_bal` appends meta.loadedAddresses when the message lists only static keys; `find_vaults` / `vault_px` ignore unresolved accounts. The 20 probe rows must be deleted before the rerun. Test added (same-account vaults + lookup-table accounts).
+
 ## 2026-12-16 ~05:35 UTC — hmsurv outcome moves to Helius
 
 Jerome asked whether Helius also runs the hand-made survivor study; its GT outcome stage ran at ~1 pool/min on helper 84ed23ea03d938. `research/handmade/hmsurv.py` (md5 f0ba4ee2) adds `outcome-helius`: daily closes (UTC day start, O=H=L=C, USD) from the pool's vault balances via hx.py's Helius reader (MAIN key, getTransactionsForAddress, reuse cache), daily for 15 days after creation then every 2 / 4 days, close 0 on a pull (DEAD_FRAC / DEAD_K_FRAC vs the creation day) -> outcomes_hel.jsonl, --max-credits 1M. GT pools already fetched are kept (no refetch unless --redo-gt); report prefers Helius and prints the source split. Tests tests/test_hmsurv.py.
