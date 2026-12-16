@@ -194,6 +194,93 @@ def capital_summary(rows: list[dict], wallet_sol: float | None) -> dict:
             "pnl_sol": (wallet_sol - cin) if (out and wallet_sol is not None) else None}
 
 
+PARTIAL_LOSS = -0.25  # loss that, with a pull timed before our sell, counts as trapped (partial pull)
+PULL_LOSS = -0.9   # a real trade that lost >= 90% was trapped, whatever the trigger's row says
+
+
+def _mid_for(t: dict, mids: dict) -> dict | None:
+    """The trigger's dip_mid row for this trade's fire (pool, sig_slot; +-2 slots if the executor's slot differs)."""
+    s = t.get("sig_slot")
+    if s is None:
+        return None
+    for k in (0, -1, 1, -2, 2):
+        m = mids.get((t.get("pool"), s + k))
+        if m is not None:
+            return m
+    return None
+
+
+def _pull_offset(m: dict) -> int | None:
+    """Slots after the fire slot N by which the pool had been pulled, from the mid row: net_h<h> is -1 once SOL fell
+    to the pull line inside (N, N+h]; a trap with no earlier -1 means the pull came in the last slot of the hold."""
+    if not m or not m.get("trap"):
+        return None
+    hold = m.get("hold")
+    if hold is None:
+        return 10 ** 6         # pull seen but its slot unknown: never called a trap without a real loss
+    for h in range(1, hold):
+        v = m.get("net_h%d" % h)
+        if v is not None and v <= -0.999:
+            return h
+    return hold
+
+
+def _trap_state(t: dict, mids: dict) -> str | None:
+    """12-16 (Jerome: run 8 showed 7 'trapped' where we sold before the pulls): 'trapped' = a real loss of 90%+ or
+    the pool was pulled before the slot our sell landed in (fire N + sig_to_buy + hold_slots); 'dodged' = the trigger
+    saw the pull in its measure window but after our sell; 'clean' = no pull; None = no true net and no mid row."""
+    tn = t.get("true_net")
+    if tn is not None and tn <= PULL_LOSS:
+        return "trapped"
+    m = _mid_for(t, mids)
+    off = _pull_offset(m) if m else None
+    if off is not None:
+        sb, hs = t.get("sig_to_buy"), t.get("hold_slots")
+        # our real fill is the truth: a pull timed before our sell only counts when the trade also lost 25%+
+        # (a partial pull), so a trade that sold fine is never called trapped by slot arithmetic
+        if sb is not None and hs is not None and off < sb + hs and (tn is None or tn <= PARTIAL_LOSS):
+            return "trapped"
+        return "dodged"
+    if tn is None and m is None:
+        return None
+    return "clean"
+
+
+def _mean(xs: list) -> float | None:
+    xs = [x for x in xs if x is not None]
+    return sum(xs) / len(xs) if xs else None
+
+
+def run_stats(ts: list[dict]) -> dict:
+    """One run's numbers from its trade rows (landed and dropped)."""
+    ld = [t for t in ts if t.get("landed")]
+    tn = [t["true_net"] for t in ld if t.get("true_net") is not None]
+    pk = [t["pulled"] for t in ld if t.get("pulled") is not None]
+    holds = {}
+    for t in ld:
+        h = t.get("hold_slots")
+        if h is not None:
+            k = str(h) if h <= 4 else "5+"
+            holds[k] = holds.get(k, 0) + 1
+    land = [t.get("sig_to_buy") for t in ld if t.get("sig_to_buy") is not None]
+    srt = sorted(tn)
+    return {"n": len(tn),
+            "mean_pct": 100 * sum(tn) / len(tn) if tn else None,
+            "median_pct": 100 * (srt[len(srt) // 2] if len(srt) % 2 else (srt[len(srt) // 2 - 1] + srt[len(srt) // 2]) / 2) if srt else None,
+            "win_pct": 100 * sum(x > 0 for x in tn) / len(tn) if tn else None,
+            "best_pct": 100 * max(tn) if tn else None, "worst_pct": 100 * min(tn) if tn else None,
+            "mean_ex_trap_pct": (100 * sum(nt) / len(nt)) if (nt := [t["true_net"] for t in ld if t.get("true_net") is not None and not t.get("pulled")]) else None,
+            "n_ex_trap": len([t for t in ld if t.get("true_net") is not None and not t.get("pulled")]),
+            "pulls": sum(pk), "pull_known": len(pk), "pull_pct": 100 * sum(pk) / len(pk) if pk else None,
+            "dodged": sum(1 for t in ld if t.get("trap_state") == "dodged"),
+            "land_n": _mean(land), "land_n1_pct": 100 * sum(x <= 1 for x in land) / len(land) if land else None,
+            "send_land": _mean([t.get("land_slots") for t in ld]),
+            "hold_mean": _mean([t.get("hold_slots") for t in ld]), "holds": holds,
+            "size_sol": _mean([(t["lam"] / 1e9) if t.get("lam") else None for t in ld]),
+            "slip_used_bps": _mean([1e4 * t["slip_used"] if t.get("slip_used") is not None else None for t in ld]),
+            "slip_bps": max((t.get("slip_bps") or 0 for t in ts), default=None) or None}
+
+
 def feed(d: str, now: float | None = None, n_fires: int = 300, log_lines: int = 200) -> dict:
     """Dashboard payload: fires joined with their mid-to-mid results, real trades, stats, the log tail, freshness."""
     now = time.time() if now is None else now
@@ -237,7 +324,8 @@ def feed(d: str, now: float | None = None, n_fires: int = 300, log_lines: int = 
     for r in _rows(_path(d, "trades")):
         trades.append({k: r.get(k) for k in ("ts", "pool", "landed", "why", "true_net", "gross", "bal_delta_lam",
                                              "slip_used", "slip_bps", "hold_slots", "land_slots", "sig_to_buy", "lam",
-                                             "n_trades", "net_sol_run", "send", "exit_path", "sol_res", "attempts")})
+                                             "n_trades", "net_sol_run", "send", "exit_path", "sol_res", "attempts",
+                                             "sig_slot", "buy_slot")})
     trades.sort(key=lambda r: r.get("ts") or 0)
     # 12-11 runs: the executor's n_trades counts landed trades from 1 in each run (it restarts with the runner), so a
     # landed row whose n_trades is not above the previous one starts a new run; a jump of more than 1 inside a run =
@@ -264,6 +352,12 @@ def feed(d: str, now: float | None = None, n_fires: int = 300, log_lines: int = 
             r["wallet_sol"] += (t.get("bal_delta_lam") or 0) / 1e9
         else:
             r["dropped"] += 1
+    # 12-16 per-run stats (Jerome): trades, mean / median / win, SOL, pulls, landing slot, hold mix, size
+    for t in trades:
+        t["trap_state"] = _trap_state(t, mids) if t.get("landed") else None
+        t["pulled"] = None if t["trap_state"] is None else t["trap_state"] == "trapped"
+    for r in runs:
+        r.update(run_stats([t for t in trades if t["run_no"] == r["run"]]))
     landed = [t for t in trades if t.get("landed")]
     wallet = [t["bal_delta_lam"] / 1e9 for t in landed if t.get("bal_delta_lam") is not None]
     tnet = [t["true_net"] for t in landed if t.get("true_net") is not None]
@@ -282,7 +376,7 @@ def feed(d: str, now: float | None = None, n_fires: int = 300, log_lines: int = 
             "fires_24h": sum(1 for r in out if r["t"] and now - r["t"] <= 86400),
             "stats": {"all": _agg(nets), "busy": _agg(busy), "last_24h": _agg(nets24)},
             "trades": trades[-200:],
-            "runs": runs,
+            "runs": runs, "run_all": run_stats(trades),
             "trade_stats": {"landed": len(landed), "dropped": len(trades) - len(landed), "runs": len(runs),
                             "missing_rows": missing,
                             "wallet_sol": sum(wallet) if wallet else 0.0, **_agg(tnet)},

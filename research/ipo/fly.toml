@@ -1,0 +1,15 @@
+# 12-16 MZFq IPO short paper book (research/ipo/ipo_paper.py run): daily sync 23:15 UTC (10:15 Melbourne),
+# read-only feed on [::]:8091/api/feed over the private network only (no public service) for the MZFq dashboard.
+app = "mzfq-ipo"
+primary_region = "sin"  # 12-16: syd refused new volumes ("region syd not found"); feed reached over 6PN from supermeme
+
+[build]
+  dockerfile = "Dockerfile"
+
+[mounts]
+  source = "ipo_data"
+  destination = "/data"
+
+[[vm]]
+  size = "shared-cpu-1x"
+  memory = "512mb"
