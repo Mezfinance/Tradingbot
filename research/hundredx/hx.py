@@ -24,7 +24,11 @@ Stages (each resumable; every file written atomically or appended line by line):
            their outcome is read on the graduated pool when the coin graduated, else on the curve pool
            (python hx.py export --out /tmp/hx --ages 5,15,60 --curve-only rebuilds just these)
   outcome  (anywhere with internet) GeckoTerminal daily candles per pool -> DIR/outcomes.jsonl (append, resumes)
-           python hx.py outcome --dir /tmp/hx [--pace 2.2]
+           python hx.py outcome --dir /tmp/hx [--pace 2.2] [--shard k/n]
+           12-16 (GT 429s, ~200 pools/h on one IP): no fetch for pools the 24 h label already settles (rugged in 24 h,
+           curve pools that never graduated), pseudo-random fetch order (report on a partial run = fair sample;
+           report drops unfetched rows unless --keep-unfetched), adaptive pace, --shard k/n splits pools across
+           machines/IPs (each writes outcomes_s<k>of<n>.jsonl; copy them into one DIR, every outcomes*.jsonl is read)
   report   (stdlib) base rates, univariate lift, single + paired threshold rules picked on one time half and
            scored on the other (both directions), and the trade result after costs for the best rules
            python hx.py report --dir /tmp/hx [--age 60] [--label 100] [--horizon td] [--universe grad|curve]
@@ -306,33 +310,69 @@ def gt_daily(pool, mint, timeout=20):
     return sorted(rows, key=lambda x: x[0])
 
 
+def no_fetch(r):
+    """Rows whose 24 h label already settles every multiple the report asks about, so no daily candles are fetched:
+    a pool emptied within 24 h with no trading after (rugged) and a curve pool that never graduated in the data
+    (still on the bonding curve: capped at ~3.5x from a $20k checkpoint)."""
+    if r.get("rugged") is True:
+        return "rug24"
+    if "graduated" in r and not r.get("graduated"):
+        return "curve_ungrad"
+    return None
+
+
+def hkey(pool):
+    import hashlib
+    return int(hashlib.sha1(pool.encode()).hexdigest()[:12], 16)
+
+
+def outcome_files(d):
+    return sorted(os.path.join(d, f) for f in os.listdir(d) if f.startswith("outcomes") and f.endswith(".jsonl"))
+
+
 def stage_outcome(a):
     rows_files = [f for f in os.listdir(a.dir) if f.startswith("rows_") and f.endswith(".jsonl.gz")]
-    want = {}
+    want, skip_all = {}, {}
     for f in sorted(rows_files, key=lambda f: "curve" in f):  # graduations first, then curve rows
         for r in read_jsonl(os.path.join(a.dir, f)):
-            want.setdefault(r.get("out_pool") or r["pool"], r["mint"])
-    path = os.path.join(a.dir, "outcomes.jsonl")
+            p = r.get("out_pool") or r["pool"]
+            want.setdefault(p, r["mint"])
+            why = no_fetch(r)
+            skip_all[p] = (skip_all.get(p, why) and why)  # skipped only if EVERY row of the pool says so
+    skipped = {p for p, w in skip_all.items() if w}
+    n_shard, k_shard = 1, 0
+    if a.shard:
+        k_shard, n_shard = (int(x) for x in a.shard.split("/"))
+    path = os.path.join(a.dir, "outcomes.jsonl" if n_shard == 1 else f"outcomes_s{k_shard}of{n_shard}.jsonl")
     done = set()
-    if os.path.exists(path):
-        done = {r["pool"] for r in read_jsonl(path) if r.get("status") in ("ok", "404", "empty")}
-    todo = [(p, m) for p, m in want.items() if p not in done]
-    print(f"pools with rows {len(want)}, done {len(done)}, to fetch {len(todo)} "
-          f"(~{len(todo)*a.pace/3600:.1f} h at {a.pace} s)", flush=True)
-    cool, errs = 60, 0
+    for f in outcome_files(a.dir):  # any machine's results count (copy them here to skip them)
+        done |= {r["pool"] for r in read_jsonl(f) if r.get("status") in ("ok", "404", "empty")}
+    todo = [(p, m) for p, m in want.items() if p not in done and p not in skipped
+            and hkey(p) % n_shard == k_shard]
+    todo.sort(key=lambda pm: hkey(pm[0]) // n_shard)  # pseudo-random order: a partial run is a fair sample
+    whys = {}
+    for p in skipped:
+        whys[skip_all[p]] = whys.get(skip_all[p], 0) + 1
+    print(f"pools with rows {len(want)}; settled by the 24 h label (no fetch) {len(skipped)} {whys}; "
+          f"done {len(done)}; shard {k_shard}/{n_shard} to fetch {len(todo)}", flush=True)
+    pace, cool, errs, ok_run, t0, n_ok = a.pace, 30, 0, 0, time.time(), 0
     with open(path, "a") as fh:
         for i, (pool, mint) in enumerate(todo):
             while True:
                 try:
                     c = gt_daily(pool, mint)
                     rec = {"pool": pool, "status": "ok" if c else "empty", "t": time.time(), "c": c}
-                    cool, errs = 60, 0
+                    cool, errs = 30, 0
+                    ok_run += 1
+                    if ok_run >= 40 and pace > a.min_pace:  # adaptive: creep back toward the fastest pace
+                        pace, ok_run = max(a.min_pace, pace * 0.9), 0
                     break
                 except urllib.error.HTTPError as e:
                     if e.code == 429:
-                        print(f"  429 at {i}: waiting {cool} s", flush=True)
+                        pace, ok_run = min(pace * 1.5, 30.0), 0
+                        print(f"  429 at {i}: waiting {cool} s, pace now {pace:.1f} s", flush=True)
                         time.sleep(cool)
-                        cool = min(cool * 2, 900)
+                        cool = min(cool * 2, 600)
                         continue
                     if e.code == 404:
                         rec = {"pool": pool, "status": "404", "t": time.time(), "c": []}
@@ -351,10 +391,14 @@ def stage_outcome(a):
                     break
             fh.write(json.dumps(rec, separators=(",", ":")) + "\n")
             fh.flush()
+            n_ok += 1
             if i % 25 == 0:
                 os.fsync(fh.fileno())
-                print(f"  {i+1}/{len(todo)} {time.strftime('%H:%M:%S')}", flush=True)
-            time.sleep(a.pace)
+                rate = n_ok / max(1.0, time.time() - t0) * 3600
+                left = (len(todo) - i - 1) / max(rate, 1e-9)
+                print(f"  {i+1}/{len(todo)} {time.strftime('%H:%M:%S')}  pace {pace:.1f} s  {rate:,.0f}/h  "
+                      f"~{left:.1f} h left", flush=True)
+            time.sleep(pace)
     print("done", flush=True)
 
 
@@ -383,12 +427,18 @@ def build(a):
                 return 0.0
         rows = [r for r in rows if mc(r) >= a.mcap_lo and (not a.mcap_hi or mc(r) <= a.mcap_hi)]
     oc = {}
-    op = os.path.join(a.dir, "outcomes.jsonl")
-    if os.path.exists(op):
+    for op in outcome_files(a.dir):
         for r in read_jsonl(op):
-            oc[r["pool"]] = r
-    out = []
+            if r.get("status") in ("ok", "empty", "404") or r["pool"] not in oc:
+                oc[r["pool"]] = r
+    out, n_all, n_miss = [], 0, 0
     for r in rows:
+        n_all += 1
+        o = oc.get(r.get("out_pool") or r["pool"])
+        settled = no_fetch(r) is not None
+        if not settled and not (o and o.get("status") in ("ok", "empty", "404")) and not a.keep_unfetched:
+            n_miss += 1  # fetch order is pseudo-random, so the fetched rows are a fair sample
+            continue
         p0 = r.get("p0")
         try:
             p0 = float(p0)
@@ -397,8 +447,7 @@ def build(a):
         if not p0 > 0:
             continue
         ck = r["created_ts"] + a.age * 60
-        o = oc.get(r.get("out_pool") or r["pool"])
-        r["_has_daily"] = bool(o and o.get("status") in ("ok", "empty", "404"))
+        r["_has_daily"] = bool(settled or (o and o.get("status") in ("ok", "empty", "404")))
         fetched = o["t"] if o else ck + DAY
         r["_age_days"] = (fetched - ck) / DAY
         c = [x for x in (o["c"] if o else []) if x[0] > ck]  # daily candles that start after the checkpoint
@@ -410,6 +459,9 @@ def build(a):
         r["_c"] = c
         r["_p0"] = p0
         out.append(r)
+    if n_miss:
+        print(f"OUTCOME COVERAGE: {n_all - n_miss}/{n_all} rows have daily candles or a settled 24 h label; "
+              f"{n_miss} not fetched yet are left out (a fair sample: fetch order is pseudo-random)")
     return out
 
 
@@ -641,7 +693,9 @@ def main(argv=None):
     w.add_argument("--warmup-days", type=float, default=3)
     o = sub.add_parser("outcome")
     o.add_argument("--dir", default="/tmp/hx")
-    o.add_argument("--pace", type=float, default=2.2)
+    o.add_argument("--pace", type=float, default=2.2, help="starting seconds between calls (adapts on 429)")
+    o.add_argument("--min-pace", type=float, default=2.0)
+    o.add_argument("--shard", default="", help="k/n: this machine fetches pools with hash %% n == k")
     r = sub.add_parser("report")
     r.add_argument("--dir", default="/tmp/hx")
     r.add_argument("--age", type=int, default=60)
@@ -656,6 +710,7 @@ def main(argv=None):
     r.add_argument("--universe", default="grad", choices=("grad", "curve"))
     r.add_argument("--mcap-lo", type=float, default=0)
     r.add_argument("--mcap-hi", type=float, default=0)
+    r.add_argument("--keep-unfetched", action="store_true", help="keep rows without daily candles (24 h label only)")
     a = ap.parse_args(argv)
     if a.cmd == "report" and a.fee is None:
         a.fee = 0.036 if a.universe == "curve" else 0.02  # pump.fun curve fees measured 12-05: 1.93% buy + 1.66% sell

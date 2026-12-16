@@ -89,3 +89,27 @@ def test_export_windows_match_whole_and_resume(tmp_path):
     (b / "rows_60.jsonl.gz").unlink()
     hx.main(["export", "--out", str(b), "--db", str(tmp_path / "watch.db"), "--ages", "60", "--chunk-days", "3"])
     assert (b / "rows_60.jsonl.gz").exists()
+
+
+def test_outcome_shards_skip_and_partial_report(tmp_path, monkeypatch, capsys):
+    make_db(tmp_path / "watch.db")
+    hx.main(["export", "--out", str(tmp_path), "--db", str(tmp_path / "watch.db"), "--ages", "60", "--chunk-days", "5"])
+    rows = [json.loads(x) for x in gzip.open(tmp_path / "rows_60.jsonl.gz", "rt")]
+    rows[0]["rugged"] = True  # settled by the 24 h label: never fetched
+    with gzip.open(tmp_path / "rows_60.jsonl.gz", "wt") as fh:
+        fh.write("\n".join(json.dumps(r) for r in rows) + "\n")
+    calls = []
+    monkeypatch.setattr(hx, "gt_daily", lambda pool, mint: calls.append(pool) or [[1, 1, 1, 1, 1, 1]])
+    monkeypatch.setattr(hx.time, "sleep", lambda s: None)
+    hx.main(["outcome", "--dir", str(tmp_path), "--shard", "0/2"])
+    first = list(calls)
+    hx.main(["outcome", "--dir", str(tmp_path), "--shard", "1/2"])
+    assert rows[0]["pool"] not in calls and len(set(calls)) == len(calls) == len(rows) - 1
+    assert (tmp_path / "outcomes_s0of2.jsonl").exists() and (tmp_path / "outcomes_s1of2.jsonl").exists()
+    hx.main(["outcome", "--dir", str(tmp_path)])  # everything done on either shard: nothing refetched
+    assert len(calls) == len(rows) - 1
+    (tmp_path / "outcomes_s1of2.jsonl").unlink()  # partial: report keeps the fetched + settled rows only
+    capsys.readouterr()
+    hx.main(["report", "--dir", str(tmp_path), "--age", "60", "--min-n", "5"])
+    out = capsys.readouterr().out
+    assert f"{len(first) + 1}/{len(rows)} rows" in out
