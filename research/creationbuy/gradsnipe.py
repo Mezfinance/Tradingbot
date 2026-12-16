@@ -290,6 +290,88 @@ def render_positions(pools, slotcs, hold, fixed_sol, per_day, sol_usd, tmed):
     return L
 
 
+def jump_diag(pools, tmed, hold=4, n_dump=4, jump=1.5):
+    """Where does the 'behind migration' gain come from? (12-16, 2,000-pool run: time half 1 median +178%.)
+    For each pool: first successful row after the migration, up to the end of C+hold-1, whose price is >= `jump`
+    x the previous row's. Checks it against constant-product maths: a real buy of solD SOL into the previous
+    reserves takes tok_prev - sol_prev*tok_prev/(sol_prev + solD) tokens out (minus the pool fee); a row whose
+    reserves don't follow (token side drops more than CP allows, or moves with no SOL in) is a decode / vault
+    artifact. Prints shares by time half, the jump row's kind / payer, the CP ratio, and full rows of a few pools
+    (pool ids for gradcheck.py)."""
+    L = [f"######## behind-migration jump check: first row in C..C+{hold - 1} with price >= {jump:g}x the row before; "
+         "cp = tokens out / constant-product tokens out for that SOL in (real buy ~0.99)"]
+    stats = {1: [], 2: []}
+    ex = {1: [], 2: []}
+    for pool, ts, rows, info in pools:
+        ci, C, mig = info["ci"], info["C"], info["payer"]
+        h = 1 if ts <= tmed else 2
+        prev = ci
+        hit = None
+        for i in range(ci + 1, len(rows)):
+            r = rows[i]
+            if not _ok(r):
+                continue
+            if r[_SLOT] > C + hold - 1:
+                break
+            p0, p1 = cb._price(rows[prev]), cb._price(r)
+            if p0 and p1 and p1 >= jump * p0:
+                hit = (prev, i)
+                break
+            prev = i
+        if hit is None:
+            stats[h].append(None)
+            continue
+        a, b = rows[hit[0]], rows[hit[1]]
+        sd, td = b[_SOLD] or 0.0, b[_TOKD] or 0.0
+        x0, y0 = a[_SOLA] or 0.0, a[_TOKA] or 0.0
+        cp_out = y0 - x0 * y0 / (x0 + sd) if sd > 0 and x0 > 0 else 0.0
+        ratio = (-td / cp_out) if cp_out > 0 else None
+        # do the reserves chain? (row b's 'before' = solA - solD should equal row a's solA)
+        chain_s = (b[_SOLA] or 0.0) - sd - x0
+        chain_t = (b[_TOKA] or 0.0) - td - y0
+        d = {"kind": fl.classify(td, sd), "mig": b[_PAYER] == mig, "slot": b[_SLOT] - C, "sd": sd, "td": td,
+             "ratio": ratio, "mult": cb._price(b) / cb._price(a), "chain_s": chain_s, "chain_t": chain_t,
+             "first": hit[0] == ci}
+        stats[h].append(d)
+        ex[h].append((d["mult"], pool, rows, ci, hit[1], info))
+    for h in (1, 2):
+        xs = stats[h]
+        js = [d for d in xs if d]
+        L.append(f"== time half {h}: pools {len(xs)}, with a jump {len(js)} ({100 * len(js) / max(1, len(xs)):.1f}%)")
+        if not js:
+            continue
+        kinds = collections.Counter(d["kind"] for d in js)
+        L.append("  jump row kind: " + ", ".join(f"{k} {v}" for k, v in kinds.most_common())
+                 + f"; by the migrator's payer {sum(d['mig'] for d in js)}; first row after the migration "
+                 f"{sum(d['first'] for d in js)}; slot offset " + ", ".join(
+                     f"C+{k} {v}" for k, v in sorted(collections.Counter(d['slot'] for d in js).items())))
+        rs = [d["ratio"] for d in js if d["ratio"] is not None]
+        L.append(f"  price x at the jump: median {_q([d['mult'] for d in js], .5):.2f}  p90 {_q([d['mult'] for d in js], .9):.2f}; "
+                 f"SOL in median {_q([d['sd'] for d in js], .5):.2f} p90 {_q([d['sd'] for d in js], .9):.2f}; "
+                 f"tokens out median {_q([-d['td'] for d in js], .5):.4g}")
+        if rs:
+            L.append(f"  cp ratio (n {len(rs)}): p10 {_q(rs, .1):.3f}  median {_q(rs, .5):.3f}  p90 {_q(rs, .9):.3f}; "
+                     f"within 0.95-1.0: {cb._pct(rs, lambda x: 0.95 <= x <= 1.0)}, > 1.05: {cb._pct(rs, lambda x: x > 1.05)}")
+        cs = [abs(d["chain_s"]) for d in js]
+        ct = [abs(d["chain_t"]) for d in js]
+        L.append(f"  reserves chain gap (row before -> this row's start): SOL median {_q(cs, .5):.4g} p90 {_q(cs, .9):.4g}; "
+                 f"tokens median {_q(ct, .5):.4g} p90 {_q(ct, .9):.4g}")
+    for h in (1, 2):
+        exs = sorted(ex[h], key=lambda e: e[0])
+        if not exs:
+            continue
+        pick = [exs[len(exs) // 2], exs[-1]] + exs[len(exs) // 4: len(exs) // 4 + max(0, n_dump - 2)]
+        for mult, pool, rows, ci, j, info in pick[:n_dump]:
+            L.append(f"  -- half {h} pool {pool}  jump x{mult:.2f}  migrator {(info['payer'] or '?')[:12]}")
+            for i in range(ci, min(len(rows), j + 3)):
+                r = rows[i]
+                L.append(f"     C+{(r[_SLOT] or 0) - info['C']} {(r[_PAYER] or '?')[:12]:12s} "
+                         f"{fl.classify(r[_TOKD] or 0.0, r[_SOLD] or 0.0):5s} solD {r[_SOLD] or 0:+12.4f} "
+                         f"tokD {r[_TOKD] or 0:+12.5g} solA {r[_SOLA] or 0:12.4f} tokA {r[_TOKA] or 0:12.6g} "
+                         f"px {cb._price(r) or 0:.4g}{'  FAILED' if cb._failed(r) else ''}{'  <- jump' if i == j else ''}")
+    return L
+
+
 def _q(xs, p):
     xs = sorted(xs)
     return xs[min(len(xs) - 1, int(p * len(xs)))] if xs else float("nan")
@@ -380,6 +462,8 @@ def main(argv=None):
     ap.add_argument("--fixed-sol", type=float, default=0.0025, help="fixed send cost per round trip (SOL)")
     ap.add_argument("--max-drift", type=float, default=0.01,
                     help="size sweep: also print each spot on pools whose replay drifts <= this from the real path")
+    ap.add_argument("--jump-check", type=int, default=1, help="print the behind-migration jump check (0 = off)")
+    ap.add_argument("--jump-only", action="store_true", help="stop after the jump check (skip the hold tables)")
     ap.add_argument("--pos-hold", type=int, default=4, help="hold for the in-slot position table (0 = off)")
     a = ap.parse_args(argv)
     holds = [int(x) for x in a.holds.split(",") if x.strip()]
@@ -441,6 +525,11 @@ def main(argv=None):
     if a.pos_hold:
         L += render_positions(pools, slotcs, a.pos_hold, a.fixed_sol, per_day, a.sol_usd, tmed) + [""]
         L += render_sizes(pools, a.pos_hold, a.fixed_sol, per_day, a.sol_usd, a.max_drift) + [""]
+    if a.jump_check:
+        L += jump_diag(pools, tmed, hold=a.pos_hold or 4) + [""]
+        if a.jump_only:
+            print("\n".join(L))
+            return 0
     for h in holds:
         L.append(f"######## hold {h} slots (~{h * cb.SLOT_S:.1f} s)")
         for name in ENTRIES:

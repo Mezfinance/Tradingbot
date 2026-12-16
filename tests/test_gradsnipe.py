@@ -54,3 +54,21 @@ def test_size_trade():
     assert small > 0 and big / 50.0 < small / 0.5          # impact eats the % at size
     pulled = rows + [[0, 101, "p", -1.0e8, -40.0, 0.739e8, 39.4, True, False]]
     assert gs.size_trade(pulled, info["ci"], 101, 1.0) == -1.0
+
+
+def test_jump_diag():
+    x0, y0 = 67.4, 2.069e8
+    sd = 45.0
+    out = y0 - x0 * y0 / (x0 + sd)                       # real CP buy, price x ~2.8
+    real = _mig([[0, 100, "a", -out, sd, y0 - out, x0 + sd, True, False]])
+    fake = _mig([[0, 100, "MIG", -1.4e8, 0.0, y0 - 1.4e8, x0, True, False]])   # token side drops, no SOL in
+    pools = []
+    for n, (rows, ts) in enumerate(((real, 1), (fake, 2))):
+        kind, info = gs.classify_pool(rows, NS)
+        assert kind == "ok"
+        pools.append((f"P{n}", ts, rows, info))
+    txt = "\n".join(gs.jump_diag(pools, tmed=1))
+    assert "time half 1: pools 1, with a jump 1" in txt and "buy 1" in txt
+    assert "median 1.000" in txt                           # CP ratio of the real buy
+    assert "time half 2: pools 1, with a jump 1" in txt and "other 1" in txt and "by the migrator's payer 1" in txt
+    assert "pool P0" in txt and "pool P1" in txt
