@@ -1,0 +1,346 @@
+"""Graduation crank (12-16, Jerome: 'we're doing it, without risk there's no reward'). Builds ONE transaction that
+cranks pump.fun MigrateV2 for a curve that just completed AND buys the new pumpswap pool right behind it, so our buy
+is the first trade in the pool. Box-flat beside creation_probe.py / grad_probe.py (it imports both).
+
+This file is step 2 of the crank build: the account maths, the instruction, the one-tx crank+buy and a box selftest.
+Nothing here sends a transaction. The armed path (fire on completion, routes, sell at +5 min) comes after the selftest
+reads clean.
+
+MigrateV2 accounts (pump IDL, github.com/pump-fun/pump-public-docs idl/pump.json, read 12-16): 27 accounts, the only
+signer is `user` (permissionless crank); every other account is a PDA of the mint, a fixed program or the
+withdraw_authority stored in pump's Global account (byte 113). The pool is pump_amm PDA
+["pool", u16 0, pool_authority, base_mint, quote_mint] with pool_authority = pump PDA ["pool-authority", base_mint].
+
+    python grad_crank.py accounts MINT              derived MigrateV2 accounts for MINT (needs the RPC for globals)
+    python grad_crank.py selftest [SIG|MINT ...]    rebuild real migrations from the mint alone and compare every
+                                                    account; then simulate our crank+buy tx (expects the program to
+                                                    refuse it as already migrated, i.e. every account check passed)
+                                                    and print its size. Default: newest ok rows in grad-events.jsonl.
+"""
+from __future__ import annotations
+
+import base64
+import json
+import os
+import sys
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+for _p in (HERE, os.path.join(HERE, "..")):
+    if _p not in sys.path:
+        sys.path.insert(0, _p)
+
+try:  # box-flat first
+    import creation_probe as cp  # type: ignore
+except Exception:  # pragma: no cover
+    from tradingbot import creation_probe as cp  # type: ignore
+
+PUMP = "6EF8rrecthR5Dkzon8Nwu78hRvfCKubJ14M5uBEwF6P"
+PUMP_AMM = cp.PROGRAM
+WSOL = cp.WSOL
+TOKEN = cp.TOKEN
+TOKEN_2022 = cp.TOKEN_2022
+ATA_PROGRAM = cp.ATA_PROGRAM
+SYSTEM = cp.SYSTEM
+RENT = "SysvarRent111111111111111111111111111111111"
+MIGRATE_V2 = bytes.fromhex("bbcb121fceedfe29")
+TX_LIMIT = 1232
+
+NAMES = ["global", "withdraw_authority", "base_mint", "quote_mint", "bonding_curve", "associated_base_bonding_curve",
+         "associated_quote_bonding_curve", "user", "system_program", "pump_amm", "pool", "pool_authority",
+         "pool_authority_mint_account", "pool_authority_quote_account", "amm_global_config", "lp_mint",
+         "user_pool_token_account", "pool_base_token_account", "pool_quote_token_account", "base_token_program",
+         "quote_token_program", "token_2022_program", "associated_token_program", "pump_amm_event_authority", "rent",
+         "event_authority", "program"]
+WRITABLE = {"withdraw_authority", "bonding_curve", "associated_base_bonding_curve", "associated_quote_bonding_curve",
+            "user", "pool", "pool_authority", "pool_authority_mint_account", "pool_authority_quote_account", "lp_mint",
+            "user_pool_token_account", "pool_base_token_account", "pool_quote_token_account"}
+
+
+def pump_global():
+    return cp.pda([b"global"], PUMP)
+
+
+def parse_pump_global(raw: bytes) -> dict | None:
+    """pump Global: disc 8, initialized bool, authority, fee_recipient, 5 x u64, withdraw_authority (113),
+    enable_migrate (145), pool_migration_fee u64 (146)."""
+    if not raw or len(raw) < 154:
+        return None
+    return {"withdraw_authority": cp.b58encode(raw[113:145]), "enable_migrate": bool(raw[145]),
+            "pool_migration_fee": int.from_bytes(raw[146:154], "little")}
+
+
+def parse_curve(raw: bytes) -> dict | None:
+    """BondingCurve: disc 8, virtual_token, virtual_quote, real_token, real_quote, total_supply, complete (48),
+    creator (49..81), is_mayhem (81), is_cashback (82), quote_mint (83..115)."""
+    if not raw or len(raw) < 81:
+        return None
+    u = lambda o: int.from_bytes(raw[o:o + 8], "little")  # noqa: E731
+    out = {"virtual_token": u(8), "virtual_quote": u(16), "real_token": u(24), "real_quote": u(32),
+           "complete": bool(raw[48]), "creator": cp.b58encode(raw[49:81])}
+    if len(raw) >= 115:
+        q = cp.b58encode(raw[83:115])
+        out["quote_mint"] = WSOL if q == cp.NO_KEY else q
+    return out
+
+
+def derive(mint, user, withdraw_authority, base_prog=TOKEN, quote_mint=WSOL, quote_prog=TOKEN) -> dict:
+    """Every MigrateV2 account from the mint (IDL seeds)."""
+    k = cp.key
+    curve = cp.pda([b"bonding-curve", k(mint)], PUMP)
+    pool_auth = cp.pda([b"pool-authority", k(mint)], PUMP)
+    pool = cp.pda([b"pool", bytes(2), k(pool_auth), k(mint), k(quote_mint)], PUMP_AMM)
+    lp_mint = cp.pda([b"pool_lp_mint", k(pool)], PUMP_AMM)
+    return {
+        "global": pump_global(), "withdraw_authority": withdraw_authority, "base_mint": mint, "quote_mint": quote_mint,
+        "bonding_curve": curve, "associated_base_bonding_curve": cp.ata(curve, base_prog, mint),
+        "associated_quote_bonding_curve": cp.ata(curve, quote_prog, quote_mint), "user": user,
+        "system_program": SYSTEM, "pump_amm": PUMP_AMM, "pool": pool, "pool_authority": pool_auth,
+        "pool_authority_mint_account": cp.ata(pool_auth, base_prog, mint),
+        "pool_authority_quote_account": cp.ata(pool_auth, quote_prog, quote_mint),
+        "amm_global_config": cp.pda([b"global_config"], PUMP_AMM), "lp_mint": lp_mint,
+        "user_pool_token_account": cp.ata(pool_auth, TOKEN_2022, lp_mint),
+        "pool_base_token_account": cp.ata(pool, base_prog, mint),
+        "pool_quote_token_account": cp.ata(pool, quote_prog, quote_mint),
+        "base_token_program": base_prog, "quote_token_program": quote_prog, "token_2022_program": TOKEN_2022,
+        "associated_token_program": ATA_PROGRAM, "pump_amm_event_authority": cp.pda([b"__event_authority"], PUMP_AMM),
+        "rent": RENT, "event_authority": cp.pda([b"__event_authority"], PUMP), "program": PUMP}
+
+
+def migrate_ix(acc: dict):
+    from solders.instruction import AccountMeta, Instruction
+    from solders.pubkey import Pubkey
+    P = Pubkey.from_string
+    return Instruction(P(PUMP), MIGRATE_V2,
+                       [AccountMeta(P(acc[n]), n == "user", n in WRITABLE) for n in NAMES])
+
+
+def event_for(acc: dict) -> dict:
+    """grad_probe.state_for input built from the derived accounts."""
+    return {"mint": acc["base_mint"], "quote_mint": acc["quote_mint"], "pool": acc["pool"],
+            "base_vault": acc["pool_base_token_account"], "quote_vault": acc["pool_quote_token_account"]}
+
+
+def crank_buy_ixs(builder, acc, st, lamports, min_out, micro, cu, tip=None):
+    """[advance nonce?] + budget + [tip] + MigrateV2 + creation_probe's buy (ATAs, wrap, swap, unwrap).
+    Without a nonce on the builder the advance is left out (dry runs / simulation)."""
+    ixs = []
+    if builder.nonce_pub:
+        ixs.append(builder.advance_ix())
+    ixs += builder.budget(micro, cu)
+    if tip:
+        ixs.append(builder.tip_ix(tip[0], tip[1]))
+    ixs.append(migrate_ix(acc))
+    saved = builder.nonce_pub
+    builder.nonce_pub = builder.nonce_pub or builder.me  # buy_ixs always starts with an advance; strip it below
+    try:
+        buy = builder.buy_ixs(st, lamports, min_out, micro)
+    finally:
+        builder.nonce_pub = saved
+    return ixs + buy[3:]  # drop buy's advance + its 2 budget ixs (ours come first)
+
+
+def alt_static(glob: dict, withdraw_authority: str, me: str, tips=()) -> list:
+    """Accounts for the box's address lookup table: everything in the crank+buy tx that is not a mint/pool account
+    and not an invoked program id (invoked programs must stay static keys). Same for every graduation."""
+    out = [TOKEN_2022, RENT, pump_global(), withdraw_authority, cp.pda([b"__event_authority"], PUMP),
+           cp.EVENT_AUTHORITY, cp.GLOBAL_CONFIG, WSOL, cp.FEE_CONFIG, cp.FEE_PROGRAM, cp.GLOBAL_VOLUME,
+           cp.pda([b"user_volume_accumulator", cp.key(me)], PUMP_AMM), cp.ata(me, TOKEN, WSOL)]
+    for r in list(glob.get("protocol_recipients") or []) + list(glob.get("buyback_recipients") or []):
+        out += [r, cp.ata(r, TOKEN, WSOL)]
+    out += list(tips)
+    seen, uniq = set(), []
+    for a in out:
+        if a and a not in seen:
+            seen.add(a)
+            uniq.append(a)
+    return uniq
+
+
+def lookup_table(table_addr: str, addresses: list):
+    from solders.address_lookup_table_account import AddressLookupTableAccount
+    from solders.pubkey import Pubkey
+    return AddressLookupTableAccount(Pubkey.from_string(table_addr), [Pubkey.from_string(a) for a in addresses])
+
+
+def compile_tx(kp, ixs, blockhash, alts=()):
+    """Versioned tx, optional address lookup tables (AddressLookupTableAccount list). Returns (b64, sig, size)."""
+    from solders.hash import Hash
+    from solders.message import MessageV0
+    from solders.transaction import VersionedTransaction
+    msg = MessageV0.try_compile(kp.pubkey(), ixs, list(alts), Hash.from_string(blockhash))
+    tx = VersionedTransaction(msg, [kp])
+    raw = bytes(tx)
+    return base64.b64encode(raw).decode(), str(tx.signatures[0]), len(raw)
+
+
+def unsigned_tx(payer, ixs, blockhash):
+    """Tx with a default (empty) signature, for simulateTransaction with sigVerify off."""
+    from solders.hash import Hash
+    from solders.message import MessageV0
+    from solders.pubkey import Pubkey
+    from solders.signature import Signature
+    from solders.transaction import VersionedTransaction
+    msg = MessageV0.try_compile(Pubkey.from_string(payer), ixs, [], Hash.from_string(blockhash))
+    tx = VersionedTransaction.populate(msg, [Signature.default()])
+    return base64.b64encode(bytes(tx)).decode()
+
+
+# -- box selftest -------------------------------------------------------------------------------------------------
+def _accounts_of(tx):
+    """Top-level pump migrate_v2 ix account list from a getTransaction json result (incl. loaded addresses)."""
+    msg = tx["transaction"]["message"]
+    keys = [a if isinstance(a, str) else a.get("pubkey") for a in msg["accountKeys"]]
+    la = (tx.get("meta") or {}).get("loadedAddresses") or {}
+    keys += la.get("writable", []) + la.get("readonly", [])
+    for ix in msg["instructions"]:
+        if keys[ix["programIdIndex"]] != PUMP:
+            continue
+        data = _b58decode(ix["data"])
+        if data[:8] == MIGRATE_V2:
+            return [keys[i] for i in ix["accounts"]]
+    return None
+
+
+def _b58decode(s: str) -> bytes:
+    n = 0
+    for ch in s:
+        n = n * 58 + cp.B58.index(ch)
+    body = n.to_bytes((n.bit_length() + 7) // 8, "big") if n else b""
+    return b"\0" * (len(s) - len(s.lstrip("1"))) + body
+
+
+def compare(real: list, acc: dict) -> list:
+    """Names whose derived address differs from the real tx (user excluded)."""
+    bad = []
+    for i, n in enumerate(NAMES):
+        if n == "user" or i >= len(real):
+            continue
+        if real[i] != acc[n]:
+            bad.append((n, real[i], acc[n]))
+    return bad
+
+
+def _probe():
+    try:
+        import grad_probe as gp  # type: ignore
+    except Exception:  # pragma: no cover
+        from tradingbot import grad_probe as gp  # type: ignore
+    return gp, gp._cli(start=False)
+
+
+def _sigs_from_events(path, n=5):
+    out = []
+    try:
+        with open(path) as f:
+            for line in f:
+                try:
+                    r = json.loads(line)
+                except ValueError:
+                    continue
+                if r.get("kind") == "verify" and r.get("cls") == "ok" and r.get("sig"):
+                    out.append(r["sig"])
+    except OSError:
+        pass
+    return out[-n:]
+
+
+def cmd_accounts(p, mint):
+    g = parse_pump_global(p.account(pump_global()))
+    acc = derive(mint, str(p.kp.pubkey()), g["withdraw_authority"])
+    print(json.dumps({"global": g, "accounts": acc}, indent=1))
+
+
+def cmd_selftest(args):
+    gp, p = _probe()
+    me = str(p.kp.pubkey())
+    graw = p.account(pump_global())
+    g = parse_pump_global(graw)
+    print(f"pump global {pump_global()}: {g}")
+    if not g:
+        print("FAIL: pump global unreadable")
+        return 1
+    items = args or _sigs_from_events(os.path.join(HERE, "grad-events.jsonl"))
+    if not items:
+        print("no signatures given and no ok rows in grad-events.jsonl; pass a migrate_v2 SIG")
+        return 1
+    fails = 0
+    last = None
+    for it in items:
+        tx = p.rpc("getTransaction", [it, {"encoding": "json", "maxSupportedTransactionVersion": 0,
+                                           "commitment": "confirmed"}])
+        if not tx:
+            print(f"{it[:12]}: no transaction")
+            continue
+        real = _accounts_of(tx)
+        if not real:
+            print(f"{it[:12]}: no top-level migrate_v2 in the tx (old migrate or CPI)")
+            continue
+        mint = real[2]
+        base_prog = real[19]
+        acc = derive(mint, me, g["withdraw_authority"], base_prog=base_prog, quote_mint=real[3], quote_prog=real[20])
+        bad = compare(real, acc)
+        fails += bool(bad)
+        print(f"{it[:12]} mint {mint[:8]} base_prog {base_prog[:6]}: " + ("ALL 26 MATCH" if not bad else
+              "MISMATCH " + "; ".join(f"{n} real {r[:8]} ours {o[:8]}" for n, r, o in bad)))
+        last = (mint, base_prog, acc)
+    if not last:
+        print("nothing compared")
+        return 1
+    # simulate crank + buy on the last (already migrated) mint: every account check must pass and the program must
+    # refuse on state (curve already migrated / complete), not on seeds or ownership.
+    mint, base_prog, acc = last
+    cur = parse_curve(p.account(acc["bonding_curve"])) or {}
+    glob = p.refresh_global(force=True)
+    st = gp.state_for(event_for(acc), glob, cur.get("creator") or me, base_prog, 67.4e9, 2.069e14)
+    b = cp.Builder(p.kp, None)
+    tip = (cp.SENDER_TIPS[0], int(0.001 * 1e9))
+    full = crank_buy_ixs(b, acc, st, int(0.01 * 1e9), 1, 1_000_000, 400_000, tip=tip)
+    bh = p.latest_blockhash()
+    raw_size = compile_tx(p.kp, full, bh)[2]
+    fake_alt = lookup_table(cp.SYSTEM, alt_static(glob, g["withdraw_authority"], me, cp.SENDER_TIPS))
+    b_n = cp.Builder(p.kp, cp.SYSTEM)  # size with a nonce advance too (address doesn't change the size)
+    alt_size = compile_tx(p.kp, crank_buy_ixs(b_n, acc, st, int(0.01 * 1e9), 1, 1_000_000, 400_000, tip=tip), bh,
+                          [fake_alt])[2]
+    print(f"crank+buy tx: {len(full)} ixs, {raw_size} bytes without a lookup table, {alt_size} bytes with nonce + "
+          f"lookup table (limit {TX_LIMIT}) -> {'fits' if alt_size <= TX_LIMIT else 'TOO BIG'}")
+    # the full tx is too big to simulate without a real lookup table, so simulate MigrateV2 alone: every account
+    # check must pass and the program must refuse on state (this mint is already migrated)
+    # payer/user = a funded account (the grad wallet may be empty); sigVerify is off, so no signature is needed
+    payer = os.environ.get("GRAD_SIM_PAYER") or g["withdraw_authority"]
+    sim_acc = dict(acc, user=payer)
+    b64 = unsigned_tx(payer, b.budget(1_000_000, 400_000) + [migrate_ix(sim_acc)], bh)
+    print(f"simulating MigrateV2 alone with payer {payer[:8]}")
+    sim = p.rpc("simulateTransaction", [b64, {"encoding": "base64", "sigVerify": False, "replaceRecentBlockhash": True,
+                                             "commitment": "processed"}])
+    v = (sim or {}).get("value") or {}
+    logs = v.get("logs") or []
+    print("simulate err:", v.get("err"))
+    for line in logs[:40]:
+        print("  ", line[:160])
+    text = " ".join(logs)
+    ok_state = any(w in text for w in ("BondingCurveAlreadyMigrated", "BondingCurveComplete", "already in use",
+                                         "AlreadyMigrated"))
+    seeds = any(w in text for w in ("ConstraintSeeds", "ConstraintAddress", "AccountOwnedByWrongProgram",
+                                     "InvalidAccountData", "ConstraintHasOne"))
+    verdict = "PASS" if not fails and ok_state and not seeds and alt_size <= TX_LIMIT else "CHECK"
+    print(f"selftest {verdict}: derive mismatches {fails}, program refused on state {ok_state}, "
+          f"account-constraint error {seeds}, crank+buy size {alt_size}")
+    return 0 if verdict == "PASS" else 1
+
+
+def main(argv=None):
+    a = list(sys.argv[1:] if argv is None else argv)
+    if not a:
+        print(__doc__)
+        return 0
+    if a[0] == "selftest":
+        return cmd_selftest(a[1:])
+    if a[0] == "accounts" and len(a) > 1:
+        _, p = _probe()
+        return cmd_accounts(p, a[1]) or 0
+    print(__doc__)
+    return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

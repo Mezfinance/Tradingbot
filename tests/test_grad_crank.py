@@ -1,0 +1,82 @@
+import os
+import sys
+
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "tradingbot"))
+
+import creation_probe as cp  # noqa: E402
+import grad_crank as gc  # noqa: E402
+import grad_probe as gp  # noqa: E402
+
+MINT = "CzLSujWBLFsSjncfkh59rUFqvafWcY5tzedWJSuypump"
+WA = "39azUYFWPz3VHgKCf3VChUwbpURdCHRxjWVowf5jUJjg"
+
+
+def _kp():
+    from solders.keypair import Keypair
+    return Keypair()
+
+
+def test_known_pdas():
+    acc = gc.derive(MINT, cp.SYSTEM, WA)
+    assert acc["global"] == "4wTV1YmiEkRvAtNtsSGPtUrqRYQMe5SKy2uB4Jjaxnjf"
+    assert acc["event_authority"] == "Ce6TQqeHC9p8KetsN6JsjHK7UTZk7nasjjnr7XxXp9F1"
+    assert acc["amm_global_config"] == cp.GLOBAL_CONFIG
+    assert acc["pump_amm_event_authority"] == cp.EVENT_AUTHORITY
+    assert acc["bonding_curve"] == gp.curve_address(MINT)
+    assert len(gc.NAMES) == 27 and set(gc.NAMES) == set(acc)
+
+
+def test_migrate_ix_flags():
+    acc = gc.derive(MINT, cp.SYSTEM, WA)
+    ix = gc.migrate_ix(acc)
+    assert bytes(ix.data) == gc.MIGRATE_V2
+    signers = [m for m in ix.accounts if m.is_signer]
+    assert len(signers) == 1 and str(signers[0].pubkey) == cp.SYSTEM
+    assert sum(m.is_writable for m in ix.accounts) == len(gc.WRITABLE)
+
+
+def test_compare_and_parse_real_shape():
+    acc = gc.derive(MINT, cp.SYSTEM, WA)
+    real = [acc[n] for n in gc.NAMES]
+    real[gc.NAMES.index("user")] = "someone"
+    assert gc.compare(real, acc) == []
+    real[10] = "x"
+    assert [b[0] for b in gc.compare(real, acc)] == ["pool"]
+    keys = ["payer"] + [acc[n] for n in gc.NAMES]
+    data = cp.b58encode(gc.MIGRATE_V2)
+    tx = {"transaction": {"message": {"accountKeys": keys, "instructions": [
+        {"programIdIndex": keys.index(gc.PUMP), "accounts": list(range(1, 28)), "data": data}]}}, "meta": {}}
+    assert gc._accounts_of(tx) == [acc[n] for n in gc.NAMES]
+
+
+def test_crank_buy_fits_with_lookup_table():
+    kp = _kp()
+    me = str(kp.pubkey())
+    rec = [str(_kp().pubkey()) for _ in range(16)]
+    glob = {"lp_bps": 20, "protocol_bps": 5, "creator_bps": 5, "protocol_recipients": rec[:8],
+            "buyback_recipients": rec[8:], "disable": 0}
+    acc = gc.derive(MINT, me, WA)
+    st = gp.state_for(gc.event_for(acc), glob, cp.SYSTEM, cp.TOKEN, 67.4e9, 2.069e14)
+    b = cp.Builder(kp, "11111111111111111111111111111113")
+    ixs = gc.crank_buy_ixs(b, acc, st, 10 ** 7, 1, 10 ** 6, 400_000, tip=(cp.SENDER_TIPS[0], 10 ** 6))
+    progs = [str(i.program_id) for i in ixs]
+    assert progs.index(gc.PUMP) < progs.index(gc.PUMP_AMM)       # migrate before the buy
+    assert progs.count("ComputeBudget111111111111111111111111111111") == 2
+    no_alt = gc.compile_tx(kp, ixs, cp.SYSTEM)[2]
+    alt = gc.lookup_table(cp.SYSTEM, gc.alt_static(glob, WA, me, cp.SENDER_TIPS))
+    with_alt = gc.compile_tx(kp, ixs, cp.SYSTEM, [alt])[2]
+    assert no_alt > gc.TX_LIMIT >= with_alt
+
+
+def test_unsigned_tx_and_curve_parse():
+    acc = gc.derive(MINT, cp.SYSTEM, WA)
+    assert gc.unsigned_tx(WA, [gc.migrate_ix(dict(acc, user=WA))], cp.SYSTEM)
+    raw = bytearray(151)
+    raw[24:32] = (5).to_bytes(8, "little")
+    raw[48] = 1
+    c = gc.parse_curve(bytes(raw))
+    assert c["real_token"] == 5 and c["complete"] and c["quote_mint"] == cp.WSOL
+    g = bytearray(160)
+    g[113:145] = cp.key(WA)
+    g[145] = 1
+    assert gc.parse_pump_global(bytes(g))["withdraw_authority"] == WA
