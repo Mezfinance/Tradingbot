@@ -237,7 +237,7 @@ def _sigs_from_events(path, n=5):
                     r = json.loads(line)
                 except ValueError:
                     continue
-                if r.get("kind") == "verify" and r.get("cls") == "ok" and r.get("sig"):
+                if r.get("kind") == "verify" and r.get("sig") and (r.get("cls") == "ok" or (not r.get("cls") and r.get("ok"))):
                     out.append(r["sig"])
     except OSError:
         pass
