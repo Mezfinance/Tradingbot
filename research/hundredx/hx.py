@@ -620,14 +620,16 @@ def hel_path(h, pool, mint, ck, p0, now, sol):
                 for b in _bal(t):
                     print(f"    {nm} bal owner {str(b['owner'])[:8]} mint {str(b['mint'])[:8]} acct "
                           f"{str(b['acct'])[:8]} amt {b['amt']:.6g}", flush=True)
-    if last is None:
+    if last is None and anchor is None:
         return {"status": "novault", "c": []}
     a = vault_px(anchor, vaults) if anchor else None
     if a and a[0] > 0:  # scaled: p0 x on-chain ratio (removes any GT vs on-chain price offset)
         q0, mode = a[0] * _qusd(kind, ck, sol), "ratio"
     else:  # pool younger than the checkpoint (a curve row's later graduated pool): plain USD price
         q0, mode = p0, "usd"
-    t_last = float(last.get("blockTime") or now)
+    # newest txs may not show the vaults (non-swap txs that only list the pool): keep the newest tx time and let the
+    # daily samples find the last swap
+    t_last = float((last or lasts[0]).get("blockTime") or now)
     ref = {"q": a[1] if a else None}  # quote reserve the pull test compares against
     q0_usd = a[1] * _qusd(kind, ck, sol) if (a and (kind != "SOL" or sol)) else None
     if h.debug:
@@ -663,7 +665,7 @@ def hel_path(h, pool, mint, ck, p0, now, sol):
         c.append([int(t), cl, cl, cl, cl, 0])
         if cl == 0:
             break
-    if t_last > ck and (not c or (c[-1][4] > 0 and t_last > c[-1][0])):
+    if last is not None and t_last > ck and (not c or (c[-1][4] > 0 and t_last > c[-1][0])):
         cl = close(last, t_last)
         if cl is not None:
             c.append([int(t_last), cl, cl, cl, cl, 0])

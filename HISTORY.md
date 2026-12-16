@@ -2,6 +2,10 @@
 
 Full dated status history of this repo, moved verbatim out of CLAUDE.md on 2026-11-28 to keep CLAUDE.md small. Newest entries first. Add detailed entries here; keep only a short summary in CLAUDE.md "Current state".
 
+## 2026-12-16 05:00 UTC: hundredx outcome-helius probe 20
+
+Probe (20 pools): Helius agrees with GeckoTerminal where both have data (0.22 vs 0.26x, 0.08 vs 0.11x, 0.22 vs 0.43x); pulled pools read 0 (GT 0.01-0.03x). Dputayew (GT 3x) was 'novault': vaults held by an authority (Raydium-style) were found at the anchor, but its 5 newest txs don't show them, so hel_path quit. Fix (hx.py md5 7ee06042): only novault when neither anchor nor newest txs show the vaults; t_last from the newest tx; samples find the last swap. Open: 2cKp3BkHut 2.7e9x (Helius) and CCc7NRJnuE 4e7x (GT) = broken checkpoint price p0 on some rows; debug trace pending before the full run.
+
 ## 2026-12-16 04:40 UTC: hundredx outcome-helius silent retries
 
 Jerome's rerun of `--debug` (md5 5f029015) printed vRG's anchor line (quote at checkpoint $0.50) and then nothing: no sample call lines, no 8Xk / Dpu sections, no traceback. The next step is the first sample call; `Hel.tx_at` retried HTTP errors, network errors and JSON-RPC error replies up to 8 times with sleeps (and 30 s timeouts) without printing anything, so a failing call looks like a hang for minutes per call. hx.py md5 edbcb2d8: `_warn` prints every failed attempt in debug mode (from the 3rd attempt otherwise) with the HTTP code / exception / RPC error text, key scrubbed, to stderr; the debug call line adds the call time; hel_path prints the sample-day list; the debug driver prints a traceback per pool and continues; workers catch any exception per pool (status error, logged) instead of only RuntimeError. Cause of the stall itself still to be read from the next log.
