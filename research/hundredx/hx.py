@@ -437,10 +437,12 @@ class Hel:
         self.url = "https://mainnet.helius-rpc.com/?api-key=" + self.key
         self.gap, self.lock, self.next_t = 1.0 / rps, threading.Lock(), 0.0
         self.credits, self.calls, self.max_credits, self.r429 = 0, 0, max_credits, 0
+        self.debug = False
 
-    def tx_at(self, pool, lte=None, desc=True):
-        """Newest tx touching `pool` at or before `lte` (or ever). None = no tx, raises on failure."""
-        opts = {"transactionDetails": "full", "sortOrder": "desc" if desc else "asc", "limit": 1,
+    def tx_at(self, pool, lte=None, desc=True, limit=5):
+        """Newest txs touching `pool` at or before `lte` (or ever), newest first: [] = none, raises on failure.
+        Several per call so a failed tx or one without the vaults can be skipped (same credits)."""
+        opts = {"transactionDetails": "full", "sortOrder": "desc" if desc else "asc", "limit": limit,
                 "maxSupportedTransactionVersion": 1, "encoding": "jsonParsed"}
         if lte is not None:
             opts["filters"] = {"blockTime": {"lte": int(lte)}}
@@ -478,8 +480,12 @@ class Hel:
             if "error" in res:
                 time.sleep(2 * (attempt + 1))
                 continue
-            data = (res.get("result") or {}).get("data") or []
-            return data[0] if data else None
+            data = [t for t in (res.get("result") or {}).get("data") or []
+                    if lte is None or (t.get("blockTime") or 0) <= lte]
+            if self.debug:
+                print(f"    call lte={lte} -> {len(data)} txs, blockTimes "
+                      f"{[t.get('blockTime') for t in data][:5]}", flush=True)
+            return data
         raise RuntimeError("helius call failed 8 times")
 
 
@@ -490,8 +496,24 @@ def _bal(tx):
     for b in (tx.get("meta") or {}).get("postTokenBalances") or []:
         i = b.get("accountIndex")
         out.append({"acct": keys[i] if isinstance(i, int) and i < len(keys) else None, "owner": b.get("owner"),
-                    "mint": b.get("mint"), "amt": float((b.get("uiTokenAmount") or {}).get("uiAmount") or 0)})
+                    "mint": b.get("mint"), "amt": _amt(b.get("uiTokenAmount") or {})})
     return out
+
+
+def _amt(u):
+    """Token amount from a uiTokenAmount. uiAmount is deprecated and can be null for live balances (12-16 probe:
+    every close read 0), so use amount / 10^decimals, then uiAmountString, then uiAmount."""
+    try:
+        return int(u["amount"]) / 10 ** int(u.get("decimals") or 0)
+    except (KeyError, TypeError, ValueError):
+        pass
+    for k in ("uiAmountString", "uiAmount"):
+        try:
+            if u.get(k) is not None:
+                return float(u[k])
+        except (TypeError, ValueError):
+            pass
+    return 0.0
 
 
 def find_vaults(tx, pool, mint):
@@ -555,20 +577,46 @@ def hel_path(h, pool, mint, ck, p0, now, sol):
     """Daily-boundary closes after the checkpoint rebuilt from the pool's vault balances (O=H=L=C, so the report's
     high-based numbers become close-based = conservative). Closes are p0 x on-chain price ratio vs the checkpoint
     (x the SOL/USD ratio for SOL-quoted pools), so they are in the same units as the 24 h label."""
-    last = h.tx_at(pool)
-    if last is None:
+    lasts = h.tx_at(pool)
+    if not lasts:
         return {"status": "empty", "c": []}
-    anchor = h.tx_at(pool, lte=ck)
-    vaults = (find_vaults(anchor, pool, mint) if anchor else None) or find_vaults(last, pool, mint)
+    anchors = h.tx_at(pool, lte=ck)
+    vaults = None
+    for tx in [t for t in anchors + lasts if (t.get("meta") or {}).get("err") is None] + anchors + lasts:
+        vaults = find_vaults(tx, pool, mint)
+        if vaults:
+            break
     if not vaults:
         return {"status": "novault", "c": []}
     kind = vaults[2]
+
+    def pick(txs):  # newest successful tx whose balances show both vaults
+        for t in txs:
+            if (t.get("meta") or {}).get("err") is None and vault_px(t, vaults) is not None:
+                return t
+        for t in txs:
+            if vault_px(t, vaults) is not None:
+                return t
+        return None
+    last, anchor = pick(lasts), pick(anchors)
+    if h.debug:
+        print(f"  vaults token {vaults[0]} quote {vaults[1]} ({kind}); anchor {anchor and anchor.get('blockTime')} "
+              f"ck {int(ck)}; last {last and last.get('blockTime')}", flush=True)
+        for nm, t in (("anchor", anchor), ("last", last)):
+            if t:
+                for b in _bal(t):
+                    print(f"    {nm} bal owner {str(b['owner'])[:8]} mint {str(b['mint'])[:8]} acct "
+                          f"{str(b['acct'])[:8]} amt {b['amt']:.6g}", flush=True)
+    if last is None:
+        return {"status": "novault", "c": []}
     a = vault_px(anchor, vaults) if anchor else None
     if a and a[0] > 0:  # scaled: p0 x on-chain ratio (removes any GT vs on-chain price offset)
         q0, mode = a[0] * _qusd(kind, ck, sol), "ratio"
     else:  # pool younger than the checkpoint (a curve row's later graduated pool): plain USD price
         q0, mode = p0, "usd"
     t_last = float(last.get("blockTime") or now)
+    if h.debug:
+        print(f"  anchor px {a} q0 {q0:.6g} mode {mode} p0 {p0:.6g}", flush=True)
 
     def close(tx, t):
         v = vault_px(tx, vaults)
@@ -576,13 +624,16 @@ def hel_path(h, pool, mint, ck, p0, now, sol):
             return None
         px, qres = v
         qu = _qusd(kind, t, sol)
+        if h.debug:
+            print(f"    t {int(t)} tx {tx.get('blockTime')} px {px:.6g} quote {qres:.6g} x ${qu:.0f} -> "
+                  f"{p0 * px * qu / q0 / p0 if q0 else 0:.3f}x p0", flush=True)
         if qres * (qu if (kind != "SOL" or sol) else 130.0) < DEAD_USD:  # no SOL/USD data: assume ~$130
             return 0.0
         return p0 * px * qu / q0
     c = []
     for k in sample_days((min(t_last, now) - ck) / DAY):
         t = ck + k * DAY
-        tx = h.tx_at(pool, lte=t)
+        tx = pick(h.tx_at(pool, lte=t))
         if tx is None:
             continue
         cl = close(tx, t)
@@ -631,6 +682,19 @@ def stage_outcome_helius(a):
     todo = [(p, *v) for p, v in want.items() if p not in done and p not in skipped and hkey(p) % n_shard == k_shard]
     todo.sort(key=lambda x: hkey(x[0]) // n_shard)
     gt = {}
+    if a.debug:  # named pools (prefixes ok), verbose, nothing written
+        pre = [x for x in a.debug.split(",") if x]
+        todo = [x for x in ((p, *v) for p, v in want.items()) if any(x[0].startswith(q) for q in pre)]
+        h = Hel(a.rps, a.max_credits)
+        h.debug = True
+        sol = sol_usd_daily()
+        for pool, mint, ck, p0 in todo:
+            print(f"== {pool} mint {mint}", flush=True)
+            rec = hel_path(h, pool, mint, ck, p0, time.time(), sol)
+            print(f"  -> {rec['status']} {len(rec['c'])} closes: "
+                  f"{[round(x[4] / p0, 3) for x in rec['c']]}", flush=True)
+        print(f"credits {h.credits}", flush=True)
+        return
     if a.probe:  # probe on pools GT already fetched first, so both sources can be compared line by line
         for f in outcome_files(a.dir):
             if not os.path.basename(f).startswith("outcomes_hel"):
@@ -982,6 +1046,7 @@ def main(argv=None):
     hz.add_argument("--max-credits", type=int, default=3_000_000, help="hard stop (10 credits per call)")
     hz.add_argument("--shard", default="")
     hz.add_argument("--probe", type=int, default=0, help="only the first N pools, one line each")
+    hz.add_argument("--debug", default="", help="comma list of pool prefixes: verbose trace, nothing written")
     r = sub.add_parser("report")
     r.add_argument("--dir", default="/tmp/hx")
     r.add_argument("--age", type=int, default=60)

@@ -117,7 +117,8 @@ def test_outcome_shards_skip_and_partial_report(tmp_path, monkeypatch, capsys):
 
 def _fake_tx(t, pool, mint, tok, sol):
     keys = [{"pubkey": "payer"}, {"pubkey": "TV" + pool}, {"pubkey": "QV" + pool}, {"pubkey": "other"}]
-    bal = [{"accountIndex": 1, "owner": pool, "mint": mint, "uiTokenAmount": {"uiAmount": tok}},
+    bal = [{"accountIndex": 1, "owner": pool, "mint": mint,  # uiAmount null as Helius sent it (12-16 probe)
+            "uiTokenAmount": {"uiAmount": None, "amount": str(int(tok * 1e6)), "decimals": 6}},
            {"accountIndex": 2, "owner": pool, "mint": hx.SOL_MINT, "uiTokenAmount": {"uiAmount": sol}},
            {"accountIndex": 3, "owner": "payer", "mint": mint, "uiTokenAmount": {"uiAmount": 5.0}}]
     return {"blockTime": t, "transaction": {"message": {"accountKeys": keys}}, "meta": {"postTokenBalances": bal}}
@@ -133,9 +134,9 @@ def test_outcome_helius_path_and_report(tmp_path, monkeypatch, capsys):
 
     class FakeHel:
         def __init__(self, rps, cap):
-            self.credits, self.calls, self.r429 = 0, 0, 0
+            self.credits, self.calls, self.r429, self.debug = 0, 0, 0, False
 
-        def tx_at(self, pool, lte=None, desc=True):
+        def tx_at(self, pool, lte=None, desc=True, limit=5):
             self.calls += 1
             self.credits += 10
             seen.append(pool)
@@ -144,7 +145,8 @@ def test_outcome_helius_path_and_report(tmp_path, monkeypatch, capsys):
             last = ck + 20 * hx.DAY  # pool active 20 days
             t = min(lte, last) if lte is not None else last
             k = max(0.0, (t - ck) / hx.DAY)
-            return _fake_tx(t, pool, r["mint"], 1e6 / (1 + k), 100.0)  # price x(1+k): 21x by day 20
+            failed = dict(_fake_tx(t, pool, r["mint"], 1.0, 1e9), meta={"err": "x", "postTokenBalances": []})
+            return [failed, _fake_tx(t, pool, r["mint"], 1e6 / (1 + k), 1000.0)]  # price x(1+k): 21x by day 20
     monkeypatch.setattr(hx, "Hel", FakeHel)
     monkeypatch.setattr(hx, "sol_usd_daily", lambda: {})
     monkeypatch.setattr(hx.time, "time", lambda: rows[-1]["created_ts"] + 60 * hx.DAY)
