@@ -104,6 +104,149 @@ def pool_trades(rows, info, hold, old_rule):
             "N+1": trade(rows, k_end, C + hold, old_rule)}, len(cidx)
 
 
+POSITIONS = (1, 2, 3, 5, 10)
+
+
+def position_trades(rows, info, slotc, hold, positions=POSITIONS):
+    """Entries by in-slot position after the migration (Jerome 12-16: is landing earlier than N+0.5 worth more?).
+    'behind k-th outside' = buy right after the k-th successful slot-C tx from a payer other than the migrator,
+    sell at the end of C+hold-1 (as N first / N+0.5); 'N+0.25' = behind a quarter (rounded up) of the other
+    slot-C txs. Returns {label: (trade or None, tip SOL or None, fee SOL or None)}; the tip/fee is what the tx
+    holding that spot paid (from slotc extras, k-th landed non-migrator tx in C in history order)."""
+    ci, C, mig = info["ci"], info["C"], info["payer"]
+    cidx = [i for i in range(ci + 1, len(rows)) if _ok(rows[i]) and rows[i][_SLOT] == C]
+    out_idx = [i for i in cidx if rows[i][_PAYER] != mig]
+    xo = []
+    if slotc:
+        xo = [x for x in slotc if x[0] == 0 and not x[4]][1:]              # landed after the migration
+        xo = [x for x in xo if x[1] != mig]
+    res = {"behind migration": (trade(rows, ci, C + hold - 1, False), None, None)}
+    for k in positions:
+        lab = f"behind outside #{k}"
+        if len(out_idx) < k:
+            res[lab] = (None, None, None)
+            continue
+        x = xo[k - 1] if len(xo) >= k else None
+        res[lab] = (trade(rows, out_idx[k - 1], C + hold - 1, False),
+                    x[3] / 1e9 if x else None, (x[2] or 0) / 1e9 if x else None)
+    if cidx:
+        kq = cidx[-(-len(cidx) // 4) - 1]
+        res["N+0.25"] = (trade(rows, kq, C + hold - 1, False), None, None)
+        kh = cidx[(len(cidx) + 1) // 2 - 1]
+        res["N+0.5"] = (trade(rows, kh, C + hold - 1, False), None, None)
+    else:
+        res["N+0.25"] = res["N+0.5"] = res["behind migration"]
+    return res
+
+
+SIZES = (0.5, 1.0, 2.0, 5.0, 10.0, 20.0)
+
+
+def size_trade(rows, k, exit_slot, S, cost=cb.COST):
+    """Constant-product replay with OUR buy of S SOL right after row k (Jerome 12-16: could the front spot take a
+    bigger chunk?). Later buyers keep their SOL in (they get fewer tokens), later sellers keep their tokens in
+    (they get less SOL), LP adds scale both sides by the row's own ratio, an LP pull = -S. We sell our tokens at
+    the end of exit_slot into the shifted reserves. Returns profit SOL before the fixed send cost, or None.
+    Assumes the snipers still send the same SOL whatever we bought (they don't react to our size)."""
+    x, y = rows[k][_SOLA], rows[k][_TOKA]
+    if not x or not y:
+        return None
+    t = y - x * y / (x + S)
+    x, y = x + S, y - t
+    for r in rows[k + 1:]:
+        if not _ok(r):
+            continue
+        if r[_SLOT] > exit_slot:
+            break
+        td, sd = r[_TOKD] or 0.0, r[_SOLD] or 0.0
+        kind = fl.classify(td, sd)
+        if kind == "pull":
+            return -S
+        if kind == "buy":
+            dy = y - x * y / (x + sd)
+            x, y = x + sd, y - dy
+        elif kind == "sell":
+            dx = x - x * y / (y + td)
+            x, y = x - dx, y + td
+        elif kind == "add":
+            sa, ta = r[_SOLA], r[_TOKA]
+            if sa and sa - sd > 0 and ta and ta - td > 0:
+                x, y = x * sa / (sa - sd), y * ta / (ta - td)
+    out = x - x * y / (y + t)
+    return out * (1.0 - cost) - S
+
+
+def render_sizes(pools, hold, fixed_sol, per_day, sol_usd):
+    L = [f"######## size sweep by entry spot, hold {hold}: our buy shifts every later fill and our exit (constant "
+         f"product), 1% round trip, {fixed_sol:g} SOL fixed; snipers assumed NOT to react to our size",
+         "  entry                  " + "".join(f"{S:>14g} SOL" for S in SIZES)]
+    spots = ["behind migration"] + [f"behind outside #{k}" for k in POSITIONS] + ["N+0.25", "N+0.5"]
+    by = {sp: {S: [] for S in SIZES} for sp in spots}
+    for pool, ts, rows, info in pools:
+        ci, C, mig = info["ci"], info["C"], info["payer"]
+        cidx = [i for i in range(ci + 1, len(rows)) if _ok(rows[i]) and rows[i][_SLOT] == C]
+        out_idx = [i for i in cidx if rows[i][_PAYER] != mig]
+        ks = {"behind migration": ci}
+        for kk in POSITIONS:
+            if len(out_idx) >= kk:
+                ks[f"behind outside #{kk}"] = out_idx[kk - 1]
+        ks["N+0.25"] = cidx[-(-len(cidx) // 4) - 1] if cidx else ci
+        ks["N+0.5"] = cidx[(len(cidx) + 1) // 2 - 1] if cidx else ci
+        for sp, k in ks.items():
+            for S in SIZES:
+                v = size_trade(rows, k, C + hold - 1, S)
+                if v is not None:
+                    by[sp][S].append(v - fixed_sol)
+    for sp in spots:
+        if not by[sp][SIZES[0]]:
+            continue
+        n = len(by[sp][SIZES[0]])
+        L.append(f"  {sp:22s} " + "".join(f"  mean {statistics.fmean(by[sp][S]):+8.3f}" for S in SIZES) + f"   n {n}")
+        L.append(f"  {'':22s} " + "".join(f"  med  {statistics.median(by[sp][S]):+8.3f}" for S in SIZES))
+        L.append(f"  {'':22s} " + "".join(f"  %    {100 * statistics.fmean(by[sp][S]) / S:+8.1f}" for S in SIZES))
+        if per_day:
+            L.append(f"  {'':22s} " + "".join(f"  $/d {statistics.fmean(by[sp][S]) * per_day * sol_usd:+9.0f}"
+                                               for S in SIZES))
+    L.append("  (mean/med = SOL profit per trade after costs; % = mean / stake; $/d = mean x migrations/day)")
+    return L
+
+
+def render_positions(pools, slotcs, hold, fixed_sol, per_day, sol_usd, tmed):
+    L = [f"######## entry by position inside the migration slot C, hold {hold} (sell end of C+{hold - 1}); "
+         f"NEW rug rule; 'tip/fee' = what the tx holding that spot paid (landing there costs at least about that)"]
+    labs = ["behind migration"] + [f"behind outside #{k}" for k in POSITIONS] + ["N+0.25", "N+0.5"]
+    rows_by = {lab: [] for lab in labs}
+    for (pool, ts, rows, info), sc in zip(pools, slotcs):
+        for lab, v in position_trades(rows, info, sc, hold).items():
+            rows_by[lab].append((pool, ts) + v)
+    q = lambda xs, p: _q([x for x in xs if x is not None], p)  # noqa: E731
+    for lab in labs:
+        got = [(p, t, tr, tip, fee) for p, t, tr, tip, fee in rows_by[lab] if tr is not None]
+        if not got:
+            L.append(f"== {lab}: no pools with that many outside txs in C")
+            continue
+        new = [(p, t, tr) for p, t, tr, _, _ in got]
+        L.append(f"== {lab}  (pools {len(got)} of {len(rows_by[lab])})")
+        L.append("  net 1%             " + cb.stats([cb.net(g, lg) for _, _, (g, lg) in new]))
+        L.append("  0.5% of pool + 1%  " + cb.stats([cb.net(g, lg, frac=cb.FRAC) for _, _, (g, lg) in new]))
+        sol = [cb.net(g, lg, frac=cb.FRAC) * cb.FRAC * lg[1] - fixed_sol for _, _, (g, lg) in new if lg is not None]
+        if sol:
+            m, md = statistics.fmean(sol), statistics.median(sol)
+            L.append(f"  SOL/trade after {fixed_sol:g} fixed: mean {m:+.4f} median {md:+.4f}  -> $/day at "
+                     f"{per_day:.0f}/day: mean ${m * per_day * sol_usd:+.0f}  median ${md * per_day * sol_usd:+.0f}")
+        tips = [tip for *_, tip, _ in got if tip is not None]
+        fees = [fee for *_, fee in got if fee is not None]
+        if tips:
+            L.append(f"  tip paid by that spot's tx: median {q(tips, .5):.5f}  p90 {q(tips, .9):.5f} SOL, with a tip "
+                     f"{cb._pct(tips, lambda x: x > 0)}; fee median {q(fees, .5):.6f} p90 {q(fees, .9):.6f} SOL "
+                     f"(n {len(tips)})")
+        for hl, keep in (("time half 1", lambda p, t: t <= tmed), ("time half 2", lambda p, t: t > tmed),
+                         ("hash half A", lambda p, t: cb._half(p) == 0),
+                         ("hash half B", lambda p, t: cb._half(p) == 1)):
+            L.append(f"  {hl:18s} " + cb.stats([cb.net(g, lg) for p, t, (g, lg) in new if keep(p, t)]))
+    return L
+
+
 def _q(xs, p):
     xs = sorted(xs)
     return xs[min(len(xs) - 1, int(p * len(xs)))] if xs else float("nan")
@@ -192,10 +335,12 @@ def main(argv=None):
                     help="pump-suffix pumpswap pools per day in watch.db (fetch_grad --dry-run count / days)")
     ap.add_argument("--sol-usd", type=float, default=57.0)
     ap.add_argument("--fixed-sol", type=float, default=0.0025, help="fixed send cost per round trip (SOL)")
+    ap.add_argument("--pos-hold", type=int, default=4, help="hold for the in-slot position table (0 = off)")
     a = ap.parse_args(argv)
     holds = [int(x) for x in a.holds.split(",") if x.strip()]
 
     pools, kinds, payers, suspects, comps = [], collections.Counter(), collections.defaultdict(list), [], []
+    slotcs = []
     for pool, ts, rows, slotc in load(a.flows):
         kind, info = classify_pool(rows, a)
         kinds[kind] += 1
@@ -206,6 +351,7 @@ def main(argv=None):
         if kind == "ok":
             pools.append((pool, ts, rows, info))
             comps.append(competition(rows, info, slotc))
+            slotcs.append(slotc)
 
     L = [f"Graduation snipe, real migrations only: seed SOL {a.seed_lo:g}-{a.seed_hi:g}, tokens "
          f"{a.tok_lo:.3g}-{a.tok_hi:.3g}; suspect = a row over {a.max_sol_x:g}x seed SOL; cost "
@@ -247,6 +393,9 @@ def main(argv=None):
     L += render_competition(comps) + [""]
     nC = []
     tmed = statistics.median(ts for _, ts, _, _ in pools)
+    if a.pos_hold:
+        L += render_positions(pools, slotcs, a.pos_hold, a.fixed_sol, per_day, a.sol_usd, tmed) + [""]
+        L += render_sizes(pools, a.pos_hold, a.fixed_sol, per_day, a.sol_usd) + [""]
     for h in holds:
         L.append(f"######## hold {h} slots (~{h * cb.SLOT_S:.1f} s)")
         for name in ENTRIES:
