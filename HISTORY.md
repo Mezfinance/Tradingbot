@@ -2,6 +2,9 @@
 
 Full dated status history of this repo, moved verbatim out of CLAUDE.md on 2026-11-28 to keep CLAUDE.md small. Newest entries first. Add detailed entries here; keep only a short summary in CLAUDE.md "Current state".
 
+### 2026-12-16 ~13:30 UTC: graduation snipe first run looks wrong; graddiag.py
+Jerome's gradsnipe.out (244 of 300 pools with a creation tx, 130 >= 20 SOL at entry): N best hold 2-4 +44-46% mean / +2-4% median, N bundle +37%, N+1 -1% / -0.8%; hold 10 rugs 15%, hold 25+ rugs 50-55%, medians -65..-100%. Suspect: pump.fun migrations burn the LP and seed ~80 SOL, yet half the pools sit under 20 SOL and half 'rug' within 10 s. Possible causes: the file holds pump-suffix pools that are not migration pools (hand-made pools on graduated mints), the 50% SOL floor firing on post-migration dumps, or a vault/price read problem on these pools. `research/creationbuy/graddiag.py` prints creation payers + seed SOL, the rug cause and row dumps. No reading of the numbers until it is back.
+
 ### 2026-12-16 ~13:20 UTC: graduation snipe test (creation_buy --holds)
 Jerome: "does sniping the graduation work?" Nothing earlier priced it: hx rows start 60 min after graduation, the creation-slot test (12-06) was hand-made pools only, and the 12-04 gradflows file (300 graduated pools, first 180 s per tx, `/data/gradflows/flows-grad.jsonl`, Jerome's Mac) was only used for clock buys. `research/creationbuy/creation_buy.py` (md5 30b65321) gained `--holds` (one report per hold; default 2 = old output). Graduation pools: the migration tx is the deposit into empty vaults, so `N best` = right behind the migration, `N+1` = front of the next slot. Mac run `--holds 2,3,4,10,25,75,150 > gradsnipe.out`. Results pending. A send fee of ~0.0025 SOL is ~0.6% extra on the 0.5%-of-pool row (~85 SOL pools).
 
