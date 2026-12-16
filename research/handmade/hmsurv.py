@@ -1223,6 +1223,17 @@ def stage_report(a):
     hel = {r["pool"]: r["c"] for r in hel_recs}
     n_surv = apply_surv(chain, a.dir)
     only, vline = verified(a.dir, a.all_survivors)
+    n_unver = 0
+    if only is not None:  # 12-16: the survival line read 1 day 11.61% (6,288) = 219 read alive + ~6,070 pools the
+        for p in pools:   # reserve check never read; those keep only their chain (last-signature) date otherwise
+            cr = chain.get(p["pool"])
+            if cr is None or p["pool"] in only:
+                continue
+            cut = p["t0"] + DAY - 1
+            if cr["state"] == "alive" or (cr.get("death_ts") and cr["death_ts"] > cut):
+                cr.update(state=cr["state"] if cr["state"] != "alive" else "unverified", death_ts=cut,
+                          death_src="unverified")
+                n_unver += 1
     n_hdead = 0
     for r in hel_recs:  # Helius dates a pull from the vaults; the chain stage's death_ts is the last signature
         td, cr = r.get("t_dead"), chain.get(r["pool"])
@@ -1230,7 +1241,8 @@ def stage_report(a):
             cr.update(state=cr["state"] if cr["state"] != "alive" else "drained", death_ts=td, death_src="helius")
             n_hdead += 1
     src_line = (f"daily closes: Helius {len(hel)} pools, GeckoTerminal {len(set(outc) - set(hel))} (of {n_gt} GT); "
-                f"death time moved earlier by Helius on {n_hdead} pools, by the 24 h reserve check on {n_surv}")
+                f"death time moved earlier by Helius on {n_hdead} pools, by the 24 h reserve check on {n_surv}, "
+                f"and {n_unver} chain survivors the reserve check never read alive count dead before 24 h")
     outc.update(hel)  # Helius wins where both exist
     pools = [p for p in pools if p["pool"] in chain]
     pools.sort(key=lambda p: p["t0"])
@@ -1254,9 +1266,38 @@ def stage_report(a):
     pr(src_line)
     pr("state now: " + ", ".join(f"{k} {v} ({v/n*100:.1f}%)" for k, v in sorted(st.items(), key=lambda x: -x[1])))
 
+    if a.dump:
+        pre = [x for x in a.dump.split(",") if x]
+        hrec = {r["pool"]: r for r in hel_recs}
+        shd = {r["pool"]: r for r in read_jsonl(os.path.join(a.dir, "surv_hel.jsonl"))}
+        by_mint = {}
+        for p in pools:
+            by_mint.setdefault(p.get("token_mint"), []).append(p["pool"])
+        for p in pools:
+            if not any(p["pool"].startswith(x) for x in pre):
+                continue
+            cr, c = chain[p["pool"]], outc.get(p["pool"]) or []
+            pr(f"\nDUMP {p['pool']}  mint {p.get('token_mint')}  created "
+               f"{time.strftime('%Y-%m-%d %H:%M', time.gmtime(p['t0']))} UTC  sol_at_decide {p.get('sol_at_decide')}")
+            pr(f"  closes from {'Helius' if p['pool'] in hel else 'GeckoTerminal'}; chain {cr.get('state')} death "
+               f"{cr.get('death_ts')} ({cr.get('death_src', 'chain')}); survive-helius {shd.get(p['pool'])}")
+            if p["pool"] in hrec:
+                pr("  helius record: " + json.dumps({k: v for k, v in hrec[p["pool"]].items() if k != "c"}))
+            sib = [x for x in by_mint.get(p.get("token_mint"), []) if x != p["pool"]]
+            pr(f"  other pools with this mint: {len(sib)} {sib[:5]}")
+            d1 = (int(p["t0"]) // DAY + 1) * DAY
+            e = next((x[4] for x in c if x[0] == d1), None)
+            pr(f"  {'day':>10} {'close':>12} {'x day-1':>9} {'volume':>12}   (pool: https://solscan.io/account/{p['pool']})")
+            for x in c:
+                pr(f"  {time.strftime('%Y-%m-%d', time.gmtime(x[0])):>10} {x[4]:12.4g} "
+                   f"{(x[4] / e if e else float('nan')):9.2f} {x[5] if len(x) > 5 else '':>12}")
+        return
+
     # survival curve
     pr("")
-    pr("SURVIVAL (share of pools with liquidity still in at each age; dead = withdrawn / drained / closed)")
+    pr("SURVIVAL (share of pools with liquidity still in at each age; dead = withdrawn / drained / closed; ages "
+       "under 1 day use the chain stage's last-signature death dates, an upper bound: curve-report has the "
+       "measured early curve)")
     ages = [(600, "10 min"), (3600, "1 h"), (6 * 3600, "6 h"), (DAY, "1 day"), (3 * DAY, "3 days"),
             (7 * DAY, "7 days")]
     row = []
@@ -1329,7 +1370,14 @@ def stage_report(a):
                 ll = [r[1] for _, r in part]
                 pr(f"    {lab}: n {len(part)} thirds mean {sum(ll)/len(ll)*100:+.0f}% median {q(ll,.5)*100:+.0f}%")
         top = sorted(rows, key=lambda x: -x[1][2])[:5]
-        pr("  top runners: " + "; ".join(f"{p['pool'][:8]} {r[2]:.0f}x" for p, r in top))
+        pr("  top runners: " + "; ".join(f"{p['pool'][:8]} {r[2]:.0f}x ({'hel' if p['pool'] in hel else 'gt'}, mint "
+                                         f"{(p.get('token_mint') or '?')[:6]})" for p, r in top))
+        mints = {}
+        for p_, _ in rows:
+            mints[p_.get("token_mint")] = mints.get(p_.get("token_mint"), 0) + 1
+        dup = sum(v - 1 for k, v in mints.items() if k and v > 1)
+        if dup:
+            pr(f"  WARNING: {dup} rows share a token mint with another row (one coin counted more than once)")
         ex = sorted(lad)[:-3] if len(lad) > 3 else lad
         pr(f"  thirds mean without the best 3: {sum(ex)/max(1,len(ex))*100:+.0f}%")
 
@@ -1448,6 +1496,8 @@ def main(argv=None):
     r.add_argument("--dir", default="/tmp/hm")
     r.add_argument("--fee", type=float, default=0.02)
     r.add_argument("--all-survivors", action="store_true")
+    r.add_argument("--dump", default="", help="comma-separated pool prefixes: closes, source, mint siblings; "
+                   "nothing else printed")
     a = ap.parse_args(argv)
     {"export": stage_export, "chain": stage_chain, "outcome": stage_outcome,
      "outcome-helius": stage_outcome_helius, "survive-helius": stage_survive_helius,

@@ -345,3 +345,34 @@ def test_curve_pages_back_and_unseen_counts_dead(tmp_path, monkeypatch, capsys):
     hmsurv.main(["curve-report", "--dir", str(d), "--unseen", "alive"])
     line = next(ln for ln in capsys.readouterr().out.splitlines() if ln.strip().startswith("2 h ") and "%" in ln)
     assert "100.00%" in line
+
+
+def test_report_unverified_dead_and_dump(tmp_path, capsys):
+    """12-16: the report's '1 day 11.61%' counted pools the reserve check never read; they now count dead before
+    24 h when surv_hel.jsonl exists. --dump prints one pool's closes, source and same-mint siblings."""
+    d = tmp_path
+    t0 = 1_760_000_000
+    pools = [{"pool": f"P{i}", "token_mint": "MSAME" if i < 2 else f"M{i}", "t0": t0 + i * 600, "sol_at_decide": 30,
+              "peak_sol": 30, "feat": {}} for i in range(4)]
+    with gzip.open(d / "pools.jsonl.gz", "wt") as f:
+        for p in pools:
+            f.write(json.dumps(p) + "\n")
+    with open(d / "chain.jsonl", "w") as f:
+        for p in pools:
+            f.write(json.dumps({"pool": p["pool"], "t_read": t0 + 20 * DAY, "state": "alive", "sol_now": 40}) + "\n")
+    with open(d / "surv_hel.jsonl", "w") as f:
+        f.write(json.dumps({"pool": "P0", "status": "ok", "alive": True}) + "\n")
+        f.write(json.dumps({"pool": "P1", "status": "ok", "alive": True}) + "\n")
+        f.write(json.dumps({"pool": "P2", "status": "novault"}) + "\n")
+    d0 = t0 // DAY * DAY
+    with open(d / "outcomes.jsonl", "w") as f:
+        for p in pools:
+            f.write(json.dumps({"pool": p["pool"], "status": "ok",
+                                "c": [[d0 + k * DAY, 1, 1, 1, float(1 + k), 9] for k in range(12)]}) + "\n")
+    hmsurv.main(["report", "--dir", str(d)])
+    out = capsys.readouterr().out
+    assert "1 day 50.00% (2/4)" in out and "2 chain survivors the reserve check never read alive" in out
+    assert "share a token mint" in out
+    hmsurv.main(["report", "--dir", str(d), "--dump", "P1"])
+    out = capsys.readouterr().out
+    assert "DUMP P1" in out and "other pools with this mint: 1 ['P0']" in out and "GeckoTerminal" in out
