@@ -3,6 +3,9 @@
 Full dated status history of this repo, moved verbatim out of CLAUDE.md on 2026-11-28 to keep CLAUDE.md small. Newest entries first. Add detailed entries here; keep only a short summary in CLAUDE.md "Current state".
 
 
+## 2026-12-16 ~11:00 UTC: is MEXC's fade15 lead luck? (venuetest.py)
+
+Jerome's dashboard: MEXC best drift venue (36 trades, +1.38% mean, +0.84% median, 61% win, +$497). Built `drifttrader/venuetest.py` (read-only): per-venue n/mean/median/win/$ with a 90% bootstrap CI of the mean resampled by settlement time, top-coin share and mean without it, a permutation test shuffling venue labels within each settlement time, and paired same coin + settlement differences vs each other venue. Jerome would move the Bitget live money to MEXC if it holds. MEXC has NO live executor yet (only MexcRead + mexc-probe: order API open, account in hedge mode); a MEXC switch needs a MexcExec (isolated leverage per symbol, hedge-mode open/close types, market order + fill readback, exchange stop), a probe, then a small first trade. `--drop EWY` reruns without the EWY_USDT stock-index trade (+12.99%, +$130 of MEXC's $497). Fade books show funding 0 by design: they enter at T+1 s, after the settlement. Results pending.
 
 ## 2026-12-16 ~11:05 UTC — hmsurv lpburn: burned LP across all hand-made pools
 
