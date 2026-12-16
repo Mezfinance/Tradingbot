@@ -90,3 +90,34 @@ def test_signer_from_real_gradprobe():
     acc = gc.derive(MINT, str(gc._kp(p).pubkey()), WA)
     assert acc["user"] == str(kp.pubkey())
     assert "p.kp" not in open(gc.__file__).read()
+
+
+def test_complete_crank_buy_one_tx_fits():
+    # Jerome 12-16: completing curve buy + MigrateV2 + pool buy in ONE tx
+    kp = _kp()
+    me = str(kp.pubkey())
+    rec = [str(_kp().pubkey()) for _ in range(16)]
+    glob = {"lp_bps": 20, "protocol_bps": 5, "creator_bps": 5, "protocol_recipients": rec[:8],
+            "buyback_recipients": rec[8:], "disable": 0}
+    acc = gc.derive(MINT, me, WA)
+    st = gp.state_for(gc.event_for(acc), glob, cp.SYSTEM, cp.TOKEN, 67.4e9, 2.069e14)
+    creator, fr = str(_kp().pubkey()), str(_kp().pubkey())
+    b = cp.Builder(kp, "11111111111111111111111111111113")
+    ixs = gc.complete_crank_buy_ixs(b, acc, st, creator, fr, 10 ** 12, 10 ** 9, 10 ** 7, 1, 10 ** 6, 500_000,
+                                    tip=(cp.SENDER_TIPS[0], 10 ** 6))
+    progs = [str(i.program_id) for i in ixs]
+    pump_ix = [i for i in ixs if str(i.program_id) == gc.PUMP]
+    assert len(pump_ix) == 2 and bytes(pump_ix[0].data)[:8] == gc.PUMP_BUY and bytes(pump_ix[1].data)[:8] == gc.MIGRATE_V2
+    assert progs.index(gc.PUMP) < progs.index(gc.PUMP_AMM)
+    data = bytes(pump_ix[0].data)
+    assert int.from_bytes(data[8:16], "little") == 10 ** 12 and data[-1] == 1  # partial_fill on
+    alt = gc.lookup_table(cp.SYSTEM, gc.alt_static(glob, WA, me, cp.SENDER_TIPS, extra=[fr]))
+    assert gc.compile_tx(kp, ixs, cp.SYSTEM, [alt])[2] <= gc.TX_LIMIT
+
+
+def test_complete_cost():
+    c = {"virtual_token": 300 * 10 ** 12, "virtual_quote": 110 * 10 ** 9, "real_token": 10 * 10 ** 12}
+    r = gc.complete_cost(c)
+    assert r["tokens"] == 10 * 10 ** 12
+    assert abs(r["lamports"] - 110e9 * 10 / 290) < 2 and r["with_fee"] > r["lamports"]
+    assert gc.complete_cost(dict(c, real_token=0))["lamports"] == 0

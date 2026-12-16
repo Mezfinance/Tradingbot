@@ -65,7 +65,8 @@ def parse_pump_global(raw: bytes) -> dict | None:
     enable_migrate (145), pool_migration_fee u64 (146)."""
     if not raw or len(raw) < 154:
         return None
-    return {"withdraw_authority": cp.b58encode(raw[113:145]), "enable_migrate": bool(raw[145]),
+    return {"fee_recipient": cp.b58encode(raw[41:73]),
+            "withdraw_authority": cp.b58encode(raw[113:145]), "enable_migrate": bool(raw[145]),
             "pool_migration_fee": int.from_bytes(raw[146:154], "little")}
 
 
@@ -120,6 +121,58 @@ def event_for(acc: dict) -> dict:
             "base_vault": acc["pool_base_token_account"], "quote_vault": acc["pool_quote_token_account"]}
 
 
+PUMP_BUY = bytes.fromhex("66063d1201daebea")  # pump (curve) buy: amount, max_sol_cost, track_volume, partial_fill
+
+
+def curve_buy_accounts(mint, user, creator, fee_recipient, base_prog=TOKEN) -> list:
+    """pump curve `buy` accounts in IDL order (name, writable)."""
+    k = cp.key
+    curve = cp.pda([b"bonding-curve", k(mint)], PUMP)
+    return [("global", pump_global(), False), ("fee_recipient", fee_recipient, True), ("mint", mint, False),
+            ("bonding_curve", curve, True), ("associated_bonding_curve", cp.ata(curve, base_prog, mint), True),
+            ("associated_user", cp.ata(user, base_prog, mint), True), ("user", user, True),
+            ("system_program", SYSTEM, False), ("token_program", base_prog, False),
+            ("creator_vault", cp.pda([b"creator-vault", k(creator)], PUMP), True),
+            ("event_authority", cp.pda([b"__event_authority"], PUMP), False), ("program", PUMP, False),
+            ("global_volume_accumulator", cp.pda([b"global_volume_accumulator"], PUMP), False),
+            ("user_volume_accumulator", cp.pda([b"user_volume_accumulator", k(user)], PUMP), True),
+            ("fee_config", cp.pda([b"fee_config", k(PUMP)], cp.FEE_PROGRAM), False),
+            ("fee_program", cp.FEE_PROGRAM, False)]
+
+
+def curve_buy_ix(mint, user, creator, fee_recipient, amount, max_sol_cost, partial_fill=True, base_prog=TOKEN):
+    """Completing buy on the curve: ask for `amount` tokens (the curve's remaining real_token), pay at most
+    max_sol_cost lamports; partial_fill takes whatever is left if someone else bought first."""
+    from solders.instruction import AccountMeta, Instruction
+    from solders.pubkey import Pubkey
+    P = Pubkey.from_string
+    data = PUMP_BUY + int(amount).to_bytes(8, "little") + int(max_sol_cost).to_bytes(8, "little") + bytes([1, 1 if partial_fill else 0])
+    return Instruction(P(PUMP), data, [AccountMeta(P(a), n == "user", w)
+                                       for n, a, w in curve_buy_accounts(mint, user, creator, fee_recipient, base_prog)])
+
+
+def complete_cost(curve: dict, fee_bps=125) -> dict:
+    """SOL to buy the curve's remaining real_token at its virtual reserves (constant product) + fee estimate.
+    fee_bps is an estimate (protocol + creator); the tx caps the spend with max_sol_cost."""
+    vt, vq, rt = curve["virtual_token"], curve["virtual_quote"], curve["real_token"]
+    if rt <= 0 or vt <= rt:
+        return {"tokens": 0, "lamports": 0, "with_fee": 0}
+    lam = vq * rt // (vt - rt) + 1
+    return {"tokens": rt, "lamports": lam, "with_fee": lam * (10_000 + fee_bps) // 10_000}
+
+
+def complete_crank_buy_ixs(builder, acc, st, creator, fee_recipient, complete_amount, complete_max_sol,
+                           lamports, min_out, micro, cu, tip=None):
+    """ONE tx: [advance?] + budget + [tip] + completing curve buy + MigrateV2 + pool buy (Jerome 12-16: buy the
+    last step of the curve, crank it and buy behind it atomically, so no one watching for completed curves
+    can crank in between). Atomic everywhere, also on the non-Jito routes."""
+    head_n = (1 if builder.nonce_pub else 0) + 2 + (1 if tip else 0)
+    ixs = crank_buy_ixs(builder, acc, st, lamports, min_out, micro, cu, tip=tip)
+    cb = curve_buy_ix(acc["base_mint"], builder.me, creator, fee_recipient, complete_amount, complete_max_sol,
+                      base_prog=acc["base_token_program"])
+    return ixs[:head_n] + [cb] + ixs[head_n:]
+
+
 def crank_buy_ixs(builder, acc, st, lamports, min_out, micro, cu, tip=None):
     """[advance nonce?] + budget + [tip] + MigrateV2 + creation_probe's buy (ATAs, wrap, swap, unwrap).
     Without a nonce on the builder the advance is left out (dry runs / simulation)."""
@@ -139,12 +192,15 @@ def crank_buy_ixs(builder, acc, st, lamports, min_out, micro, cu, tip=None):
     return ixs + buy[3:]  # drop buy's advance + its 2 budget ixs (ours come first)
 
 
-def alt_static(glob: dict, withdraw_authority: str, me: str, tips=()) -> list:
+def alt_static(glob: dict, withdraw_authority: str, me: str, tips=(), extra=()) -> list:
     """Accounts for the box's address lookup table: everything in the crank+buy tx that is not a mint/pool account
     and not an invoked program id (invoked programs must stay static keys). Same for every graduation."""
     out = [TOKEN_2022, RENT, pump_global(), withdraw_authority, cp.pda([b"__event_authority"], PUMP),
            cp.EVENT_AUTHORITY, cp.GLOBAL_CONFIG, WSOL, cp.FEE_CONFIG, cp.FEE_PROGRAM, cp.GLOBAL_VOLUME,
-           cp.pda([b"user_volume_accumulator", cp.key(me)], PUMP_AMM), cp.ata(me, TOKEN, WSOL)]
+           cp.pda([b"user_volume_accumulator", cp.key(me)], PUMP_AMM), cp.ata(me, TOKEN, WSOL),
+           # completing curve buy (pump side)
+           cp.pda([b"global_volume_accumulator"], PUMP), cp.pda([b"user_volume_accumulator", cp.key(me)], PUMP),
+           cp.pda([b"fee_config", cp.key(PUMP)], cp.FEE_PROGRAM)] + list(extra)
     for r in list(glob.get("protocol_recipients") or []) + list(glob.get("buyback_recipients") or []):
         out += [r, cp.ata(r, TOKEN, WSOL)]
     out += list(tips)
