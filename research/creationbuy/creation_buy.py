@@ -35,7 +35,11 @@ Untouched pools, mid-to-mid: a hypothesis only (CLAUDE.md conventions). The crea
 pay the biggest Jito tips; the dip runner's live trades lost ~29% true net per trade at 0.5% of pool.
 
     python research/creationbuy/creation_buy.py --flows ./flows-cache.jsonl [more.jsonl ...] \
-        [--pulled pulled_all.json] > creation.out
+        [--pulled pulled_all.json] [--holds 2,3,4] > creation.out
+
+12-16 (Jerome: "does sniping the graduation work?"): the same rows on graduated pumpswap pools, the pump.fun
+migration tx being the creation tx (research/gradflows/fetch_grad.py -> flows-grad.jsonl, first 180 s):
+    python research/creationbuy/creation_buy.py --flows flows-grad.jsonl --holds 2,3,4,10,25,75,150 > gradsnipe.out
 """
 from __future__ import annotations
 
@@ -344,13 +348,20 @@ def render(results, skips, per_file, n_pulled):
 
 
 def main(argv=None):
+    global HOLD
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--flows", nargs="+", required=True)
     ap.add_argument("--pulled", help="json {pool: pulled_ts or 0} (step 19a pulled_all.json)")
+    ap.add_argument("--holds", default=str(HOLD),
+                    help="comma list of holds in slots, one report each (12-16, graduation snipe: 2,3,4,10,25,75,150)")
     a = ap.parse_args(argv)
     pulled = json.load(open(a.pulled)) if a.pulled else {}
-    results, skips, per_file = run(a.flows, pulled)
-    print(render(results, skips, per_file, sum(1 for v in pulled.values() if v)), flush=True)
+    for h in [int(x) for x in a.holds.split(",") if x.strip()]:
+        HOLD = h
+        results, skips, per_file = run(a.flows, pulled)
+        print(f"######## hold {h} slots (~{h * SLOT_S:.1f} s)", flush=True)
+        print(render(results, skips, per_file, sum(1 for v in pulled.values() if v)), flush=True)
+        print("", flush=True)
     return 0
 
 
