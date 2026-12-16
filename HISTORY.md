@@ -2,6 +2,10 @@
 
 Full dated status history of this repo, moved verbatim out of CLAUDE.md on 2026-11-28 to keep CLAUDE.md small. Newest entries first. Add detailed entries here; keep only a short summary in CLAUDE.md "Current state".
 
+## 2026-12-16 05:05 UTC: hundredx drained-pool rule
+
+Debug of 2cKp3BkHut / CCc7NRJnuE: p0 was fine (ratio mode, anchor matched GT p0). Both pools were LP-withdrawn: token vault ~2.5e-5 tokens against 0.044 / 6e-5 SOL, so quote/token priced 2.7e9x. CCc7 was already closed 0 by the 5% quote rule; 2cKp kept 66% of its (dust) SOL. New rule (hx.py md5 bed18c4c): close 0 also when token x quote < 5% of the checkpoint product (`DEAD_K_FRAC`; swaps keep the product). GT's 4e7x on CCc7 is the same artifact in GT data: report --src any lets Helius win. Test fake pools now constant-product.
+
 ## 2026-12-16 05:00 UTC: hundredx outcome-helius probe 20
 
 Probe (20 pools): Helius agrees with GeckoTerminal where both have data (0.22 vs 0.26x, 0.08 vs 0.11x, 0.22 vs 0.43x); pulled pools read 0 (GT 0.01-0.03x). Dputayew (GT 3x) was 'novault': vaults held by an authority (Raydium-style) were found at the anchor, but its 5 newest txs don't show them, so hel_path quit. Fix (hx.py md5 7ee06042): only novault when neither anchor nor newest txs show the vaults; t_last from the newest tx; samples find the last swap. Open: 2cKp3BkHut 2.7e9x (Helius) and CCc7NRJnuE 4e7x (GT) = broken checkpoint price p0 on some rows; debug trace pending before the full run.

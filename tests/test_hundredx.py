@@ -148,8 +148,12 @@ def test_outcome_helius_path_and_report(tmp_path, monkeypatch, capsys):
             failed = dict(_fake_tx(t, pool, r["mint"], 1.0, 1e9), meta={"err": "x", "postTokenBalances": []})
             if pool == rows[1]["pool"]:  # dust pool (0.005 SOL, priced like GT) drained after day 10
                 sol = 0.005 if k <= 10 else 0.0001
-                return [failed, _fake_tx(t, pool, r["mint"], 1e6 / (1 + k) * sol / 0.005, sol)]
-            return [failed, _fake_tx(t, pool, r["mint"], 1e6 / (1 + k), 1000.0)]  # price x(1+k): 21x by day 20
+                g = (1 + k) ** 0.5  # constant product: price x(1+k) = tokens / g, quote x g
+                return [failed, _fake_tx(t, pool, r["mint"], 1e6 / g * sol / 0.005, sol * g)]
+            if len(rows) > 2 and pool == rows[2]["pool"] and k > 5:  # LP withdrawn: ~0 tokens vs 66% of the SOL
+                return [failed, _fake_tx(t, pool, r["mint"], 2.5e-5, 660.0)]
+            g = (1 + k) ** 0.5  # price x(1+k): 21x by day 20, constant product
+            return [failed, _fake_tx(t, pool, r["mint"], 1e6 / g, 1000.0 * g)]
     monkeypatch.setattr(hx, "Hel", FakeHel)
     monkeypatch.setattr(hx, "sol_usd_daily", lambda: {})
     monkeypatch.setattr(hx.time, "time", lambda: rows[-1]["created_ts"] + 60 * hx.DAY)
@@ -164,6 +168,10 @@ def test_outcome_helius_path_and_report(tmp_path, monkeypatch, capsys):
     r1 = next(r for r in recs if r["pool"] == rows[1]["pool"])  # dust is priced, the drain closes it at 0
     p1 = float(rows[1]["p0"])
     assert abs(max(c[4] for c in r1["c"]) / p1 - 11) < 0.5 and r1["c"][-1][4] == 0
+    if len(rows) > 2:  # emptied token side must close at 0, never billions of x
+        r2 = next(r for r in recs if r["pool"] == rows[2]["pool"])
+        p2 = float(rows[2]["p0"])
+        assert max(c[4] for c in r2["c"]) / p2 < 10 and r2["c"][-1][4] == 0
     n = len(seen)
     hx.main(["outcome-helius", "--dir", str(tmp_path)])  # resume: nothing refetched
     assert len(seen) == n

@@ -415,6 +415,10 @@ QUOTES = {SOL_MINT: "SOL", "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v": "USD"
           "Es9vMFrzaCERmJfrF4H2FYD4KCoNkY11McCe8BenwNYB": "USD"}
 HEL_CREDITS = 10  # getTransactionsForAddress, as booked by tradingbot/data/helius.py (HISTORY_CREDITS_PER_100)
 DEAD_FRAC = 0.05  # quote reserve below this share of the checkpoint (or first read) quote reserve = pulled: close 0
+# reserve product (token x quote) below this share of the checkpoint product = liquidity withdrawn: close 0. Swaps keep
+# the product (fees raise it); an LP pull that empties the token side leaves a few lamports of SOL against ~0 tokens,
+# which priced as quote/token reads as billions of x (12-16 probe: 2cKp 2.7e9x, CCc7)
+DEAD_K_FRAC = 0.05
 # (12-16: an absolute $500 floor zeroed every probe pool: many graduation pools hold only dust SOL, GT prices them too)
 
 
@@ -548,13 +552,13 @@ def find_vaults(tx, pool, mint):
 
 
 def vault_px(tx, vaults):
-    """(quote per token, quote reserve) after this tx, None if a vault isn't in it."""
+    """(quote per token, quote reserve, token reserve) after this tx, None if a vault isn't in it."""
     tv, qv, _ = vaults
     got = {b["acct"]: b["amt"] for b in _bal(tx)}
     if tv not in got or qv not in got:
         return None
     t, qq = got[tv], got[qv]
-    return (qq / t if t > 0 else 0.0), qq
+    return (qq / t if t > 0 else 0.0), qq, t
 
 
 def sol_usd_daily():
@@ -630,7 +634,7 @@ def hel_path(h, pool, mint, ck, p0, now, sol):
     # newest txs may not show the vaults (non-swap txs that only list the pool): keep the newest tx time and let the
     # daily samples find the last swap
     t_last = float((last or lasts[0]).get("blockTime") or now)
-    ref = {"q": a[1] if a else None}  # quote reserve the pull test compares against
+    ref = {"q": a[1] if a else None, "k": a[1] * a[2] if a else None}  # reserves the pull tests compare against
     q0_usd = a[1] * _qusd(kind, ck, sol) if (a and (kind != "SOL" or sol)) else None
     if h.debug:
         print(f"  anchor px {a} q0 {q0:.6g} mode {mode} p0 {p0:.6g} quote at checkpoint "
@@ -640,14 +644,14 @@ def hel_path(h, pool, mint, ck, p0, now, sol):
         v = vault_px(tx, vaults)
         if v is None:
             return None
-        px, qres = v
+        px, qres, tres = v
         qu = _qusd(kind, t, sol)
         if h.debug:
             print(f"    t {int(t)} tx {tx.get('blockTime')} px {px:.6g} quote {qres:.6g} x ${qu:.0f} -> "
                   f"{p0 * px * qu / q0 / p0 if q0 else 0:.3f}x p0", flush=True)
         if ref["q"] is None:
-            ref["q"] = qres
-        if px <= 0 or qres < DEAD_FRAC * ref["q"]:  # LP pulled / drained
+            ref["q"], ref["k"] = qres, qres * tres
+        if px <= 0 or qres < DEAD_FRAC * ref["q"] or qres * tres < DEAD_K_FRAC * ref["k"]:  # LP pulled / drained
             return 0.0
         return p0 * px * qu / q0
     c = []
