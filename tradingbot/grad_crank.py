@@ -244,15 +244,23 @@ def _sigs_from_events(path, n=5):
     return out[-n:]
 
 
+def _kp(p):
+    """The probe's signer (GradProbe keeps it on its builder, p.b.kp)."""
+    kp = getattr(p, "kp", None) or getattr(getattr(p, "b", None), "kp", None)
+    if kp is None:
+        raise RuntimeError("probe has no keypair (expected p.b.kp)")
+    return kp
+
+
 def cmd_accounts(p, mint):
     g = parse_pump_global(p.account(pump_global()))
-    acc = derive(mint, str(p.kp.pubkey()), g["withdraw_authority"])
+    acc = derive(mint, str(_kp(p).pubkey()), g["withdraw_authority"])
     print(json.dumps({"global": g, "accounts": acc}, indent=1))
 
 
 def cmd_selftest(args):
     gp, p = _probe()
-    me = str(p.kp.pubkey())
+    me = str(_kp(p).pubkey())
     graw = p.account(pump_global())
     g = parse_pump_global(graw)
     print(f"pump global {pump_global()}: {g}")
@@ -292,14 +300,14 @@ def cmd_selftest(args):
     cur = parse_curve(p.account(acc["bonding_curve"])) or {}
     glob = p.refresh_global(force=True)
     st = gp.state_for(event_for(acc), glob, cur.get("creator") or me, base_prog, 67.4e9, 2.069e14)
-    b = cp.Builder(p.kp, None)
+    b = cp.Builder(_kp(p), None)
     tip = (cp.SENDER_TIPS[0], int(0.001 * 1e9))
     full = crank_buy_ixs(b, acc, st, int(0.01 * 1e9), 1, 1_000_000, 400_000, tip=tip)
     bh = p.latest_blockhash()
-    raw_size = compile_tx(p.kp, full, bh)[2]
+    raw_size = compile_tx(_kp(p), full, bh)[2]
     fake_alt = lookup_table(cp.SYSTEM, alt_static(glob, g["withdraw_authority"], me, cp.SENDER_TIPS))
-    b_n = cp.Builder(p.kp, cp.SYSTEM)  # size with a nonce advance too (address doesn't change the size)
-    alt_size = compile_tx(p.kp, crank_buy_ixs(b_n, acc, st, int(0.01 * 1e9), 1, 1_000_000, 400_000, tip=tip), bh,
+    b_n = cp.Builder(_kp(p), cp.SYSTEM)  # size with a nonce advance too (address doesn't change the size)
+    alt_size = compile_tx(_kp(p), crank_buy_ixs(b_n, acc, st, int(0.01 * 1e9), 1, 1_000_000, 400_000, tip=tip), bh,
                           [fake_alt])[2]
     print(f"crank+buy tx: {len(full)} ixs, {raw_size} bytes without a lookup table, {alt_size} bytes with nonce + "
           f"lookup table (limit {TX_LIMIT}) -> {'fits' if alt_size <= TX_LIMIT else 'TOO BIG'}")

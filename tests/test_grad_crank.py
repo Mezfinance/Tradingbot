@@ -80,3 +80,13 @@ def test_unsigned_tx_and_curve_parse():
     g[113:145] = cp.key(WA)
     g[145] = 1
     assert gc.parse_pump_global(bytes(g))["withdraw_authority"] == WA
+
+
+def test_signer_from_real_gradprobe():
+    # 12-16 box crash: selftest read p.kp, but GradProbe keeps the signer on p.b.kp
+    kp = _kp()
+    p = gp.GradProbe(kp, "http://x", [], os.devnull, log=lambda *a: None)
+    assert gc._kp(p) is kp
+    acc = gc.derive(MINT, str(gc._kp(p).pubkey()), WA)
+    assert acc["user"] == str(kp.pubkey())
+    assert "p.kp" not in open(gc.__file__).read()

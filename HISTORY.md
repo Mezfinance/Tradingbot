@@ -2,6 +2,10 @@
 
 Full dated status history of this repo, moved verbatim out of CLAUDE.md on 2026-11-28 to keep CLAUDE.md small. Newest entries first. Add detailed entries here; keep only a short summary in CLAUDE.md "Current state".
 
+### 2026-12-16 ~23:45 UTC: grad_crank selftest crash fix
+
+Jerome's box selftest crashed at `me = str(p.kp.pubkey())` ('GradProbe' object has no attribute 'kp'): GradProbe keeps its signer on its builder (`p.b.kp`). `grad_crank._kp(p)` now returns it for selftest, accounts and every Builder / compile_tx call; new test builds a real GradProbe and checks the signer (tests/test_grad_crank.py, 6 pass). grad_crank.py md5 f0508bdb. Full suite: 1 unrelated failure (tests/test_shortbook_vault.py::test_queued_exit_pulls_free_usdc_converts_usdt_and_settles_later), files untouched here.
+
 ### 2026-12-16 ~22:45 UTC: graduation crank builder (Jerome: race the crank)
 Study thread verdict relayed: behind the big first buy everything loses (5 SOL +5 min -3.5% median); only landing ahead of it pays (+15% median separate-wallet class, tip not counted). Jerome 22:38 UTC: "We're doing it, without risk there's no reward". New target: crank pump.fun MigrateV2 ourselves at curve completion with our buy in the same tx, 5 SOL class, sell at +5 min. Risks noted: the big buy shares a Jito bundle with the migration in 98/121 (winning the crank may revert it), rivals fail 79/179, completion->migration 0 slots in 118/179. Built `tradingbot/grad_crank.py` (md5 539473bd) from the pump IDL (github pump-fun/pump-public-docs): 27-account MigrateV2, only signer `user`, all PDAs from the mint (pump global 4wTV1Ymi.., event authority Ce6TQqeH.., pump_amm global config / event authority match creation_probe constants); crank+buy one tx is 1,530 bytes (1,604 with nonce) raw, 1,144 with a 55-account lookup table; box `selftest` compares real migrations' accounts and simulates MigrateV2 alone. Tests `tests/test_grad_crank.py` (5). Nothing sends.
 ### 2026-12-16 ~22:45 UTC: graduation crank race decided + gradcheck --rebuy
@@ -63,6 +67,7 @@ Jerome's gradsnipe.out (244 of 300 pools with a creation tx, 130 >= 20 SOL at en
 
 ### 2026-12-16 ~13:20 UTC: graduation snipe test (creation_buy --holds)
 Jerome: "does sniping the graduation work?" Nothing earlier priced it: hx rows start 60 min after graduation, the creation-slot test (12-06) was hand-made pools only, and the 12-04 gradflows file (300 graduated pools, first 180 s per tx, `/data/gradflows/flows-grad.jsonl`, Jerome's Mac) was only used for clock buys. `research/creationbuy/creation_buy.py` (md5 30b65321) gained `--holds` (one report per hold; default 2 = old output). Graduation pools: the migration tx is the deposit into empty vaults, so `N best` = right behind the migration, `N+1` = front of the next slot. Mac run `--holds 2,3,4,10,25,75,150 > gradsnipe.out`. Results pending. A send fee of ~0.0025 SOL is ~0.6% extra on the 0.5%-of-pool row (~85 SOL pools).
+
 
 
 ## 2026-12-16 ~12:35 UTC: 100x / 10x filter study RESULT (hx.py, Helius outcomes): no filter, CLOSED
