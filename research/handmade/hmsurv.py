@@ -317,7 +317,8 @@ def stage_outcome(a):
     todo = [p for p in want if p["pool"] not in done]
     print(f"survivors >= {a.min_age_h} h: {len(want)}, done {len(done)}, to fetch {len(todo)} "
           f"(~{len(todo)*a.pace/3600:.1f} h)", flush=True)
-    cool, errs = 60, 0
+    cool, errs, ok_run = 60, 0, 0
+    pace = a.pace
     with open(path, "a") as fh:
         for i, p in enumerate(todo):
             while True:
@@ -325,10 +326,15 @@ def stage_outcome(a):
                     c = gt_daily(p["pool"], p["token_mint"])
                     rec = {"pool": p["pool"], "status": "ok" if c else "empty", "c": c}
                     cool, errs = 60, 0
+                    ok_run += 1
+                    if ok_run >= 100 and pace > a.pace:  # 100 clean calls: speed back up 10%
+                        pace, ok_run = max(a.pace, pace * 0.9), 0
                     break
                 except urllib.error.HTTPError as e:
                     if e.code == 429:
-                        print(f"  429: waiting {cool} s", flush=True)
+                        # shared egress IPs: slow the steady pace too, not just this one wait
+                        pace, ok_run = min(a.max_pace, pace * 1.5), 0
+                        print(f"  429: waiting {cool} s, pace now {pace:.1f} s/pool", flush=True)
                         time.sleep(cool)
                         cool = min(cool * 2, 900)
                         continue
@@ -348,8 +354,8 @@ def stage_outcome(a):
             fh.flush()
             if i % 25 == 0:
                 os.fsync(fh.fileno())
-                print(f"  {i+1}/{len(todo)} {time.strftime('%H:%M:%S')}", flush=True)
-            time.sleep(a.pace)
+                print(f"  {i+1}/{len(todo)} {time.strftime('%H:%M:%S')} pace {pace:.1f} s", flush=True)
+            time.sleep(pace)
     print("outcome done", flush=True)
 
 
@@ -554,6 +560,7 @@ def main(argv=None):
     o.add_argument("--dir", default="/tmp/hm")
     o.add_argument("--pace", type=float, default=2.2)
     o.add_argument("--min-age-h", type=float, default=24)
+    o.add_argument("--max-pace", type=float, default=20)
     r = sp.add_parser("report")
     r.add_argument("--dir", default="/tmp/hm")
     r.add_argument("--fee", type=float, default=0.02)
