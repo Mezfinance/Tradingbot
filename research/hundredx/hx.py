@@ -449,6 +449,7 @@ class Hel:
             opts["filters"] = {"blockTime": {"lte": int(lte)}}
         body = json.dumps({"jsonrpc": "2.0", "id": 1, "method": "getTransactionsForAddress",
                            "params": [pool, opts]}).encode()
+        t_call = time.time()
         for attempt in range(8):
             with self.lock:
                 if self.max_credits and self.credits + HEL_CREDITS > self.max_credits:
@@ -469,25 +470,36 @@ class Hel:
                     with self.lock:
                         self.r429 += 1
                         self.gap = min(self.gap * 1.3, 2.0)
+                    self._warn(attempt, pool, lte, "HTTP 429")
                     time.sleep(2 * (attempt + 1))
                     continue
                 if e.code in (401, 402, 403):
                     raise SystemExit(f"Helius HTTP {e.code} (key or credits)")
+                self._warn(attempt, pool, lte, f"HTTP {e.code}")
                 time.sleep(3 * (attempt + 1))
                 continue
-            except Exception:  # noqa: BLE001 (network: retry)
+            except Exception as e:  # noqa: BLE001 (network: retry)
+                self._warn(attempt, pool, lte, f"{type(e).__name__}: {e}")
                 time.sleep(3 * (attempt + 1))
                 continue
             if "error" in res:
+                self._warn(attempt, pool, lte, f"rpc error {res.get('error')}")
                 time.sleep(2 * (attempt + 1))
                 continue
             data = [t for t in (res.get("result") or {}).get("data") or []
                     if lte is None or (t.get("blockTime") or 0) <= lte]
             if self.debug:
-                print(f"    call lte={lte} -> {len(data)} txs, blockTimes "
+                print(f"    call lte={lte} -> {len(data)} txs in {time.time() - t_call:.1f} s, blockTimes "
                       f"{[t.get('blockTime') for t in data][:5]}", flush=True)
             return data
-        raise RuntimeError("helius call failed 8 times")
+        raise RuntimeError(f"helius call failed 8 times ({pool[:10]} lte={lte})")
+
+    def _warn(self, attempt, pool, lte, why):
+        """Every failed attempt in debug mode, else from the 3rd one: retries used to be silent (12-16 the debug
+        run sat after the anchor line with no output). The key is scrubbed from the text."""
+        if self.debug or attempt >= 2:
+            print(f"    WARN helius attempt {attempt + 1}/8 {pool[:10]} lte={lte}: "
+                  f"{str(why).replace(self.key, '***')[:300]}", file=sys.stderr, flush=True)
 
 
 def _bal(tx):
@@ -637,7 +649,10 @@ def hel_path(h, pool, mint, ck, p0, now, sol):
             return 0.0
         return p0 * px * qu / q0
     c = []
-    for k in sample_days((min(t_last, now) - ck) / DAY):
+    days = sample_days((min(t_last, now) - ck) / DAY)
+    if h.debug:
+        print(f"  sampling {len(days)} days: {days}", flush=True)
+    for k in days:
         t = ck + k * DAY
         tx = pick(h.tx_at(pool, lte=t))
         if tx is None:
@@ -697,8 +712,14 @@ def stage_outcome_helius(a):
         sol = sol_usd_daily()
         for pool, mint, ck, p0 in todo:
             print(f"== {pool} mint {mint}", flush=True)
-            rec = hel_path(h, pool, mint, ck, p0, time.time(), sol)
-            print(f"  -> {rec['status']} {len(rec['c'])} closes: "
+            t0 = time.time()
+            try:
+                rec = hel_path(h, pool, mint, ck, p0, time.time(), sol)
+            except Exception:  # noqa: BLE001 (debug: show it and go on to the next pool)
+                import traceback
+                traceback.print_exc()
+                continue
+            print(f"  -> {rec['status']} {len(rec['c'])} closes in {time.time() - t0:.0f} s: "
                   f"{[round(x[4] / p0, 3) for x in rec['c']]}", flush=True)
         print(f"credits {h.credits}", flush=True)
         return
@@ -719,8 +740,9 @@ def stage_outcome_helius(a):
             pool, mint, ck, p0 = item
             try:
                 rec = hel_path(h, pool, mint, ck, p0, now, sol)
-            except RuntimeError as e:
-                rec = {"status": "error", "c": [], "why": str(e)}
+            except Exception as e:  # noqa: BLE001 (one bad pool must not stop the run; logged, retried next run)
+                rec = {"status": "error", "c": [], "why": f"{type(e).__name__}: {e}"[:300]}
+                print(f"  ERROR {pool[:10]} {rec['why']}", file=sys.stderr, flush=True)
             rec.update(pool=pool, t=now, src="helius")
             with lock:
                 fh.write(json.dumps(rec, separators=(",", ":")) + "\n")
