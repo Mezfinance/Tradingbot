@@ -57,11 +57,19 @@ def test_export_outcome_report(tmp_path, capsys):
         for r in rows:
             ck = r["created_ts"] + 3600
             peak = 150.0 if winners[r["pool"]] else 1.5
-            c = [[ck + 86400 * d, 1, peak, 0.5, peak if d == 2 else 1.0, 10] for d in range(1, 5)]
+            c = [[ck + 86400 * d, 1, peak, 0.5, peak if d == 2 else 1.0, 5000] for d in range(1, 5)]
             fh.write(json.dumps({"pool": r["pool"], "status": "ok", "t": ck + 20 * 86400, "c": c}) + "\n")
         fh.write('{"pool": "torn')  # a crash mid-line must not break the reader
+    with open(tmp_path / "outcomes.jsonl", "a") as fh:  # GT drained-pool print on dust volume, and an absurd path
+        ck = rows[0]["created_ts"] + 3600
+        fh.write("\n" + json.dumps({"pool": rows[0]["pool"], "status": "ok", "t": ck + 20 * 86400,
+                                    "c": [[ck + 86400, 1, 1, 1, 1.0, 5000], [ck + 2 * 86400, 1, 4e7, 1, 4e7, 3]]}))
+        ck = rows[1]["created_ts"] + 3600
+        fh.write("\n" + json.dumps({"pool": rows[1]["pool"], "status": "ok", "t": ck + 20 * 86400,
+                                    "c": [[ck + 86400, 1, 9e5, 1, 9e5, 1e6]]}) + "\n")
     hx.main(["report", "--dir", str(tmp_path), "--age", "60", "--min-n", "10"])
     out = capsys.readouterr().out
+    assert "GT DUST: 1" in out and "SUSPECT: 1" in out and rows[1]["pool"][:10] in out.split("SUSPECT")[1]
     assert "BASE RATES" in out and "RULES picked on H1" in out and "SHUFFLED-LABEL" in out
     assert "buy" in out.split("RULES picked on H1")[1].split("\n")[3]  # planted factor is the top rule
 
@@ -173,6 +181,7 @@ def test_outcome_helius_path_and_report(tmp_path, monkeypatch, capsys):
         p2 = float(rows[2]["p0"])
         assert max(c[4] for c in r2["c"]) / p2 < 10 and r2["c"][-1][4] == 0
     n = len(seen)
+    assert n < len(rows) * (2 + 19)  # quiet stretches answered from earlier results, not one call per sample day
     hx.main(["outcome-helius", "--dir", str(tmp_path)])  # resume: nothing refetched
     assert len(seen) == n
     capsys.readouterr()

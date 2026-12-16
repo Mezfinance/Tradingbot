@@ -2,6 +2,10 @@
 
 Full dated status history of this repo, moved verbatim out of CLAUDE.md on 2026-11-28 to keep CLAUDE.md small. Newest entries first. Add detailed entries here; keep only a short summary in CLAUDE.md "Current state".
 
+## 2026-12-16 05:15 UTC: hundredx probe 2 + credit cache + report dust filters
+
+Probe 2 (20 pools, 2,220 credits = ~111/pool, ~3.1M projected over 28.7k = over the 3M cap): Dputayew now ok (12 closes), 2cKp ends 0. Helius vs GT disagree on 8Xk (GT 11.65x vs 0.60x: pool already drained at the checkpoint, 1.1 tokens vs 0.0003 SOL, both numbers noise), Dpu (3.04 vs 1.03), HTrx (0.63 vs 0.05), 48Np (0.37 vs 0.07): Helius samples at checkpoint + k days, GT closes at UTC midnight, so short spikes can differ; HTrx/48Np to be traced. hx.py md5 fbddf5ed: (1) samples reuse earlier call results (each result = all txs between its oldest tx and its lte), synthetic quiet pool 27 -> 4 calls; (2) report --min-liq 2000 (GT liq0 or 2x Helius q0_usd) drops pools drained at the checkpoint, --gt-min-vol 1000 cuts a GT path at its first dust-volume candle, --max-mult 5000 lists SUSPECT rows and leaves them out. GT shards (Mac 0/4, hx 1/4, hx2, hx3) not needed once Helius covers every pool.
+
 ## 2026-12-16 05:05 UTC: hundredx drained-pool rule
 
 Debug of 2cKp3BkHut / CCc7NRJnuE: p0 was fine (ratio mode, anchor matched GT p0). Both pools were LP-withdrawn: token vault ~2.5e-5 tokens against 0.044 / 6e-5 SOL, so quote/token priced 2.7e9x. CCc7 was already closed 0 by the 5% quote rule; 2cKp kept 66% of its (dust) SOL. New rule (hx.py md5 bed18c4c): close 0 also when token x quote < 5% of the checkpoint product (`DEAD_K_FRAC`; swaps keep the product). GT's 4e7x on CCc7 is the same artifact in GT data: report --src any lets Helius win. Test fake pools now constant-product.

@@ -598,6 +598,10 @@ def hel_path(h, pool, mint, ck, p0, now, sol):
     if not lasts:
         return {"status": "empty", "c": []}
     anchors = h.tx_at(pool, lte=ck)
+    # every call returns the newest txs <= its lte with nothing missing between them, so a later sample time t that
+    # falls inside an earlier result (oldest tx < t <= lte) is answered from it without a call: quiet pools used to
+    # spend one call per sample day on the same old tx (12-16 probe ~111 credits/pool)
+    seen = [(float("inf"), lasts), (ck, anchors)]
     vaults = None
     for tx in [t for t in anchors + lasts if (t.get("meta") or {}).get("err") is None] + anchors + lasts:
         vaults = find_vaults(tx, pool, mint)
@@ -658,9 +662,21 @@ def hel_path(h, pool, mint, ck, p0, now, sol):
     days = sample_days((min(t_last, now) - ck) / DAY)
     if h.debug:
         print(f"  sampling {len(days)} days: {days}", flush=True)
+    def at(t):
+        for lte, res in seen:
+            ok = [x for x in res if x.get("blockTime") is not None]
+            if lte >= t and ok and ok[-1]["blockTime"] < t:
+                cand = [x for x in ok if x["blockTime"] <= t and (x.get("meta") or {}).get("err") is None
+                        and vault_px(x, vaults) is not None]
+                if cand:
+                    h.cached = getattr(h, "cached", 0) + 1
+                    return cand[0]
+        res = h.tx_at(pool, lte=t)
+        seen.append((t, res))
+        return pick(res)
     for k in days:
         t = ck + k * DAY
-        tx = pick(h.tx_at(pool, lte=t))
+        tx = at(t)
         if tx is None:
             continue
         cl = close(tx, t)
@@ -809,7 +825,7 @@ def build(a):
         for r in read_jsonl(op):  # Helius files are read last, so a Helius path wins over a GT one
             if r.get("status") in ("ok", "empty", "404") or r["pool"] not in oc:
                 oc[r["pool"]] = r
-    out, n_all, n_miss = [], 0, 0
+    out, n_all, n_miss, n_gtdust, suspect, n_dust = [], 0, 0, [0], [], [0]
     for r in rows:
         n_all += 1
         o = oc.get(r.get("out_pool") or r["pool"])
@@ -829,6 +845,30 @@ def build(a):
         fetched = o["t"] if o else ck + DAY
         r["_age_days"] = (fetched - ck) / DAY
         c = [x for x in (o["c"] if o else []) if x[0] > ck]  # daily candles that start after the checkpoint
+        q0u = (o or {}).get("q0_usd")
+        try:
+            liq0 = float(r.get("liq0") or 0)
+        except (TypeError, ValueError):
+            liq0 = 0.0
+        if a.min_liq > 0 and ((r.get("liq0") is not None and liq0 < a.min_liq)
+                              or (q0u is not None and 2 * q0u < a.min_liq)):
+            n_dust[0] += 1  # pool already drained at the checkpoint (8Xk: 1.1 tokens vs $0.03): any multiple is noise
+            continue
+        if o and o.get("src") != "helius" and a.gt_min_vol > 0:
+            # GT closes on a drained pool (LP pulled, a few lamports vs ~0 tokens) read as millions of x on dust
+            # volume (12-16 probe: CCc7 4e7x): a GT candle counts only with real volume, and stops counting after
+            # the first dust candle (the pool is dead from there)
+            keep = []
+            for x in c:
+                if len(x) < 6 or float(x[5] or 0) < a.gt_min_vol:
+                    n_gtdust[0] += 1
+                    break
+                keep.append(x)
+            c = keep
+        b_hi0 = max([float(r.get("best_mult") or 1)] + [float(x[2]) / p0 for x in c])
+        if b_hi0 > a.max_mult:  # implausible: keep the row out of the labels, list it for a manual check
+            suspect.append((b_hi0, r["pool"], (o or {}).get("src") or ("gt" if o else "24h label")))
+            continue
         b_hi, b_cl = float(r.get("best_mult") or 1), float(r.get("best_close_mult") or 1)
         for name, h in (("7", 7), ("30", 30), ("td", 10 ** 6)):
             w = [x for x in c if x[0] <= ck + h * DAY]
@@ -837,6 +877,16 @@ def build(a):
         r["_c"] = c
         r["_p0"] = p0
         out.append(r)
+    if n_dust[0]:
+        print(f"DUST POOLS: {n_dust[0]} rows left out: liquidity at the checkpoint under ${a.min_liq:,.0f} "
+              f"(GT liq0, or 2x the Helius quote reserve)")
+    if n_gtdust[0]:
+        print(f"GT DUST: {n_gtdust[0]} GT paths cut at their first candle under ${a.gt_min_vol:,.0f} volume "
+              f"(drained-pool prints)")
+    if suspect:
+        suspect.sort(reverse=True)
+        print(f"SUSPECT: {len(suspect)} rows with a best multiple > {a.max_mult:,.0f}x left out of every table "
+              f"(check by hand): " + ", ".join(f"{p[:10]} {m:,.0f}x ({src})" for m, p, src in suspect[:10]))
     if n_miss:
         print(f"OUTCOME COVERAGE: {n_all - n_miss}/{n_all} rows have daily candles or a settled 24 h label; "
               f"{n_miss} not fetched yet are left out (a fair sample: fetch order is pseudo-random)")
@@ -1098,6 +1148,12 @@ def main(argv=None):
     r.add_argument("--mcap-hi", type=float, default=0)
     r.add_argument("--src", default="any", choices=("any", "helius", "gt"), help="daily-path source (any = Helius wins)")
     r.add_argument("--keep-unfetched", action="store_true", help="keep rows without daily candles (24 h label only)")
+    r.add_argument("--gt-min-vol", type=float, default=1000,
+                   help="GT daily candle needs this USD volume to count; the path stops at the first one below")
+    r.add_argument("--min-liq", type=float, default=2000,
+                   help="leave out pools with less USD liquidity than this at the checkpoint (drained / dust)")
+    r.add_argument("--max-mult", type=float, default=5000,
+                   help="rows whose best multiple is above this are listed as SUSPECT and left out")
     a = ap.parse_args(argv)
     if a.cmd == "report" and a.fee is None:
         a.fee = 0.036 if a.universe == "curve" else 0.02  # pump.fun curve fees measured 12-05: 1.93% buy + 1.66% sell
