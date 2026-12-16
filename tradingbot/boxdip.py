@@ -236,6 +236,8 @@ def run_stats(ts: list[dict]) -> dict:
             "median_pct": 100 * (srt[len(srt) // 2] if len(srt) % 2 else (srt[len(srt) // 2 - 1] + srt[len(srt) // 2]) / 2) if srt else None,
             "win_pct": 100 * sum(x > 0 for x in tn) / len(tn) if tn else None,
             "best_pct": 100 * max(tn) if tn else None, "worst_pct": 100 * min(tn) if tn else None,
+            "mean_ex_trap_pct": (100 * sum(nt) / len(nt)) if (nt := [t["true_net"] for t in ld if t.get("true_net") is not None and not t.get("pulled")]) else None,
+            "n_ex_trap": len([t for t in ld if t.get("true_net") is not None and not t.get("pulled")]),
             "pulls": sum(pk), "pull_known": len(pk), "pull_pct": 100 * sum(pk) / len(pk) if pk else None,
             "land_n": _mean(land), "land_n1_pct": 100 * sum(x <= 1 for x in land) / len(land) if land else None,
             "send_land": _mean([t.get("land_slots") for t in ld]),

@@ -228,3 +228,5 @@ def test_per_run_stats_pulls_landing_and_holds(tmp_path, monkeypatch):
     assert abs(r1["size_sol"] - 0.2) < 1e-9
     assert r2["pulls"] == 1 and r2["pull_known"] == 2 and r2["holds"] == {"3": 1, "5+": 1}
     assert f["run_all"]["n"] == 4 and f["run_all"]["pulls"] == 2
+    assert abs(r1["mean_ex_trap_pct"] - 4.0) < 1e-9 and r1["n_ex_trap"] == 1
+    assert abs(r2["mean_ex_trap_pct"] - 10.0) < 1e-9
