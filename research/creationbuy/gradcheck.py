@@ -27,6 +27,12 @@ top crankers / buyers / pairs, separate buyers that also crank elsewhere.
 wallet's SOL change -> sold-out P&L, still-holding P&L at the last trade price. ~11-31 credits per buyer.
 
     python gradcheck.py --holds grholds.jsonl --timing-rows grtiming.jsonl > grholds.out
+
+12-16 --baseline OUT (Jerome: worth racing the crank?): per --timing row the pool's reserves after the migration
+(E0), after the first buy (E1) and at +5/+20/+60 min; prices a 5/20/50 SOL buy sold at once, all pools and per
+first-buy class (same wallet = the cranker chose to buy itself). ~32 credits per pool.
+
+    python gradcheck.py --baseline grbase.jsonl --timing-rows grtiming.jsonl > grbase.out
 """
 from __future__ import annotations
 
@@ -623,6 +629,103 @@ def hold_report(rows, span_h=24.0):
         f"{w[:8]} {len(v)} {sum(v):+.1f}" for w, v in sorted(byw.items(), key=lambda x: -len(x[1]))[:10]))
 
 
+def _pool_res(tx, pool):
+    """(quote SOL, tokens) held by token accounts owned by `pool` after `tx`."""
+    X = Y = 0.0
+    for b in ((tx or {}).get("meta") or {}).get("postTokenBalances") or []:
+        if b.get("owner") != pool:
+            continue
+        v = _amt(b)[3] or 0.0
+        if b.get("mint") == WSOL:
+            X += v
+        else:
+            Y += v
+    return X, Y
+
+
+BASE_MIN = (5, 20, 60)
+BASE_SOL = (5.0, 20.0, 50.0)
+
+
+def baseline_rows(trows, out, hl):
+    """ON CHAIN per --timing row: pool reserves after the migration tx (E0 = we crank and buy first), after the
+    first buy (E1 = the big buyer got in first and we buy behind it) and at +5 / +20 / +60 min after the migration
+    (last tx at or before, 10 credits each). ~32 credits per pool. Resumes from `out`."""
+    import json
+    done = {}
+    if os.path.exists(out):
+        for line in open(out):
+            try:
+                x = json.loads(line)
+                done[x["pool"]] = x
+            except ValueError:
+                pass
+    todo = [r for r in trows if r.get("mig_sig") and r["pool"] not in done]
+    print(f"{len(todo)} pools to read, {len(done)} saved in {out}", flush=True)
+    for j, r in enumerate(todo):
+        pool = r["pool"]
+        rec = {"pool": pool, "cls": r.get("cls"), "cranker": r.get("cranker"), "buy_sol": r.get("buy_sol")}
+        gt = lambda sig: hl._rpc("getTransaction",  # noqa: E731
+                                 [sig, {"encoding": "jsonParsed", "maxSupportedTransactionVersion": 1}], 1)
+        mt = gt(r["mig_sig"])
+        bt = gt(r["big_sig"]) if r.get("big_sig") else None
+        t0 = (mt or {}).get("blockTime")
+        rec["e0"] = _pool_res(mt, pool) if mt else None
+        rec["e1"] = _pool_res(bt, pool) if bt else None
+        rec["t0"] = t0
+        if t0:
+            for m in BASE_MIN:
+                tx = hl.last_before(pool, t0 + 60 * m)
+                rec[f"x{m}"] = _pool_res(tx, pool) if tx else None
+        with open(out, "a") as f:
+            f.write(json.dumps(rec) + "\n")
+        done[pool] = rec
+        if (j + 1) % 20 == 0:
+            print(f"  {j + 1}/{len(todo)}  credits ~{hl.credits_used}", flush=True)
+    return list(done.values())
+
+
+def _cp_trade(ent, ex, S):
+    """Buy S SOL into reserves `ent`, sell the tokens into reserves `ex` (1% fee each side). Return as a fraction."""
+    X0, Y0 = ent
+    X1, Y1 = ex
+    if X0 <= 0 or Y0 <= 0 or Y1 <= 0:
+        return None
+    tok = 0.99 * Y0 * S / (X0 + S)
+    return 0.99 * X1 * tok / (Y1 + tok) / S - 1.0
+
+
+def baseline_report(rows, fixed_sol=0.01):
+    import statistics
+    ok = [r for r in rows if r.get("e0") and r["e0"][0] > 1]
+    print(f"\n=== FIXED BUY BEHIND EVERY MIGRATION ({len(ok)} pools of {len(rows)} read)")
+    print("  E0 = our buy right after the migration (we crank and land first: ahead of the big first buy; optimistic,"
+          " the later path still holds that buy); E1 = right after the first buy (the big buyer beat us; pessimistic)."
+          f" Exit = whole bag sold at once into the pool's reserves at +min. Vault reserves, 1% fee per side,"
+          f" {fixed_sol} SOL fixed per trade; Jito tip to win the crank NOT included.")
+    groups = [("all", ok)] + [(f"cls {c}", [r for r in ok if r.get("cls") == c])
+                              for c in sorted({str(r.get("cls")) for r in ok}) if c != "None"]
+    for ent in ("e0", "e1"):
+        for m in BASE_MIN:
+            for S in BASE_SOL:
+                for name, g in groups:
+                    rs = []
+                    for r in g:
+                        if r.get(ent) and r.get(f"x{m}"):
+                            v = _cp_trade(r[ent], r[f"x{m}"], S)
+                            if v is not None:
+                                rs.append(v - fixed_sol / S)
+                    if len(rs) < 5:
+                        continue
+                    h = len(rs) // 2
+                    print(f"  {ent} +{m:2d}m {S:4.0f} SOL  {name:18s} n {len(rs):3d}  mean {100 * statistics.mean(rs):+7.1f}%"
+                          f"  median {100 * statistics.median(rs):+7.1f}%  win {100 * sum(x > 0 for x in rs) / len(rs):3.0f}%"
+                          f"  SOL/trade mean {S * statistics.mean(rs):+7.2f}"
+                          f"  ex-top3 mean {100 * statistics.mean(sorted(rs)[:-3]) if len(rs) > 5 else 0:+7.1f}%"
+                          f"  dead(<5% SOL) {sum(r[f'x{m}'][0] < 0.05 * r[ent][0] for r in g if r.get(ent) and r.get(f'x{m}'))}")
+            print()
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("pools", nargs="*")
@@ -638,8 +741,19 @@ def main(argv=None):
     ap.add_argument("--holds", default="", help="ON CHAIN: big first buyers' real sells to --span-h, saved here")
     ap.add_argument("--timing-rows", default="grtiming.jsonl", help="with --holds: rows written by --timing")
     ap.add_argument("--span-h", type=float, default=24.0)
+    ap.add_argument("--baseline", default="", help="ON CHAIN: fixed buy behind every migration, rows saved here")
     a = ap.parse_args(argv)
     pools = list(a.pools)
+    if a.baseline:
+        import json
+        key = os.environ.get("HELIUS_API_KEY", "")
+        if not key:
+            raise SystemExit("HELIUS_API_KEY is not set (main key only)")
+        hl = he.Helius(api_key=key)
+        trows = [json.loads(x) for x in open(a.timing_rows) if x.strip()]
+        baseline_report(baseline_rows(trows, a.baseline, hl))
+        print(f"\ncredits used this run ~{hl.credits_used}")
+        return 0
     if a.holds:
         import json
         key = os.environ.get("HELIUS_API_KEY", "")
