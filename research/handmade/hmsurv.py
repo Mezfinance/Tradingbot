@@ -18,7 +18,8 @@ Stages (each resumable; every result appended / written atomically as it lands):
            python hmsurv.py outcome --dir /tmp/hm [--pace 2.2]
   outcome-helius (12-16, GT ~1 pool/min) same daily closes from the pool's vault balances on Helius (MAIN key,
            needs research/hundredx/hx.py beside this file) -> DIR/outcomes_hel.jsonl; GT pools already fetched are kept
-           python hmsurv.py outcome-helius --dir /tmp/hm [--probe 20] [--max-credits 1000000] [--redo-gt]
+           python hmsurv.py outcome-helius --dir /tmp/hm [--probe 20] [--max-credits 100000] [--redo-gt]
+           (12-16: only pools survive-helius read alive at 24 h; --all-survivors = old chain-only set)
   survive-curve (12-16, Jerome: survival inside the first day, buy earlier?) reserves at 1 min .. 7 d for a fair
            sample of ALL pools + every 24 h survivor -> DIR/surv_curve.jsonl; curve-report = survival by age,
            P(alive 24 h | alive X), when pulls happen, payoff of buying every pool alive at X
@@ -303,11 +304,13 @@ def gt_daily(pool, mint, timeout=20):
     return sorted(rows, key=lambda x: x[0])
 
 
-def survivors(pools, chain, min_age_h):
+def survivors(pools, chain, min_age_h, only=None):
+    """Chain-stage survivors (alive, or dated dead >= min_age_h after creation). only = a set of pools to keep
+    (verified(): the pools survive-helius READ alive at 24 h)."""
     out = []
     for p in pools:
         c = chain.get(p["pool"])
-        if not c:
+        if not c or (only is not None and p["pool"] not in only):
             continue
         d = c.get("death_ts")
         if c["state"] == "alive" or (d and d >= p["t0"] + min_age_h * 3600):
@@ -319,7 +322,9 @@ def stage_outcome(a):
     pools = read_jsonl(os.path.join(a.dir, "pools.jsonl.gz"))
     chain = {r["pool"]: r for r in read_jsonl(os.path.join(a.dir, "chain.jsonl"))}
     print(f"reserve check (surv_hel.jsonl) moved {apply_surv(chain, a.dir)} pools to dead", flush=True)
-    want = survivors(pools, chain, a.min_age_h)
+    only, line = verified(a.dir, a.all_survivors)
+    print(line, flush=True)
+    want = survivors(pools, chain, a.min_age_h, only)
     path = os.path.join(a.dir, "outcomes.jsonl")
     done = {r["pool"] for r in read_jsonl(path) if r.get("status") in ("ok", "404", "empty")}
     todo = [p for p in want if p["pool"] not in done]
@@ -494,6 +499,24 @@ def hel_daily(hx, h, p, now, sol, max_day=None, log=None):
         c.append([d, cl, cl, cl, cl, 0])
     return {"status": "ok" if c else "empty", "c": c, "quote": kind, "t_last": int(t_last),
             "q0": round(q_open, 4), "t_dead": t_dead, "vsrc": src}
+
+
+def verified(d, allow_all=False):
+    """12-16 (Jerome: outcome-helius set out to fetch 6,253 pools at ~240 credits each for ~219 real survivors):
+    the set of pools survive-helius READ alive at 24 h (status ok, alive true). apply_surv only demotes pools read
+    dead, so pools the reserve check never read (no record, empty / novault / error) stayed 'survivors' on the chain
+    stage's last-signature date. Returns (set or None, line): None = no surv_hel.jsonl or allow_all (old behaviour)."""
+    rows = read_jsonl(os.path.join(d, "surv_hel.jsonl"))
+    if allow_all or not rows:
+        why = "--all-survivors" if allow_all else "no surv_hel.jsonl"
+        return None, f"survivor set: chain stage only ({why}; pools the reserve check never read are included)"
+    last = {}
+    for r in rows:
+        last[r["pool"]] = r
+    alive = {k for k, r in last.items() if r.get("status") == "ok" and r.get("alive")}
+    n_ok = sum(1 for r in last.values() if r.get("status") == "ok")
+    return alive, (f"survivor set: read alive at 24 h by survive-helius {len(alive):,} (of {n_ok:,} read ok, "
+                   f"{len(last) - n_ok:,} unread / no vault / error left out; --all-survivors = old chain-only set)")
 
 
 def apply_surv(chain, d):
@@ -1025,6 +1048,9 @@ def stage_curve_report(a):
           "basket = P(alive 24 h | alive X) x surv mean x after fee - 1. Untouched pools, no impact: hypotheses only.")
 
 
+HEL_PER_POOL = 240  # observed 12-16 (hel.log: ~238 credits per pool on the daily path)
+
+
 def stage_outcome_helius(a):
     """Same daily path as `outcome` from Helius (main key HELIUS_API_KEY, getTransactionsForAddress 10 credits/call,
     --max-credits hard stop) -> DIR/outcomes_hel.jsonl; resumes on it. Pools GeckoTerminal already fetched ok keep
@@ -1035,7 +1061,9 @@ def stage_outcome_helius(a):
     pools = read_jsonl(os.path.join(a.dir, "pools.jsonl.gz"))
     chain = {r["pool"]: r for r in read_jsonl(os.path.join(a.dir, "chain.jsonl"))}
     print(f"reserve check (surv_hel.jsonl) moved {apply_surv(chain, a.dir)} pools to dead", flush=True)
-    want = survivors(pools, chain, a.min_age_h)
+    only, line = verified(a.dir, a.all_survivors)
+    print(line, flush=True)
+    want = survivors(pools, chain, a.min_age_h, only)
     gt_ok = {r["pool"] for r in read_jsonl(os.path.join(a.dir, "outcomes.jsonl")) if r.get("status") == "ok"}
     path = os.path.join(a.dir, "outcomes_hel.jsonl")
     done = {r["pool"] for r in read_jsonl(path) if r.get("status") in ("ok", "empty", "novault")}
@@ -1047,7 +1075,11 @@ def stage_outcome_helius(a):
         todo = todo[:a.probe]
     print(f"survivors >= {a.min_age_h} h: {len(want)}; GT ok {len(gt_ok & {p['pool'] for p in want})} "
           f"({'refetched' if a.redo_gt else 'kept'}); Helius done {len(done)}; to fetch {len(todo)}; rps {a.rps}, "
-          f"workers {a.workers}, credit cap {a.max_credits:,}", flush=True)
+          f"workers {a.workers}, credit cap {a.max_credits:,}; est ~{len(todo) * HEL_PER_POOL:,} credits at "
+          f"~{HEL_PER_POOL}/pool", flush=True)
+    if len(todo) * HEL_PER_POOL > a.max_credits and not (a.debug or a.probe):
+        print(f"  WARNING: estimate is over the cap: the run stops at {a.max_credits:,} credits (rerun resumes)",
+              flush=True)
     sol = hx.sol_usd_daily()
     print(f"SOL/USD days {len(sol)}", flush=True)
     h, now, lock, t0 = hx.Hel(a.rps, a.max_credits), time.time(), threading.Lock(), time.time()
@@ -1127,6 +1159,7 @@ def stage_report(a):
     hel_recs = [r for r in read_jsonl(os.path.join(a.dir, "outcomes_hel.jsonl")) if r.get("status") == "ok" and r.get("c")]
     hel = {r["pool"]: r["c"] for r in hel_recs}
     n_surv = apply_surv(chain, a.dir)
+    only, vline = verified(a.dir, a.all_survivors)
     n_hdead = 0
     for r in hel_recs:  # Helius dates a pull from the vaults; the chain stage's death_ts is the last signature
         td, cr = r.get("t_dead"), chain.get(r["pool"])
@@ -1173,7 +1206,8 @@ def stage_report(a):
     pr("  " + " | ".join(row) + (f"   [{unk} dead pools have no death time: counted dead]" if unk else ""))
 
     # fate after day 1
-    s1 = survivors(pools, chain, 24)
+    s1 = survivors(pools, chain, 24, only)
+    pr(vline)
     later_dead = [p for p in s1 if chain[p["pool"]]["state"] != "alive"]
     pr("")
     pr(f"SURVIVED 1 DAY: {len(s1)} pools ({len(s1)/n*100:.2f}%, {len(s1)/days:.1f}/day). Since then: alive now "
@@ -1204,7 +1238,7 @@ def stage_report(a):
     # entries after surviving N days
     for ent_d in (1, 3, 7):
         rows = []
-        for p in survivors(pools, chain, ent_d * 24):
+        for p in survivors(pools, chain, ent_d * 24, only):
             c = outc.get(p["pool"])
             if not c:
                 continue
@@ -1304,12 +1338,15 @@ def main(argv=None):
     o.add_argument("--pace", type=float, default=2.2)
     o.add_argument("--min-age-h", type=float, default=24)
     o.add_argument("--max-pace", type=float, default=20)
+    o.add_argument("--all-survivors", action="store_true")
     oh = sp.add_parser("outcome-helius")
     oh.add_argument("--dir", default="/tmp/hm")
     oh.add_argument("--min-age-h", type=float, default=24)
     oh.add_argument("--rps", type=float, default=8)
     oh.add_argument("--workers", type=int, default=8)
-    oh.add_argument("--max-credits", type=int, default=1000000)
+    oh.add_argument("--max-credits", type=int, default=100000)
+    oh.add_argument("--all-survivors", action="store_true",
+                    help="old set: every chain-stage survivor, incl. pools survive-helius never read alive")
     oh.add_argument("--redo-gt", action="store_true", help="refetch pools GT already has (default: keep GT)")
     oh.add_argument("--probe", type=int, default=0, help="first N pools only, closes printed")
     oh.add_argument("--debug", default="", help="comma-separated pool prefixes: verbose, nothing written")
@@ -1343,6 +1380,7 @@ def main(argv=None):
     r = sp.add_parser("report")
     r.add_argument("--dir", default="/tmp/hm")
     r.add_argument("--fee", type=float, default=0.02)
+    r.add_argument("--all-survivors", action="store_true")
     a = ap.parse_args(argv)
     {"export": stage_export, "chain": stage_chain, "outcome": stage_outcome,
      "outcome-helius": stage_outcome_helius, "survive-helius": stage_survive_helius,

@@ -4,6 +4,10 @@ Full dated status history of this repo, moved verbatim out of CLAUDE.md on 2026-
 
 
 
+## 2026-12-16 ~10:25 UTC — hmsurv outcome-helius fetched every unverified pool (fixed)
+
+Jerome's hel.log: outcome-helius set out to fetch 6,253 pools at ~238 credits each (~1.49M projected, ~5 h) when survive-helius had read only 219 pools alive at 24 h. Cause: `apply_surv` only demotes pools survive-helius READ dead; pools it never read ok (no record, novault, empty, error: ~6,070 of 44,009) stayed chain-stage survivors on the last-signature date. Fix (hmsurv md5 ae8e6e15): `verified(dir)` = pools whose last surv_hel row is status ok and alive; outcome, outcome-helius and report keep only those (`--all-survivors` = old set); outcome-helius `--max-credits` default 1,000,000 -> 100,000, prints the credit estimate (~240/pool) and warns when it is over the cap. Rerun resumes (rows already written stay; the report ignores the non-verified ones). Expected ~219 pools x ~240 = ~53k credits. Test `test_outcome_helius_fetches_only_read_alive`.
+
 ## 2026-12-16 ~10:15 UTC — hmsurv curve: first read, and why the buy table can't be used yet
 
 First full run (helper 84ed23ea03d938): survive-helius done 219 of 37,939 read chain-stage survivors alive at 24 h (0.6%, ~254 of 44,009, 498k credits); survive-curve 2,064 + 148 pools (136k credits). curve-report: scorer pulls 6.4% by 30 s, 20.3% by 2 min, 36.3% by 6 min (Jerome's 47% figure was the books' 'pulled or drained' view; of pools still in at 180 s, 14.2% pulled by 360 s, the 12-05 '12%' count). Random sample (2,000): 63% alive at 6 min, 29% at 30 min, 14% at 1 h, 7.2% at 2 h, 4.6% at 6 h, 3.55% at 24 h, 2.75% at 7 d; 86% of pulls by 1 h, 95% by 4 h (Jerome's 'first hour or two' holds). Both halves alike.

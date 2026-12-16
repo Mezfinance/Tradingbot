@@ -256,3 +256,42 @@ def test_survive_curve_and_report(tmp_path, monkeypatch, capsys):
     line = next(ln for ln in out.splitlines() if ln.strip().startswith("2 h ") and "%" in ln)
     assert "50.00%" in line  # D dead by 2 min, A by 1 h; B and C alive at 2 h
     assert "pulled by 120 s:       1  100.0%" in out
+
+
+def test_outcome_helius_fetches_only_read_alive(tmp_path, monkeypatch, capsys):
+    """12-16: outcome-helius set out to fetch 6,253 pools (~1.5M credits) for ~219 real survivors: pools the
+    reserve check never read (no record / novault / error) stayed chain survivors. Now only pools read alive."""
+    d = tmp_path
+    t0 = 1_760_000_000
+    names = ["A1", "A2", "D1", "NV", "ER", "NR"]
+    pools = [{"pool": n, "token_mint": "M" + n, "token_vault": "T", "sol_vault": "S", "t0": t0} for n in names]
+    with gzip.open(d / "pools.jsonl.gz", "wt") as f:
+        for p in pools:
+            f.write(json.dumps(p) + "\n")
+    with open(d / "chain.jsonl", "w") as f:
+        for n in names:
+            f.write(json.dumps({"pool": n, "t_read": t0 + 20 * DAY, "state": "alive"}) + "\n")
+    with open(d / "surv_hel.jsonl", "w") as f:
+        f.write(json.dumps({"pool": "A1", "status": "ok", "alive": True}) + "\n")
+        f.write(json.dumps({"pool": "A2", "status": "ok", "alive": True}) + "\n")
+        f.write(json.dumps({"pool": "D1", "status": "ok", "alive": False, "t_tx": t0 + 3600}) + "\n")
+        f.write(json.dumps({"pool": "NV", "status": "novault"}) + "\n")
+        f.write(json.dumps({"pool": "ER", "status": "error"}) + "\n")
+    seen = []
+    hx = hmsurv._hx()
+
+    class H(FakeH):
+        def __init__(self, rps, cap):
+            super().__init__([])
+    monkeypatch.setattr(hx, "Hel", H)
+    monkeypatch.setattr(hx, "sol_usd_daily", lambda: {})
+    monkeypatch.setattr(hmsurv, "hel_daily", lambda hx, h, p, now, sol, log=None: seen.append(p["pool"]) or
+                        {"status": "empty", "c": []})
+    hmsurv.main(["outcome-helius", "--dir", str(d), "--workers", "1"])
+    out = capsys.readouterr().out
+    assert sorted(seen) == ["A1", "A2"]
+    assert "read alive at 24 h by survive-helius 2" in out and "credit cap 100,000" in out
+    seen.clear()
+    os.remove(d / "outcomes_hel.jsonl")
+    hmsurv.main(["outcome-helius", "--dir", str(d), "--workers", "1", "--all-survivors"])
+    assert sorted(seen) == ["A1", "A2", "ER", "NR", "NV"]
