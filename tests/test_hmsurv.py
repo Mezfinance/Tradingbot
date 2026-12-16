@@ -208,3 +208,48 @@ def test_survive_check_flags_gt_volume(tmp_path, capsys):
     hmsurv.main(["survive-check", "--dir", str(d)])
     out = capsys.readouterr().out
     assert "1 still show" in out and "Q2" in out and "ok/dead 2" in out
+
+
+def test_survive_curve_and_report(tmp_path, monkeypatch, capsys):
+    """Three pools: A pulled at ~50 min, B pulled at ~5 h, C alive all week and doubling by day 1. Survival by age,
+    pull timing and the buy-at-age payoff come out of the reads; a dead pool stops after its dead read."""
+    d = tmp_path
+    t0 = 1_760_000_000
+    names = ["A", "B", "C"]
+    with gzip.open(d / "pools.jsonl.gz", "wt") as f:
+        for n in names:
+            f.write(json.dumps({"pool": n, "t0": t0, "sol_at_decide": 30, "peak_sol": 30}) + "\n")
+        f.write(json.dumps({"pool": "D", "t0": t0, "status": "done", "pulled_ts": t0 + 100}) + "\n")
+    mk = lambda n, t, tok, sol: tx(t0 + t, n, "M" + n, "T" + n, "S" + n, tok, sol)
+    txs = {"A": [mk("A", 2, 1e6, 30), mk("A", 600, 9e5, 33), mk("A", 3000, 1e3, 0.01)],
+           "B": [mk("B", 2, 1e6, 30), mk("B", 3 * 3600, 8e5, 37), mk("B", 5 * 3600, 2e3, 0.02)],
+           "C": [mk("C", 2, 1e6, 30)] + [mk("C", k * 1800, 1e6 / (1 + k / 48) ** .5, 30 * (1 + k / 48) ** .5)
+                                         for k in range(1, 400)]}
+
+    class H(FakeH):
+        def __init__(self, rps, cap):
+            super().__init__([])
+            import threading
+            self.lock = threading.Lock()
+
+        def tx_at(self, pool, lte=None, desc=True, limit=5):
+            self.txs = sorted(txs[pool], key=lambda x: -x["blockTime"])
+            return FakeH.tx_at(self, pool, lte, desc, limit)
+    hx = hmsurv._hx()
+    monkeypatch.setattr(hx, "Hel", H)
+    monkeypatch.setattr(hmsurv, "pool_account_vaults",
+                        pool_acct({n: ("T" + n, "S" + n, "SOL", "M" + n) for n in names}))
+    hmsurv.main(["survive-curve", "--dir", str(d), "--workers", "1"])
+    recs = {r["pool"]: r for r in hmsurv.read_jsonl(os.path.join(d, "surv_curve.jsonl"))}
+    assert recs["A"]["dead_age"] == 60 and recs["A"]["reads"][-1][0] == 60
+    assert recs["B"]["dead_age"] == 360 and recs["C"]["dead_age"] is None
+    assert recs["D"]["src"] == "scorer" and recs["D"]["dead_age"] == 2  # no Helius call for scorer pulls
+    c = {x[0]: x[2] for x in recs["C"]["reads"]}
+    assert abs(c[1440] / c[0] - 2) < 0.05
+    capsys.readouterr()
+    hmsurv.main(["curve-report", "--dir", str(d)])
+    out = capsys.readouterr().out
+    assert "random sample" in out and "WHEN PULLS HAPPEN" in out and "BUY EVERY POOL ALIVE" in out
+    line = next(ln for ln in out.splitlines() if ln.strip().startswith("2 h ") and "%" in ln)
+    assert "50.00%" in line  # D dead by 2 min, A by 1 h; B and C alive at 2 h
+    assert "pulled by 120 s:       1  100.0%" in out

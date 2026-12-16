@@ -19,6 +19,10 @@ Stages (each resumable; every result appended / written atomically as it lands):
   outcome-helius (12-16, GT ~1 pool/min) same daily closes from the pool's vault balances on Helius (MAIN key,
            needs research/hundredx/hx.py beside this file) -> DIR/outcomes_hel.jsonl; GT pools already fetched are kept
            python hmsurv.py outcome-helius --dir /tmp/hm [--probe 20] [--max-credits 1000000] [--redo-gt]
+  survive-curve (12-16, Jerome: survival inside the first day, buy earlier?) reserves at 1 min .. 7 d for a fair
+           sample of ALL pools + every 24 h survivor -> DIR/surv_curve.jsonl; curve-report = survival by age,
+           P(alive 24 h | alive X), when pulls happen, payoff of buying every pool alive at X
+           python hmsurv.py survive-curve --dir /tmp/hm [--sample 2000]; python hmsurv.py curve-report --dir /tmp/hm
   report   (stdlib, offline) survival curve, fate after day 1, returns from entries at 1/3/7 days after creation
            (hold to now, or Jerome's thirds at 3x/10x/100x), 10x rates, early-peak 10x among pools that died, what
            separates survivors and survivor-runners (decide-time features + creator history, both time halves)
@@ -660,6 +664,261 @@ def stage_survive_check(a):
               f"https://www.geckoterminal.com/solana/pools/{r['pool']}")
 
 
+CURVE_AGES_MIN = (1, 2, 3, 6, 10, 15, 20, 30, 45, 60, 90, 120, 180, 240, 360, 480, 720, 1080, 1440, 2880, 4320,
+                  10080)
+
+
+def curve_read(hx, h, p, ages_min=CURVE_AGES_MIN, log=None):
+    """Reserve path of one pool at fixed ages after creation (12-16, Jerome: is there a point inside the first day
+    where survival already looks like the 24 h survivors', so we buy earlier and cheaper?). Vaults from the pool
+    account; the opening read (oldest txs) gives age 0; each age reads the newest good tx at or before t0 + age
+    (reserves only change on a tx, so that tx's balances ARE the pool at that age). Reference = max of the scorer SOL
+    (sol_at_decide, peak_sol; SOL pools), the opening reserve and every earlier read; dead = quote under DEAD_FRAC or
+    reserve product under DEAD_K_FRAC of it. A pull is final: the path stops at the first dead read (later ages
+    dead, no more calls). One call answers several ages when they fall inside an earlier result.
+    reads = [[age_min, t_tx, px (quote per token), quote reserve, alive]]."""
+    say = log if log is not None else (lambda s: None)
+    pool, t0 = p["pool"], int(p["t0"])
+    pv = pool_account_vaults(hx, h, pool)
+    if pv:
+        vaults, src = pv[:3], "pool account"
+    else:
+        tv, sv = p.get("token_vault"), p.get("sol_vault")
+        vaults, src = ((tv, sv, "SOL") if tv and sv and tv != sv else None), "export"
+    if vaults is None:
+        return {"status": "novault", "vsrc": src}
+    good = lambda x: (x.get("meta") or {}).get("err") is None and hx.vault_px(x, vaults) is not None
+    first = h.tx_at(pool, desc=False)
+    covers = []  # (lo, hi, res): every tx with lo < blockTime <= hi is in res
+
+    def add(res, lte, asc):
+        bts = [x["blockTime"] for x in res if x.get("blockTime") is not None]
+        if len(res) < 5:
+            lo, hi = float("-inf"), (float("inf") if asc else lte)
+        elif asc:
+            lo, hi = float("-inf"), max(bts) - 1
+        else:
+            lo, hi = min(bts), lte
+        covers.append((lo, hi, res))
+    add(first, None, True)
+    opening = [x for x in first if good(x) and hx.vault_px(x, vaults)[1] > 0]
+    if not opening:
+        return {"status": "empty" if not first else "novault", "vsrc": src}
+    px0, q0, k0 = hx.vault_px(opening[0], vaults)
+    ref_q = max(q0, max(p.get("sol_at_decide") or 0, p.get("peak_sol") or 0) if vaults[2] == "SOL" else 0)
+    ref_k = q0 * k0
+    reads, t_dead_age = [[0, int(opening[0].get("blockTime") or t0), px0, round(q0, 6), True]], None
+
+    def at(t):
+        for lo, hi, res in covers:
+            if lo < t <= hi:
+                c = sorted((x for x in res if x.get("blockTime") is not None and x["blockTime"] <= t and good(x)),
+                           key=lambda x: -x["blockTime"])
+                if c:
+                    return c[0]
+        res = h.tx_at(pool, lte=t)
+        add(res, t, False)
+        return next((x for x in res if good(x)), None)
+    for age in ages_min:
+        tx = at(t0 + age * 60)
+        if tx is None:
+            continue
+        px, qr, tk = hx.vault_px(tx, vaults)
+        dead = px <= 0 or qr < hx.DEAD_FRAC * ref_q or qr * tk < hx.DEAD_K_FRAC * ref_k
+        reads.append([age, int(tx.get("blockTime") or 0), 0.0 if dead else px, round(qr, 6), not dead])
+        say(f"    {pool[:10]} age {age} min tx {tx.get('blockTime')} px {px:.6g} quote {qr:.6g} "
+            f"(ref {ref_q:.6g}){'  DEAD' if dead else ''}")
+        if dead:
+            t_dead_age = age
+            break
+        ref_q, ref_k = max(ref_q, qr), max(ref_k, qr * tk)
+    return {"status": "ok", "kind": vaults[2], "vsrc": src, "ref0": round(ref_q, 4), "reads": reads,
+            "dead_age": t_dead_age}
+
+
+SCORER_WATCH_S = 360  # the second-4 scorer watched every pool to minute 6 and stamped pulled_ts when the LP left
+
+
+def curve_set(pools, d):
+    """Pools to read: a fair sample of ALL pools (md5 order prefix) plus every pool survive-helius found alive at
+    24 h (their price path is the payoff; there are too few in a random sample)."""
+    import hashlib
+    order = sorted(pools, key=lambda p: hashlib.md5(p["pool"].encode()).hexdigest())
+    alive24 = {r["pool"] for r in read_jsonl(os.path.join(d, "surv_hel.jsonl")) if r.get("status") == "ok"
+               and r.get("alive")}
+    return order, alive24
+
+
+def stage_survive_curve(a):
+    """Read each sampled pool's reserves at 1 min .. 7 d after creation (curve_read) -> DIR/surv_curve.jsonl
+    (resumes). --sample N pools in md5 order from ALL pools (default 2000), plus every 24 h survivor from
+    surv_hel.jsonl (--no-survivors to skip). Most pools die within hours, so most stop after a few reads."""
+    from concurrent.futures import ThreadPoolExecutor
+    import threading
+    hx = _hx()
+    pools = read_jsonl(os.path.join(a.dir, "pools.jsonl.gz"))
+    order, alive24 = curve_set(pools, a.dir)
+    path = os.path.join(a.dir, "surv_curve.jsonl")
+    prev = {r["pool"] for r in read_jsonl(path) if r.get("status") in ("ok", "novault", "empty")}
+    pick = order[:a.sample] + ([p for p in order[a.sample:] if p["pool"] in alive24] if not a.no_survivors else [])
+    if a.debug:
+        pre = [x for x in a.debug.split(",") if x]
+        pick = [p for p in order if any(p["pool"].startswith(x) for x in pre)]
+    todo = [p for p in pick if p["pool"] not in prev or a.debug]
+    h, lock, t_start = hx.Hel(a.rps, a.max_credits), threading.Lock(), time.time()
+    h.debug = bool(a.debug)
+    print(f"all pools {len(pools):,}; random sample {min(a.sample, len(order)):,} + 24 h survivors outside it "
+          f"{len(pick) - min(a.sample, len(order)):,} (surv_hel alive {len(alive24):,}); done "
+          f"{len(pick) - len(todo):,}, to read {len(todo):,}; ~40-60 credits/pool (dead early = fewer)", flush=True)
+    st = {"n": 0, "ok": 0, "dead": 0}
+
+    def one(p):
+        lines = []
+        pa = (p.get("pulled_ts") or 0) - p["t0"]
+        try:
+            if p.get("pulled_ts") and pa <= SCORER_WATCH_S:
+                # the scorer saw the LP pull inside its 6-minute watch: dead, no Helius call (12-16 Jerome: we
+                # already have those stats)
+                rec = {"status": "ok", "src": "scorer", "reads": [], "pull_s": round(max(pa, 0), 1),
+                       "dead_age": next(g for g in CURVE_AGES_MIN if g * 60 >= pa)}
+            else:
+                ages = CURVE_AGES_MIN if p.get("status") != "done" else [g for g in CURVE_AGES_MIN if g >= 6]
+                rec = curve_read(hx, h, p, ages_min=ages, log=lines.append if (a.debug or a.verbose) else None)
+        except Exception as e:  # noqa: BLE001 (one bad pool must not stop the run; retried next run)
+            rec = {"status": "error", "why": f"{type(e).__name__}: {e}"[:200]}
+            lines.append(f"  ERROR {p['pool'][:10]} {rec['why']}")
+        rec.update(pool=p["pool"], t0=int(p["t0"]))
+        with lock:
+            for ln in lines:
+                print(ln, flush=True)
+            if not a.debug:
+                fh.write(json.dumps(rec, separators=(",", ":")) + "\n")
+                fh.flush()
+            st["n"] += 1
+            st["ok"] += rec["status"] == "ok"
+            st["dead"] += rec.get("dead_age") is not None
+            if st["n"] % 200 == 0 or st["n"] == len(todo):
+                if not a.debug:
+                    os.fsync(fh.fileno())
+                print(f"  {st['n']}/{len(todo)} {time.strftime('%H:%M:%S')}  read ok {st['ok']}  dead within 7 d "
+                      f"{st['dead']}  credits {h.credits:,}", flush=True)
+    with open(path if not a.debug else os.devnull, "a") as fh:
+        with ThreadPoolExecutor(a.workers) as ex:
+            list(ex.map(one, todo))
+    print(f"survive-curve done: {st['ok']} read ok of {st['n']}; credits {h.credits:,} in "
+          f"{time.time()-t_start:.0f} s. Next: python hmsurv.py curve-report --dir {a.dir}", flush=True)
+
+
+def _fmt_age(m):
+    return f"{m} min" if m < 60 else (f"{m/60:g} h" if m < 1440 else f"{m/1440:g} d")
+
+
+def stage_curve_report(a):
+    """Offline report on surv_curve.jsonl. Survival S(age) from the random sample only (md5-order prefix of all
+    pools, fully read); P(alive at 24 h | alive at age) = S(24 h) / S(age) (a pull is final, so alive at 24 h means
+    alive at every earlier age). Payoff of 'buy every pool alive at age X': pools that die before the exit = -100%,
+    survivors pay px_exit / px_X (quote terms, i.e. SOL for SOL pools), fee --fee on the round trip; the survivor
+    side uses every read 24 h survivor (random sample + surv_hel stratum), weighted by the random sample's
+    S(exit)/S(X). Also: when pulls happen (first dead read by age bucket) and the same table per time half."""
+    pools = read_jsonl(os.path.join(a.dir, "pools.jsonl.gz"))
+    order, alive24 = curve_set(pools, a.dir)
+    recs = {r["pool"]: r for r in read_jsonl(os.path.join(a.dir, "surv_curve.jsonl"))
+            if r.get("status") in ("ok", "novault", "empty")}
+    rand = []
+    for p in order:
+        if p["pool"] not in recs:
+            break
+        rand.append(recs[p["pool"]])
+    ok_r = [r for r in rand if r["status"] == "ok"]
+    st = {}
+    for r in rand:
+        st[r["status"]] = st.get(r["status"], 0) + 1
+    print(f"random sample (md5-order prefix of {len(order):,} pools, fully read): {len(rand):,}  {st}")
+    if not ok_r:
+        print("nothing read yet")
+        return
+    ages = [0] + list(CURVE_AGES_MIN)
+
+    def alive_at(r, age):  # alive through `age`: no dead read at or before it
+        return r.get("dead_age") is None or r["dead_age"] > age
+
+    def px_at(r, age):  # price at the newest read at or before age (reads stop at the first dead one)
+        if not alive_at(r, age):
+            return 0.0
+        xs = [x for x in r["reads"] if x[0] <= age]
+        return xs[-1][2] if xs else None
+
+    def table(rows, label):
+        n = len(rows)
+        S = {g: sum(alive_at(r, g) for r in rows) / n for g in ages}
+        print(f"\n{label}: n {n}")
+        print(f"  {'age':>7} {'alive':>7} {'share':>7} {'P(24h|X)':>9} {'P(7d|X)':>8}")
+        for g in ages:
+            if g > 1440 and g != 10080:
+                continue
+            s = S[g]
+            print(f"  {_fmt_age(g):>7} {round(s*n):>7} {s*100:>6.2f}% {(S[1440]/s*100 if s else 0):>8.2f}% "
+                  f"{(S[10080]/s*100 if s else 0):>7.2f}%")
+        return S
+
+    done = [p for p in pools if p.get("status") == "done"]
+    if done:
+        print(f"\nFIRST 6 MINUTES from the scorer's pull times (every pool it watched to minute 6: {len(done):,} of "
+              f"{len(pools):,}; free; pulls it missed, e.g. drains by selling, are not in here)")
+        for sec in (30, 60, 90, 120, 180, 240, 300, 360):
+            k = sum(1 for p in done if p.get("pulled_ts") and p["pulled_ts"] - p["t0"] <= sec)
+            print(f"  pulled by {sec:>3} s: {k:>7,}  {k/len(done)*100:5.1f}%")
+        a180 = [p for p in done if not (p.get("pulled_ts") and p["pulled_ts"] - p["t0"] <= 180)]
+        k = sum(1 for p in a180 if p.get("pulled_ts") and p["pulled_ts"] - p["t0"] <= 360)
+        print(f"  of pools still in at 180 s ({len(a180):,}), pulled by 360 s: {k/max(len(a180),1)*100:.1f}% "
+              f"(the 12-05 retail study's '12% pulled within 6 min' was pulls after a 180 s entry, a different count)")
+    S = table(ok_r, "SURVIVAL (random sample, read ok)")
+    sh = [r for r in read_jsonl(os.path.join(a.dir, "surv_hel.jsonl")) if r.get("status") == "ok"]
+    chain = {r["pool"]: r for r in read_jsonl(os.path.join(a.dir, "chain.jsonl"))}
+    if sh and chain:
+        n_cs = len(survivors(pools, chain, 24))
+        s24 = sum(bool(r.get("alive")) for r in sh) / len(sh) * n_cs / max(len(pools), 1)
+        print(f"  cross-check: survive-helius ({len(sh):,} read of {n_cs:,} chain-stage survivors) puts alive at "
+              f"24 h at {s24*100:.2f}% of all {len(pools):,} pools vs {S[1440]*100:.2f}% in this sample")
+    buckets = [(0, 3), (3, 6), (6, 15), (15, 30), (30, 60), (60, 120), (120, 240), (240, 720), (720, 1440),
+               (1440, 10080)]
+    dead = [r["dead_age"] for r in ok_r if r.get("dead_age") is not None]
+    print(f"\nWHEN PULLS HAPPEN (first dead read, an upper bound; {len(dead)} of {len(ok_r)} dead within 7 d)")
+    for lo, hi in buckets:
+        k = sum(lo < d_ <= hi for d_ in dead)
+        print(f"  {_fmt_age(lo):>7} - {_fmt_age(hi):<7} {k:>6}  {k/max(len(dead),1)*100:5.1f}% of pulls  "
+              f"cum {sum(d_ <= hi for d_ in dead)/len(ok_r)*100:5.1f}% of pools")
+    t_mid = q([r["t0"] for r in ok_r], 0.5)
+    for half, rows in (("first half", [r for r in ok_r if r["t0"] < t_mid]),
+                       ("second half", [r for r in ok_r if r["t0"] >= t_mid])):
+        if rows:
+            table(rows, f"SURVIVAL {half} (by creation time)")
+    surv = [r for r in recs.values() if r["status"] == "ok" and alive_at(r, 1440)]
+    print(f"\nBUY EVERY POOL ALIVE AT AGE X (24 h survivors read: {len(surv)}; random-sample S used as weights; "
+          f"fee {a.fee*100:g}% round trip; quote terms)")
+    for ex, exl in ((1440, "exit at 24 h"), (4320, "exit at 3 d"), (10080, "exit at 7 d")):
+        print(f"\n  {exl}")
+        print(f"  {'entry':>7} {'P(alive 24h)':>13} {'surv med x':>11} {'surv mean x':>12} {'basket mean':>12} "
+              f"{'n surv':>7}")
+        for g in ages:
+            if g > 1440 or not S[g]:
+                continue
+            ms = []
+            for r in surv:
+                pe, px = px_at(r, g), px_at(r, ex)
+                if pe and px is not None:
+                    ms.append(px / pe)
+            if not ms:
+                continue
+            pr = S[1440] / S[g]
+            mean_x = sum(ms) / len(ms)
+            basket = (pr * mean_x) * (1 - a.fee) - 1
+            print(f"  {_fmt_age(g):>7} {pr*100:>12.2f}% {q(ms, 0.5):>11.2f} {mean_x:>12.2f} {basket*100:>11.1f}% "
+                  f"{len(ms):>7}")
+    print("\n  'surv x' = exit price / entry price of the 24 h survivors (0 if pulled between 24 h and the exit); "
+          "basket = P(alive 24 h | alive X) x surv mean x after fee - 1. Untouched pools, no impact: hypotheses only.")
+
+
 def stage_outcome_helius(a):
     """Same daily path as `outcome` from Helius (main key HELIUS_API_KEY, getTransactionsForAddress 10 credits/call,
     --max-credits hard stop) -> DIR/outcomes_hel.jsonl; resumes on it. Pools GeckoTerminal already fetched ok keep
@@ -957,6 +1216,18 @@ def main(argv=None):
     sv.add_argument("--sample", type=int, default=0, help="first N pools in hash order (fair sample); 0 = all")
     sv.add_argument("--verbose", action="store_true", help="one line per pool")
     sv.add_argument("--debug", default="", help="comma-separated pool prefixes: verbose, nothing written")
+    cv = sp.add_parser("survive-curve")
+    cv.add_argument("--dir", default="/tmp/hm")
+    cv.add_argument("--sample", type=int, default=2000, help="random pools (md5 order of ALL pools)")
+    cv.add_argument("--no-survivors", action="store_true", help="skip the surv_hel 24 h survivor stratum")
+    cv.add_argument("--rps", type=float, default=8)
+    cv.add_argument("--workers", type=int, default=8)
+    cv.add_argument("--max-credits", type=int, default=300000)
+    cv.add_argument("--verbose", action="store_true")
+    cv.add_argument("--debug", default="", help="comma-separated pool prefixes: verbose, nothing written")
+    cr = sp.add_parser("curve-report")
+    cr.add_argument("--dir", default="/tmp/hm")
+    cr.add_argument("--fee", type=float, default=0.02)
     sc = sp.add_parser("survive-check")
     sc.add_argument("--dir", default="/tmp/hm")
     sc.add_argument("--gt-vol", type=float, default=1000)
@@ -966,7 +1237,8 @@ def main(argv=None):
     a = ap.parse_args(argv)
     {"export": stage_export, "chain": stage_chain, "outcome": stage_outcome,
      "outcome-helius": stage_outcome_helius, "survive-helius": stage_survive_helius,
-     "survive-check": stage_survive_check,
+     "survive-check": stage_survive_check, "survive-curve": stage_survive_curve,
+     "curve-report": stage_curve_report,
      "report": stage_report}[a.cmd](a)
 
 

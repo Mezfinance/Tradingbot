@@ -4,6 +4,12 @@ Full dated status history of this repo, moved verbatim out of CLAUDE.md on 2026-
 
 
 
+## 2026-12-16 ~06:15 UTC — hmsurv survive-curve: survival inside the first day
+
+Jerome (06:09): check the survival rate during the first 24 hours; if survival at some earlier age already looks like the 24 h survivors', buying then gets a better price. Also (06:10-06:13): scam pools pull within the first hour or two to reuse the SOL; 47% of hand-made pools are pulled by minute 6; those stats exist in supermeme (scorer `pulled_ts` in watch_launch_live, already in pools.jsonl.gz). The 12-05 retail study's ~12% was pulls within 6 min AFTER a 180 s entry, among pools still in at 180 s, a different count; curve-report prints both.
+
+Built (hmsurv.py md5 b5004027): `survive-curve` reads each pool's reserves at 1/2/3/6/10/15/20/30/45 min, 1/1.5/2/3/4/6/8/12/18/24 h and 2/3/7 d after creation (newest good tx at or before t0 + age = the pool's state at that age; vaults from the pool account; dead = quote or reserve product under 5% of the running max of scorer SOL / opening / earlier reads; stops at the first dead read; one call answers several ages when they fall inside an earlier result), for a md5-order sample of ALL pools (default 2000) plus every surv_hel 24 h survivor (the payoff side; too few in a random sample). Pools the scorer saw pulled inside its 6-minute watch cost no call; scorer-watched pools start at 6 min. `curve-report`: scorer pull times 30..360 s, S(age), P(alive 24 h | alive X), P(7 d | X), time halves, pull-timing buckets, survive-helius cross-check of S(24 h), and buy every pool alive at X (P(alive 24 h | X) x survivors' exit/entry price, exits 24 h / 3 d / 7 d, quote terms, 2% fee). Test test_survive_curve_and_report. Results pending (Jerome runs it after the full survive-helius run).
+
 ## 2026-12-16 ~06:05 UTC — hmsurv survivor sample: ~0.5% real
 
 survive-helius --sample 1000 on helper 84ed23ea03d938, first 600 pools (511 read ok): 2 alive at 24 h (0.4-0.6%), projecting ~170-260 real 24 h survivors of the 44,009 chain-stage ones (~3-5 per day over the window). Jerome: 'it's definitely right' (he expected a couple of hundred a day at most). Added `survive-check` (md5 7110ae27, free): unread-pool counts, how far dead pools' quote vault fell vs scorer SOL, hours to the dead read, and a GT cross-check (dead pools with GT volume >= $1k from day 2 = possible false deaths). Next: full survive-helius (~0.48M credits, ~1.5 h), then outcome-helius only on the real survivors (~250 pools, ~30k credits), then report.
