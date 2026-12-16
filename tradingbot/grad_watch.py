@@ -213,10 +213,16 @@ class GradWatch:
         self._maybe_summary(now)
 
     def _migration(self, m, slot, now, payer, fees=None):
+        ev0 = self.open.get(m["pool"])
+        if ev0 is not None:            # another migrate attempt on a pool we already follow (bots retry; most fail)
+            self.n["migrate_repeats"] += 1
+            ev0.setdefault("attempts", []).append([slot - ev0["slot"], self.slot_n[slot], payer,
+                                                   round(1000 * (now - ev0["seen_ts"]), 1)])
+            return
         self.n["migrations"] += 1
         ev = dict(m, kind="migration", slot=slot, seen_ts=now, pos_in_slot=self.slot_n[slot], fees=fees,
                   ms_into_slot=round(1000 * (now - self.slot_first[slot]), 1), ms_left_in_slot=None,
-                  payer=payer, follow=[])
+                  payer=payer, follow=[], attempts=[[0, self.slot_n[slot], payer, 0.0]])
         self.open[m["pool"]] = ev
         if self.on_migrate is not None:
             try:
@@ -258,9 +264,11 @@ class GradWatch:
         tim += " | slow>%dms %d (gc inside %d%s) | gc %d runs, max %.1f ms gen %s" % (
             self.SLOW_US // 1000, len(slow), sum(1 for x in slow if x[1]),
             (", worst " + "/".join(str(v) for v in max(slow))) if slow else "", len(gcs), gmax[0], gmax[1])
-        self.q.put(("log", "[grad] migrations %d (unreadable %d, closed %d) verify ok %d bad %d unknown %d | %s" % (
-            self.n["migrations"], self.n["migrate_unreadable"], self.n["closed"], self.n["verify_ok"],
-            self.n["verify_bad"], self.n["verify_unknown"], tim)))
+        cls = " ".join("%s %d" % (k[4:], v) for k, v in sorted(self.n.items()) if k.startswith("cls_") and v)
+        self.q.put(("log", "[grad] migrations %d (repeats %d, unreadable %d, closed %d) verify ok %d bad %d unknown %d "
+                    "[%s] | %s" % (self.n["migrations"], self.n["migrate_repeats"], self.n["migrate_unreadable"],
+                                   self.n["closed"], self.n["verify_ok"], self.n["verify_bad"], self.n["verify_unknown"],
+                                   cls, tim)))
 
     # -- background thread: writes + layout/seed check --------------------------------------------------------
     def run_background(self, stop=None):
@@ -280,51 +288,68 @@ class GradWatch:
                 self.verify_one(ev)
 
     def verify_one(self, ev):
-        rec = {"kind": "verify", "pool": ev["pool"], "slot": ev["slot"], "ts": self.clock(), "ok": None, "why": None}
+        rec = {"kind": "verify", "pool": ev["pool"], "slot": ev["slot"], "ts": self.clock(), "ok": None, "why": None,
+               "payer": ev.get("payer"), "v": ev.get("v"), "attempts": len(ev.get("attempts") or [1])}
         try:
             tx = self.fetch_tx(ev["pool"])
             rec.update(check_migration_tx(tx, ev))
         except Exception as e:         # noqa: BLE001
             rec["why"] = "fetch error %r" % (e,)
         self.n["verify_ok" if rec["ok"] else ("verify_bad" if rec["ok"] is False else "verify_unknown")] += 1
+        if rec.get("cls"):
+            self.n["cls_" + rec["cls"]] += 1
         self.write(rec)
         return rec
 
 
+# verify classes (12-16, first box rows: 4 ok of 25; the shred stream carries FAILED txs too, and migration bots send
+# migrate attempts before the curve completes, again after the pool exists, and on long-migrated mints):
+#   ok             the pool's first tx is a pump.fun tx in our decoded slot, vaults hold the mints
+#   late_repeat    the real migration landed earlier; what we saw was a later (failed) attempt
+#   early_attempt  the pool's first tx comes after our slot: the attempt we saw failed, the real one came later
+#   pool_older     the pool existed long before (>= 150 slots or > 5,000 sigs): a stray migrate on a live pool
+#   no_pool        no tx at the pool address 20 s later: the attempt failed and nothing migrated (yet)
+#   no_pump_found  first slot fetched but no pump.fun tx among its first 12 sigs
+# layout_ok = the decoded vaults hold the decoded mints in the REAL migration tx (decode check independent of timing).
 def check_migration_tx(tx, ev):
-    """getTransaction (json, maxSupportedTransactionVersion 0) of the pool's oldest signature vs the decoded event.
-    -> {ok, why, seed_sol, seed_tok, tx_slot}."""
+    """The pool's migration tx (make_fetch_tx) vs the decoded event -> {ok, cls, why, d_slot, layout_ok, seed_sol,
+    seed_tok, tx_slot, ...}."""
     if not tx:
-        return {"why": "no transaction"}
-    out = {"tx_slot": tx.get("slot")}
+        return {"ok": False, "cls": "no_pool", "why": "no transaction at the pool address"}
+    out = {"tx_slot": tx.get("slot"), "first_slot": tx.get("_first_slot"), "capped": tx.get("_capped")}
     msg = (tx.get("transaction") or {}).get("message") or {}
     keys = [k if isinstance(k, str) else k.get("pubkey") for k in msg.get("accountKeys") or []]
     loaded = (tx.get("meta") or {}).get("loadedAddresses") or {}
     keys += list(loaded.get("writable") or []) + list(loaded.get("readonly") or [])
-    post = (tx.get("meta") or {}).get("postTokenBalances") or []
     bal = {}
-    for b in post:
+    for b in (tx.get("meta") or {}).get("postTokenBalances") or []:
         i = b.get("accountIndex")
         if i is None or i >= len(keys):
             continue
-        amt = int((b.get("uiTokenAmount") or {}).get("amount") or 0)
-        bal[keys[i]] = (b.get("mint"), amt)
-    bad = []
-    if tx.get("slot") != ev["slot"]:
-        bad.append("slot %s vs decoded %s" % (tx.get("slot"), ev["slot"]))
-    if PUMP not in keys:
-        bad.append("pump program not in the tx")
+        bal[keys[i]] = (b.get("mint"), int((b.get("uiTokenAmount") or {}).get("amount") or 0))
+    has_pump = PUMP in keys
     bv, qv = bal.get(ev["base_vault"]), bal.get(ev["quote_vault"])
-    if bv is None or bv[0] != ev["mint"]:
-        bad.append("base vault %s not holding mint" % ev["base_vault"][:8])
-    if qv is None or qv[0] != ev["quote_mint"]:
-        bad.append("quote vault %s not holding quote mint" % ev["quote_vault"][:8])
+    layout = bool(bv and bv[0] == ev["mint"] and qv and qv[0] == ev["quote_mint"])
+    out["layout_ok"] = layout if has_pump else None
     if bv is not None:
         out["seed_tok"] = bv[1]
     if qv is not None:
         out["seed_sol"] = qv[1]
-    out["ok"] = not bad
-    out["why"] = "; ".join(bad) or None
+    d = None if tx.get("slot") is None else ev["slot"] - tx["slot"]
+    out["d_slot"] = d
+    if tx.get("_capped") or (d is not None and d >= 150):
+        cls = "pool_older"
+    elif not has_pump:
+        cls = "no_pump_found"
+    elif d == 0:
+        cls = "ok" if layout else "layout_bad"
+    elif d > 0:
+        cls = "late_repeat"
+    else:
+        cls = "early_attempt"
+    out["cls"] = cls
+    out["ok"] = cls == "ok"
+    out["why"] = None if cls == "ok" else "%s (d_slot %s, layout_ok %s)" % (cls, d, out["layout_ok"])
     out["sig"] = ((tx.get("transaction") or {}).get("signatures") or [None])[0]
     out["tried"], out["slot_sigs"] = tx.get("_tried"), tx.get("_slot_sigs")
     return out
@@ -355,7 +380,9 @@ def make_fetch_tx(rpc_url, timeout=10, max_tries=12):
             before = sigs[-1]["signature"]
         if not allsigs:
             return None
+        capped = len(allsigs) >= 1000
         first_slot = min(s.get("slot") or 0 for s in allsigs)
+        meta = {"_first_slot": first_slot, "_capped": capped}
         cands = [s["signature"] for s in reversed(allsigs) if s.get("slot") == first_slot and not s.get("err")]
         first = None
         for i, sig in enumerate(cands[:max_tries]):
@@ -367,10 +394,10 @@ def make_fetch_tx(rpc_url, timeout=10, max_tries=12):
             msg = (tx.get("transaction") or {}).get("message") or {}
             keys = [k if isinstance(k, str) else k.get("pubkey") for k in msg.get("accountKeys") or []]
             if PUMP in keys:
-                tx["_tried"], tx["_slot_sigs"] = i + 1, len(cands)
+                tx.update(meta, _tried=i + 1, _slot_sigs=len(cands))
                 return tx
         if first is not None:
-            first["_tried"], first["_slot_sigs"] = min(len(cands), max_tries), len(cands)
+            first.update(meta, _tried=min(len(cands), max_tries), _slot_sigs=len(cands))
         return first
     return fetch
 
@@ -460,6 +487,14 @@ def summarize(path, sols=(0.5, 1.0, 2.0), fee_bps=0, cost=1.0, fixed_sol=0.0025)
         len(e), span_h, 24 * len(e) / span_h if span_h > 0.5 else float("nan"),
         sum(1 for x in e if x["v"] == 1), sum(1 for x in e if x["v"] == 2), len(ok),
         sum(1 for v in ver.values() if v.get("ok") is False), sum(1 for v in ver.values() if v.get("ok") is None)))
+    if any(v.get("cls") for v in ver.values()):
+        out.append("verify classes: %s" % dict(Counter(v.get("cls") for v in ver.values()).most_common()))
+        out.append("  layout_ok on the real migration tx (decode check): %s" % dict(Counter(
+            v.get("layout_ok") for v in ver.values() if v.get("layout_ok") is not None)))
+        byp = Counter((v.get("payer") or "?")[:8] for v in ver.values())
+        for p, n in byp.most_common(6):
+            cl = Counter(v.get("cls") for v in ver.values() if (v.get("payer") or "?")[:8] == p)
+            out.append("  payer %s: %d seen, %s" % (p, n, dict(cl.most_common())))
     for v in [v for v in ver.values() if v.get("ok") is False][:3]:
         out.append("  bad: %s %s" % (v["pool"][:10], v["why"]))
     out.append("ms into slot C when we saw it: p10 %s median %s p90 %s   ms left in C: p10 %s median %s p90 %s" % (

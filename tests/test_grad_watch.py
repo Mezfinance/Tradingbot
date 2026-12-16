@@ -88,7 +88,29 @@ def test_check_migration_tx():
     r = gw.check_migration_tx(tx, ev)
     assert r["ok"] and r["seed_sol"] == 67400000000 and r["seed_tok"] == 206900000000000
     tx["slot"] = 101
-    assert gw.check_migration_tx(tx, ev)["ok"] is False
+    r = gw.check_migration_tx(tx, ev)
+    assert r["ok"] is False and r["cls"] == "early_attempt" and r["layout_ok"] is True
+    tx["slot"] = 97
+    assert gw.check_migration_tx(tx, ev)["cls"] == "late_repeat"
+    tx["slot"] = -100
+    assert gw.check_migration_tx(tx, ev)["cls"] == "pool_older"
+    tx["slot"], tx["_capped"] = 100, True
+    assert gw.check_migration_tx(tx, ev)["cls"] == "pool_older"
+    tx["_capped"] = False
+    tx["transaction"]["message"]["accountKeys"][1] = "OTHER"
+    r = gw.check_migration_tx(tx, ev)
+    assert r["cls"] == "no_pump_found" and r["layout_ok"] is None
+    assert gw.check_migration_tx(None, ev)["cls"] == "no_pool"
+
+
+def test_repeat_migrate_attempts_fold_into_first_event():
+    got = []
+    w = gw.GradWatch(lambda r: None, log=lambda s: None, on_migrate=got.append)
+    w.slot_first = {10: 0.0, 12: 0.8}
+    w._migration({"pool": "P", "mint": "M"}, 10, 0.0, "A")
+    w._migration({"pool": "P", "mint": "M"}, 12, 0.8, "B")
+    assert len(got) == 1 and w.n["migrations"] == 1 and w.n["migrate_repeats"] == 1
+    assert [a[0] for a in w.open["P"]["attempts"]] == [0, 2] and w.open["P"]["attempts"][1][2] == "B"
 
 
 def test_summary_runs(tmp_path):
