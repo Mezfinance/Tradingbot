@@ -16,6 +16,9 @@ Stages (each resumable; every result appended / written atomically as it lands):
            python hmsurv.py chain --dir /tmp/hm [--max-calls 60000] [--rps 8]
   outcome  (GeckoTerminal, free, ~2.2 s/pool) daily candles for every pool that survived >= --min-age-h (24) h
            python hmsurv.py outcome --dir /tmp/hm [--pace 2.2]
+  outcome-helius (12-16, GT ~1 pool/min) same daily closes from the pool's vault balances on Helius (MAIN key,
+           needs research/hundredx/hx.py beside this file) -> DIR/outcomes_hel.jsonl; GT pools already fetched are kept
+           python hmsurv.py outcome-helius --dir /tmp/hm [--probe 20] [--max-credits 1000000] [--redo-gt]
   report   (stdlib, offline) survival curve, fate after day 1, returns from entries at 1/3/7 days after creation
            (hold to now, or Jerome's thirds at 3x/10x/100x), 10x rates, early-peak 10x among pools that died, what
            separates survivors and survivor-runners (decide-time features + creator history, both time halves)
@@ -359,6 +362,148 @@ def stage_outcome(a):
     print("outcome done", flush=True)
 
 
+def _hx():
+    """research/hundredx/hx.py (Helius reader: Hel, vault_px, find_vaults, sol_usd_daily), beside this file or in the
+    repo layout."""
+    here = os.path.dirname(os.path.abspath(__file__))
+    for d in (here, os.path.join(here, "..", "hundredx")):
+        if os.path.exists(os.path.join(d, "hx.py")) and d not in sys.path:
+            sys.path.insert(0, d)
+    import hx
+    return hx
+
+
+def hel_daily(hx, h, p, now, sol, max_day=None):
+    """Daily closes (UTC day start, O=H=L=C, USD) rebuilt from the pool's vault balances on Helius, in the same
+    shape as GeckoTerminal's ohlcv_list: close = SOL per token at the last tx before the day's end x that day's
+    SOL/USD close. Daily for the first 15 days after creation, then every 2 days to 30, every 4 after (the report's
+    entries are days 1/3/7, peaks read the later closes). Close 0 once the quote reserve is under DEAD_FRAC or the
+    reserve product under DEAD_K_FRAC of the creation day's (LP pull / drain); the path stops there."""
+    pool = p["pool"]
+    lasts = h.tx_at(pool)
+    if not lasts:
+        return {"status": "empty", "c": []}
+    vaults = None
+    if p.get("token_vault") and p.get("sol_vault"):
+        vaults = (p["token_vault"], p["sol_vault"], "SOL")
+        if not any(hx.vault_px(t, vaults) for t in lasts):
+            vaults = None  # columns may be swapped or missing: fall back to the tx balances
+    if vaults is None:
+        for t in lasts:
+            vaults = hx.find_vaults(t, pool, p.get("token_mint"))
+            if vaults:
+                break
+    seen = [(float("inf"), lasts)]
+
+    def pick(txs):
+        for t in txs:
+            if (t.get("meta") or {}).get("err") is None and vaults and hx.vault_px(t, vaults) is not None:
+                return t
+        return None
+
+    def at(t):  # newest good tx <= t, answered from an earlier result when t falls inside it (no call)
+        for lte, res in seen:
+            ok = [x for x in res if x.get("blockTime") is not None]
+            if lte >= t and ok and ok[-1]["blockTime"] < t:
+                c = [x for x in ok if x["blockTime"] <= t and (x.get("meta") or {}).get("err") is None
+                     and hx.vault_px(x, vaults) is not None]
+                if c:
+                    return c[0]
+        res = h.tx_at(pool, lte=t)
+        seen.append((t, res))
+        if vaults is None:
+            return None
+        return pick(res)
+    t_last = float(lasts[0].get("blockTime") or now)
+    if vaults is None:  # newest txs don't show the vaults: try a tx from the first day
+        for t in h.tx_at(pool, lte=p["t0"] + DAY):
+            vaults = hx.find_vaults(t, pool, p.get("token_mint"))
+            if vaults:
+                break
+    if vaults is None:
+        return {"status": "novault", "c": []}
+    kind = vaults[2]
+    d0 = int(p["t0"]) // DAY * DAY
+    span = (min(t_last, now) - d0) / DAY
+    if max_day:
+        span = min(span, max_day)
+    ks = [0] + [k for k in hx.sample_days(span) if k <= span]
+    ref, c = {}, []
+    for k in ks:
+        d = d0 + k * DAY
+        te = min(d + DAY - 1, now)
+        tx = at(te)
+        if tx is None:
+            continue
+        px, qres, tres = hx.vault_px(tx, vaults)
+        if not ref:
+            ref = {"q": qres, "k": qres * tres}
+        if px <= 0 or qres < hx.DEAD_FRAC * ref["q"] or qres * tres < hx.DEAD_K_FRAC * ref["k"]:
+            c.append([d, 0.0, 0.0, 0.0, 0.0, 0])
+            break
+        cl = px * hx._qusd(kind, d, sol)
+        c.append([d, cl, cl, cl, cl, 0])
+    return {"status": "ok" if c else "empty", "c": c, "quote": kind, "t_last": int(t_last),
+            "q0": round(ref.get("q", 0), 4)}
+
+
+def stage_outcome_helius(a):
+    """Same daily path as `outcome` from Helius (main key HELIUS_API_KEY, getTransactionsForAddress 10 credits/call,
+    --max-credits hard stop) -> DIR/outcomes_hel.jsonl; resumes on it. Pools GeckoTerminal already fetched ok keep
+    their GT candles (--redo-gt refetches them); the report prefers Helius where both exist."""
+    from concurrent.futures import ThreadPoolExecutor
+    import threading
+    hx = _hx()
+    pools = read_jsonl(os.path.join(a.dir, "pools.jsonl.gz"))
+    chain = {r["pool"]: r for r in read_jsonl(os.path.join(a.dir, "chain.jsonl"))}
+    want = survivors(pools, chain, a.min_age_h)
+    gt_ok = {r["pool"] for r in read_jsonl(os.path.join(a.dir, "outcomes.jsonl")) if r.get("status") == "ok"}
+    path = os.path.join(a.dir, "outcomes_hel.jsonl")
+    done = {r["pool"] for r in read_jsonl(path) if r.get("status") in ("ok", "empty", "novault")}
+    todo = [p for p in want if p["pool"] not in done and (a.redo_gt or p["pool"] not in gt_ok)]
+    if a.debug:
+        pre = [x for x in a.debug.split(",") if x]
+        todo = [p for p in want if any(p["pool"].startswith(x) for x in pre)]
+    if a.probe:
+        todo = todo[:a.probe]
+    print(f"survivors >= {a.min_age_h} h: {len(want)}; GT ok {len(gt_ok & {p['pool'] for p in want})} "
+          f"({'refetched' if a.redo_gt else 'kept'}); Helius done {len(done)}; to fetch {len(todo)}; rps {a.rps}, "
+          f"workers {a.workers}, credit cap {a.max_credits:,}", flush=True)
+    sol = hx.sol_usd_daily()
+    print(f"SOL/USD days {len(sol)}", flush=True)
+    h, now, lock, t0 = hx.Hel(a.rps, a.max_credits), time.time(), threading.Lock(), time.time()
+    h.debug = bool(a.debug)
+    stats = {"n": 0, "ok": 0}
+    with open(path if not a.debug else os.devnull, "a") as fh:
+        def one(p):
+            try:
+                rec = hel_daily(hx, h, p, now, sol)
+            except Exception as e:  # noqa: BLE001 (one bad pool must not stop the run; retried next run)
+                rec = {"status": "error", "c": [], "why": f"{type(e).__name__}: {e}"[:300]}
+                print(f"  ERROR {p['pool'][:10]} {rec['why']}", file=sys.stderr, flush=True)
+            rec.update(pool=p["pool"], t=int(now), src="helius")
+            with lock:
+                fh.write(json.dumps(rec, separators=(",", ":")) + "\n")
+                fh.flush()
+                stats["n"] += 1
+                stats["ok"] += rec["status"] == "ok"
+                n = stats["n"]
+                if a.debug or a.probe:
+                    cs = rec["c"]
+                    print(f"  {p['pool'][:10]} {rec['status']} {len(cs)} closes, q0 {rec.get('q0')} SOL: "
+                          f"{[round(x[4] / cs[0][4], 3) if cs and cs[0][4] else 0 for x in cs][:20]}", flush=True)
+                if n % 50 == 0 or n == len(todo):
+                    os.fsync(fh.fileno())
+                    rate = n / max(time.time() - t0, 1) * 3600
+                    print(f"  {n}/{len(todo)} {time.strftime('%H:%M:%S')}  ok {stats['ok']}  {rate:,.0f}/h  "
+                          f"~{(len(todo)-n)/max(rate,1e-9):.1f} h left  credits {h.credits:,} "
+                          f"(~{h.credits/n:.0f}/pool, ~{h.credits/n*len(todo)/1e6:.2f}M projected)  429s {h.r429}",
+                          flush=True)
+        with ThreadPoolExecutor(a.workers) as ex:
+            list(ex.map(one, todo))
+    print(f"outcome-helius done; credits {h.credits:,} in {h.calls:,} calls", flush=True)
+
+
 # ---------------------------------------------------------------- report
 
 def q(xs, p):
@@ -394,6 +539,11 @@ def stage_report(a):
     pools = read_jsonl(os.path.join(a.dir, "pools.jsonl.gz"))
     chain = {r["pool"]: r for r in read_jsonl(os.path.join(a.dir, "chain.jsonl"))}
     outc = {r["pool"]: r["c"] for r in read_jsonl(os.path.join(a.dir, "outcomes.jsonl")) if r.get("c")}
+    n_gt = len(outc)
+    hel = {r["pool"]: r["c"] for r in read_jsonl(os.path.join(a.dir, "outcomes_hel.jsonl"))
+           if r.get("status") == "ok" and r.get("c")}
+    src_line = f"daily closes: Helius {len(hel)} pools, GeckoTerminal {len(set(outc) - set(hel))} (of {n_gt} GT)"
+    outc.update(hel)  # Helius wins where both exist
     pools = [p for p in pools if p["pool"] in chain]
     pools.sort(key=lambda p: p["t0"])
     out = []
@@ -413,6 +563,7 @@ def stage_report(a):
     for p in pools:
         s = chain[p["pool"]]["state"]
         st[s] = st.get(s, 0) + 1
+    pr(src_line)
     pr("state now: " + ", ".join(f"{k} {v} ({v/n*100:.1f}%)" for k, v in sorted(st.items(), key=lambda x: -x[1])))
 
     # survival curve
@@ -474,7 +625,7 @@ def stage_report(a):
         lad = [r[1] for _, r in rows]
         pkm = [r[2] for _, r in rows]
         pr("")
-        pr(f"ENTRY {ent_d} DAY(S) AFTER CREATION (buy at that day's close, survivors with GT candles: {len(rows)}; "
+        pr(f"ENTRY {ent_d} DAY(S) AFTER CREATION (buy at that day's close, survivors with daily closes: {len(rows)}; "
            f"fee {a.fee*100:.0f}% round trip, pull after entry = -100% of what is held)")
         pr("  later peak close >= entry x: " + ", ".join(
             f"{m}x {sum(1 for x in pkm if x >= m)} ({sum(1 for x in pkm if x >= m)/len(pkm)*100:.1f}%)"
@@ -561,11 +712,21 @@ def main(argv=None):
     o.add_argument("--pace", type=float, default=2.2)
     o.add_argument("--min-age-h", type=float, default=24)
     o.add_argument("--max-pace", type=float, default=20)
+    oh = sp.add_parser("outcome-helius")
+    oh.add_argument("--dir", default="/tmp/hm")
+    oh.add_argument("--min-age-h", type=float, default=24)
+    oh.add_argument("--rps", type=float, default=8)
+    oh.add_argument("--workers", type=int, default=8)
+    oh.add_argument("--max-credits", type=int, default=1000000)
+    oh.add_argument("--redo-gt", action="store_true", help="refetch pools GT already has (default: keep GT)")
+    oh.add_argument("--probe", type=int, default=0, help="first N pools only, closes printed")
+    oh.add_argument("--debug", default="", help="comma-separated pool prefixes: verbose, nothing written")
     r = sp.add_parser("report")
     r.add_argument("--dir", default="/tmp/hm")
     r.add_argument("--fee", type=float, default=0.02)
     a = ap.parse_args(argv)
-    {"export": stage_export, "chain": stage_chain, "outcome": stage_outcome, "report": stage_report}[a.cmd](a)
+    {"export": stage_export, "chain": stage_chain, "outcome": stage_outcome,
+     "outcome-helius": stage_outcome_helius, "report": stage_report}[a.cmd](a)
 
 
 if __name__ == "__main__":

@@ -2,6 +2,11 @@
 
 Full dated status history of this repo, moved verbatim out of CLAUDE.md on 2026-11-28 to keep CLAUDE.md small. Newest entries first. Add detailed entries here; keep only a short summary in CLAUDE.md "Current state".
 
+
+## 2026-12-16 ~05:35 UTC — hmsurv outcome moves to Helius
+
+Jerome asked whether Helius also runs the hand-made survivor study; its GT outcome stage ran at ~1 pool/min on helper 84ed23ea03d938. `research/handmade/hmsurv.py` (md5 f0ba4ee2) adds `outcome-helius`: daily closes (UTC day start, O=H=L=C, USD) from the pool's vault balances via hx.py's Helius reader (MAIN key, getTransactionsForAddress, reuse cache), daily for 15 days after creation then every 2 / 4 days, close 0 on a pull (DEAD_FRAC / DEAD_K_FRAC vs the creation day) -> outcomes_hel.jsonl, --max-credits 1M. GT pools already fetched are kept (no refetch unless --redo-gt); report prefers Helius and prints the source split. Tests tests/test_hmsurv.py.
+
 ## 2026-12-16 05:15 UTC: hundredx probe 2 + credit cache + report dust filters
 
 Probe 2 (20 pools, 2,220 credits = ~111/pool, ~3.1M projected over 28.7k = over the 3M cap): Dputayew now ok (12 closes), 2cKp ends 0. Helius vs GT disagree on 8Xk (GT 11.65x vs 0.60x: pool already drained at the checkpoint, 1.1 tokens vs 0.0003 SOL, both numbers noise), Dpu (3.04 vs 1.03), HTrx (0.63 vs 0.05), 48Np (0.37 vs 0.07): Helius samples at checkpoint + k days, GT closes at UTC midnight, so short spikes can differ; HTrx/48Np to be traced. hx.py md5 fbddf5ed: (1) samples reuse earlier call results (each result = all txs between its oldest tx and its lte), synthetic quiet pool 27 -> 4 calls; (2) report --min-liq 2000 (GT liq0 or 2x Helius q0_usd) drops pools drained at the checkpoint, --gt-min-vol 1000 cuts a GT path at its first dust-volume candle, --max-mult 5000 lists SUSPECT rows and leaves them out. GT shards (Mac 0/4, hx 1/4, hx2, hx3) not needed once Helius covers every pool.
