@@ -41,6 +41,52 @@ def select(db, days, kind, now=None):
     return rows
 
 
+def migration_check(rec, a):
+    """'' when the first successful row is a deposit into empty vaults of seed-lo..hi SOL and tok-lo..hi tokens."""
+    for r in rec.get("txs") or []:
+        if len(r) > 8 and r[8]:
+            continue
+        td, sd, ta, sa = r[3] or 0.0, r[4] or 0.0, r[5] or 0.0, r[6] or 0.0
+        if not (td > 0 and sd > 0 and abs(sa - sd) <= 1e-6 * max(1.0, sa) and abs(ta - td) <= 1e-6 * max(1.0, ta)):
+            return "no-creation-tx"
+        if not (a.seed_lo <= sa <= a.seed_hi):
+            return "seed-sol-%.2f" % sa
+        if not (a.tok_lo <= ta <= a.tok_hi):
+            return "seed-tok-%.4g" % ta
+        return ""
+    return "no-rows"
+
+
+JITO_TIP = {"96gYZGLnJYVFmbjzopPSU6QiEV5fGqZNyN9nmNhvrZU5", "HFqU5x63VTqvQss8hp11i4wVV8bD44PvwucfZ2bU7gRe",
+            "Cw8CFyM9FkoMi7K7Crf6HNQqf4uEMzpKw6QNghXLvLkY", "ADaUMid9yfUytqMBgopwjb2DTLSokTSzL1zt6iGPaS49",
+            "DfXygSm4jCyNCybVYYK6DwvWqjKee8pbDmJGcLWNDXjh", "ADuUkR4vqLUMWXxW9gh6D6L8pMSawimctcNZ5pGwDcEt",
+            "DttWaMuVvTiduZRnguLF7jNxTgiMBZ1hyAumKUiL2KRL", "3AVi9Tg9Uo68tJfuvoKvqKNWKkC5wPdSSdeBnizKZ6jT"}
+
+
+def slot_c_extras(txs, slots=2):
+    """Who competes in the migration slot (12-16, Jerome: what would landing first take?). For every tx (failed
+    too) in the first `slots` slots, in history order: [slot offset, payer, fee lamports (base + priority), Jito tip
+    lamports (paid to the 8 Jito tip accounts; Helius Sender tips land there too), failed, tx index in block or
+    None]."""
+    out, c = [], None
+    for tx in txs:
+        sl = tx.get("slot")
+        if sl is None:
+            continue
+        if c is None:
+            c = sl
+        if sl - c >= slots:
+            break
+        meta = tx.get("meta") or {}
+        keys = he._keys(tx)
+        pre, post = meta.get("preBalances") or [], meta.get("postBalances") or []
+        tip = sum(post[i] - pre[i] for i, k in enumerate(keys)
+                  if k in JITO_TIP and i < len(pre) and i < len(post) and post[i] > pre[i])
+        out.append([sl - c, keys[0] if keys else None, meta.get("fee"), tip, meta.get("err") is not None,
+                    tx.get("transactionIndex", tx.get("indexWithinBlock"))])
+    return out
+
+
 WEEK = 7 * 86400
 MONDAY0 = 4 * 86400                     # 1970-01-05 00:00 UTC was a Monday
 
@@ -82,6 +128,14 @@ def main(argv=None):
     ap.add_argument("--per-week", type=int, default=0,
                     help="at most N pools per UTC week, dealt round robin across weeks (history over time)")
     ap.add_argument("--credits-per-pool", type=float, default=71.0, help="dry-run estimate (12-04 grad run: ~71)")
+    ap.add_argument("--migrations-only", action="store_true",
+                    help="12-16 graduation snipe: read page 1 first (10 credits) and keep only pools whose creation tx "
+                         "seeds --seed-lo..--seed-hi SOL and --tok-lo..--tok-hi tokens (pump.fun MigrateV2); others "
+                         "go to OUT.skip so --resume never pays for them again; --max-pools counts kept pools")
+    ap.add_argument("--seed-lo", type=float, default=50.0)
+    ap.add_argument("--seed-hi", type=float, default=100.0)
+    ap.add_argument("--tok-lo", type=float, default=1.9e8)
+    ap.add_argument("--tok-hi", type=float, default=2.2e8)
     ap.add_argument("--pools", help="file with one pool per line (export_ops.py --pools-out): fetch exactly these, "
                                     "in file order, if they are in the --days window of --kind")
     a = ap.parse_args(argv)
@@ -111,26 +165,51 @@ def main(argv=None):
         raise SystemExit("HELIUS_API_KEY is not set (main key only)")
     hl = he.Helius(api_key=key)                       # a fixed key never falls back to the backup
     os.makedirs(os.path.dirname(a.out) or ".", exist_ok=True)
-    done = set()
+    done, notmig = set(), set()
+    skip_path = a.out + ".skip"
     if a.resume and os.path.exists(a.out):
         for line in open(a.out):
             try:
                 done.add(json.loads(line)["pool"])
             except (ValueError, KeyError):
                 pass
-    credits, wrote, skipped = 0, 0, 0
-    with open(a.out, "a") as fh:
+    if a.resume and os.path.exists(skip_path):
+        notmig = {ln.split()[0] for ln in open(skip_path) if ln.strip()}
+    if a.migrations_only:
+        print("migrations only: %d kept, %d known non-migrations from earlier runs" % (len(done), len(notmig)),
+              flush=True)
+    credits, wrote, skipped, nm = 0, 0, 0, 0
+    with open(a.out, "a") as fh, open(skip_path, "a") as fs:
         for pool, mint, ts in rows:
             if wrote + len(done) >= a.max_pools:
                 break
-            if pool in done:
+            if pool in done or pool in notmig:
                 continue
             if credits + a.max_pages * 10 > a.max_credits:
                 print("credit cap reached", flush=True)
                 break
             before = hl.credits_used
-            txs, _reached, ok = hl.history_from_start(pool, a.span_s, a.max_pages)
-            credits += max(hl.credits_used - before, 10)
+            if a.migrations_only:
+                txs, reached, ok = hl.history_from_start(pool, a.span_s, 1)
+                credits += max(hl.credits_used - before, 10)
+                if not ok or not txs:
+                    skipped += 1
+                    continue
+                why = migration_check(he.launch_record(txs, pool, mint, window_s=a.span_s), a)
+                if why:
+                    fs.write("%s %s\n" % (pool, why))
+                    fs.flush()
+                    nm += 1
+                    if nm % 100 == 0:
+                        print("non-migrations %d, kept %d, credits ~%d" % (nm, wrote, credits), flush=True)
+                    continue
+                if not reached:
+                    before = hl.credits_used
+                    txs, _reached, ok = hl.history_from_start(pool, a.span_s, a.max_pages)
+                    credits += max(hl.credits_used - before, 10)
+            else:
+                txs, _reached, ok = hl.history_from_start(pool, a.span_s, a.max_pages)
+                credits += max(hl.credits_used - before, 10)
             if not ok or not txs:
                 skipped += 1
                 continue
@@ -138,13 +217,16 @@ def main(argv=None):
             if not rec.get("txs"):
                 skipped += 1
                 continue
+            if a.migrations_only:
+                rec["slotc"] = slot_c_extras(txs)
             fh.write(json.dumps({"pool": pool, "token_mint": mint, "create_ts": rec.get("create_ts") or ts,
                                  "kind": a.kind, "rec": rec}) + "\n")
             fh.flush()
             wrote += 1
             if wrote % 25 == 0:
                 print("wrote %d pools, skipped %d, credits ~%d" % (wrote, skipped, credits), flush=True)
-    print("done: wrote %d, skipped %d, credits ~%d -> %s" % (wrote, skipped, credits, a.out), flush=True)
+    print("done: wrote %d, skipped %d, non-migrations %d, credits ~%d -> %s" % (wrote, skipped, nm, credits, a.out),
+          flush=True)
     return 0
 
 

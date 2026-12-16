@@ -74,7 +74,7 @@ def main(argv=None):
         import gradsnipe as gs
         ns = argparse.Namespace(seed_lo=50.0, seed_hi=100.0, tok_lo=1.9e8, tok_hi=2.2e8, max_sol_x=5.0)
         sus = []
-        for pool, _ts, rows in gs.load(a.flows):
+        for pool, _ts, rows, _sc in gs.load(a.flows):
             kind, info = gs.classify_pool(rows, ns)
             if kind == "suspect":
                 sus.append((info["big_sol"] or 0, pool))

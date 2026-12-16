@@ -589,10 +589,22 @@ def instructions(tx: dict) -> list[str]:
     return out
 
 
+def _ui_amount(b: dict) -> float:
+    """A token balance in whole units. Helius sometimes sends uiAmount null (12-16, hx probe read every close as 0):
+    fall back to the raw amount / 10^decimals."""
+    u = b.get("uiTokenAmount") or {}
+    if u.get("uiAmount") is not None:
+        return float(u["uiAmount"])
+    try:
+        return int(u.get("amount") or 0) / 10 ** int(u.get("decimals") or 0)
+    except (TypeError, ValueError):
+        return 0.0
+
+
 def _pool_sol(tx: dict, pool: str, side: str) -> float | None:
     for b in (tx.get("meta") or {}).get(side) or []:
         if b.get("owner") == pool and b.get("mint") == SOL_MINT:
-            return float((b.get("uiTokenAmount") or {}).get("uiAmount") or 0)
+            return _ui_amount(b)
     return None
 
 
@@ -606,7 +618,7 @@ def pool_creation(tx: dict, pool: str) -> dict:
 def _vault(tx: dict, pool: str, mint: str, side: str) -> float:
     for b in (tx.get("meta") or {}).get(side) or []:
         if b.get("owner") == pool and b.get("mint") == mint:
-            return float((b.get("uiTokenAmount") or {}).get("uiAmount") or 0)
+            return _ui_amount(b)
     return 0.0
 
 

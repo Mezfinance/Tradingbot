@@ -109,6 +109,59 @@ def _q(xs, p):
     return xs[min(len(xs) - 1, int(p * len(xs)))] if xs else float("nan")
 
 
+def competition(rows, info, slotc):
+    """Slot-C competition for one migration pool: other successful txs, distinct buyers, buy SOL, the first
+    non-migrator buy's position among slot-C rows, price move inside C, and tips/fees from slotc extras."""
+    ci, C, mig = info["ci"], info["C"], info["payer"]
+    cr = [r for r in rows[ci + 1:] if _ok(r) and r[_SLOT] == C]
+    buys = [r for r in cr if fl.classify(r[_TOKD] or 0.0, r[_SOLD] or 0.0) == "buy"]
+    pos = next((k for k, r in enumerate(cr) if r[_PAYER] != mig and
+                fl.classify(r[_TOKD] or 0.0, r[_SOLD] or 0.0) == "buy"), None)
+    p0, p1 = cb._price(rows[ci]), cb.end_price(rows, C)
+    d = {"n": len(cr), "buyers": len({r[_PAYER] for r in buys}), "buy_sol": sum(r[_SOLD] or 0.0 for r in buys),
+         "first_pos": pos, "move": (p1 / p0 - 1.0) if p0 and p1 else None,
+         "failed": sum(1 for r in rows[ci + 1:] if r[_SLOT] == C and cb._failed(r))}
+    if slotc:
+        c0 = [x for x in slotc if x[0] == 0]
+        d["tips"] = [x[3] / 1e9 for x in c0[1:] if not x[4]]                 # landed txs after the migration
+        d["tip_any"] = sum(1 for t in d["tips"] if t > 0)
+        d["fees"] = [(x[2] or 0) / 1e9 for x in c0[1:] if not x[4]]
+        d["first_tip"] = d["tips"][0] if d["tips"] else None
+        d["c_failed"] = sum(1 for x in c0 if x[4])
+        d["c1_failed"] = sum(1 for x in slotc if x[0] == 1 and x[4])
+    return d
+
+
+def render_competition(comp):
+    L = ["== migration slot (C) competition, real migrations kept"]
+    if not comp:
+        return L
+    q = lambda xs, p: _q([x for x in xs if x is not None], p)  # noqa: E731
+    for lab, key in (("other successful txs in C", "n"), ("distinct buyers in C", "buyers"),
+                     ("buy SOL in C", "buy_sol"), ("failed txs in C (rows)", "failed")):
+        xs = [c[key] for c in comp]
+        L.append(f"  {lab:28s} p10 {q(xs, .1):8.2f}  median {q(xs, .5):8.2f}  p90 {q(xs, .9):8.2f}  "
+                 f"pools with any {cb._pct(xs, lambda x: x > 0)}")
+    mv = [c["move"] for c in comp if c["move"] is not None]
+    L.append(f"  price move migration -> end of C: median {100 * q(mv, .5):+.1f}%  p90 {100 * q(mv, .9):+.1f}%")
+    fp = [c["first_pos"] for c in comp]
+    L.append(f"  first non-migrator buy = first tx after the migration in {cb._pct(fp, lambda x: x == 0)} of pools; "
+             f"none in C {cb._pct(fp, lambda x: x is None)}")
+    tc = [c for c in comp if "tips" in c]
+    if tc:
+        tips = [t for c in tc for t in c["tips"]]
+        ft = [c["first_tip"] for c in tc if c["first_tip"] is not None]
+        fees = [f for c in tc for f in c["fees"]]
+        L.append(f"  (from {len(tc)} pools with tx extras) landed txs after the migration in C: {len(tips)}, with a "
+                 f"Jito tip {cb._pct(tips, lambda t: t > 0)}")
+        L.append(f"  Jito tip SOL, all C txs:   median {q(tips, .5):.5f}  p90 {q(tips, .9):.5f}  max {max(tips or [0]):.4f}")
+        L.append(f"  Jito tip SOL, first tx after migration: median {q(ft, .5):.5f}  p90 {q(ft, .9):.5f}")
+        L.append(f"  fee SOL (base + priority), C txs: median {q(fees, .5):.6f}  p90 {q(fees, .9):.6f}")
+        L.append(f"  failed txs in C / C+1 per pool: median {q([c['c_failed'] for c in tc], .5)} / "
+                 f"{q([c['c1_failed'] for c in tc], .5)}")
+    return L
+
+
 def load(paths):
     seen = set()
     for path in paths:
@@ -119,7 +172,8 @@ def load(paths):
             seen.add(m["pool"])
             rec = have.get(m["pool"])
             if isinstance(rec, dict) and "txs" in rec:
-                yield m["pool"], float(m.get("create_ts") or rec.get("create_ts") or 0), rec["txs"] or []
+                yield m["pool"], float(m.get("create_ts") or rec.get("create_ts") or 0), rec["txs"] or [], \
+                    rec.get("slotc")
 
 
 def main(argv=None):
@@ -131,11 +185,18 @@ def main(argv=None):
     ap.add_argument("--tok-lo", type=float, default=1.9e8)
     ap.add_argument("--tok-hi", type=float, default=2.2e8)
     ap.add_argument("--max-sol-x", type=float, default=5.0, help="row SOL above this x seed SOL = suspect pool")
+    ap.add_argument("--per-day", type=float, default=0.0,
+                    help="real migrations per day for the $/day line (0 = estimate from the fetch's .skip file "
+                         "via --pumpswap-per-day)")
+    ap.add_argument("--pumpswap-per-day", type=float, default=0.0,
+                    help="pump-suffix pumpswap pools per day in watch.db (fetch_grad --dry-run count / days)")
+    ap.add_argument("--sol-usd", type=float, default=57.0)
+    ap.add_argument("--fixed-sol", type=float, default=0.0025, help="fixed send cost per round trip (SOL)")
     a = ap.parse_args(argv)
     holds = [int(x) for x in a.holds.split(",") if x.strip()]
 
-    pools, kinds, payers, suspects = [], collections.Counter(), collections.defaultdict(list), []
-    for pool, ts, rows in load(a.flows):
+    pools, kinds, payers, suspects, comps = [], collections.Counter(), collections.defaultdict(list), [], []
+    for pool, ts, rows, slotc in load(a.flows):
         kind, info = classify_pool(rows, a)
         kinds[kind] += 1
         if info:
@@ -144,6 +205,7 @@ def main(argv=None):
             suspects.append((pool, info))
         if kind == "ok":
             pools.append((pool, ts, rows, info))
+            comps.append(competition(rows, info, slotc))
 
     L = [f"Graduation snipe, real migrations only: seed SOL {a.seed_lo:g}-{a.seed_hi:g}, tokens "
          f"{a.tok_lo:.3g}-{a.tok_hi:.3g}; suspect = a row over {a.max_sol_x:g}x seed SOL; cost "
@@ -168,6 +230,21 @@ def main(argv=None):
         print("\n".join(L + ["no real migration pools: check --seed-lo/--seed-hi/--tok-lo/--tok-hi"]))
         return 0
 
+    per_day = a.per_day
+    if not per_day and a.pumpswap_per_day:
+        nmig = 0
+        for f in a.flows:
+            if os.path.exists(f + ".skip"):
+                nmig += sum(1 for ln in open(f + ".skip") if ln.strip())
+        frac = len(pools) / max(1, len(pools) + len(suspects) + nmig)
+        per_day = a.pumpswap_per_day * frac
+        L.append(f"migrations/day estimate: {a.pumpswap_per_day:g} pump pools/day x {100 * frac:.1f}% real "
+                 f"migrations (kept {len(pools)}, suspect {len(suspects)}, non-migrations {nmig}) = {per_day:.0f}/day")
+    seed_med = statistics.median(i["seed_sol"] for _, _, _, i in pools)
+    L.append(f"$/day lines: stake 0.5% of pool (~{cb.FRAC * seed_med:.3f} SOL at median seed {seed_med:.1f}), fixed "
+             f"{a.fixed_sol:g} SOL/trade, SOL ${a.sol_usd:g}, {per_day:.0f} migrations/day")
+    L.append("")
+    L += render_competition(comps) + [""]
     nC = []
     tmed = statistics.median(ts for _, ts, _, _ in pools)
     for h in holds:
@@ -189,6 +266,12 @@ def main(argv=None):
             L.append("  gross, new rule    " + cb.stats([cb.net(g, lg, cost=0.0) for _, _, (g, lg) in new]))
             L.append("  net 1%, OLD rule   " + cb.stats([cb.net(g, lg) for g, lg in old]))
             L.append(f"  flat holds: {cb._pct([g for _, _, (g, _) in new], lambda g: abs(g) < 1e-12)}")
+            sol = [cb.net(g, lg, frac=cb.FRAC) * cb.FRAC * lg[1] - a.fixed_sol
+                   for _, _, (g, lg) in new if lg is not None]
+            if sol:
+                m, md = statistics.fmean(sol), statistics.median(sol)
+                L.append(f"  SOL/trade after fixed cost: mean {m:+.4f} median {md:+.4f}  -> $/day at "
+                         f"{per_day:.0f}/day: mean ${m * per_day * a.sol_usd:+.0f}  median ${md * per_day * a.sol_usd:+.0f}")
             for lab, keep in (("time half 1", lambda p, t: t <= tmed), ("time half 2", lambda p, t: t > tmed),
                               ("hash half A", lambda p, t: cb._half(p) == 0),
                               ("hash half B", lambda p, t: cb._half(p) == 1)):
