@@ -726,6 +726,88 @@ def baseline_report(rows, fixed_sol=0.01):
             print()
 
 
+def rebuy_report(flows, trows, brows, S=5.0, m=5):
+    """FREE: what happens to a buyer that LOSES the crank race (Jerome 12-16: we crank + buy ourselves, so the
+    usual big first buyer, bundled with its own migration, may revert). (A) rival crankers = payers of failed
+    migrate attempts on the curve before the winning migration: did they still buy in the pool inside the flows
+    window, how much, how fast. (B) the E0 +m min S SOL trade split by whether the big first buy rode in the
+    migration's own Jito bundle (it would revert if we won) or arrived on its own (it would still come)."""
+    import statistics
+    import gradsnipe as gs
+    tr = {r["pool"]: r for r in trows if r.get("mig_sig")}
+    print(f"\n=== LOSING THE CRANK: DO THEY STILL BUY? ({len(tr)} timing rows)")
+    print("  (A) rival crankers (payers of failed migrate attempts before the migration) buying in the pool"
+          " after it, inside the flows window (~first 180 s)")
+    n_pools = n_rivals = n_bought = 0
+    sols, slots, big_any = [], [], []
+    for pool, _ts, rows, _sc in gs.load(flows):
+        r = tr.get(pool)
+        if r is None:
+            continue
+        riv = {p for p in (r.get("failed_payers") or []) if p and p not in (r.get("cranker"), r.get("buyer"))}
+        if not riv:
+            continue
+        mi = next((i for i, x in enumerate(rows) if gs._ok(x) and (x[gs._TOKD] or 0) > 1e8
+                   and (x[gs._SOLD] or 0) > 10), None)
+        if mi is None:
+            continue
+        C = rows[mi][gs._SLOT]
+        n_pools += 1
+        n_rivals += len(riv)
+        for p in riv:
+            b = [x for x in rows[mi + 1:] if gs._ok(x) and x[gs._PAYER] == p
+                 and (x[gs._SOLD] or 0) > 0 and (x[gs._TOKD] or 0) < 0]
+            if b:
+                n_bought += 1
+                sols.append(sum(x[gs._SOLD] for x in b))
+                slots.append(b[0][gs._SLOT] - C)
+        # any buy >= 10 SOL in the pool by someone other than the cranker / the big first buyer
+        big_any.append(any(gs._ok(x) and (x[gs._SOLD] or 0) >= 10 and (x[gs._TOKD] or 0) < 0
+                           and x[gs._PAYER] not in (r.get("cranker"), r.get("buyer")) for x in rows[mi + 1:]))
+    print(f"  pools with a rival attempt in the flows file {n_pools}, rival wallets {n_rivals}, "
+          f"bought anyway {n_bought} ({100 * n_bought / max(1, n_rivals):.0f}%)")
+    if sols:
+        print(f"  their buys: median {statistics.median(sols):.2f} SOL, max {max(sols):.1f}, sum {sum(sols):.1f};"
+              f" first buy C+{statistics.median(slots):.0f} slots median")
+    if big_any:
+        print(f"  pools with another >= 10 SOL buy after the migration (not cranker / first buyer): "
+              f"{sum(big_any)}/{len(big_any)}")
+    print(f"\n  (B) E0 +{m} min {S:g} SOL (we land ahead of the first buy) by how the first buy arrived")
+    def _err(v):
+        return v is None or str(v).startswith("err")
+    groups = {"same bundle as migration": [], "own bundle / no bundle": [], "lookup error": []}
+    for b in brows:
+        t = tr.get(b["pool"])
+        if not t or not b.get("e0") or not b.get(f"x{m}") or b["e0"][0] <= 1:
+            continue
+        v = _cp_trade(b["e0"], b[f"x{m}"], S)
+        if v is None:
+            continue
+        mb, bb = t.get("mig_bundle"), t.get("big_bundle")
+        if _err(mb) or (bb is not None and str(bb).startswith("err")):
+            k = "lookup error"
+        elif bb and bb == mb:
+            k = "same bundle as migration"
+        else:
+            k = "own bundle / no bundle"
+        groups[k].append((v - 0.01 / S, t.get("buy_sol") or 0))
+    for k, g in groups.items():
+        if not g:
+            print(f"  {k:26s} n 0")
+            continue
+        rs = [x for x, _ in g]
+        print(f"  {k:26s} n {len(rs):3d}  mean {100 * statistics.mean(rs):+7.1f}%  median "
+              f"{100 * statistics.median(rs):+7.1f}%  win {100 * sum(x > 0 for x in rs) / len(rs):3.0f}%  "
+              f"first buy median {statistics.median([s for _, s in g]):.1f} SOL")
+    e1 = [_cp_trade(b["e1"], b[f"x{m}"], S) for b in brows if b.get("e1") and b.get(f"x{m}")]
+    e1 = [v - 0.01 / S for v in e1 if v is not None]
+    if e1:
+        print(f"  reference E1 (behind the first buy) all pools n {len(e1)} median {100 * statistics.median(e1):+.1f}%"
+              f"  mean {100 * statistics.mean(e1):+.1f}%")
+    print("  Read: if (A) rivals rarely buy after losing and (B) 'same bundle' carries the E0 gain, winning the crank"
+          " removes the buy that pays us; the live run's E0 is then nearer the E1 row.")
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("pools", nargs="*")
@@ -742,8 +824,18 @@ def main(argv=None):
     ap.add_argument("--timing-rows", default="grtiming.jsonl", help="with --holds: rows written by --timing")
     ap.add_argument("--span-h", type=float, default=24.0)
     ap.add_argument("--baseline", default="", help="ON CHAIN: fixed buy behind every migration, rows saved here")
+    ap.add_argument("--rebuy", default="", help="FREE: --baseline rows file; with --flows + --timing-rows: do"
+                    " crank losers still buy, E0 by bundle status")
     a = ap.parse_args(argv)
     pools = list(a.pools)
+    if a.rebuy:
+        import json
+        if not a.flows:
+            raise SystemExit("--rebuy needs --flows")
+        trows = [json.loads(x) for x in open(a.timing_rows) if x.strip()]
+        brows = [json.loads(x) for x in open(a.rebuy) if x.strip()]
+        rebuy_report(a.flows, trows, brows)
+        return 0
     if a.baseline:
         import json
         key = os.environ.get("HELIUS_API_KEY", "")
