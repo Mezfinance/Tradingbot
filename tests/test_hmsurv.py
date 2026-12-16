@@ -376,3 +376,47 @@ def test_report_unverified_dead_and_dump(tmp_path, capsys):
     hmsurv.main(["report", "--dir", str(d), "--dump", "P1"])
     out = capsys.readouterr().out
     assert "DUMP P1" in out and "other pools with this mint: 1 ['P0']" in out and "GeckoTerminal" in out
+
+
+def _pool_raw(lp_mint_bytes, lp_supply):
+    raw = bytearray(240)
+    raw[43:75] = bytes([7]) * 32                                  # base mint
+    raw[75:107] = hmsurv_b58dec(WSOL)                             # quote = WSOL
+    raw[107:139] = lp_mint_bytes
+    raw[203:211] = int(lp_supply).to_bytes(8, "little")
+    import base64
+    return base64.b64encode(bytes(raw)).decode()
+
+
+def hmsurv_b58dec(s):
+    alpha = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz"
+    n = 0
+    for c in s:
+        n = n * 58 + alpha.index(c)
+    return n.to_bytes(32, "big")
+
+
+def test_lpburn_and_report(tmp_path, capsys):
+    m1, m2, m3 = bytes([1]) * 32, bytes([2]) * 32, bytes([3]) * 32
+    raws = {"P1": _pool_raw(m1, 1000), "P2": _pool_raw(m2, 1000), "P3": _pool_raw(m3, 0)}
+    sup = {hmsurv.b58(m1): 0, hmsurv.b58(m2): 1000, hmsurv.b58(m3): 0}
+
+    def rpc(method, params):
+        if params[1]["encoding"] == "base64":
+            return {"value": [{"owner": hmsurv.PUMPSWAP, "data": [raws[p], "base64"]} if p in raws else None
+                              for p in params[0]]}
+        return {"value": [{"data": {"parsed": {"info": {"supply": str(sup[m])}}}} for m in params[0]]}
+    got = hmsurv.lp_read(rpc, [("P1", None), ("P2", None), ("P3", None), ("P4", None)])
+    assert got["P1"]["burned"] == 1.0 and got["P2"]["burned"] == 0.0
+    assert got["P3"]["burned"] is None and got["P4"]["state"] == "closed"
+    d = tmp_path
+    with gzip.open(d / "pools.jsonl.gz", "wt") as fh:
+        for p in ("P1", "P2", "P3", "P4"):
+            fh.write(json.dumps({"pool": p, "t0": 1000, "sol_at_decide": 30}) + "\n")
+    (d / "lpburn.jsonl").write_text("\n".join(json.dumps(r) for r in got.values()) + "\n")
+    (d / "chain.jsonl").write_text(json.dumps({"pool": "P1", "state": "alive", "t_read": 9e9}) + "\n")
+    (d / "surv_hel.jsonl").write_text(json.dumps({"pool": "P1", "status": "ok", "alive": True}) + "\n")
+    hmsurv.main(["lp-report", "--dir", str(d)])
+    out = capsys.readouterr().out
+    line = [ln for ln in out.splitlines() if ln.startswith("burned >= 95%")][0]
+    assert " 1 " in line and "100.0%" in line

@@ -4,6 +4,10 @@ Full dated status history of this repo, moved verbatim out of CLAUDE.md on 2026-
 
 
 
+## 2026-12-16 ~11:05 UTC — hmsurv lpburn: burned LP across all hand-made pools
+
+Jerome: BROK's LP is 100% burned / locked (DexScreener), and when did BROK lock it? Burns and locks never touch the pool vaults, so the flows files can't show them. Pump AMM keeps its own lp_supply in the pool account; a withdrawal lowers it together with the LP mint supply, a holder's SPL burn lowers only the mint supply, so burned share = 1 - mint supply / lp_supply. hmsurv `lpburn` (md5 7105da00) reads that for every pool at 2 calls per 100 pools (~1.1k credits for ~54k), `--check` validates on BROK's pool first; `lp-report` compares burned / locked / rest on pulls, survival and survivor runs. BROK's own lock timing comes from brokliq.py's LP event table (burn / lp_transfer rows with UTC time and pullable %).
+
 ## 2026-12-16 ~11:00 UTC — outside LP in hand-made pools (lpout.py)
 
 Jerome asked about hand-made pools that burn LP, then switched to pools with OUTSIDE liquidity like BROK, and asked whether existing data shows it. It does, partly and for free: the per-tx flows files (flows-hist.jsonl ~4k pools over 8 weeks, flows-cache.jsonl ~1.7k) keep every pool row with its payer, LP adds included (both SOL and tokens into the pool). `research/handmade/lpout.py` (md5 d19a6307) flags adds by a non-creator wallet (>= 0.1 SOL) and compares those pools with creator-only and no-add pools on in-window pulls, scorer pulled_ts and, when the hmsurv files are copied over, chain state / 24 h reserve check / survivor closes. Limit: first ~180 s of each pool only. The full-universe Helius read (LP-mint signatures, ~85-135k credits; sample ~10-15k) stays on hold until this free read is in.

@@ -33,6 +33,7 @@ Pricing: GeckoTerminal daily closes priced in the token (token=mint), so day clo
 the daily high, a run and a pull on the same day show as nothing. A pull = -100% for whatever was still held.
 Observational (untouched pools): hypotheses only, per CLAUDE.md, never a sizing call.
 """
+from collections import defaultdict
 import argparse, base64, gzip, json, math, os, random, shutil, sqlite3, sys, time, urllib.error, urllib.request
 
 DAY = 86400
@@ -1432,6 +1433,141 @@ def stage_report(a):
     os.replace(os.path.join(a.dir, "report.txt.tmp"), os.path.join(a.dir, "report.txt"))
 
 
+
+# ---------------------------------------------------------------- LP burn (12-16, Jerome: BROK's LP is 100% burned)
+
+def burn_frac(lp_supply, mint_supply):
+    """Pump AMM keeps its own lp_supply in the pool account; a withdrawal burns LP through the program and lowers
+    both, an SPL burn by a holder lowers only the mint's supply. So burned share = 1 - mint supply / pool lp_supply
+    (None when the pool is fully withdrawn or unreadable)."""
+    if not lp_supply or mint_supply is None:
+        return None
+    return max(0.0, min(1.0, 1.0 - mint_supply / lp_supply))
+
+
+def lp_read(rpc, batch):
+    """[(pool, lp_mint_from_export)] -> {pool: rec}: pool account (lp_mint, lp_supply) + LP mint supply, 2 calls."""
+    accs = (rpc("getMultipleAccounts", [[p for p, _ in batch], {"encoding": "base64"}]) or {}).get("value", [])
+    out, mints = {}, []
+    for (pool, m0), v in zip(batch, accs):
+        pp = parse_pool(base64.b64decode(v["data"][0])) if v and v.get("owner") == PUMPSWAP else None
+        if pp is None:
+            out[pool] = {"pool": pool, "state": "closed"}
+            continue
+        out[pool] = {"pool": pool, "lp_mint": pp["lp_mint"], "lp_supply": pp["lp_supply"]}
+        mints.append(pp["lp_mint"])
+    if mints:
+        mv = (rpc("getMultipleAccounts", [mints, {"encoding": "jsonParsed"}]) or {}).get("value", [])
+        sup = {}
+        for m, v in zip(mints, mv):
+            info = (((v or {}).get("data") or {}).get("parsed") or {}).get("info", {}) if v else {}
+            if info.get("supply") is not None:
+                sup[m] = int(info["supply"])
+        for r in out.values():
+            if r.get("lp_mint"):
+                r["mint_supply"] = sup.get(r["lp_mint"])
+                r["burned"] = burn_frac(r["lp_supply"], r["mint_supply"])
+    return out
+
+
+def stage_lpburn(a):
+    """LP burned share of every pool (2 calls per 100 pools: pool accounts + LP mints) -> DIR/lpburn.jsonl (append,
+    resumes). --check POOL[,POOL] prints those pools only (e.g. BROK's pool, known 100% burned) and writes nothing."""
+    key = os.environ.get("HELIUS_KEY") or os.environ.get("HELIUS_API_KEY")
+    if not key:
+        raise SystemExit("set HELIUS_API_KEY (main key)")
+    rpc = Rpc(key, a.rps, a.max_calls, 0)
+    if a.check:
+        for pool, r in lp_read(rpc, [(x, None) for x in a.check.split(",") if x]).items():
+            print(json.dumps(r), flush=True)
+        return
+    pools = read_jsonl(os.path.join(a.dir, "pools.jsonl.gz"))
+    path = os.path.join(a.dir, "lpburn.jsonl")
+    done = {r["pool"] for r in read_jsonl(path)}
+    todo = [p for p in pools if p["pool"] not in done]
+    print(f"pools {len(pools)}, done {len(done)}, to read {len(todo)} (~{2 * ((len(todo) + 99) // 100)} calls)",
+          flush=True)
+    with open(path, "a") as fh:
+        for i in range(0, len(todo), 100):
+            got = lp_read(rpc, [(p["pool"], p.get("lp_mint")) for p in todo[i:i + 100]])
+            for r in got.values():
+                fh.write(json.dumps(r, separators=(",", ":")) + "\n")
+            fh.flush()
+            os.fsync(fh.fileno())
+            if (i // 100) % 20 == 0:
+                print(f"  {min(i + 100, len(todo))}/{len(todo)}  calls {rpc.n}", flush=True)
+    print("lpburn done", flush=True)
+
+
+def stage_lp_report(a):
+    """Burned / locked LP vs the rest: survival and runs. Groups: burned >= 95%, burned 50-95%, locked (chain stage
+    lp_prog >= 50%: LP held by a program account, alive pools only), rest. Survival = chain state now and the 24 h
+    reserve check (surv_hel read ok); pulls = scorer pulled_ts inside its 6-minute watch; runs = survivor closes."""
+    pools = {p["pool"]: p for p in read_jsonl(os.path.join(a.dir, "pools.jsonl.gz"))}
+    chain = {r["pool"]: r for r in read_jsonl(os.path.join(a.dir, "chain.jsonl"))}
+    lb = {}
+    for r in read_jsonl(os.path.join(a.dir, "lpburn.jsonl")):
+        lb[r["pool"]] = r
+    shd = {}
+    for r in read_jsonl(os.path.join(a.dir, "surv_hel.jsonl")):
+        shd[r["pool"]] = r
+    oc = {}
+    for f in sorted(os.listdir(a.dir)):
+        if f.startswith("outcomes") and f.endswith(".jsonl"):
+            for r in read_jsonl(os.path.join(a.dir, f)):
+                if r.get("c"):
+                    oc[r["pool"]] = r
+    bs = [r["burned"] for r in lb.values() if r.get("burned") is not None]
+    print(f"LP read for {len(lb):,} of {len(pools):,} pools; burned share known for {len(bs):,} "
+          f"(closed {sum(1 for r in lb.values() if r.get('state') == 'closed'):,}, fully withdrawn "
+          f"{sum(1 for r in lb.values() if r.get('lp_supply') == 0):,})")
+    if bs:
+        cuts = (0.0, 0.001, 0.05, 0.5, 0.95, 0.999, 1.01)
+        print("burned share distribution: " + ", ".join(
+            f"[{lo:g},{hi:g}) {sum(1 for x in bs if lo <= x < hi):,}" for lo, hi in zip(cuts, cuts[1:])))
+
+    def group(p):
+        b = (lb.get(p) or {}).get("burned")
+        if b is not None and b >= 0.95:
+            return "burned >= 95%"
+        if b is not None and b >= 0.5:
+            return "burned 50-95%"
+        if (chain.get(p) or {}).get("lp_prog", 0) >= 0.5:
+            return "locked (program holds)"
+        return "rest"
+    groups = defaultdict(list)
+    for p in pools:
+        if p in lb:
+            groups[group(p)].append(p)
+    print(f"\n{'group':24s} {'pools':>7s} {'pulled<=6m':>10s} {'chain alive':>11s} {'24h read':>9s} "
+          f"{'alive 24h':>9s} {'w/ closes':>9s} {'med x':>6s} {'>=10x':>6s}")
+    for g in ("burned >= 95%", "burned 50-95%", "locked (program holds)", "rest"):
+        ps = groups.get(g, [])
+        k = len(ps)
+        pul = sum(1 for p in ps if pools[p].get("pulled_ts") and pools[p]["pulled_ts"] - pools[p]["t0"] <= 360)
+        ca = sum(1 for p in ps if (chain.get(p) or {}).get("state") == "alive")
+        rd = [p for p in ps if (shd.get(p) or {}).get("status") == "ok"]
+        al = sum(1 for p in rd if shd[p].get("alive"))
+        xs = []
+        for p in ps:
+            r = oc.get(p)
+            if not r:
+                continue
+            c = [x for x in r["c"] if x[0] >= pools[p]["t0"] + DAY]
+            if len(c) >= 2 and float(c[0][4]) > 0:
+                xs.append(max(float(x[4]) for x in c) / float(c[0][4]))
+        f = lambda n, d: f"{100.0 * n / d:.1f}%" if d else "-"
+        print(f"{g:24s} {k:7,d} {f(pul, k):>10s} {f(ca, k):>11s} {len(rd):9,d} {f(al, len(rd)):>9s} "
+              f"{len(xs):9d} {(q(xs, .5) if xs else float('nan')):6.2f} {sum(1 for x in xs if x >= 10):6d}")
+    top = sorted(groups.get("burned >= 95%", []), key=lambda p: -(pools[p].get("sol_at_decide") or 0))[:a.top]
+    if top:
+        print(f"\nburned >= 95% pools (top {a.top} by SOL at second 4): pool, SOL@4s, chain state, 24 h read, best x")
+        for p in top:
+            r, s_ = chain.get(p) or {}, shd.get(p) or {}
+            print(f"  {p}  {pools[p].get('sol_at_decide') or 0:7.1f}  {r.get('state', '-'):9s} "
+                  f"{('alive' if s_.get('alive') else 'dead') if s_.get('status') == 'ok' else '-':6s}")
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser()
     sp = ap.add_subparsers(dest="cmd", required=True)
@@ -1498,8 +1634,16 @@ def main(argv=None):
     r.add_argument("--all-survivors", action="store_true")
     r.add_argument("--dump", default="", help="comma-separated pool prefixes: closes, source, mint siblings; "
                    "nothing else printed")
+    lb = sp.add_parser("lpburn")
+    lb.add_argument("--dir", default="/tmp/hm")
+    lb.add_argument("--rps", type=float, default=8)
+    lb.add_argument("--max-calls", type=int, default=3000)
+    lb.add_argument("--check", default="", help="comma-separated pool addresses: print only, nothing written")
+    lr = sp.add_parser("lp-report")
+    lr.add_argument("--dir", default="/tmp/hm")
+    lr.add_argument("--top", type=int, default=20)
     a = ap.parse_args(argv)
-    {"export": stage_export, "chain": stage_chain, "outcome": stage_outcome,
+    {"lpburn": stage_lpburn, "lp-report": stage_lp_report, "export": stage_export, "chain": stage_chain, "outcome": stage_outcome,
      "outcome-helius": stage_outcome_helius, "survive-helius": stage_survive_helius,
      "survive-check": stage_survive_check, "survive-curve": stage_survive_curve,
      "curve-report": stage_curve_report,
