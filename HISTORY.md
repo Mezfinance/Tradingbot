@@ -2,6 +2,10 @@
 
 Full dated status history of this repo, moved verbatim out of CLAUDE.md on 2026-11-28 to keep CLAUDE.md small. Newest entries first. Add detailed entries here; keep only a short summary in CLAUDE.md "Current state".
 
+### 2026-12-16 ~21:45 UTC: gradcheck --exits fix
+
+Jerome's first --exits read was wrong for the same-wallet class (bag left -112%, -100% P&L): the cranker's own migration seed row (pool +67 SOL / +2.07e8 tokens) was counted as its buy. md5 8f82c8a3 counts swaps only (buy = SOL in + tokens out, sell = the reverse), adds a no-impact mark (bag at the last price) and a fully-sold-in-window row. Separate class read (65 pools) was unaffected: 10/65 sold anything in the ~180 s window, bag marked into the last reserves -3.5% median. grtiming.out was never created: the timing step had not started; rerun.
+
 ### 2026-12-16 ~21:40 UTC: graduation snipe, grsample read + exits/timing tools
 
 grsample (199 real migrations, ~2.1k credits): first buy behind the migration = separate wallet at block gap 0 in 72 (36%, median 64.4 SOL, 50 Jito-tipped; behind-migration gross +472% mean / +227% median, behind that buy +2.5% / +0.9%), separate next slot+ 46 (dust), separate gap>0 45 (dust, +4%), same wallet as the cranker 27 (median 41.5 SOL, +349% / +123%, behind it +1.9% / +0.2%), none 9. Top cranker 9C4nRvhh 50/199. Read: the behind-migration gain is the big buyer's own impact (~64 SOL into a ~67 SOL vault); the spot behind it is flat. pump IDL: migrate/migrate_v2 single signer `user` = permissionless. gradcheck md5 fdd5ab52: `--exits` (big buyers' own P&L, free) and `--timing` (curve completion -> migration, failed rival migrate attempts, leaders, Jito bundle ids). Results pending.

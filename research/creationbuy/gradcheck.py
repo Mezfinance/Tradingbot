@@ -287,27 +287,36 @@ def exits_report(flows, recs, min_buy=10.0):
         if r is None:
             continue
         C = r["C"]
-        mine = [x for x in rows if gs._ok(x) and x[gs._PAYER] == r["buyer"]]
+
+        def _swap(x):  # buy = SOL in + tokens out; sell = tokens in + SOL out. LP adds (both in) and the
+            sd, td = x[gs._SOLD] or 0, x[gs._TOKD] or 0  # migration seed are not swaps.
+            return (sd > 0 and td < 0) or (sd < 0 and td > 0)
+        mine = [x for x in rows if gs._ok(x) and x[gs._PAYER] == r["buyer"] and _swap(x)]
         if not mine:
             continue
-        sol_in = sum(x[gs._SOLD] for x in mine if (x[gs._SOLD] or 0) > 0)
-        sol_out = -sum(x[gs._SOLD] for x in mine if (x[gs._SOLD] or 0) < 0)
-        bag = -sum(x[gs._TOKD] or 0 for x in mine)
+        buys = [x for x in mine if x[gs._SOLD] > 0]
+        sells = [x for x in mine if x[gs._SOLD] < 0]
+        sol_in = sum(x[gs._SOLD] for x in buys)
+        sol_out = -sum(x[gs._SOLD] for x in sells)
+        got = -sum(x[gs._TOKD] for x in buys)
+        bag = max(0.0, got - sum(x[gs._TOKD] for x in sells))
         last = next((x for x in reversed(rows) if gs._ok(x) and x[gs._SOLA] and x[gs._TOKA]), None)
-        mark = 0.0
+        mark = mark_px = 0.0
         if bag > 0 and last is not None:
             X, Y = last[gs._SOLA], last[gs._TOKA]
-            mark = 0.99 * X * bag / (Y + bag)
-        sells = [x for x in mine if (x[gs._SOLD] or 0) < 0]
+            mark = 0.99 * X * bag / (Y + bag)  # whole bag sold at once into the last reserves
+            mark_px = 0.99 * X * bag / Y       # at the last price, no impact (upper bound)
         first_sell = (sells[0][gs._SLOT] - C) if sells else None
         last_slot = (rows[-1][gs._SLOT] - C) if rows else None
         out.append(dict(pool=pool, cls=r.get("cls"), gap=r.get("gap"), buyer=r["buyer"], sol_in=sol_in,
-                        sol_out=sol_out, mark=mark, bag_left=bag / max(1e-9, -sum(x[gs._TOKD] or 0 for x in mine
-                                                                                   if (x[gs._TOKD] or 0) < 0)),
-                        real=sol_out - sol_in, total=sol_out + mark - sol_in, first_sell=first_sell,
+                        sol_out=sol_out, mark=mark, mark_px=mark_px, bag_left=bag / max(1e-9, got),
+                        real=sol_out - sol_in, total=sol_out + mark - sol_in,
+                        total_px=sol_out + mark_px - sol_in, first_sell=first_sell,
                         n_sells=len(sells), window=last_slot))
     print(f"\n=== BIG FIRST BUYERS' OWN P&L (first buy >= {min_buy:g} SOL, {len(out)} pools; flows window only)")
-    print("  realised = sells - buys; total = realised + rest of the bag sold into the last reserves (1% fee)")
+    print("  swaps only (the migration seed / LP adds of a cranker that also buys are left out); realised = sells -"
+          " buys; total = realised + rest of the bag sold at once into the last reserves (1% fee, with impact);"
+          " 'no impact' = rest of the bag at the last price. Window = the first ~180 s of the pool only.")
     for c in sorted({o["cls"] for o in out}):
         g = [o for o in out if o["cls"] == c]
         fs = [o["first_sell"] for o in g if o["first_sell"] is not None]
@@ -317,6 +326,12 @@ def exits_report(flows, recs, min_buy=10.0):
               f"  total P&L mean {statistics.mean(tot):+8.3f} SOL median {statistics.median(tot):+8.3f}"
               f"  as % of buy mean {100 * statistics.mean(pct):+6.1f}% median {100 * statistics.median(pct):+6.1f}%"
               f"  win {100 * sum(t > 0 for t in tot) / len(tot):3.0f}%")
+        tpx = [o["total_px"] / o["sol_in"] for o in g if o["sol_in"] > 0]
+        full = [o["real"] / o["sol_in"] for o in g if o["sol_in"] > 0 and o["bag_left"] < 0.02]
+        print(f"      bag at the last price, no impact: mean {100 * statistics.mean(tpx):+6.1f}%"
+              f" median {100 * statistics.median(tpx):+6.1f}%   fully sold in window n {len(full)}"
+              + (f" realised mean {100 * statistics.mean(full):+6.1f}% median {100 * statistics.median(full):+6.1f}%"
+                 if full else ""))
         print(f"      sold any in window {len(fs):3d}/{len(g)}  first sell slot after C median "
               f"{statistics.median(fs) if fs else '-'}  p25 {sorted(fs)[len(fs) // 4] if fs else '-'}"
               f"  bag left at window end median {100 * statistics.median([o['bag_left'] for o in g]):5.1f}%"
