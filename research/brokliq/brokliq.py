@@ -234,7 +234,7 @@ def get_tx(rpc, ddir, sig):
     tx = read_json(path)
     if tx is not None:
         return tx
-    tx = rpc("getTransaction", [sig, {"encoding": "jsonParsed", "maxSupportedTransactionVersion": 0}])
+    tx = rpc("getTransaction", [sig, {"encoding": "jsonParsed", "maxSupportedTransactionVersion": 1}])
     if tx is None:
         return None
     atomic_json(path, tx)
