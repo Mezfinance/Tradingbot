@@ -295,3 +295,53 @@ def test_outcome_helius_fetches_only_read_alive(tmp_path, monkeypatch, capsys):
     os.remove(d / "outcomes_hel.jsonl")
     hmsurv.main(["outcome-helius", "--dir", str(d), "--workers", "1", "--all-survivors"])
     assert sorted(seen) == ["A1", "A2", "ER", "NR", "NV"]
+
+
+def test_curve_pages_back_and_unseen_counts_dead(tmp_path, monkeypatch, capsys):
+    """12-16: 66 of 71 'alive at 24 h' had no readable tx at the later ages (the 5 newest txs all failed). The
+    reader now pages back; ages still unread count dead unless the pool is confirmed alive."""
+    d = tmp_path
+    t0 = 1_760_000_000
+    with gzip.open(d / "pools.jsonl.gz", "wt") as f:
+        for n in ("E", "F"):
+            f.write(json.dumps({"pool": n, "t0": t0, "sol_at_decide": 30, "peak_sol": 30}) + "\n")
+    mk = lambda n, t, tok, sol: tx(t0 + t, n, "M" + n, "T" + n, "S" + n, tok, sol)
+
+    def bad(n, t):
+        x = mk(n, t, 1e6, 30)
+        x["meta"]["err"] = {"InstructionError": 1}
+        return x
+    # E: good txs to 50 min, then 8 failed txs around 2 h: paging finds the 50 min read again (alive, quiet)
+    # F: good txs to 50 min, then 60 failed txs: deeper than 4 extra pages -> unread from 2 h on
+    txs = {"E": [mk("E", 2, 1e6, 30), mk("E", 3000, 1e6, 31)] + [bad("E", 7000 + i) for i in range(8)],
+           "F": [mk("F", 2, 1e6, 30), mk("F", 3000, 1e6, 31)] + [bad("F", 7000 + i) for i in range(60)]}
+
+    class H(FakeH):
+        def __init__(self, rps, cap):
+            super().__init__([])
+            import threading
+            self.lock = threading.Lock()
+
+        def tx_at(self, pool, lte=None, desc=True, limit=5):
+            self.txs = sorted(txs[pool], key=lambda x: -x["blockTime"])
+            return FakeH.tx_at(self, pool, lte, desc, limit)
+    hx = hmsurv._hx()
+    monkeypatch.setattr(hx, "Hel", H)
+    monkeypatch.setattr(hmsurv, "pool_account_vaults",
+                        pool_acct({n: ("T" + n, "S" + n, "SOL", "M" + n) for n in ("E", "F")}))
+    hmsurv.main(["survive-curve", "--dir", str(d), "--workers", "1"])
+    recs = {r["pool"]: r for r in hmsurv.read_jsonl(os.path.join(d, "surv_curve.jsonl"))}
+    assert recs["E"]["unread"] == [] and recs["E"]["reads"][-1][0] == 10080
+    assert recs["F"]["unread"][0] == 120 and recs["F"]["dead_age"] is None
+    with open(d / "chain.jsonl", "w") as f:
+        for n in ("E", "F"):
+            f.write(json.dumps({"pool": n, "state": "drained", "death_ts": t0 + 9 * DAY}) + "\n")
+    capsys.readouterr()
+    hmsurv.main(["curve-report", "--dir", str(d)])
+    out = capsys.readouterr().out
+    assert "1 random-sample pools have ages with no readable tx; 1 of them" in out
+    line = next(ln for ln in out.splitlines() if ln.strip().startswith("2 h ") and "%" in ln)
+    assert "50.00%" in line  # F dead from 2 h on
+    hmsurv.main(["curve-report", "--dir", str(d), "--unseen", "alive"])
+    line = next(ln for ln in capsys.readouterr().out.splitlines() if ln.strip().startswith("2 h ") and "%" in ln)
+    assert "100.00%" in line

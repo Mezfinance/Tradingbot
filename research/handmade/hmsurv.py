@@ -739,13 +739,27 @@ def curve_read(hx, h, p, ages_min=CURVE_AGES_MIN, log=None):
                            key=lambda x: -x["blockTime"])
                 if c:
                     return c[0]
-        res = h.tx_at(pool, lte=t)
-        add(res, t, False)
-        return next((x for x in res if good(x)), None)
+        lte = t
+        for page in range(1 + CURVE_PAGES):  # 12-16: the 5 newest txs can all be failed / vault-less (spam after
+            res = h.tx_at(pool, lte=lte)    # a pull): page back instead of skipping the age
+            add(res, lte, False)
+            g = next((x for x in res if good(x)), None)
+            if g is not None:
+                return g
+            bts = [x["blockTime"] for x in res if x.get("blockTime") is not None]
+            say(f"    {pool[:10]} t {t} page {page}: {len(res)} txs, failed "
+                f"{sum(1 for x in res if (x.get('meta') or {}).get('err') is not None)}, no vault balances "
+                f"{sum(1 for x in res if (x.get('meta') or {}).get('err') is None and hx.vault_px(x, vaults) is None)}")
+            if len(res) < 5 or not bts or min(bts) <= t0:
+                return None
+            lte = min(bts) - 1
+        return None
+    unread = []
     for age in ages_min:
         tx = at(t0 + age * 60)
-        if tx is None:
-            continue
+        if tx is None:  # nothing readable even after paging: stop here (later ages = unread, no more credits)
+            unread = [g for g in ages_min if g >= age]
+            break
         px, qr, tk = hx.vault_px(tx, vaults)
         dead = px <= 0 or qr < hx.DEAD_FRAC * ref_q or qr * tk < hx.DEAD_K_FRAC * ref_k
         reads.append([age, int(tx.get("blockTime") or 0), 0.0 if dead else px, round(qr, 6), not dead])
@@ -756,9 +770,10 @@ def curve_read(hx, h, p, ages_min=CURVE_AGES_MIN, log=None):
             break
         ref_q, ref_k = max(ref_q, qr), max(ref_k, qr * tk)
     return {"status": "ok", "kind": vaults[2], "vsrc": src, "ref0": round(ref_q, 4), "reads": reads,
-            "dead_age": t_dead_age}
+            "dead_age": t_dead_age, "unread": unread, "pages": CURVE_PAGES}
 
 
+CURVE_PAGES = 4  # extra pages (5 txs, 10 credits each) when the newest txs at an age hold no readable reserves
 SCORER_WATCH_S = 360  # the second-4 scorer watched every pool to minute 6 and stamped pulled_ts when the LP left
 
 
@@ -783,6 +798,12 @@ def stage_survive_curve(a):
     order, alive24 = curve_set(pools, a.dir)
     path = os.path.join(a.dir, "surv_curve.jsonl")
     prev = {r["pool"] for r in read_jsonl(path) if r.get("status") in ("ok", "novault", "empty")}
+    if a.redo_stale:  # 12-16: records read before paging existed whose later ages had no readable tx
+        last = {r["pool"]: r for r in read_jsonl(path)}
+        stale = {k for k, r in last.items() if curve_stale(r)}
+        prev -= stale
+        print(f"--redo-stale: {len(stale):,} records with unread ages (read again with paging; newest row wins)",
+              flush=True)
     pick = order[:a.sample] + ([p for p in order[a.sample:] if p["pool"] in alive24] if not a.no_survivors else [])
     if a.debug:
         pre = [x for x in a.debug.split(",") if x]
@@ -832,6 +853,37 @@ def stage_survive_curve(a):
           f"{time.time()-t_start:.0f} s. Next: python hmsurv.py curve-report --dir {a.dir}", flush=True)
 
 
+def curve_stale(r):
+    """A read-ok, never-dead record whose reads stop before 7 d (later ages had no readable tx; carried forward),
+    or one that already lists unread ages. Scorer-pull records and dead ones are never stale."""
+    if r.get("status") != "ok" or r.get("src") == "scorer" or r.get("dead_age") is not None:
+        return False
+    if "unread" in r:
+        return bool(r["unread"])
+    return not r.get("reads") or r["reads"][-1][0] < CURVE_AGES_MIN[-1]
+
+
+def apply_unseen(recs, chain, shd):
+    """12-16 Jerome didn't trust the curve: 66 of 71 'alive at 24 h' had no readable tx at the later ages. Unseen
+    = dead from the first unread age after the last good read, unless confirmed alive: chain state alive now (vault
+    still holds >= 1 SOL), or survive-helius read it alive at 24 h (then only ages after 24 h can die). Mutates
+    recs (dead_age, unseen_dead). Returns the number of pools moved."""
+    n = 0
+    for r in recs:
+        if not curve_stale(r):
+            continue
+        c, s_ = chain.get(r["pool"]), shd.get(r["pool"])
+        if c and c.get("state") == "alive":
+            continue
+        last = r["reads"][-1][0] if r.get("reads") else 0
+        floor = 1440 if (s_ and s_.get("status") == "ok" and s_.get("alive")) else 0
+        cand = [g for g in (r.get("unread") or CURVE_AGES_MIN) if g > max(last, floor)]
+        if cand:
+            r["dead_age"], r["unseen_dead"] = cand[0], True
+            n += 1
+    return n
+
+
 def _fmt_age(m):
     return f"{m} min" if m < 60 else (f"{m/60:g} h" if m < 1440 else f"{m/1440:g} d")
 
@@ -853,6 +905,17 @@ def stage_curve_report(a):
             break
         rand.append(recs[p["pool"]])
     ok_r = [r for r in rand if r["status"] == "ok"]
+    chain = {r["pool"]: r for r in read_jsonl(os.path.join(a.dir, "chain.jsonl"))}
+    shd = {r["pool"]: r for r in read_jsonl(os.path.join(a.dir, "surv_hel.jsonl"))}
+    n_stale = sum(1 for r in ok_r if curve_stale(r))
+    if a.unseen == "dead":
+        n_moved = apply_unseen(ok_r, chain, shd)
+        print(f"unseen ages: {n_stale} random-sample pools have ages with no readable tx; {n_moved} of them are not "
+              f"confirmed alive (chain alive now / survive-helius alive at 24 h) and count DEAD from the first unread "
+              f"age (--unseen alive = old carry-forward)")
+    else:
+        print(f"unseen ages: {n_stale} random-sample pools have ages with no readable tx, carried forward as alive "
+              f"(--unseen alive)")
     st = {}
     for r in rand:
         st[r["status"]] = st.get(r["status"], 0) + 1
@@ -896,8 +959,7 @@ def stage_curve_report(a):
         print(f"  of pools still in at 180 s ({len(a180):,}), pulled by 360 s: {k/max(len(a180),1)*100:.1f}% "
               f"(the 12-05 retail study's '12% pulled within 6 min' was pulls after a 180 s entry, a different count)")
     S = table(ok_r, "SURVIVAL (random sample, read ok)")
-    sh = [r for r in read_jsonl(os.path.join(a.dir, "surv_hel.jsonl")) if r.get("status") == "ok"]
-    chain = {r["pool"]: r for r in read_jsonl(os.path.join(a.dir, "chain.jsonl"))}
+    sh = [r for r in shd.values() if r.get("status") == "ok"]
     if sh and chain:
         n_cs = len(survivors(pools, chain, 24))
         s24 = sum(bool(r.get("alive")) for r in sh) / len(sh) * n_cs / max(len(pools), 1)
@@ -916,7 +978,6 @@ def stage_curve_report(a):
                        ("second half", [r for r in ok_r if r["t0"] >= t_mid])):
         if rows:
             table(rows, f"SURVIVAL {half} (by creation time)")
-    shd = {r["pool"]: r for r in read_jsonl(os.path.join(a.dir, "surv_hel.jsonl"))}
 
     def read_at(r, age):  # newest read at or before age (alive reads only; None if dead by then)
         if not alive_at(r, age):
@@ -948,6 +1009,8 @@ def stage_curve_report(a):
         stale = sum(1 for r in a24 if (read_at(r, 1440) or [1440])[0] < 1440)
         print(f"  newest read before 24 h (no readable tx found at the later ages, so 'alive' = not seen dead): "
               f"{stale} of {len(a24)}")
+        print(f"  counted dead from an unread age (--unseen dead): {sum(1 for r in ok_r if r.get('unseen_dead'))} "
+              f"random-sample pools")
         print(f"  no trade between 6 h and 24 h (same last tx): {quiet} of {len(a24)}; no trade 24 h -> 7 d: {quiet7} "
               f"of {sum(alive_at(r, 10080) for r in a24)} alive at 7 d")
         for k, v in sorted(cs.items(), key=lambda kv: -kv[1]):
@@ -1367,6 +1430,8 @@ def main(argv=None):
     cv.add_argument("--workers", type=int, default=8)
     cv.add_argument("--max-credits", type=int, default=300000)
     cv.add_argument("--verbose", action="store_true")
+    cv.add_argument("--redo-stale", action="store_true",
+                    help="read again (with paging) records whose later ages had no readable tx")
     cv.add_argument("--debug", default="", help="comma-separated pool prefixes: verbose, nothing written")
     cr = sp.add_parser("curve-report")
     cr.add_argument("--dir", default="/tmp/hm")
@@ -1374,6 +1439,8 @@ def main(argv=None):
     cr.add_argument("--sizes", default="0.1,0.5,2", help="SOL per buy for the impact columns")
     cr.add_argument("--min-sol", default="0,5,20", help="entry quote reserve floors (SOL) for the buy tables")
     cr.add_argument("--weighted", action="store_true", help="also print the old survivor-stratum reweighted table")
+    cr.add_argument("--unseen", choices=("dead", "alive"), default="dead",
+                    help="ages with no readable tx: dead unless confirmed alive (default) or carried forward")
     sc = sp.add_parser("survive-check")
     sc.add_argument("--dir", default="/tmp/hm")
     sc.add_argument("--gt-vol", type=float, default=1000)
