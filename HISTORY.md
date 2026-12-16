@@ -3,6 +3,10 @@
 Full dated status history of this repo, moved verbatim out of CLAUDE.md on 2026-11-28 to keep CLAUDE.md small. Newest entries first. Add detailed entries here; keep only a short summary in CLAUDE.md "Current state".
 
 
+## 2026-12-16 ~12:35 UTC: 100x / 10x filter study RESULT (hx.py, Helius outcomes): no filter, CLOSED
+
+Full Helius run (rep_g60_*, Jerome's Mac ~/hx): 5,601 graduations with a checkpoint price 60 min after graduation (10-14..12-12, 23,685 dust pools under $2k liquidity left out, 4 suspect >5,000x rows out). 100x close by fetch day 2 (0.04%, both 11-14), 100x high 12; every 100x rule picked on one half finds 0-1 hits in the other. 10x close 1.1-1.2%: a few rules keep ~2x lift in both halves (avg trade size m5, chg_m5 dip, buyer_growth_h1; sc_dev_mints faded to 1.3x), shuffled control 0.6x, but every trade row at $500 loses (buy every graduation -91% / -112% mean 7 d hold, medians ~-107%, win 1-3%; best rules -80..-99%). Means under -100% = the 2 x size/liq impact term is uncapped on thin pools; capping it at a total loss leaves every row around -80..-100%. Verdict: no early filter picks 100x or 10x graduations profitably; ~97-99% of graduations go to ~0 within a week.
+
 ## 2026-12-16 ~12:30 UTC: brokliq getTransaction version fix
 
 Jerome's first box run of `research/brokliq/brokliq.py` stopped at the first getTransaction: Helius -32015 'Transaction version (1) is not supported ... maxSupportedTransactionVersion: 1'. get_tx now sends maxSupportedTransactionVersion 1 (was 0); md5 028ec2d5. Failed calls were never cached, so a rerun of the same command resumes from ~/brokliq (/root/brokliq on the box). hx.py already sends 1 and hmsurv reads txs only through hx.py's reader, so neither changes.
