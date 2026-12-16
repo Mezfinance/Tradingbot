@@ -146,6 +146,9 @@ def test_outcome_helius_path_and_report(tmp_path, monkeypatch, capsys):
             t = min(lte, last) if lte is not None else last
             k = max(0.0, (t - ck) / hx.DAY)
             failed = dict(_fake_tx(t, pool, r["mint"], 1.0, 1e9), meta={"err": "x", "postTokenBalances": []})
+            if pool == rows[1]["pool"]:  # dust pool (0.005 SOL, priced like GT) drained after day 10
+                sol = 0.005 if k <= 10 else 0.0001
+                return [failed, _fake_tx(t, pool, r["mint"], 1e6 / (1 + k) * sol / 0.005, sol)]
             return [failed, _fake_tx(t, pool, r["mint"], 1e6 / (1 + k), 1000.0)]  # price x(1+k): 21x by day 20
     monkeypatch.setattr(hx, "Hel", FakeHel)
     monkeypatch.setattr(hx, "sol_usd_daily", lambda: {})
@@ -158,6 +161,9 @@ def test_outcome_helius_path_and_report(tmp_path, monkeypatch, capsys):
     assert r0["status"] == "ok" and r0["mode"] == "ratio"
     assert abs(max(c[4] for c in r0["c"]) / p0 - 21) < 0.5  # last activity day 20 -> 21x, sampled + final point
     assert all(c[0] <= rows[0]["created_ts"] + 3600 + 20 * hx.DAY for c in r0["c"])  # nothing past last activity
+    r1 = next(r for r in recs if r["pool"] == rows[1]["pool"])  # dust is priced, the drain closes it at 0
+    p1 = float(rows[1]["p0"])
+    assert abs(max(c[4] for c in r1["c"]) / p1 - 11) < 0.5 and r1["c"][-1][4] == 0
     n = len(seen)
     hx.main(["outcome-helius", "--dir", str(tmp_path)])  # resume: nothing refetched
     assert len(seen) == n

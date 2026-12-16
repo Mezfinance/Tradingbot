@@ -2,6 +2,10 @@
 
 Full dated status history of this repo, moved verbatim out of CLAUDE.md on 2026-11-28 to keep CLAUDE.md small. Newest entries first. Add detailed entries here; keep only a short summary in CLAUDE.md "Current state".
 
+## 2026-12-16 03:40 UTC: hundredx outcome-helius dead rule
+
+Jerome's `--debug` on vRGsWTHzB6 (GT 2.57x best / 0.70x last): vaults found correctly (pool-owned token vault Heoiamjz 1.62e9 -> 1.72e9, pool-owned WSOL 5BCxBJPM 0.0056 SOL). The on-chain ratio at the anchor x SOL/USD = 3.10e-10 vs GT p0 3.07e-10, and the last read gives ~0.7x like GT, so Helius reproduces GT's path; the pool simply holds ~$0.50 of SOL. The absolute `DEAD_USD` $500 floor marked such pools dead at the first sample, which is why every probe close was 0. hx.py md5 5f029015: `DEAD_FRAC` 0.05 = close 0 only when the quote reserve falls below 5% of the checkpoint reserve (first read for usd-mode pools) or the price is 0; records add `q0_usd` (quote side at the checkpoint) so dust pools can be split out; the trade test already charges impact 2 x size / liq0 (capped 50%). Test covers a dust pool priced and then drained to 0. Full suite: 9 failures + test_health are missing modules in this sandbox (solders, sklearn), unrelated.
+
 ## 2026-12-16 03:30 UTC: hundredx outcome-helius probe fix
 
 First probe (20 pools, 970 credits, ~48/pool) gave 0.00x on every pool while GT showed real paths (11.65x, 2.57x, 3.04x). Likely cause: `uiTokenAmount.uiAmount` is deprecated and comes back null, so the token vault read 0 and every price was 0. hx.py md5 68e84f93: amounts from amount / 10^decimals (then uiAmountString), each call asks for 5 txs and uses the newest successful one that holds both vaults, `outcome-helius --debug PREFIXES` prints every call, the balances, vaults and per-sample price (writes nothing). The probe's outcomes_hel.jsonl must be deleted before rerunning (its rows count as done). Test now sends uiAmount null and a failed tx first.

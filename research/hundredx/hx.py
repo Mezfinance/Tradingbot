@@ -414,7 +414,8 @@ SOL_MINT = "So11111111111111111111111111111111111111112"
 QUOTES = {SOL_MINT: "SOL", "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v": "USD",
           "Es9vMFrzaCERmJfrF4H2FYD4KCoNkY11McCe8BenwNYB": "USD"}
 HEL_CREDITS = 10  # getTransactionsForAddress, as booked by tradingbot/data/helius.py (HISTORY_CREDITS_PER_100)
-DEAD_USD = 500.0  # quote side of the pool worth less than this = pulled / dead: close 0, stop sampling
+DEAD_FRAC = 0.05  # quote reserve below this share of the checkpoint (or first read) quote reserve = pulled: close 0
+# (12-16: an absolute $500 floor zeroed every probe pool: many graduation pools hold only dust SOL, GT prices them too)
 
 
 def sample_days(span_days):
@@ -615,8 +616,11 @@ def hel_path(h, pool, mint, ck, p0, now, sol):
     else:  # pool younger than the checkpoint (a curve row's later graduated pool): plain USD price
         q0, mode = p0, "usd"
     t_last = float(last.get("blockTime") or now)
+    ref = {"q": a[1] if a else None}  # quote reserve the pull test compares against
+    q0_usd = a[1] * _qusd(kind, ck, sol) if (a and (kind != "SOL" or sol)) else None
     if h.debug:
-        print(f"  anchor px {a} q0 {q0:.6g} mode {mode} p0 {p0:.6g}", flush=True)
+        print(f"  anchor px {a} q0 {q0:.6g} mode {mode} p0 {p0:.6g} quote at checkpoint "
+              f"{'$%.2f' % q0_usd if q0_usd is not None else '?'}", flush=True)
 
     def close(tx, t):
         v = vault_px(tx, vaults)
@@ -627,7 +631,9 @@ def hel_path(h, pool, mint, ck, p0, now, sol):
         if h.debug:
             print(f"    t {int(t)} tx {tx.get('blockTime')} px {px:.6g} quote {qres:.6g} x ${qu:.0f} -> "
                   f"{p0 * px * qu / q0 / p0 if q0 else 0:.3f}x p0", flush=True)
-        if qres * (qu if (kind != "SOL" or sol) else 130.0) < DEAD_USD:  # no SOL/USD data: assume ~$130
+        if ref["q"] is None:
+            ref["q"] = qres
+        if px <= 0 or qres < DEAD_FRAC * ref["q"]:  # LP pulled / drained
             return 0.0
         return p0 * px * qu / q0
     c = []
@@ -646,7 +652,8 @@ def hel_path(h, pool, mint, ck, p0, now, sol):
         cl = close(last, t_last)
         if cl is not None:
             c.append([int(t_last), cl, cl, cl, cl, 0])
-    return {"status": "ok", "c": c, "quote": kind, "t_last": int(t_last), "mode": mode}
+    return {"status": "ok", "c": c, "quote": kind, "t_last": int(t_last), "mode": mode,
+            "q0_usd": round(q0_usd, 2) if q0_usd is not None else None}
 
 
 def stage_outcome_helius(a):
