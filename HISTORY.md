@@ -2,6 +2,21 @@
 
 Full dated status history of this repo, moved verbatim out of CLAUDE.md on 2026-11-28 to keep CLAUDE.md small. Newest entries first. Add detailed entries here; keep only a short summary in CLAUDE.md "Current state".
 
+
+### 2026-12-17 ~00:10 UTC: grad_crank selftest read + size fix (md5 1eb6e0ad)
+Box selftest (md5 0d49a637): pump global read, 5 real migrations ALL 26 MATCH, MigrateV2 simulation on an
+already-migrated mint logged "Bonding curve already migrated" and returned SUCCESS after 73,140 CU (a no-op, not
+an error), crank+buy 1,658 bytes raw / 1,238 with nonce + tip + lookup table (limit 1,232). Fixes: the
+recent-blockhashes sysvar (read by the nonce advance) is now in the lookup table (the nonce account itself must stay a
+static key); the Jito route sends the crank tx with a recent blockhash (no nonce) and the tip in its own bundle tx
+(`tip_only_ixs`; bundles are all-or-nothing); selftest prints sizes for crank+buy and complete+crank+buy on both
+routes and lists every static key not in the table by name (`static_not_in_alt`, `key_names`); the state check now
+accepts the 'already migrated' success log. Consequence for the armed mode: losing the crank race does NOT fail our tx
+(MigrateV2 no-ops), so the pool buy would land behind the winner's big buy (the losing E1 spot); min_out must be set
+from the pre-big-buy pool price so that case fails. complete+crank+buy is protected anyway (the curve buy fails on a
+completed curve). Local sizes (token-2022 mint, test tables): crank+buy 1,113 nonce+tip / 1,052 Jito;
+complete+crank+buy 1,194 / 1,133. The box measured ~94 bytes more than the local fixture on crank+buy; the new key
+list shows which keys.
 ### 2026-12-16 ~23:55 UTC: complete-the-curve + crank + buy in one tx (Jerome)
 
 Jerome: watch curves one step from completion and put the completing buy, the migration and our follow-up buy in one Jito bundle, so we don't race the crankers watching for completed curves ('we can do both'). Built in grad_crank.py (md5 0d49a637): `curve_buy_accounts` / `curve_buy_ix` (pump `buy` 66063d1201daebea, IDL accounts incl. creator_vault, user/global volume accumulators, fee_config under pfee..), `complete_cost` (SOL for the remaining real_token on virtual reserves + fee estimate), `complete_crank_buy_ixs` = [advance?] + budget + [tip] + curve buy + MigrateV2 + pool buy, ONE tx, so it is atomic on every route (Jito, Sender, staked), not only inside a bundle. Size with the lookup table: 1,225 bytes with nonce + tip, 1,207 nonce no tip, 1,151 tip no nonce (limit 1,232); `alt_static(extra=)` takes the pump fee recipient, the pump-side volume accumulators and fee config are in the table. partial_fill on: if another buy lands first and leaves some tokens, ours takes the rest and still completes; if the curve is already complete the whole tx fails (no position; on Jito no fee). Open: completing buy pays the curve fee (measured ~1.9% buy 12-05) at the curve's last price, which is the pool's opening price; the near-completion trigger (curve reserves from shreds + account reads) and whether the big first buy still follows when we migrate are unbuilt / unpriced. Tests 8 pass.

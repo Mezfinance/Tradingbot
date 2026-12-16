@@ -121,3 +121,31 @@ def test_complete_cost():
     assert r["tokens"] == 10 * 10 ** 12
     assert abs(r["lamports"] - 110e9 * 10 / 290) < 2 and r["with_fee"] > r["lamports"]
     assert gc.complete_cost(dict(c, real_token=0))["lamports"] == 0
+
+
+def test_route_sizes_and_alt_report():
+    # 12-16 box: crank+buy was 1,238 bytes with nonce + tip; recent-blockhashes sysvar now in the ALT, and the
+    # jito route sends no nonce and puts the tip in its own bundle tx
+    kp = _kp()
+    me = str(kp.pubkey())
+    rec = [str(_kp().pubkey()) for _ in range(16)]
+    glob = {"lp_bps": 20, "protocol_bps": 5, "creator_bps": 5, "protocol_recipients": rec[:8],
+            "buyback_recipients": rec[8:], "disable": 0}
+    acc = gc.derive(MINT, me, WA, base_prog=gc.TOKEN_2022)
+    creator, fr = str(_kp().pubkey()), str(_kp().pubkey())
+    st = gp.state_for(gc.event_for(acc), glob, creator, gc.TOKEN_2022, 67.4e9, 2.069e14)
+    alt = gc.alt_static(glob, WA, me, cp.SENDER_TIPS, extra=[fr])
+    assert gc.RECENT_BLOCKHASHES in alt
+    names = gc.key_names(acc, st, {fr: "pump_fee_recipient"})
+    bn, bj = cp.Builder(kp, "11111111111111111111111111111113"), cp.Builder(kp, None)
+    tip = (cp.SENDER_TIPS[0], 10 ** 6)
+    s_nonce, miss = gc.static_not_in_alt(kp, gc.crank_buy_ixs(bn, acc, st, 10 ** 7, 1, 10 ** 6, 400_000, tip=tip),
+                                         alt, names)
+    s_jito, _ = gc.static_not_in_alt(kp, gc.crank_buy_ixs(bj, acc, st, 10 ** 7, 1, 10 ** 6, 400_000), alt, names)
+    assert s_jito < s_nonce <= gc.TX_LIMIT
+    assert gc.RECENT_BLOCKHASHES not in [k for _, k in miss]
+    c_jito, _ = gc.static_not_in_alt(kp, gc.complete_crank_buy_ixs(bj, acc, st, creator, fr, 10 ** 12, 10 ** 9,
+                                                                   10 ** 7, 1, 10 ** 6, 500_000), alt, names)
+    assert c_jito <= gc.TX_LIMIT
+    t = gc.tip_only_ixs(bj, tip)
+    assert len(t) == 3 and gc.compile_tx(kp, t, cp.SYSTEM)[2] < 400

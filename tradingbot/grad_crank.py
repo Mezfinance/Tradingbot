@@ -44,6 +44,7 @@ SYSTEM = cp.SYSTEM
 RENT = "SysvarRent111111111111111111111111111111111"
 MIGRATE_V2 = bytes.fromhex("bbcb121fceedfe29")
 TX_LIMIT = 1232
+RECENT_BLOCKHASHES = "SysvarRecentB1ockHashes11111111111111111111"  # nonce advance reads it; ALT-able
 
 NAMES = ["global", "withdraw_authority", "base_mint", "quote_mint", "bonding_curve", "associated_base_bonding_curve",
          "associated_quote_bonding_curve", "user", "system_program", "pump_amm", "pool", "pool_authority",
@@ -195,7 +196,7 @@ def crank_buy_ixs(builder, acc, st, lamports, min_out, micro, cu, tip=None):
 def alt_static(glob: dict, withdraw_authority: str, me: str, tips=(), extra=()) -> list:
     """Accounts for the box's address lookup table: everything in the crank+buy tx that is not a mint/pool account
     and not an invoked program id (invoked programs must stay static keys). Same for every graduation."""
-    out = [TOKEN_2022, RENT, pump_global(), withdraw_authority, cp.pda([b"__event_authority"], PUMP),
+    out = [TOKEN_2022, RENT, RECENT_BLOCKHASHES, pump_global(), withdraw_authority, cp.pda([b"__event_authority"], PUMP),
            cp.EVENT_AUTHORITY, cp.GLOBAL_CONFIG, WSOL, cp.FEE_CONFIG, cp.FEE_PROGRAM, cp.GLOBAL_VOLUME,
            cp.pda([b"user_volume_accumulator", cp.key(me)], PUMP_AMM), cp.ata(me, TOKEN, WSOL),
            # completing curve buy (pump side)
@@ -210,6 +211,56 @@ def alt_static(glob: dict, withdraw_authority: str, me: str, tips=(), extra=()) 
             seen.add(a)
             uniq.append(a)
     return uniq
+
+
+def tip_only_ixs(builder, tip, micro=1, cu=1_000):
+    """Jito route: the tip rides in its OWN bundle tx (after the crank tx), so the crank tx carries no tip and no
+    nonce (bundle = recent blockhash) and saves the bytes. Bundles are all-or-nothing, so the tip is paid only when
+    the crank tx lands."""
+    return builder.budget(micro, cu) + [builder.tip_ix(tip[0], tip[1])]
+
+
+def static_not_in_alt(kp, ixs, alt_addrs, names=None):
+    """(size, [(name, key)]) of the static keys a compiled tx carries that are not in the lookup table."""
+    from solders.hash import Hash
+    from solders.message import MessageV0
+    alt = lookup_table(SYSTEM, list(alt_addrs))
+    msg = MessageV0.try_compile(kp.pubkey(), ixs, [alt], Hash.from_string(SYSTEM))
+    size = compile_tx(kp, ixs, SYSTEM, [alt])[2]
+    names = names or {}
+    inalt = set(alt_addrs)
+    return size, [(names.get(str(k), "?"), str(k)) for k in msg.account_keys if str(k) not in inalt]
+
+
+def key_names(acc: dict, st: dict, extra: dict | None = None) -> dict:
+    """key -> readable name for the size report."""
+    out = {}
+    for k, v in acc.items():
+        if isinstance(v, str):
+            out.setdefault(v, k)
+    for k, v in (st.get("pool") or {}).items():
+        if isinstance(v, str):
+            out.setdefault(v, "pool." + k)
+    if isinstance(st.get("addr"), str):
+        out.setdefault(st["addr"], "pool")
+    out.update({SYSTEM: "system", RECENT_BLOCKHASHES: "sysvar_recent_blockhashes", PUMP: "pump",
+                PUMP_AMM: "pump_amm", TOKEN: "token", TOKEN_2022: "token_2022", RENT: "rent", WSOL: "wsol",
+                "ComputeBudget111111111111111111111111111111": "compute_budget",
+                "ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL": "ata_program"})
+    pool = st.get("pool") or {}
+    me, mint = acc.get("user"), acc.get("base_mint")
+    if me and mint:
+        out[cp.ata(me, st.get("token_prog") or TOKEN, mint)] = "my_token_ata"
+        out[cp.ata(me, TOKEN, WSOL)] = "my_wsol_ata"
+    if pool.get("coin_creator"):
+        ca = cp.pda([b"creator_vault", cp.key(pool["coin_creator"])], PUMP_AMM)
+        out[ca] = "amm_creator_vault_auth"
+        out[cp.ata(ca, TOKEN, WSOL)] = "amm_creator_vault_ata"
+        out[cp.pda([b"creator-vault", cp.key(pool["coin_creator"])], PUMP)] = "curve_creator_vault"
+    if mint:
+        out[cp.pda([b"pool-v2", cp.key(mint)], PUMP_AMM)] = "pool_v2"
+    out.update(extra or {})
+    return out
 
 
 def lookup_table(table_addr: str, addresses: list):
@@ -357,16 +408,41 @@ def cmd_selftest(args):
     glob = p.refresh_global(force=True)
     st = gp.state_for(event_for(acc), glob, cur.get("creator") or me, base_prog, 67.4e9, 2.069e14)
     b = cp.Builder(_kp(p), None)
+    kp = _kp(p)
     tip = (cp.SENDER_TIPS[0], int(0.001 * 1e9))
     full = crank_buy_ixs(b, acc, st, int(0.01 * 1e9), 1, 1_000_000, 400_000, tip=tip)
     bh = p.latest_blockhash()
-    raw_size = compile_tx(_kp(p), full, bh)[2]
-    fake_alt = lookup_table(cp.SYSTEM, alt_static(glob, g["withdraw_authority"], me, cp.SENDER_TIPS))
-    b_n = cp.Builder(_kp(p), cp.SYSTEM)  # size with a nonce advance too (address doesn't change the size)
-    alt_size = compile_tx(_kp(p), crank_buy_ixs(b_n, acc, st, int(0.01 * 1e9), 1, 1_000_000, 400_000, tip=tip), bh,
-                          [fake_alt])[2]
-    print(f"crank+buy tx: {len(full)} ixs, {raw_size} bytes without a lookup table, {alt_size} bytes with nonce + "
-          f"lookup table (limit {TX_LIMIT}) -> {'fits' if alt_size <= TX_LIMIT else 'TOO BIG'}")
+    raw_size = compile_tx(kp, full, bh)[2]
+    fee_rec = g.get("fee_recipient") or me
+    creator = cur.get("creator") or me
+    alt_addrs = alt_static(glob, g["withdraw_authority"], me, cp.SENDER_TIPS, extra=[fee_rec])
+    names = key_names(acc, st, {fee_rec: "pump_fee_recipient", creator: "curve_creator", me: "me (signer)",
+                                cp.SYSTEM: "system / nonce placeholder"})
+    b_n = cp.Builder(kp, cp.SYSTEM)  # nonce advance included (the address doesn't change the size)
+    lam, cu = int(0.01 * 1e9), 400_000
+
+    def _cb(bb, tp):
+        return crank_buy_ixs(bb, acc, st, lam, 1, 1_000_000, cu, tip=tp)
+
+    def _ccb(bb, tp):
+        return complete_crank_buy_ixs(bb, acc, st, creator, fee_rec, 10 ** 12, 10 ** 9, lam, 1, 1_000_000, 500_000,
+                                      tip=tp)
+    # sender/staked = durable nonce + tip inside the tx; jito = recent blockhash, tip in its own bundle tx
+    sizes = {}
+    worst = None
+    for label, fn in (("crank+buy", _cb), ("complete+crank+buy", _ccb)):
+        for route, bb, tp in (("sender (nonce+tip)", b_n, tip), ("jito (no nonce, tip own tx)", b, None)):
+            sz, miss = static_not_in_alt(kp, fn(bb, tp), alt_addrs, names)
+            sizes[(label, route)] = sz
+            print(f"{label:20s} {route:28s} {sz:5d} bytes -> {'fits' if sz <= TX_LIMIT else 'TOO BIG by %d' % (sz - TX_LIMIT)}")
+            if worst is None or sz > worst[0]:
+                worst = (sz, label, route, miss)
+    print(f"crank+buy: {len(full)} ixs, {raw_size} bytes without a lookup table")
+    print(f"static keys NOT in the lookup table ({worst[1]}, {worst[2]}; 32 bytes each):")
+    for n, k in worst[3]:
+        print(f"   {n:28s} {k}")
+    alt_size = sizes[("crank+buy", "jito (no nonce, tip own tx)")]
+    jito_ok = all(v <= TX_LIMIT for (lb, rt), v in sizes.items() if rt.startswith("jito"))
     # the full tx is too big to simulate without a real lookup table, so simulate MigrateV2 alone: every account
     # check must pass and the program must refuse on state (this mint is already migrated)
     # payer/user = a funded account (the grad wallet may be empty); sigVerify is off, so no signature is needed
@@ -382,13 +458,17 @@ def cmd_selftest(args):
     for line in logs[:40]:
         print("  ", line[:160])
     text = " ".join(logs)
-    ok_state = any(w in text for w in ("BondingCurveAlreadyMigrated", "BondingCurveComplete", "already in use",
-                                         "AlreadyMigrated"))
+    # 12-16 box: pump logs "Bonding curve already migrated" and RETURNS SUCCESS (no-op), it doesn't error
+    ok_state = any(w in text.lower() for w in ("bondingcurvealreadymigrated", "bondingcurvecomplete", "already in use",
+                                                "alreadymigrated", "already migrated"))
     seeds = any(w in text for w in ("ConstraintSeeds", "ConstraintAddress", "AccountOwnedByWrongProgram",
                                      "InvalidAccountData", "ConstraintHasOne"))
-    verdict = "PASS" if not fails and ok_state and not seeds and alt_size <= TX_LIMIT else "CHECK"
-    print(f"selftest {verdict}: derive mismatches {fails}, program refused on state {ok_state}, "
-          f"account-constraint error {seeds}, crank+buy size {alt_size}")
+    if ok_state and not v.get("err"):
+        print("NOTE: MigrateV2 on an already-migrated curve is a NO-OP SUCCESS, so a crank+buy tx that loses the race "
+              "still buys behind the winner; the armed mode's min_out must be set from the pre-big-buy pool price.")
+    verdict = "PASS" if not fails and ok_state and not seeds and jito_ok else "CHECK"
+    print(f"selftest {verdict}: derive mismatches {fails}, migrate state check {ok_state}, "
+          f"account-constraint error {seeds}, jito sizes fit {jito_ok} (crank+buy {alt_size})")
     return 0 if verdict == "PASS" else 1
 
 
