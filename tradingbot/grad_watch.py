@@ -1,0 +1,472 @@
+"""Graduation sniper, MEASURE mode (12-16, Jerome: "let's build the graduation sniper on the box"). Never sends a
+transaction.
+
+Backtest basis: research/creationbuy/gradsnipe.py on 80 real pump.fun migrations (flows-grad.jsonl): enter in the
+migration slot C behind about half of the other slot-C txs (our live landing, "N+0.5"), sell at the end of C+3
+(hold 4 slots), 1% cost: +3.4% mean / +1.9% median, 68% win, every half positive. LP is burned on a migration, so
+no pulls.
+
+What it does, on the shred consumer's top-level stream `on_tx(slot, account_keys, instructions, fee_payer)` (the
+same tap creation_watch.py uses, on the dip runner's ONE proxy connection; the proxy serves one subscriber):
+  * spots pump.fun `migrate` / `migrate_v2` instructions (pump IDL, pump-fun/pump-public-docs idl/pump.json,
+    read 12-16): program 6EF8rr..., disc 9beae792ec9ea21e (v1: 2 mint, 9 pool, 15 lp_mint, 17 base vault,
+    18 quote vault; quote = WSOL) and bbcb121fceedfe29 (v2: 2 base_mint, 3 quote_mint, 10 pool, 15 lp_mint,
+    17/18 vaults);
+  * records slot C, wall time, stream position, ms into slot C, ms left in slot C (until C+1's first tx);
+  * follows every top-level pumpswap swap on that pool through slot C+FOLLOW_SLOTS in stream order: buy/sell,
+    v1/v2, payer, and the instruction amounts (pump_amm IDL: buy = base_amount_out, max_quote_amount_in;
+    buy_exact_quote_in = spendable_quote_in, min_base_amount_out; sell = base_amount_in, min_quote_amount_out),
+    so the summary can replay the queue on constant-product reserves and price would-be fills;
+  * VERIFY_DELAY_S later, on a background thread: getTransaction of the pool's oldest signature (research key):
+    the migration tx must be in slot C and its post token balances must put the decoded vaults on the decoded
+    mints. This checks the decode on live data and gives the exact seed reserves (SOL, tokens).
+  * times itself: mean / p99 / max microseconds spent inside on_tx per transaction, in the minute summary line,
+    so the cost to the dip runner's stream thread is measured, not assumed.
+
+Nothing slow runs on the stream thread: records go on a queue; the writer + verify thread does the file writes and
+RPC. Box: copied flat into /root/ls/prev2/ beside the runner; `grad_patch.sh` adds `--grad 1` to the runner.
+Summary: python grad_watch.py summary grad-events.jsonl [--sol 0.5,1,2] [--fee-bps 0] [--cost 1]
+"""
+from __future__ import annotations
+
+import json
+import os
+import queue
+import statistics
+import sys
+import threading
+import time
+import urllib.request
+from collections import Counter
+
+PUMP = "6EF8rrecthR5Dkzon8Nwu78hRvfCKubJ14M5uBEwF6P"
+PUMP_AMM = "pAMMBay6oceH9fJKBRHGP5D4bD4sWpmSwMn52FMfXEA"
+WSOL = "So11111111111111111111111111111111111111112"
+MIGRATE = bytes.fromhex("9beae792ec9ea21e")
+MIGRATE_V2 = bytes.fromhex("bbcb121fceedfe29")
+# v1 has no quote_mint account (quote is WSOL); v2 carries it at 3
+LAYOUT = {MIGRATE: {"v": 1, "base": 2, "quote": None, "pool": 9, "lp": 15, "bvault": 17, "qvault": 18},
+          MIGRATE_V2: {"v": 2, "base": 2, "quote": 3, "pool": 10, "lp": 15, "bvault": 17, "qvault": 18}}
+# pump_amm swap discriminators -> (side, kind). Account 0 pool, 3 base mint, 4 quote mint on every one.
+SWAPS = {bytes.fromhex("66063d1201daebea"): ("buy", "base_out"),     # buy: base_amount_out, max_quote_amount_in
+         bytes.fromhex("b817ee6167c5d33d"): ("buy", "base_out"),     # buy_v2
+         bytes.fromhex("c62e1552b4d9e870"): ("buy", "quote_in"),     # buy_exact_quote_in: spendable, min_base_out
+         bytes.fromhex("c2ab1c46684d5b2f"): ("buy", "quote_in"),     # buy_exact_quote_in_v2
+         bytes.fromhex("33e685a4017f83ad"): ("sell", "base_in"),     # sell: base_amount_in, min_quote_amount_out
+         bytes.fromhex("5df6823ce7e940b2"): ("sell", "base_in")}     # sell_v2
+COMPUTE_BUDGET = "ComputeBudget111111111111111111111111111111"
+SYSTEM = "11111111111111111111111111111111"
+# Jito's 8 public tip accounts + Helius Sender's (creation_probe.SENDER_TIPS). A transfer to one = a paid tip.
+TIP_ACCOUNTS = frozenset([
+    "96gYZGLnJYVFmbjzopPSU6QiEV5fGqZNyN9nmNhvrZU5", "HFqU5x63VTqvQss8hp11i4wVV8bD44PvwucfZ2bU7gRe",
+    "Cw8CFyM9FkoMi7K7Crf6HNQqf4uEMzpKw6QNghXLvLkY", "ADaUMid9yfUytqMBgopwjb2DTLSokTSzL1zt6iGPaS49",
+    "DfXygSm4jCyNCybVYYK6DwvWqjKee8pbDmJGcLWNDXjh", "ADuUkR4vqLUMWXxW9gh6D6L8pMSawimctcNZ5pGwDcEt",
+    "DttWaMuVvTiduZRnguLF7jNxTgiMBZ1hyAumKUiL2KRL", "3AVi9Tg9Uo68tJfuvoKvqKNWKkC5wPdSSdeBnizKZ6jT",
+    "4ACfpUFoaSD9bfPdeu6DBt89gB6ENTeHBXCAi87NhDEE", "D2L6yPZ2FmmmTKPgzaMKdhu6EWZcTpLy1Vhx8uvZe7NZ",
+    "9bnz4RShgq1hAnLnZbP8kbgBg1kEmcJBYQq3gQbmnSta", "5VY91ws6B2hMmBFRsXkoAAdsPHBJwRfBht4DXox3xkwn",
+    "2nyhqdwKcJZR2vcqCyrYsaPVdAnFoJjiksCXJ7hfEYgD", "2q5pghRs6arqVjRvT5gfgWfWcHWmw1ZuCzphgd5KfWGJ",
+    "wyvPkWjVZz1M8fHQnMMCDTQDbkManefNNhweYk5WkcF", "3KCKozbAaF75qEU33jtzozcJ29yJuaLJTy2jFdzUY8bT",
+    "4vieeGHPYPG2MmyPRcYjdiDmmhN3ww7hsFNap8pVN3Ey", "4TQLFNWK8AovT1gFvda5jfw2oJeRMKEmw7aH6MGBJ3or"])
+FOLLOW_SLOTS = 5               # follow the queue through C+5 (hold 4 sells at the end of C+3 / front of C+4)
+VERIFY_DELAY_S = 20.0
+SUMMARY_S = 60.0
+
+
+def decode_migrate(program_id, accts, data, account_keys):
+    """One top-level instruction -> migration dict, 'unreadable', or None if it is not a pump.fun migrate."""
+    if program_id != PUMP or data is None or len(data) < 8:
+        return None
+    lay = LAYOUT.get(bytes(data[:8]))
+    if lay is None:
+        return None
+    try:
+        k = lambda i: account_keys[accts[i]]  # noqa: E731
+        base = k(lay["base"])
+        quote = k(lay["quote"]) if lay["quote"] is not None else WSOL
+        return {"v": lay["v"], "pool": k(lay["pool"]), "mint": base, "quote_mint": quote, "lp_mint": k(lay["lp"]),
+                "base_vault": k(lay["bvault"]), "quote_vault": k(lay["qvault"])}
+    except (IndexError, TypeError, KeyError):
+        return "unreadable"            # accounts behind a lookup table we can't resolve
+
+
+def tx_fees(account_keys, instructions):
+    """-> [cu_price micro-lamports/CU, cu_limit, tip lamports to known Jito/Sender tip accounts] of one tx.
+    ComputeBudget: SetComputeUnitLimit = 0x02 + u32, SetComputeUnitPrice = 0x03 + u64. System transfer = u32 2 + u64."""
+    price, limit, tip = 0, None, 0
+    for program_id, accts, data in instructions:
+        if data is None:
+            continue
+        if program_id == COMPUTE_BUDGET and len(data) >= 5:
+            if data[0] == 3 and len(data) >= 9:
+                price = int.from_bytes(bytes(data[1:9]), "little")
+            elif data[0] == 2:
+                limit = int.from_bytes(bytes(data[1:5]), "little")
+        elif (program_id == SYSTEM and len(data) >= 12 and bytes(data[:4]) == b"\x02\0\0\0" and len(accts) >= 2):
+            try:
+                if account_keys[accts[1]] in TIP_ACCOUNTS:
+                    tip += int.from_bytes(bytes(data[4:12]), "little")
+            except (IndexError, TypeError, KeyError):
+                pass
+    return [price, limit, tip]
+
+
+def decode_swap(accts, data, account_keys):
+    """Top-level pumpswap instruction on a pool we follow -> (pool, side, kind, a1, a2), or None."""
+    if data is None or len(data) < 24:
+        return None
+    sw = SWAPS.get(bytes(data[:8]))
+    if sw is None:
+        return None
+    try:
+        pool = account_keys[accts[0]]
+    except (IndexError, TypeError, KeyError):
+        return None
+    a1 = int.from_bytes(bytes(data[8:16]), "little")
+    a2 = int.from_bytes(bytes(data[16:24]), "little")
+    return pool, sw[0], sw[1], a1, a2
+
+
+class GradWatch:
+    """Feed it every transaction the consumer sees (`on_tx`). It never touches the consumer's own state, and does
+    no I/O on the calling thread: `write` is called from `run_background`'s thread."""
+
+    def __init__(self, write, fetch_tx=None, clock=time.time, log=print, on_migrate=None):
+        self.write, self.fetch_tx, self.clock, self.log = write, fetch_tx, clock, log
+        self.on_migrate = on_migrate   # armed-mode hook (step 2): called on the stream thread with the event
+        self.slot_first = {}
+        self.slot_n = Counter()
+        self.top_slot = -1
+        self.open = {}                 # pool -> event until C+FOLLOW_SLOTS has passed
+        self.n = Counter()
+        self.q = queue.Queue()
+        self._verify = []              # (due, event)
+        self._t_us = []                # per-tx microseconds inside on_tx, this minute
+        self._last_summary = clock()
+
+    # -- stream thread ---------------------------------------------------------------------------------------
+    def on_tx(self, slot, account_keys, instructions, fee_payer=None):
+        t0 = time.perf_counter()
+        try:
+            self._on_tx(slot, account_keys, instructions, fee_payer)
+        except Exception as e:         # never break the consumer's thread
+            self.n["errors"] += 1
+            if self.n["errors"] <= 5:
+                self.q.put(("log", "[grad] error %r" % (e,)))
+        self._t_us.append((time.perf_counter() - t0) * 1e6)
+
+    def _on_tx(self, slot, account_keys, instructions, fee_payer):
+        now = self.clock()
+        if slot not in self.slot_first:
+            self.slot_first[slot] = now
+            self._on_new_slot(slot, now)
+        self.slot_n[slot] += 1
+        self.n["txs"] += 1
+        for program_id, accts, data in instructions:
+            if program_id == PUMP:
+                m = decode_migrate(program_id, accts, data, account_keys)
+                if m is None:
+                    continue
+                if m == "unreadable":
+                    self.n["migrate_unreadable"] += 1
+                    continue
+                self._migration(m, slot, now, fee_payer if fee_payer is not None else
+                                (account_keys[0] if account_keys else None), tx_fees(account_keys, instructions))
+            elif program_id == PUMP_AMM and self.open:
+                sw = decode_swap(accts, data, account_keys)
+                if sw is None:
+                    continue
+                ev = self.open.get(sw[0])
+                if ev is None:
+                    continue
+                d = slot - ev["slot"]
+                if 0 <= d <= FOLLOW_SLOTS:
+                    payer = fee_payer if fee_payer is not None else (account_keys[0] if account_keys else None)
+                    ev["follow"].append([d, self.slot_n[slot], sw[1], sw[2], sw[3], sw[4], payer,
+                                         round(1000 * (now - ev["seen_ts"]), 1)] + tx_fees(account_keys, instructions))
+        self._maybe_summary(now)
+
+    def _migration(self, m, slot, now, payer, fees=None):
+        self.n["migrations"] += 1
+        ev = dict(m, kind="migration", slot=slot, seen_ts=now, pos_in_slot=self.slot_n[slot], fees=fees,
+                  ms_into_slot=round(1000 * (now - self.slot_first[slot]), 1), ms_left_in_slot=None,
+                  payer=payer, follow=[])
+        self.open[m["pool"]] = ev
+        if self.on_migrate is not None:
+            try:
+                self.on_migrate(dict(ev))
+            except Exception as e:     # noqa: BLE001
+                self.q.put(("log", "[grad] on_migrate error %r" % (e,)))
+
+    def _on_new_slot(self, slot, now):
+        if slot <= self.top_slot:
+            return
+        self.top_slot = slot
+        for pool, ev in list(self.open.items()):
+            if ev["ms_left_in_slot"] is None and slot >= ev["slot"] + 1:
+                ev["ms_left_in_slot"] = round(1000 * (now - ev["seen_ts"]), 1)
+            if slot > ev["slot"] + FOLLOW_SLOTS:
+                self.open.pop(pool, None)
+                self.n["closed"] += 1
+                self.q.put(("event", ev))
+        if len(self.slot_first) > 200:
+            for s in [s for s in self.slot_first if s < slot - 50]:
+                self.slot_first.pop(s, None)
+                self.slot_n.pop(s, None)
+
+    def _maybe_summary(self, now):
+        if now - self._last_summary < SUMMARY_S:
+            return
+        self._last_summary = now
+        t = self._t_us
+        self._t_us = []
+        if t:
+            ts = sorted(t)
+            tim = "hook us/tx mean %.1f p99 %.1f max %.0f over %d txs" % (
+                sum(t) / len(t), ts[min(len(ts) - 1, int(0.99 * len(ts)))], ts[-1], len(t))
+        else:
+            tim = "hook: no txs this minute"
+        self.q.put(("log", "[grad] migrations %d (unreadable %d, closed %d) verify ok %d bad %d unknown %d | %s" % (
+            self.n["migrations"], self.n["migrate_unreadable"], self.n["closed"], self.n["verify_ok"],
+            self.n["verify_bad"], self.n["verify_unknown"], tim)))
+
+    # -- background thread: writes + layout/seed check --------------------------------------------------------
+    def run_background(self, stop=None):
+        while stop is None or not stop.is_set():
+            try:
+                kind, item = self.q.get(timeout=0.2)
+            except queue.Empty:
+                kind = None
+            if kind == "log":
+                self.log(item)
+            elif kind == "event":
+                self.write(item)
+                if self.fetch_tx is not None:
+                    self._verify.append((item["seen_ts"] + VERIFY_DELAY_S, item))
+            while self._verify and self.clock() >= self._verify[0][0]:
+                _, ev = self._verify.pop(0)
+                self.verify_one(ev)
+
+    def verify_one(self, ev):
+        rec = {"kind": "verify", "pool": ev["pool"], "slot": ev["slot"], "ts": self.clock(), "ok": None, "why": None}
+        try:
+            tx = self.fetch_tx(ev["pool"])
+            rec.update(check_migration_tx(tx, ev))
+        except Exception as e:         # noqa: BLE001
+            rec["why"] = "fetch error %r" % (e,)
+        self.n["verify_ok" if rec["ok"] else ("verify_bad" if rec["ok"] is False else "verify_unknown")] += 1
+        self.write(rec)
+        return rec
+
+
+def check_migration_tx(tx, ev):
+    """getTransaction (json, maxSupportedTransactionVersion 0) of the pool's oldest signature vs the decoded event.
+    -> {ok, why, seed_sol, seed_tok, tx_slot}."""
+    if not tx:
+        return {"why": "no transaction"}
+    out = {"tx_slot": tx.get("slot")}
+    msg = (tx.get("transaction") or {}).get("message") or {}
+    keys = [k if isinstance(k, str) else k.get("pubkey") for k in msg.get("accountKeys") or []]
+    loaded = (tx.get("meta") or {}).get("loadedAddresses") or {}
+    keys += list(loaded.get("writable") or []) + list(loaded.get("readonly") or [])
+    post = (tx.get("meta") or {}).get("postTokenBalances") or []
+    bal = {}
+    for b in post:
+        i = b.get("accountIndex")
+        if i is None or i >= len(keys):
+            continue
+        amt = int((b.get("uiTokenAmount") or {}).get("amount") or 0)
+        bal[keys[i]] = (b.get("mint"), amt)
+    bad = []
+    if tx.get("slot") != ev["slot"]:
+        bad.append("slot %s vs decoded %s" % (tx.get("slot"), ev["slot"]))
+    if PUMP not in keys:
+        bad.append("pump program not in the tx")
+    bv, qv = bal.get(ev["base_vault"]), bal.get(ev["quote_vault"])
+    if bv is None or bv[0] != ev["mint"]:
+        bad.append("base vault %s not holding mint" % ev["base_vault"][:8])
+    if qv is None or qv[0] != ev["quote_mint"]:
+        bad.append("quote vault %s not holding quote mint" % ev["quote_vault"][:8])
+    if bv is not None:
+        out["seed_tok"] = bv[1]
+    if qv is not None:
+        out["seed_sol"] = qv[1]
+    out["ok"] = not bad
+    out["why"] = "; ".join(bad) or None
+    out["sig"] = ((tx.get("transaction") or {}).get("signatures") or [None])[0]
+    return out
+
+
+def make_fetch_tx(rpc_url, timeout=10):
+    """pool -> getTransaction of its oldest signature (pages back up to 5 x 1000 signatures)."""
+    def call(method, params):
+        body = json.dumps({"jsonrpc": "2.0", "id": 1, "method": method, "params": params}).encode()
+        req = urllib.request.Request(rpc_url, data=body, headers={"Content-Type": "application/json"})
+        return json.load(urllib.request.urlopen(req, timeout=timeout)).get("result")
+
+    def fetch(pool):
+        before, oldest = None, None
+        for _ in range(5):
+            opts = {"limit": 1000, "commitment": "confirmed"}
+            if before:
+                opts["before"] = before
+            sigs = call("getSignaturesForAddress", [pool, opts]) or []
+            if not sigs:
+                break
+            oldest = sigs[-1]["signature"]
+            if len(sigs) < 1000:
+                break
+            before = oldest
+        if not oldest:
+            return None
+        return call("getTransaction", [oldest, {"encoding": "json", "commitment": "confirmed",
+                                                "maxSupportedTransactionVersion": 0}])
+    return fetch
+
+
+# -- summary + would-be fills ---------------------------------------------------------------------------------
+def replay(ev, seed_sol, seed_tok, entry, sol, fee_bps, exit_slot=3):
+    """Constant-product replay of the followed queue with our buy inserted. entry: 'mig' (right behind the
+    migration), 'half' (behind half of the other slot-C txs), 'c1' (front of C+1). Exit = sell everything after
+    the last followed tx of slot C+exit_slot. A followed swap whose own limit fails on the replayed reserves is
+    treated as failed (skipped). -> net fraction (before fixed costs), or None if the entry has no place."""
+    f = [x for x in ev["follow"] if x[0] <= exit_slot]
+    in_c = [i for i, x in enumerate(f) if x[0] == 0]
+    if entry == "mig":
+        at = 0
+    elif entry == "half":
+        at = (len(in_c) + 1) // 2      # behind half of the other slot-C txs (rounded up)
+    elif entry == "c1":
+        at = len(in_c)
+    else:
+        raise ValueError(entry)
+    S, T = float(seed_sol), float(seed_tok)
+    keep = 1 - fee_bps / 1e4
+    mine = None
+
+    def buy_quote(q):
+        nonlocal S, T
+        net = q * keep
+        out = T * net / (S + net)
+        S, T = S + net, T - out
+        return out
+
+    for i, x in enumerate(f + [None]):
+        if i == at:
+            mine = buy_quote(sol * 1e9)
+        if x is None:
+            break
+        _, _, side, kind, a1, a2 = x[:6]
+        if kind == "quote_in":
+            net = a1 * keep
+            out = T * net / (S + net)
+            if a2 and out < a2:
+                continue
+            S, T = S + net, T - out
+        elif kind == "base_out":
+            if a1 >= T:
+                continue
+            need = S * a1 / (T - a1) / keep
+            if a2 and need > a2:
+                continue
+            S, T = S + need * keep, T - a1
+        else:                          # sell base_in
+            out = S * a1 / (T + a1) * keep
+            if a2 and out < a2:
+                continue
+            S, T = S - out, T + a1
+    if mine is None:
+        return None
+    back = S * mine / (T + mine) * keep
+    return back / (sol * 1e9) - 1
+
+
+def summarize(path, sols=(0.5, 1.0, 2.0), fee_bps=0, cost=1.0, fixed_sol=0.0025):
+    evs, ver = {}, {}
+    with open(path) as fh:
+        for line in fh:
+            try:
+                r = json.loads(line)
+            except ValueError:
+                continue
+            if r.get("kind") == "migration":
+                evs[r["pool"]] = r
+            elif r.get("kind") == "verify":
+                ver[r["pool"]] = r
+
+    def q(xs, p, nd=2):
+        xs = sorted(x for x in xs if x is not None)
+        return round(xs[min(len(xs) - 1, int(p * len(xs)))], nd) if xs else None
+
+    out = []
+    e = list(evs.values())
+    if not e:
+        print("no migrations yet")
+        return ["no migrations yet"]
+    span_h = max(1e-9, (max(x["seen_ts"] for x in e) - min(x["seen_ts"] for x in e)) / 3600)
+    ok = [v for v in ver.values() if v.get("ok")]
+    out.append("migrations %d over %.1f h (%.0f/day)   v1 %d v2 %d   verify ok %d, bad %d, unknown %d" % (
+        len(e), span_h, 24 * len(e) / span_h if span_h > 0.5 else float("nan"),
+        sum(1 for x in e if x["v"] == 1), sum(1 for x in e if x["v"] == 2), len(ok),
+        sum(1 for v in ver.values() if v.get("ok") is False), sum(1 for v in ver.values() if v.get("ok") is None)))
+    for v in [v for v in ver.values() if v.get("ok") is False][:3]:
+        out.append("  bad: %s %s" % (v["pool"][:10], v["why"]))
+    out.append("ms into slot C when we saw it: p10 %s median %s p90 %s   ms left in C: p10 %s median %s p90 %s" % (
+        q([x["ms_into_slot"] for x in e], .1), q([x["ms_into_slot"] for x in e], .5),
+        q([x["ms_into_slot"] for x in e], .9), q([x["ms_left_in_slot"] for x in e], .1),
+        q([x["ms_left_in_slot"] for x in e], .5), q([x["ms_left_in_slot"] for x in e], .9)))
+    seed_s = [v["seed_sol"] / 1e9 for v in ok if v.get("seed_sol")]
+    seed_t = [v["seed_tok"] for v in ok if v.get("seed_tok")]
+    out.append("seed SOL p10 %s median %s p90 %s   seed tokens (raw) median %s" % (
+        q(seed_s, .1), q(seed_s, .5), q(seed_s, .9), q(seed_t, .5)))
+    buys_c = [sum(1 for x in ev["follow"] if x[0] == 0 and x[2] == "buy") for ev in e]
+    txs_c = [sum(1 for x in ev["follow"] if x[0] == 0) for ev in e]
+    out.append("other swaps in slot C: median %s p90 %s (buys median %s)   pools with none in C: %d" % (
+        q(txs_c, .5), q(txs_c, .9), q(buys_c, .5), sum(1 for n in txs_c if n == 0)))
+    # what the slot-C competition pays: follow rows are [d, pos, side, kind, a1, a2, payer, ms, cu_price, cu_limit, tip]
+    rows = [(i, x) for ev in e for i, x in enumerate([y for y in ev["follow"] if y[0] == 0]) if len(x) >= 11]
+    if rows:
+        def fee_line(label, xs):
+            pr = [x[8] for _, x in xs]
+            pay = [x[8] * (x[9] or 200000) / 1e15 for _, x in xs]          # SOL of priority fee
+            tips = [x[10] / 1e9 for _, x in xs]
+            out.append("  %-28s n %5d  CU price p50 %s p90 %s max %s micro-lamports | priority SOL p50 %s p90 %s | "
+                       "tip SOL p50 %s p90 %s, %.0f%% tip" % (label, len(xs), q(pr, .5), q(pr, .9), q(pr, 1.0),
+                                                             q(pay, .5, 6), q(pay, .9, 6), q(tips, .5, 6), q(tips, .9, 6),
+                                                             100.0 * sum(1 for t in tips if t > 0) / len(xs)))
+        out.append("fees paid by the other slot-C swaps (by place in the slot):")
+        fee_line("1st outside tx", [r for r in rows if r[0] == 0])
+        fee_line("2nd-3rd", [r for r in rows if 1 <= r[0] <= 2])
+        fee_line("4th+", [r for r in rows if r[0] >= 3])
+        fee_line("all slot-C buys", [r for r in rows if r[1][2] == "buy"])
+    out.append("would-be fills (shred queue replay, fee %d bps per side, net of %.1f%% cost and %.4f SOL fixed; "
+               "estimate only: failed txs we can't see are counted unless their own limit fails):" % (
+                   fee_bps, cost, fixed_sol))
+    for entry, label in (("mig", "behind migration"), ("half", "N+0.5 (half of slot C)"), ("c1", "front of C+1")):
+        for sol in sols:
+            nets = []
+            for v in ok:
+                ev = evs.get(v["pool"])
+                if not ev or not v.get("seed_sol") or not v.get("seed_tok"):
+                    continue
+                r = replay(ev, v["seed_sol"], v["seed_tok"], entry, sol, fee_bps)
+                if r is not None:
+                    nets.append(100 * r - cost - 100 * fixed_sol / sol)
+            if nets:
+                out.append("  %-24s %4.1f SOL  n %4d  mean %+6.2f%%  median %+6.2f%%  win %3.0f%%  SOL/trade %+.4f" % (
+                    label, sol, len(nets), statistics.mean(nets), statistics.median(nets),
+                    100 * sum(1 for x in nets if x > 0) / len(nets), statistics.mean(nets) * sol / 100))
+    print("\n".join(out))
+    return out
+
+
+if __name__ == "__main__":
+    import argparse
+    ap = argparse.ArgumentParser()
+    ap.add_argument("cmd", choices=["summary"])
+    ap.add_argument("file", nargs="?", default="grad-events.jsonl")
+    ap.add_argument("--sol", default="0.5,1,2")
+    ap.add_argument("--fee-bps", type=float, default=0, help="pool fee per side inside the replay (default 0: the 1%% --cost covers fees, as gradsnipe)")
+    ap.add_argument("--cost", type=float, default=1.0, help="extra %% per round trip on top of the replay fee")
+    ap.add_argument("--fixed-sol", type=float, default=0.0025)
+    a = ap.parse_args()
+    summarize(a.file, [float(s) for s in a.sol.split(",")], a.fee_bps, a.cost, a.fixed_sol)
