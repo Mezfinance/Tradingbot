@@ -30,15 +30,22 @@ def _curve_raw(rt, rq, complete=False, vt=None, vq=None, creator=None):
 class Http:
     def __init__(self, mint, sim_err=None, logs=None):
         self.mint, self.sim_err, self.logs, self.calls = mint, sim_err, logs or ["Program log: ok"], []
+        self.mints = {ga.curve_of(mint): mint}
+
+    def new_curve(self):
+        m = str(Keypair().pubkey())
+        self.mints[ga.curve_of(m)] = m
+        return ga.curve_of(m)
 
     def post(self, url, payload, headers=None):
         m = payload["method"]
         self.calls.append(m)
         if m == "getTokenAccountsByOwner":
-            prog = payload["params"][1]["programId"]
-            if prog != cp.TOKEN_2022:
-                return {"result": {"value": []}}
-            return {"result": {"value": [{"account": {"data": {"parsed": {"info": {"mint": self.mint}}}}}]}}
+            owner, prog = payload["params"][0], payload["params"][1]["programId"]
+            acc = lambda m: {"account": {"data": {"parsed": {"info": {"mint": m}}}}}  # noqa: E731
+            if prog != cp.TOKEN_2022:   # the curve's WSOL quote ATA + a spam USDC ATA come back first
+                return {"result": {"value": [acc(gc.WSOL), acc("EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v")]}}
+            return {"result": {"value": [acc(self.mints[owner])] if owner in self.mints else []}}
         if m == "getBalance":
             return {"result": {"value": 100_000_000}}
         if m == "simulateTransaction":
@@ -110,7 +117,7 @@ def test_decide_modes():
 def test_dry_complete_simulates_sends_nothing(tmp_path, monkeypatch):
     p, http, routes, mint = _arm(tmp_path, monkeypatch, fire=True)   # fire without CONFIRM=1 stays dry
     assert not p.fire
-    curve = str(Keypair().pubkey())
+    curve = ga.curve_of(mint)
     p.handle({"slot": 9, "curve": curve, "raw": _curve_raw(10 ** 11, 84 * 10 ** 9)}, None)
     r = _rows(tmp_path, "garm")[-1]
     assert r["mode"] == "complete" and r["mint"] == mint and r["would_trade"]
@@ -128,7 +135,7 @@ def test_dry_complete_simulates_sends_nothing(tmp_path, monkeypatch):
 
 def test_dry_race_noop_flag(tmp_path, monkeypatch):
     p, http, routes, mint = _arm(tmp_path, monkeypatch, logs=["Program log: Bonding curve already migrated"])
-    p.handle({"slot": 9, "curve": str(Keypair().pubkey()), "raw": _curve_raw(0, 85 * 10 ** 9, complete=True)}, None)
+    p.handle({"slot": 9, "curve": http.new_curve(), "raw": _curve_raw(0, 85 * 10 ** 9, complete=True)}, None)
     r = _rows(tmp_path, "garm")[-1]
     assert r["mode"] == "race" and r["sim"]["crank_noop"] and r["min_out"] < r["exp_tokens"]
 
@@ -137,13 +144,13 @@ def test_armed_blocks(tmp_path, monkeypatch):
     p, http, routes, mint = _arm(tmp_path, monkeypatch, fire=True, confirm="1")
     assert p.fire
     p.nonce_bh = None
-    p.handle({"slot": 9, "curve": str(Keypair().pubkey()), "raw": _curve_raw(10 ** 11, 84 * 10 ** 9)}, None)
+    p.handle({"slot": 9, "curve": http.new_curve(), "raw": _curve_raw(10 ** 11, 84 * 10 ** 9)}, None)
     assert _rows(tmp_path, "garm")[-1]["skip"] == "no nonce"
     p.nonce_bh = str(Keypair().pubkey())
     p._last_bal = p.start_bal = 20_000_000                          # 0.02 SOL < 0.05 + curve + reserve
-    p.handle({"slot": 9, "curve": str(Keypair().pubkey()), "raw": _curve_raw(10 ** 11, 84 * 10 ** 9)}, None)
+    p.handle({"slot": 9, "curve": http.new_curve(), "raw": _curve_raw(10 ** 11, 84 * 10 ** 9)}, None)
     assert _rows(tmp_path, "garm")[-1]["skip"].startswith("wallet")
-    p.handle({"slot": 9, "curve": str(Keypair().pubkey()), "raw": _curve_raw(10 ** 11, 84 * 10 ** 9)}, 0.0)
+    p.handle({"slot": 9, "curve": http.new_curve(), "raw": _curve_raw(10 ** 11, 84 * 10 ** 9)}, 0.0)
     assert _rows(tmp_path, "garm")[-1]["skip"].startswith("stale push")
     assert not any(rt.sent for rt in routes)
 
@@ -160,8 +167,17 @@ def test_pure_helpers_and_summary(tmp_path, monkeypatch, capsys):
     f = ga.pool_first_txs(txs, pool)
     assert f[0]["migration"] and f[0]["sol_in"] == 67.0 and f[1]["payer"] == "big" and f[1]["sol_in"] == 64.0
     p, http, routes, mint = _arm(tmp_path, monkeypatch)
-    p.handle({"slot": 9, "curve": str(Keypair().pubkey()), "raw": _curve_raw(10 ** 11, 84 * 10 ** 9)}, None)
+    p.handle({"slot": 9, "curve": http.new_curve(), "raw": _curve_raw(10 ** 11, 84 * 10 ** 9)}, None)
     _rows(tmp_path, "garm_after")
     ga.summarize(str(tmp_path / "a.jsonl"))
     out = capsys.readouterr().out
     assert "== complete: 1 triggers, 1 simulated, 1 sim OK" in out and "+hold dry net" in out
+
+
+def test_wrong_mint_never_used(tmp_path, monkeypatch):
+    """12-17 dry run: the first token account the curve owns was often WSOL / spam -> wrong MigrateV2 accounts."""
+    p, http, routes, mint = _arm(tmp_path, monkeypatch)
+    p.handle({"slot": 9, "curve": str(Keypair().pubkey()), "raw": _curve_raw(10 ** 11, 84 * 10 ** 9)}, None)
+    r = _rows(tmp_path, "garm")[-1]
+    assert r["skip"] == "no mint maps to this curve" and gc.WSOL in r["mints_seen"]
+    assert "simulateTransaction" not in http.calls

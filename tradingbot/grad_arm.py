@@ -62,6 +62,11 @@ CURVE_FEE_BPS = 125            # estimate (protocol + creator); the tx caps the 
 STALE_S = 2.0                  # a push that waited longer than this in the queue never fires
 
 
+def curve_of(mint):
+    """pump bonding-curve PDA of a mint."""
+    return cp.pda([b"bonding-curve", cp.key(mint)], gc.PUMP)
+
+
 def token_amount(raw):
     """SPL / Token-2022 token account amount (u64 at 64)."""
     return int.from_bytes(raw[64:72], "little") if raw and len(raw) >= 72 else None
@@ -136,15 +141,23 @@ class Arm(gp.GradProbe):
         """mint + token program (curve's token account), creator, MigrateV2 accounts and pool swap state."""
         c = gc.parse_curve(raw) or {}
         info = {"curve": curve, "creator": c.get("creator"), "quote_mint": c.get("quote_mint", gc.WSOL)}
+        # The curve owns several token accounts (its base ATA, its WSOL quote ATA, and any ATA anyone opened for it,
+        # e.g. USDC): the real mint is the one whose bonding-curve PDA IS this curve (12-17: the first account
+        # returned was often the wrong mint -> MigrateV2 on another curve 6006 / curve buy 3012 in the dry run).
+        seen = []
         for prog in (gc.TOKEN, gc.TOKEN_2022):
             r = self.rpc("getTokenAccountsByOwner", [curve, {"programId": prog}, {"encoding": "jsonParsed"}]) or {}
             for v in r.get("value") or []:
                 m = (((v.get("account") or {}).get("data") or {}).get("parsed") or {}).get("info", {}).get("mint")
                 if m:
-                    info.update(mint=m, prog=prog)
-                    break
+                    seen.append(m)
+                    if curve_of(m) == curve:
+                        info.update(mint=m, prog=prog)
+                        break
             if info.get("mint"):
                 break
+        if not info.get("mint"):
+            info["mints_seen"] = seen[:6]
         if info.get("mint") and info["quote_mint"] == gc.WSOL and info["creator"]:
             info["acc"] = gc.derive(info["mint"], self.b.me, self.pump_g["withdraw_authority"], base_prog=info["prog"])
             info["st"] = gp.state_for(gc.event_for(info["acc"]), self.glob, info["creator"], info["prog"],
@@ -175,6 +188,9 @@ class Arm(gp.GradProbe):
                 rec["ms_prep"] = round(1000 * (self.clock() - t_p), 1)
             rec["mint"] = info.get("mint")
             if "st" not in info:
+                if not info.get("mint"):
+                    rec["mints_seen"] = info.get("mints_seen")
+                    return self._skip(rec, "no mint maps to this curve")
                 return self._skip(rec, "not tradable (mint %s, quote %s)" % (info.get("mint"), info.get("quote_mint")))
             self._fire(mode, c, info, rec, t0)
         except Exception as e:     # noqa: BLE001
