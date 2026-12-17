@@ -2,6 +2,10 @@
 
 Full dated status history of this repo, moved verbatim out of CLAUDE.md on 2026-11-28 to keep CLAUDE.md small. Newest entries first. Add detailed entries here; keep only a short summary in CLAUDE.md "Current state".
 
+## 2026-12-17 ~13:15 UTC: grad_arm curve read-back after our completing buy (md5 655aecca)
+
+Box joint sim (022b3c10, 26 complete triggers): COMPLETION + MIGRATION in one sim = [5,6006] 13 (our curve buy passed, our MigrateV2 said BondingCurveNotComplete, migrate_v2.rs:249), [4,6002] 7 (shred fires, expected), [4,6005] 3 (curve already complete), MaxInstructionTraceLengthExceeded 3; pool created 0. A failed sim returns no post-state, so `_curve_check` sims the curve tx alone again with the bonding curve in the returned accounts: node pre (complete, real_token), what we asked (ask, push real_token, max SOL), tokens got, post (complete, real_token, real_quote left). Summary 'CURVE AFTER OUR BUY' counts complete / NOT complete and prints the last 6. Pump docs (pump-public-docs 12-17): buy_v3 / buy_exact_quote_in_v3 do a 'synthetic migration' (the emptying buy may ask for more than is left, rest priced on the would-be pool); buy / buy_v2 unchanged (partial_fill stops at what is left); fees on v3 trades stay on the curve; BondingCurve layout matches parse_curve offsets (IDL checked).
+
 ## 2026-12-17 ~09:40 UTC: grad_arm joint completion + migration sim, complete re-fire fix (md5 022b3c10)
 
 bundlefix read (Jerome's Mac, 0 lookup errors): in 95 of the 98 big-buy-same-bundle pools the completing buy sat in that same bundle (lag 0; cranker paid it 27x, big buyer 0x). I recommended stopping complete mode; Jerome: "too many assumptions" (biggest unknown: does the big buyer re-send behind whoever completes). Proposed a tiny live complete test (1 SOL, 3 trades, 0.3 SOL stop); Jerome: first make sure the simulated completion and migration work.

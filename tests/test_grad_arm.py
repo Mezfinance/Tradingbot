@@ -635,6 +635,8 @@ def test_complete_without_pool_buy(tmp_path, monkeypatch):
     assert [x["tx"] for x in r["sims"]] == ["curve", "crank", "curve+crank"] and r["pool_buy"] is False
     j = r["joint"]
     assert j["tx"] == "curve+crank" and j["size"] <= gc.TX_LIMIT and "pool_created" in j
+    cc = j["curve_check"]
+    assert cc["ask"] == 10 ** 11 and "error" not in cc and cc["ask_max_sol"] > 0
     rs = [x for x in _rows(tmp_path, "garm_resim") if x["mode"] == "complete"][-1]
     assert all("curve+crank" in [y["tx"] for y in t["sims"]] for t in rs["tries"] if "sims" in t)
     import io, contextlib
@@ -643,6 +645,7 @@ def test_complete_without_pool_buy(tmp_path, monkeypatch):
         ga.summarize(str(tmp_path / "a.jsonl"))
     o = buf.getvalue()
     assert "COMPLETION + MIGRATION in one sim" in o and "first curve sim by trigger" in o and "fires per curve" in o
+    assert "CURVE AFTER OUR BUY" in o
     assert r["exp_tokens"] == 10 ** 11 and abs(r["need_sol"] - r["curve_max_cost"]) < 1e-9
     assert not any(rt.sent or rt.bundles for rt in routes)
 

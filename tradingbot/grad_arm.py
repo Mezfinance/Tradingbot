@@ -784,6 +784,41 @@ class Arm(gp.GradProbe):
         accs = val.get("accounts") or []
         out["pool_created"] = bool(len(accs) > 2 and accs[2])
         out["slot"] = (sim.get("context") or {}).get("slot")
+        if mode == "complete":
+            out["curve_check"] = self._curve_check(b, addr, txs, info, c, me_pre)
+        return out
+
+    def _curve_check(self, b, addr, txs, info, c, me_pre):
+        """12-17 (joint sim: our curve buy passes, our MigrateV2 then fails 6006 BondingCurveNotComplete in 13 of 26):
+        why is the curve not complete after our buy? A failed joint sim returns no post-state, so this sims the
+        curve tx ALONE once more with the bonding curve in the returned accounts and records the curve the node
+        had just before (pre), what we asked for (ask tokens, max SOL), and the curve right after our buy (post:
+        complete flag, real tokens / SOL left). post complete False + real_token > 0 = our buy left tokens on it."""
+        curve = info["acc"]["bonding_curve"]
+        mx = gc.complete_cost(c, CURVE_FEE_BPS)["with_fee"] * (10_000 + self.complete_slip_bps) // 10_000
+        out = {"ask": c.get("req_token", c["real_token"]), "ask_max_sol": mx / 1e9, "push_real_token": c.get("real_token")}
+        try:
+            r = self.rpc("getAccountInfo", [curve, {"encoding": "base64", "commitment": "processed"}]) or {}
+            acc = r.get("value")
+            pre = gc.parse_curve(base64.b64decode(acc["data"][0])) if acc else None
+            out["pre"] = {k: pre[k] for k in ("complete", "real_token", "real_quote", "virtual_token", "virtual_quote")} \
+                if pre else None
+            out["pre_slot"] = (r.get("context") or {}).get("slot")
+            ixs = b.budget(self.micro, self.cu_curve) + list(txs[0][2:])
+            raw = gc.unsigned_tx(addr, ixs, self.recent_bh, [self.alt] if self.alt else [])
+            tok_ata = cp.ata(addr, info["prog"], info["mint"])
+            sim = self.rpc("simulateTransaction", [raw, {
+                "encoding": "base64", "sigVerify": False, "replaceRecentBlockhash": True, "commitment": "processed",
+                "accounts": {"encoding": "base64", "addresses": [addr, tok_ata, curve]}}]) or {}
+            val = sim.get("value") or {}
+            sv = sim_view(val, me_pre)
+            out.update(curve_err=sv["err"], got_tokens=sv["tokens"], sol_spent=sv["sol_spent"],
+                       sim_slot=(sim.get("context") or {}).get("slot"))
+            accs = val.get("accounts") or []
+            post = gc.parse_curve(base64.b64decode(accs[2]["data"][0])) if len(accs) > 2 and accs[2] else None
+            out["post"] = {k: post[k] for k in ("complete", "real_token", "real_quote")} if post else None
+        except Exception as e:  # noqa: BLE001
+            out["error"] = repr(e)[:120]
         return out
 
     def sim_payer(self, need_lam, exclude=()):
@@ -1488,6 +1523,19 @@ def summarize(path, out=print):
                                    max([x.get("size") or 0 for x in js])))
             for x in [x for x in js if x.get("err")][-3:]:
                 out("      fail: %s | %s" % (json.dumps(x["err"])[:80], " / ".join(x.get("logs") or [])[:300]))
+            ccs = [x["curve_check"] for x in js if x.get("curve_check")]
+            if ccs:
+                post_c = Counter("no post" if not (k.get("post")) else
+                                 ("complete" if k["post"]["complete"] else "NOT complete") for k in ccs)
+                out("   CURVE AFTER OUR BUY (curve tx alone, curve read back): n %d: %s" % (
+                    len(ccs), ", ".join("%s %d" % kv for kv in post_c.most_common())))
+                for k in ccs[-6:]:
+                    pre, post = k.get("pre") or {}, k.get("post") or {}
+                    out("      ask %s (push left %s) | node pre: complete %s left %s | got %s | post: complete %s left %s"
+                        " SOL %s | max SOL %.3f spent %s | err %s" % (
+                            k.get("ask"), k.get("push_real_token"), pre.get("complete"), pre.get("real_token"),
+                            k.get("got_tokens"), post.get("complete"), post.get("real_token"), post.get("real_quote"),
+                            k.get("ask_max_sol") or 0, k.get("sol_spent"), json.dumps(k.get("curve_err"))[:40]))
         if brs:
             per = {}
             for r in brs:
