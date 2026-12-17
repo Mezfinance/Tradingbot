@@ -128,6 +128,7 @@ RIDE_SELL_MAX_S = 20.0         # fan-out sell: resend 50 ms, fresh tx + Jito eac
 RIDE_CRANK_MAX_S = 30.0        # self-crank bundle resent each slot for this long, then plain fan-out sells
 RIDE_JITO_GAP_S = 1.0          # Jito default rate limit ~1 req/s per IP
 RIDE_SENDER_TIP = 5_000        # lamports, Helius Sender swqos_only minimum
+RIDE_BUY_RESEND_S = 3.0        # ride curve buy resent to staked + Sender every 50 ms until it lands or this long
 WATCH_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "grad-watched.txt")
 
 
@@ -733,7 +734,17 @@ class Arm(gp.GradProbe):
         """One Jito bundle (2 or 3 txs) on a recent blockhash; non-bundle routes can't keep it atomic: skipped."""
         variants, sizes, meta = [], {}, {}
         alts = [self.alt] if self.alt else []
-        for r in self.routes:
+        if mode == "ride":
+            # Jerome 12-17: no Jito on the ride buy: staked RPC + Sender (Sender tip only)
+            tip = (cp._pick(cp.SENDER_TIPS, info["curve"]), RIDE_SENDER_TIP) if self.sender_swqos_url else None
+            txs, meta = self.build_bundle(mode, c, info, tip)
+            raw, sig, size = gc.compile_tx(self.b.kp, txs[0], self.recent_bh, alts, static_tips=True)
+            sizes["fanout:curve"] = size
+            if size <= gc.TX_LIMIT:
+                variants.append({"route": "fanout", "raws": [raw], "sigs": [sig], "tx_names": ["curve"], "raw": raw,
+                                 "sig": sig, "crank_sig": None, "tip_sol": (tip[1] / 1e9) if tip else 0.0,
+                                 "route_obj": None, "no_nonce": True, "bundle": False})
+        for r in (self.routes if mode != "ride" else ()):
             if r.mode != "bundle":
                 continue
             tip = r.tip(info["curve"] + r.name)
@@ -1422,6 +1433,36 @@ class Arm(gp.GradProbe):
             self.busy.release()
 
     # -- ride (armed) -------------------------------------------------------------------------------------------
+    def _ride_buy_send(self, v, done, stop):
+        """Curve buy to staked RPC + Sender (no Jito: Jerome 12-17), resent every 50 ms until it lands or
+        RIDE_BUY_RESEND_S. done() gets each endpoint's first reply."""
+        urls = [("staked", self.rpc_url)] + ([("sender", self.sender_swqos_url)] if self.sender_swqos_url else [])
+
+        def post(name, url, first):
+            t = time.time()
+            try:
+                res = self.http.post(url, {"jsonrpc": "2.0", "id": 1, "method": "sendTransaction",
+                                           "params": [v["raw"], {"encoding": "base64", "skipPreflight": True,
+                                                                 "maxRetries": 0}]})
+                err = (res or {}).get("error")
+                out = {"route": name, "ms": round(1000 * (time.time() - t), 1), "sig": (res or {}).get("result"),
+                       "error": err.get("message") if isinstance(err, dict) else err}
+            except Exception as e:  # noqa: BLE001
+                out = {"route": name, "ms": round(1000 * (time.time() - t), 1), "error": repr(e)[:160]}
+            if first:
+                done(out)
+
+        for name, url in urls:
+            post(name, url, True)
+
+        def loop():
+            t0 = self.clock()
+            while not stop.is_set() and self.clock() - t0 < RIDE_BUY_RESEND_S:
+                self.sleep(0.05)
+                for name, url in urls:
+                    post(name, url, False)
+        threading.Thread(target=loop, daemon=True).start()
+
     def _jito_route(self):
         return next((r for r in self.routes if r.mode == "bundle"), None)
 
@@ -1442,7 +1483,8 @@ class Arm(gp.GradProbe):
         jtip = jr.tip(st["addr"] + "sell" + str(n)) if jr else None
         if jtip:
             ixs.append(self.b.tip_ix(jtip[0], jtip[1]))
-        raw, sig, _ = gc.compile_tx(self.b.kp, ixs, self.latest_blockhash(), [self.alt] if self.alt else [])
+        raw, sig, _ = gc.compile_tx(self.b.kp, ixs, self.latest_blockhash(), [self.alt] if self.alt else [],
+                                    static_tips=True)
         return raw, sig
 
     def _ride_crank_tx(self, info, micro):
@@ -1463,7 +1505,9 @@ class Arm(gp.GradProbe):
         until it lands or the pool shows up (a bot migrated meanwhile) or GRAD_RIDE_CRANK_MAX_S. Then the fan-out:
         newest sell resent every 50 ms to staked RPC + Sender, a fresh sell at 2x fee (cap 8x) each new slot, each
         fresh one also to Jito, until the balance reads 0 or GRAD_RIDE_SELL_MAX_S."""
-        jr = self._jito_route()
+        # Jerome 12-17: Jito on the self-migrate bundle and the post-migration sell; the curve bail sell is
+        # staked + Sender only
+        jr = None if on_curve else self._jito_route()
         out = {"self_crank": self_crank, "on_curve": on_curve, "tries": [], "send_slot": self.slot_now()}
         pool = info["acc"]["pool"]
         mult, n = 1, 0
@@ -1544,8 +1588,8 @@ class Arm(gp.GradProbe):
             bal0 = self._last_bal
             sent = []
             t_send = self.clock()
-            for v in variants:
-                self._send_bundle(v, sent.append)
+            landed_ev = threading.Event()
+            self._ride_buy_send(variants[0], sent.append, landed_ev)
             self.trades += 1
             rec.update({"kind": "garm_trade", "ride": True, "bal_before": bal0, "wait_s": self.ride_wait_s,
                         "variants": [{k: v[k] for k in ("route", "sig", "tip_sol", "sigs") if k in v} for v in variants]})
@@ -1557,6 +1601,7 @@ class Arm(gp.GradProbe):
                 finally:
                     self.land_wait_s = saved
                 rec["no_nonce_waited"] = True
+            landed_ev.set()
             rec["send_results"] = list(sent)
             prog = info["prog"]
             tok_acct = cp.ata(self.b.me, prog, info["mint"])

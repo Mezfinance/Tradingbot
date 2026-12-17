@@ -251,3 +251,23 @@ def test_tx_writable():
                                                  "numReadonlyUnsignedAccounts": 1}}},
           "meta": {"loadedAddresses": {"writable": ["LW"], "readonly": ["LR"]}}}
     assert [gc.tx_writable(tx, a) for a in ("P", "S2", "W", "R", "LW", "LR")] == [True, False, True, False, True, False]
+
+
+def test_static_tips_never_loaded_from_table():
+    """12-17 box: Jito rejects 'must write lock at least one tip account' when the tip account comes from the table."""
+    import base64 as b64
+    from solders.keypair import Keypair as K
+    from solders.system_program import TransferParams, transfer
+    from solders.pubkey import Pubkey
+    from solders.transaction import VersionedTransaction
+    kp = K()
+    tip = gp.JITO_TIPS[0]
+    other = str(K().pubkey())
+    alt = gc.lookup_table(str(K().pubkey()), [tip, other])
+    ix = transfer(TransferParams(from_pubkey=kp.pubkey(), to_pubkey=Pubkey.from_string(tip), lamports=1000))
+    ix2 = transfer(TransferParams(from_pubkey=kp.pubkey(), to_pubkey=Pubkey.from_string(other), lamports=1000))
+    bh = str(K().pubkey())
+    for static, want in ((False, False), (True, True)):
+        raw, _, _ = gc.compile_tx(kp, [ix, ix2], bh, [alt], static_tips=static)
+        keys = {str(k) for k in VersionedTransaction.from_bytes(b64.b64decode(raw)).message.account_keys}
+        assert (tip in keys) is want and other not in keys

@@ -437,12 +437,46 @@ def lookup_table(table_addr: str, addresses: list):
     return AddressLookupTableAccount(Pubkey.from_string(table_addr), [Pubkey.from_string(a) for a in addresses])
 
 
-def compile_tx(kp, ixs, blockhash, alts=()):
-    """Versioned tx, optional address lookup tables (AddressLookupTableAccount list). Returns (b64, sig, size)."""
+_TIP_SET = None
+_STRIPPED = {}
+
+
+def _tip_set():
+    global _TIP_SET
+    if _TIP_SET is None:
+        try:
+            import grad_probe as gp  # type: ignore
+        except ImportError:  # pragma: no cover - repo
+            from tradingbot import grad_probe as gp  # type: ignore
+        _TIP_SET = set(cp.SENDER_TIPS) | set(gp.JITO_TIPS)
+    return _TIP_SET
+
+
+def strip_tips(alts):
+    """12-17 box: Jito rejected every ride bundle 'Bundles must write lock at least one tip account': the block engine
+    only reads the STATIC account keys, and our lookup table holds the tip accounts, so the compiler loaded the tip
+    account from the table. Same table with every tip address swapped for an unused key (indexes unchanged), so tip
+    accounts always compile as static keys (+32 B each)."""
+    from solders.address_lookup_table_account import AddressLookupTableAccount
+    from solders.pubkey import Pubkey
+    tips, out = _tip_set(), []
+    for a in alts or ():
+        k = (str(a.key), len(a.addresses))
+        if k not in _STRIPPED:
+            addrs = [Pubkey.new_unique() if str(x) in tips else x for x in a.addresses]
+            _STRIPPED[k] = AddressLookupTableAccount(a.key, addrs)
+        out.append(_STRIPPED[k])
+    return out
+
+
+def compile_tx(kp, ixs, blockhash, alts=(), static_tips=False):
+    """Versioned tx, optional address lookup tables (AddressLookupTableAccount list). Returns (b64, sig, size).
+    static_tips: tip accounts are never loaded from a table (strip_tips; needed for any tx Jito must accept)."""
     from solders.hash import Hash
     from solders.message import MessageV0
     from solders.transaction import VersionedTransaction
-    msg = MessageV0.try_compile(kp.pubkey(), ixs, list(alts), Hash.from_string(blockhash))
+    msg = MessageV0.try_compile(kp.pubkey(), ixs, strip_tips(alts) if static_tips else list(alts),
+                                Hash.from_string(blockhash))
     tx = VersionedTransaction(msg, [kp])
     raw = bytes(tx)
     return base64.b64encode(raw).decode(), str(tx.signatures[0]), len(raw)

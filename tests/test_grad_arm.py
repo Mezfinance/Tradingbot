@@ -765,7 +765,7 @@ def test_ride_dry_prices_after_migration_bundle(tmp_path, monkeypatch, capsys):
     http.post = post
     p.handle({"slot": 9, "curve": curve, "raw": _curve_raw(10 ** 11, 84 * 10 ** 9)}, None)
     r = [x for x in _rows(tmp_path, "garm") if x["mode"] == "ride"][-1]
-    assert set(r["sizes"]) == {"jito:curve"}          # no crank tx
+    assert set(r["sizes"]) == {"fanout:curve"}          # no crank tx
     assert not any(rt.sent or rt.bundles for rt in routes)
     p.migs[curve] = {"t": time.time(), "slot": 50, "by": "shred"}
     pool_holder["pool"] = r["pool"]
@@ -814,7 +814,7 @@ def test_ride_armed_sells_after_bot_migration(tmp_path, monkeypatch):
     p.handle({"slot": 9, "curve": curve, "raw": _curve_raw(10 ** 11, 84 * 10 ** 9)}, None)
     t = _rows(tmp_path, "garm_trade")[-1]
     jito = next(r for r in routes if r.name == "jito")
-    assert len(jito.bundles) == 1 and len(jito.bundles[0]) == 1          # curve tx only, no crank
+    assert not jito.bundles                                               # buy: staked + Sender only, no Jito
     assert t["ride"] and t["exit"] == "bot_migrated" and t["mig_seen"]["by"] == "shred"
     assert t["sell"]["sold_by"] == "fanout" and t["sell"]["sell_slot"] == 12
     assert jito.sent                                                      # the sell also went to Jito
@@ -828,9 +828,15 @@ def test_ride_armed_self_cranks_after_wait(tmp_path, monkeypatch):
     p.handle({"slot": 9, "curve": ga.curve_of(mint), "raw": _curve_raw(10 ** 11, 84 * 10 ** 9)}, None)
     t = _rows(tmp_path, "garm_trade")[-1]
     jito = next(r for r in routes if r.name == "jito")
-    assert len(jito.bundles) == 2 and len(jito.bundles[1]) == 2          # curve bundle, then crank + sell bundle
+    assert len(jito.bundles) == 1 and len(jito.bundles[0]) == 2          # only the crank + sell bundle uses Jito
     assert t["exit"] == "self_crank" and t["sell"]["sold_by"] == "self_crank_bundle"
-    assert t["sell"]["crank_sig"] and "sendTransaction" not in http.calls  # sell never sent alone before the pool
+    assert t["sell"]["crank_sig"]
+    # the bundle's sell tx write-locks a Jito tip account as a STATIC key (Jito ignores table-loaded tips)
+    from solders.transaction import VersionedTransaction
+    import base64 as b64
+    tx = VersionedTransaction.from_bytes(b64.b64decode(jito.bundles[0][1]))
+    keys = {str(k) for k in tx.message.account_keys}
+    assert keys & set(ga.gp.JITO_TIPS)
 
 
 def test_ride_armed_bails_on_curve_when_not_complete(tmp_path, monkeypatch):
