@@ -645,3 +645,12 @@ def test_open_reserves_and_big_buy_flag():
                 {"owner": pool, "mint": "MINT", "uiTokenAmount": {"amount": str(2 * 10 ** 14)}}]}}]
     f = ga.pool_first_txs(txs, pool)
     assert f[0]["open_quote"] == 67 * 10 ** 9 and f[0]["open_base"] == 2 * 10 ** 14
+
+
+def test_summary_prints_trigger_exceptions(tmp_path, capsys):
+    """12-17 box: triggers with 0 simulated and no reason shown; exceptions must be printed."""
+    f = tmp_path / "a.jsonl"
+    f.write_text(json.dumps({"kind": "garm", "mode": "race", "curve": "C", "t": 1.0, "rem_sol": 0.0,
+                             "error": "KeyError('pool')"}) + "\n")
+    ga.summarize(str(f))
+    assert "EXCEPTIONS (no sim): KeyError('pool') x1" in capsys.readouterr().out

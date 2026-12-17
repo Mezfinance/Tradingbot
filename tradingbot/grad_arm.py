@@ -1257,6 +1257,12 @@ def summarize(path, out=print):
                 errs[k] = errs.get(k, 0) + 1
         out("\n== %s: %d triggers, %d simulated, %d sim OK; pool already existed %d" % (
             mode, len(rs), len(sims), len(ok), sum(1 for r in rs if r.get("pool_existed"))))
+        # 12-17 box: 10 complete + 6 race triggers, 0 simulated, nothing said why: exceptions land in rec['error']
+        # (trigger path) or sim['error'] (sim call), neither was printed
+        ex = Counter((r.get("error") or (r.get("sim") or {}).get("error") or "")[:90] for r in rs
+                     if r.get("error") or (isinstance(r.get("sim"), dict) and r["sim"].get("error")))
+        if ex:
+            out("   EXCEPTIONS (no sim): " + " | ".join("%s x%d" % kv for kv in ex.most_common(4)))
         if skips:
             out("   skipped: " + ", ".join("%s %d" % kv for kv in sorted(skips.items(), key=lambda kv: -kv[1])))
         for k, v in sorted(errs.items(), key=lambda kv: -kv[1])[:6]:

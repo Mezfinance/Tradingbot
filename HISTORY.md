@@ -2,6 +2,10 @@
 
 Full dated status history of this repo, moved verbatim out of CLAUDE.md on 2026-11-28 to keep CLAUDE.md small. Newest entries first. Add detailed entries here; keep only a short summary in CLAUDE.md "Current state".
 
+## 2026-12-17 ~08:20 UTC: summary prints trigger exceptions (grad_arm 771fb091)
+
+Box after the 67434291 restart: complete 10 triggers / race 6, 0 simulated, no skipped line. An exception on the trigger path is stored in rec['error'] and a failed sim call in sim['error']; the summary printed neither, so the rows looked silent. New per-mode line 'EXCEPTIONS (no sim)'. Complete rem 7.47 SOL median is the PRE-shred-buy remainder (rem_sol); shred completes fire on rem_sol_after <= 5. Cause of the exceptions not yet read.
+
 ## 2026-12-17 ~07:40 UTC: dry complete bias split (grad_arm 67434291)
 
 Jerome: in a dry run we never complete, so the rival migrates with its own bundled big first buy and the +hold dry net sells our bag into a pool that big buy lifted (study: migration + first buy in one Jito bundle 98/121). That number is biased up for complete mode. garm_after now logs `big_buy_rode` (first buy >= GRAD_BIG_BUY_SOL 5 SOL in the migration's slot) and `open_value_sol` / `open_net_pct` = our curve-sim tokens sold into the pool's reserves right after the migration tx (before any outside buy; vault-based, and the pool prices as if ~85 SOL quote vs 67.4 in the vault, so this reads low). Summary: +hold dry net split rode / not, plus 'sold into the pool's OPENING reserves' (median, worst). The opening number = what we get if nobody buys behind our completion (floor-like case); the 'no big buy in that slot' split = pools where the completer had no bundled buy. Neither shows what real buyers do after WE complete: only a small live complete answers that.
