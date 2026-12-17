@@ -2,6 +2,10 @@
 
 Full dated status history of this repo, moved verbatim out of CLAUDE.md on 2026-11-28 to keep CLAUDE.md small. Newest entries first. Add detailed entries here; keep only a short summary in CLAUDE.md "Current state".
 
+## 2026-12-17 ~22:40 UTC: ride sell "sold None" logging fix
+
+Jerome's first trades on 26e9715c: DHXQW3xD bail exit curve_not_complete, sold None, net -0.0011 SOL, no RIDE BAG LEFT line; 3pFhYK2m bot_migrated, fanout, -0.0099 SOL, bag 202,379 tokens (~0.08 SOL at the curve's end price of ~4.1e-7 SOL/token, so above the 0.05 dust floor; estimate); 4x7obdgG no bag -0.0005 (uncounted). In `_ride_sell` the fan-out loop breaks when the token balance reads 0, which can come before getSignatureStatuses shows the landed sell, so the bail had most likely landed but was logged as sold None. Fix: after the loop, statuses are checked once more (0.4 s later); if still unseen and the balance is 0, sold_by = 'balance_0 (status unseen)'. grad_arm md5 d348c78c. Rows to confirm on the box (tries, bal_before/after, curve_after_buy, garm_ride_after big_buy_sol).
+
 ## 2026-12-17 ~22:35 UTC: ride buys on WS state only
 
 Jerome: "we don't need shred fires since we don't need to complete in a race; we need shred fires for the sell". The 6002s (CkdN3n2m) came from shred fires priced on a predicted buy that hadn't landed first. grad_arm md5 26e9715c: `_on_shred` returns without firing when decide() gives ride (counter sn ride_shred_skip); the WS trigger still fires ride; shred migration messages still feed `_ride_wait` (sell). Test test_ride_never_fires_from_shred_buys.

@@ -1588,7 +1588,20 @@ class Arm(gp.GradProbe):
                             "sold_by": "curve_sell" if on_curve else "fanout"})
                 out.pop("_jito_t", None)
                 return out
-        out.update({"sell_sig": None, "sell_slot": None})
+        if out["tries"]:
+            # 12-17 Jerome's DHXQW3xD bail: the loop stops as soon as the balance reads 0, which can be before the
+            # status of the landed sell is visible ('sold None' with the bag gone): look once more before giving up
+            self.sleep(0.4)
+            hit = self._ride_landed(out["tries"])
+            if hit:
+                out.update({"sell_sig": hit[0]["sig"], "sell_slot": hit[1].get("slot"),
+                            "sold_by": "curve_sell" if on_curve else "fanout"})
+                out.pop("_jito_t", None)
+                return out
+            if not self._token_balance(tok_acct):
+                out["sold_by"] = "balance_0 (status unseen)"
+        out.setdefault("sell_sig", None)
+        out.setdefault("sell_slot", None)
         out.pop("_jito_t", None)
         return out
 
