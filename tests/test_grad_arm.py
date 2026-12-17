@@ -525,9 +525,16 @@ def test_shred_complete_fires_when_buy_leaves_little(tmp_path, monkeypatch):
     r = _rows(tmp_path, "garm")[-1]
     assert r["trigger"] == "shred" and r["mode"] == "complete" and r["rem_sol_after"] <= 0.5
     assert set(r["sizes"]) == {"jito:curve", "jito:crank", "jito:buy"}
-    assert p.cstate[curve][0] == 10 and p.cstate[curve][1]["real_token"] == rt - buy
-    p.on_curve(9, curve, _curve_raw(rt, rq))                       # a lagging push never undoes the prediction
-    assert p.cstate[curve][1]["real_token"] == rt - buy
+    # 12-17: predictions never overwrite the WS state (chained failed/unlanded buys drove the box's 6002s)
+    assert p.cstate[curve][0] == 9 and p.cstate[curve][1]["real_token"] == rt
+    small = rt // 10
+    p.fired.clear()
+    for _ in range(12):                                              # many small buys: never chained to the line
+        p.on_shred_msg(json.dumps({"k": "cb", "curve": curve, "kind": "tok", "a0": small, "a1": 10 ** 12, "s": 11}))
+    n0 = len(_rows(tmp_path, "garm"))
+    for t_q, ev in _drain(p):
+        p.handle(ev, t_q)
+    assert len(_rows(tmp_path, "garm", wait=0.1)) == n0
     sol = ga.predict_after_buy(c, "sol", 10 ** 9)
     assert 0 < c["real_token"] - sol["real_token"] < c["real_token"]
 

@@ -262,7 +262,7 @@ class Arm(gp.GradProbe):
         if c:
             self.first_seen.setdefault(curve, slot)
             old = self.cstate.get(curve)
-            if old is None or slot >= old[0]:   # never let a lagging push undo a newer shred prediction
+            if old is None or slot >= old[0]:   # an out-of-order (older) push never replaces a newer one
                 self.cstate[curve] = (slot, c, t, raw)
             rem = gc.complete_cost(c, CURVE_FEE_BPS)["with_fee"] / 1e9 if not c["complete"] else 0.0
             if (not c["complete"] and curve not in self.curves and curve not in self.prep_pending
@@ -368,8 +368,11 @@ class Arm(gp.GradProbe):
             c_new = predict_after_buy(c, m["kind"], m["a0"])
             # ask for the PRE-buy remainder (partial_fill buys whatever is left) but cap the SOL at the predicted
             # post-buy cost + slip: if that buy didn't land before ours, ours costs more than the cap and fails.
-            c_new["req_token"] = c.get("req_token", c["real_token"])
-            self.cstate[curve] = (max(st[0], m.get("s") or 0), c_new, t0, st[3])
+            # 12-17 box: 2 of 2 shred completes sim 6002 TooMuchSolRequired with the node's curve 5.5-25 SOL from
+            # completion vs our 0.14-0.25 SOL prediction: chained predictions subtracted every forwarded buy, incl.
+            # failed / never-landed ones (shreds carry them) and ignored sells. Now each buy is predicted on the last
+            # WS state ONLY (cstate is never overwritten by a prediction), so one buy must take the curve to the line.
+            c_new["req_token"] = c["real_token"]
             if decide(c_new, self.fired, self.modes, self.complete_max_sol, curve, self.min_curve_sol) != "complete":
                 return
             return self._shred_fire("complete", c_new, st, m, t0, t_q)
