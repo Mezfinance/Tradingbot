@@ -284,13 +284,31 @@ def _sell_pool(tx, mint, me):
     return c[0] if len(c) == 1 else None
 
 
-def hold_after(rpc, sell_sig, mint, me, delays=HOLD_AFTER_S, account=None, pages=10):
+def _received_sol(tx, me):
+    """SOL our wallet got from the sell tx: lamport change + tx fee + our WSOL token balance change."""
+    meta = (tx or {}).get("meta") or {}
+    keys = ((tx.get("transaction") or {}).get("message") or {}).get("accountKeys") or []
+    keys = [k.get("pubkey") if isinstance(k, dict) else k for k in keys]
+    if me not in keys:
+        return None
+    i = keys.index(me)
+    lam = (meta.get("postBalances") or [0] * (i + 1))[i] - (meta.get("preBalances") or [0] * (i + 1))[i]
+    lam += meta.get("fee") or 0
+
+    def wsol(bals):
+        return sum(int((b.get("uiTokenAmount") or {}).get("amount") or 0) for b in bals or []
+                   if b.get("owner") == me and b.get("mint") == gc.WSOL)
+    return lam + wsol(meta.get("postTokenBalances")) - wsol(meta.get("preTokenBalances"))
+
+
+def hold_after(rpc, sell_sig, mint, me, delays=HOLD_AFTER_S, account=None):
     """12-17 Jerome: what would holding the bag past our sell have paid? Reads our landed sell tx (pool, tokens
-    sold, SOL the pool paid out, implied fee incl. the pool's boost), then the pool's txs up to max(delays) after
-    the sell: for each delay the reserves after the last successful pool tx at or before sell time + delay, with
-    our sell undone (base - our tokens, quote + what it paid us), and the bag priced into them at the same fee.
-    vs_sold_pct = held value vs what we got. Other traders' flow is taken as is (they might have traded
-    differently with our sell absent): an estimate."""
+    sold, pool reserves before it), then for each delay the pool's newest successful tx at or before sell time +
+    delay (Helius getTransactionsForAddress, blockTime filter, 10 credits each; 12-17 fix: the first version paged
+    getSignaturesForAddress newest-first and never reached the sell on busy pools, so every early delay read the
+    sell itself, '0 txs'). The bag is priced into that tx's post reserves with our sell undone (base - our tokens,
+    quote + what the pool paid out), and compared with the same pricing at the sell itself (ratio, so fees and
+    the boost cancel): vs_sold_pct; gain_sol = what we received x that ratio. Others' flow taken as is."""
     tx = rpc("getTransaction", [sell_sig, {"encoding": "json", "maxSupportedTransactionVersion": 1,
                                            "commitment": "confirmed"}])
     if not tx or (tx.get("meta") or {}).get("err"):
@@ -306,56 +324,59 @@ def hold_after(rpc, sell_sig, mint, me, delays=HOLD_AFTER_S, account=None, pages
         return {"hold_error": "sell tx did not move the pool as a sell", "pool": pool}
     vq = gc_pool_virtual_quote(account(pool, "confirmed")) if account else None
     boost = vq or 0
-    nofee = cp.amount_out(tok, v["b0"], v["q0"] + boost, 0)
-    fee_bps = max(0, min(2000, round(10_000 * (1 - paid / nofee)))) if nofee else 125
+    got = _received_sol(tx, me)
+    val0 = cp.amount_out(tok, v["b0"], v["q0"] + boost, 0)
     out = {"pool": pool, "sell_sig": sell_sig, "sell_slot": tx.get("slot"), "sell_bt": tx.get("blockTime"),
-           "sold_tokens": tok, "sold_sol": round(paid / 1e9, 6), "boost_sol": round(boost / 1e9, 4),
-           "fee_bps_implied": fee_bps, "hold": []}
-    bt0, slot0 = tx.get("blockTime"), tx.get("slot")
-    if not bt0:
-        out["hold_error"] = "no blockTime on the sell tx"
+           "sold_tokens": tok, "pool_paid_sol": round(paid / 1e9, 6),
+           "sold_sol": round((got if got and got > 0 else paid) / 1e9, 6), "boost_sol": round(boost / 1e9, 4),
+           "val0_sol": round(val0 / 1e9, 6), "hold": []}
+    bt0 = tx.get("blockTime")
+    if not bt0 or not val0:
+        out["hold_error"] = "no blockTime on the sell tx" if not bt0 else "zero reference value"
         return out
-    sigs, before = [], None
-    for _ in range(pages):          # newest first, back to the sell slot
-        prm = {"limit": 1000, "commitment": "confirmed"}
-        if before:
-            prm["before"] = before
-        page = rpc("getSignaturesForAddress", [pool, prm]) or []
-        if not isinstance(page, list) or not page:
-            break
-        sigs += page
-        before = page[-1]["signature"]
-        if page[-1].get("slot", 0) < slot0 or len(page) < 1000:
-            break
-    after = [x for x in sigs if not x.get("err") and x.get("slot", 0) >= slot0 and x.get("blockTime")]
-    after.sort(key=lambda x: (x["slot"], x["blockTime"]))   # same-slot order unknown: last listed = newest
-    cache = {}
+    # successful pool txs between the sell and the last delay (count only)
+    times = None
+    try:
+        res = rpc("getTransactionsForAddress", [pool, {
+            "transactionDetails": "signatures", "sortOrder": "asc", "limit": 1000,
+            "filters": {"blockTime": {"gte": int(bt0), "lte": int(bt0 + max(delays))}}}]) or {}
+        times = [(x.get("blockTime"), x.get("slot")) for x in res.get("data") or [] if not x.get("err")]
+        out["txs_capped"] = len(res.get("data") or []) >= 1000
+    except Exception as e:      # noqa: BLE001
+        out["count_error"] = repr(e)[:120]
     for d in delays:
         t = bt0 + d
-        pick = [x for x in after if x["blockTime"] <= t]
-        row = {"d": d, "txs_since": max(0, len(pick) - 1)}
-        if not pick or pick[-1]["signature"] == sell_sig:
-            r = v
-        else:
-            sg = pick[-1]["signature"]
-            if sg not in cache:
-                cache[sg] = _tx_pool_view(rpc("getTransaction", [sg, {
-                    "encoding": "json", "maxSupportedTransactionVersion": 1, "commitment": "confirmed"}]), pool, mint)
-            r = cache[sg]
-            row["slot"] = pick[-1]["slot"]
-        if r.get("b1") is None or r.get("q1") is None:
+        row = {"d": d}
+        if times is not None:
+            row["txs_since"] = sum(1 for bt, sl in times if bt is not None and bt <= t and (sl or 0) > out["sell_slot"])
+        try:
+            res = rpc("getTransactionsForAddress", [pool, {
+                "transactionDetails": "full", "sortOrder": "desc", "limit": 10, "encoding": "json",
+                "maxSupportedTransactionVersion": 1, "filters": {"blockTime": {"lte": int(t)}}}]) or {}
+        except Exception as e:  # noqa: BLE001
+            row["err"] = repr(e)[:120]
+            out["hold"].append(row)
+            continue
+        last = next((x for x in res.get("data") or [] if not (x.get("meta") or {}).get("err")), None)
+        if last is None:
+            row["err"] = "no pool tx at or before"
+            out["hold"].append(row)
+            continue
+        row["slot"] = last.get("slot")
+        r = _tx_pool_view(last, pool, mint)
+        if (last.get("slot") or 0) < out["sell_slot"]:
+            row["err"] = "newest tx is before our sell"
+        elif r.get("b1") is None or r.get("q1") is None:
             row["err"] = "reserves unread"
         else:
             b, q = r["b1"] - tok, r["q1"] + paid
             if b <= 0:
                 row["err"] = "base below our tokens"
             else:
-                val = cp.amount_out(tok, b, q + boost, fee_bps)
-                row.update(quote_sol=round(r["q1"] / 1e9, 4), val_sol=round(val / 1e9, 6),
-                           vs_sold_pct=round(100 * (val - paid) / paid, 2),
-                           gain_sol=round((val - paid) / 1e9, 6))
-        if max(delays) and after and t > after[-1]["blockTime"] and len(sigs) >= 1000 * pages:
-            row["truncated"] = True
+                val = cp.amount_out(tok, b, q + boost, 0)
+                ratio = val / val0
+                row.update(quote_sol=round(r["q1"] / 1e9, 4), vs_sold_pct=round(100 * (ratio - 1), 2),
+                           gain_sol=round(out["sold_sol"] * (ratio - 1), 6))
         out["hold"].append(row)
     return out
 
@@ -1831,7 +1852,7 @@ class Arm(gp.GradProbe):
             self.sleep(max(HOLD_AFTER_S) + RIDE_SETTLE_S)
             h = hold_after(self.rpc, sig, info.get("mint"), self.b.me, account=self.account)
             h.update({"kind": "garm_ride_hold", "curve": info["curve"], "mint": info.get("mint"),
-                      "exit": rec.get("exit"), "true_net_sol": rec.get("true_net_sol")})
+                      "exit": rec.get("exit"), "true_net_sol": rec.get("true_net_sol"), "v": 2})
             for x in h.get("hold") or []:
                 if x.get("gain_sol") is not None and rec.get("true_net_sol") is not None:
                     x["net_if_held_sol"] = round(rec["true_net_sol"] + x["gain_sol"], 6)
@@ -1970,8 +1991,8 @@ def holdafter_cli(path, out=print, p=None, write=True):  # pragma: no cover - bo
             continue
         if r.get("kind") == "garm_trade" and r.get("ride"):
             trades.append(r)
-        elif r.get("kind") == "garm_ride_hold" and r.get("sell_sig"):
-            done.add(r["sell_sig"])
+        elif r.get("kind") == "garm_ride_hold" and r.get("sell_sig") and r.get("v", 1) >= 2:
+            done.add(r["sell_sig"])     # v1 rows (12-17 paging bug) are redone
     for r in trades:
         sell = r.get("sell") or {}
         sig = sell.get("sell_sig")
@@ -1979,13 +2000,13 @@ def holdafter_cli(path, out=print, p=None, write=True):  # pragma: no cover - bo
             continue
         h = hold_after(p.rpc, sig, r.get("mint"), p.b.me, account=p.account)
         h.update({"kind": "garm_ride_hold", "curve": r.get("curve"), "mint": r.get("mint"), "exit": r.get("exit"),
-                  "true_net_sol": r.get("true_net_sol"), "backfill": True})
+                  "true_net_sol": r.get("true_net_sol"), "backfill": True, "v": 2})
         for x in h.get("hold") or []:
             if x.get("gain_sol") is not None and r.get("true_net_sol") is not None:
                 x["net_if_held_sol"] = round(r["true_net_sol"] + x["gain_sol"], 6)
-        out("%s exit %s net %s sold %s SOL (fee %s bps, boost %s) | %s" % (
+        out("%s exit %s net %s sold %s SOL (pool paid %s, boost %s) | %s" % (
             (r.get("mint") or "")[:8], r.get("exit"), r.get("true_net_sol"), h.get("sold_sol"),
-            h.get("fee_bps_implied"), h.get("boost_sol"), h.get("hold_error") or " | ".join(
+            h.get("pool_paid_sol"), h.get("boost_sol"), h.get("hold_error") or " | ".join(
                 "+%ss %s (net if held %s, %s txs)" % (int(x["d"]), "%+.1f%%" % x["vs_sold_pct"]
                                                      if x.get("vs_sold_pct") is not None else x.get("err"),
                                                      x.get("net_if_held_sol"), x.get("txs_since"))
@@ -1997,6 +2018,11 @@ def holdafter_cli(path, out=print, p=None, write=True):  # pragma: no cover - bo
 
 def hold_summary(rows, out, med):
     """Summary block for garm_ride_hold rows."""
+    last = {}
+    for r in rows:                      # v1 rows (12-17 paging bug) dropped; newest row per sell
+        if r.get("v", 1) >= 2:
+            last[r.get("sell_sig") or id(r)] = r
+    rows = list(last.values())
     ok = [r for r in rows if r.get("hold")]
     out("\n== ride HOLD-AFTER (bag priced into the pool later, our sell undone; estimate): %d trades, %d errors" % (
         len(ok), len(rows) - len(ok)))
