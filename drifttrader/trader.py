@@ -56,6 +56,7 @@ import heapq
 import hmac
 import itertools
 import json
+import shutil
 import math
 import os
 import socket
@@ -976,8 +977,33 @@ class BitgetExec(BitgetRead):
         if str(d.get("code")) != "00000" or not d.get("data"):
             return None
         o = d["data"]
-        return {"status": o.get("state"), "qty": _f(o.get("baseVolume")), "px": _f(o.get("priceAvg")),
-                "fee": abs(_f(o.get("fee"))), "id": o.get("orderId")}
+        out = {"status": o.get("state"), "qty": _f(o.get("baseVolume")), "px": _f(o.get("priceAvg")),
+               "fee": abs(_f(o.get("fee"))), "id": o.get("orderId")}
+        if out["status"] == "filled" and out["id"]:
+            fx = self.fills_vwap(sym, out["id"])
+            if fx:                       # 12-17: exact fill VWAP (priceAvg is rounded to the contract's price places)
+                out["px_avg"] = out["px"]
+                out["px"], out["qty"] = fx["px"], fx["qty"]
+                out["fee"] = fx["fee"] or out["fee"]
+        return out
+
+    def fills_vwap(self, sym, order_id):
+        """12-17 (Jerome: live Bitget P&L ~0.5-0.7 USD/trade off Bitget's position history): VWAP, qty and fee of an
+        order from its individual fills (/order/fills). None when the fills can't be read (caller keeps priceAvg)."""
+        try:
+            code, d = self._send("GET", "/api/v2/mix/order/fills",
+                                 {"symbol": sym, "productType": self.PT, "orderId": order_id})
+        except Exception:  # noqa: BLE001
+            return None
+        if str(d.get("code")) != "00000":
+            return None
+        fl = (d.get("data") or {}).get("fillList") or []
+        q = sum(_f(x.get("baseVolume")) for x in fl)
+        if q <= 0:
+            return None
+        quote = sum(_f(x.get("quoteVolume")) or _f(x.get("price")) * _f(x.get("baseVolume")) for x in fl)
+        fee = sum(abs(_f(fd.get("totalFee"))) for x in fl for fd in (x.get("feeDetail") or []))
+        return {"px": quote / q, "qty": q, "fee": fee, "n": len(fl)}
 
     @staticmethod
     def _fmt(x, places):
@@ -2884,6 +2910,114 @@ def cmd_bybit_fills(a):
               f"{'maker' if r.get('isMaker') else 'taker'}  {r.get('execType')}  link {r.get('orderLinkId')}")
 
 
+def bitget_history(ex, days=14):
+    """Bitget closed-position history (newest first): openAvgPrice, closeAvgPrice, pnl, netProfit, fees, ctime/utime."""
+    out, end = [], None
+    t1 = int(time.time() * 1000)
+    for _ in range(10):
+        q = {"productType": ex.PT, "limit": 100, "startTime": t1 - days * 86400000, "endTime": t1}
+        if end:
+            q["idLessThan"] = end
+        d = ex._req("GET", "/api/v2/mix/position/history-position", q) or {}
+        rows = d.get("list") or []
+        out += rows
+        end = d.get("endId")
+        if len(rows) < 100 or not end:
+            break
+    return out
+
+
+def recon_rows(rows, hist, slack_s=180):
+    """Match each LIVE Bitget close in a book to Bitget's position history (same symbol, close time within slack).
+    -> list of (enter row, close row, history row or None)."""
+    ent = {r["id"]: r for r in rows if r.get("k") == "enter" and r.get("id")}
+    out, used = [], set()
+    for c in rows:
+        if c.get("k") != "close" or c.get("v") != "bitget" or c.get("mode") != "LIVE" or c.get("id") not in ent:
+            continue
+        best = None
+        for i, h in enumerate(hist):
+            if i in used or h.get("symbol") != c.get("sym"):
+                continue
+            dt = abs(_f(h.get("utime")) / 1000 - c.get("t", 0))
+            if dt <= slack_s and (best is None or dt < best[0]):
+                best = (dt, i)
+        if best:
+            used.add(best[1])
+        out.append((ent[c["id"]], c, hist[best[1]] if best else None))
+    return out
+
+
+def cmd_bitget_recon(a):
+    """12-17 (Jerome: live Bitget P&L differs from Bitget's): each LIVE Bitget trade in --dir vs Bitget's position
+    history: entry/exit price, closing profit, fees, net. Read-only unless --apply: then (book stopped or not; the file
+    is rewritten via temp + replace, rows appended since are kept, backup trades.jsonl.bak-recon-<t>) each matched
+    enter row gets px = openAvgPrice and its close row px = closeAvgPrice, fade_pnl = Bitget pnl, fees = open + close
+    fee, net = netProfit, ret_pct, recon true, old values under 'was'. Restart the book after --apply so live_pnl and the
+    day P&L are rebuilt from the corrected rows."""
+    force_ipv4()
+    e = os.environ
+    if not (e.get("BITGET_DRIFT_KEY") and e.get("BITGET_DRIFT_SECRET") and e.get("BITGET_DRIFT_PASSPHRASE")):
+        print("BITGET_DRIFT_KEY / _SECRET / _PASSPHRASE not set")
+        return
+    ex = BitgetRead(e["BITGET_DRIFT_KEY"], e["BITGET_DRIFT_SECRET"], e["BITGET_DRIFT_PASSPHRASE"])
+    ex.PT = "USDT-FUTURES"
+    ex._req = lambda m, path, q: ex._get(path + "?" + urllib.parse.urlencode(q))
+    hist = bitget_history(ex, a.days)
+    p = os.path.join(a.dir, "trades.jsonl")
+    lines = open(p).read().splitlines()
+    rows = []
+    for ln in lines:
+        try:
+            rows.append(json.loads(ln))
+        except ValueError:
+            rows.append({})
+    orig = list(lines)
+    m = recon_rows(rows, hist)
+    tb = tv = 0.0
+    print(f"{'closed UTC':<12}{'symbol':<12}{'book in':>12}{'bitget in':>12}{'book out':>12}{'bitget out':>12}"
+          f"{'book move':>10}{'bg move':>10}{'book net':>10}{'bg net':>10}")
+    fixes = []
+    for en, c, h in m:
+        t = time.strftime("%m-%d %H:%M", time.gmtime(c.get("t", 0)))
+        if not h:
+            print(f"{t:<12}{c['sym']:<12}  no Bitget history row within 180 s")
+            continue
+        bnet, hnet = _f(c.get("net")), _f(h.get("netProfit"))
+        tb, tv = tb + bnet, tv + hnet
+        print(f"{t:<12}{c['sym']:<12}{_f(en.get('px')):>12.6g}{_f(h.get('openAvgPrice')):>12.6g}{_f(c.get('px')):>12.6g}"
+              f"{_f(h.get('closeAvgPrice')):>12.6g}{_f(c.get('fade_pnl') if c.get('fade_pnl') is not None else c.get('run_pnl')):>+10.2f}"
+              f"{_f(h.get('pnl')):>+10.2f}{bnet:>+10.2f}{hnet:>+10.2f}")
+        if c.get("recon"):
+            continue
+        fixes.append((en, c, h))
+    print(f"total book net {tb:+.2f}  bitget net {tv:+.2f}  diff {tv - tb:+.2f}  ({len(m)} trades, {len(fixes)} to fix)")
+    if not a.apply or not fixes:
+        if fixes:
+            print("DRY RUN (add --apply to write the Bitget numbers into the book)")
+        return
+    idx = {id(r): i for i, r in enumerate(rows)}
+    for en, c, h in fixes:
+        en2 = dict(en, px=_f(h.get("openAvgPrice")), recon=True, was={"px": en.get("px")})
+        fees = abs(_f(h.get("openFee"))) + abs(_f(h.get("closeFee")))
+        net = _f(h.get("netProfit"))
+        c2 = dict(c, px=_f(h.get("closeAvgPrice")), fade_pnl=_f(h.get("pnl")), fees=fees, net=net,
+                  ret_pct=net / c["usd"] * 100 if c.get("usd") else c.get("ret_pct"), recon=True,
+                  was={k: c.get(k) for k in ("px", "fade_pnl", "fees", "net", "ret_pct")})
+        lines[idx[id(en)]] = json.dumps(en2, separators=(",", ":"))
+        lines[idx[id(c)]] = json.dumps(c2, separators=(",", ":"))
+    bak = f"{p}.bak-recon-{int(time.time())}"
+    shutil.copy2(p, bak)
+    cur = open(p).read().splitlines()
+    n0 = len(orig)
+    if cur[:n0] != orig:
+        sys.exit("ABORT: trades.jsonl changed above the read rows, nothing written")
+    tmp = p + ".tmp"
+    open(tmp, "w").write("\n".join(lines + cur[n0:]) + "\n")
+    os.replace(tmp, p)
+    print(f"written: {len(fixes)} trades corrected, backup {bak}. Restart the book to rebuild live_pnl / day P&L.")
+
+
 def cmd_bitget_probe(a):
     """Order-permission probe on Bitget futures: ONE unfillable post-only limit buy (50% under market, minimum size),
     cancelled at once, then the open-order count. Changes no settings. Needs BITGET_DRIFT_KEY/_SECRET/_PASSPHRASE."""
@@ -2928,13 +3062,15 @@ def cmd_check(a):
 
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
-    ap.add_argument("cmd", choices=["run", "status", "report", "stop", "resume", "reset-day", "flatten", "check", "mexc-probe", "bitget-probe", "bybit-probe", "bybit-fills", "serve", "books", "end", "restart", "audit", "replay", "backfill"])
+    ap.add_argument("cmd", choices=["run", "status", "report", "stop", "resume", "reset-day", "flatten", "check", "mexc-probe", "bitget-probe", "bybit-probe", "bybit-fills", "bitget-recon", "serve", "books", "end", "restart", "audit", "replay", "backfill"])
     ap.add_argument("--dirs", default="/data/drift_live,/data/drift_live_paper,/data/drift,/data/drift_both10s,/data/drift_fade1,/data/drift_fade2,/data/drift_fade15", help="serve/books: book dirs")
     ap.add_argument("--port", type=int, default=8090, help="serve: port")
     ap.add_argument("--host", default="::", help="serve: bind address (:: = Fly private network)")
     ap.add_argument("--symbol", default=None, help="mexc-probe / bitget-probe contract (DOGE_USDT / DOGEUSDT)")
     ap.add_argument("--dir", default="/data/drift")
     ap.add_argument("--hours", type=float, default=1e9)
+    ap.add_argument("--days", type=int, default=14, help="bitget-recon: history window")
+    ap.add_argument("--apply", action="store_true", help="bitget-recon: write the corrections")
     ap.add_argument("--live", default="/tmp/fl/live.jsonl", help="replay: fundlive live.jsonl path or http url")
     ap.add_argument("--raw", default=None, help="audit: original log to audit (a trades.jsonl.bak-* file)")
     ap.add_argument("--start", type=float, default=None, help="reset-day: today's start equity (else re-read from venues)")

@@ -1645,3 +1645,44 @@ def test_exchange_take_profit_bybit_and_bitget():
     bx.market("XUSDT", 1, 1000, stop=96.0, tp=108.0)
     o = json.loads([x for x in hb.sent if "place-order" in x[1]][0][3])
     assert o["presetStopLossPrice"] == "96.000" and o["presetStopSurplusPrice"] == "108.000"
+
+
+def test_bitget_order_uses_fill_vwap_not_rounded_priceavg():
+    def http(method, url, h, body):
+        if "/order/detail" in url:
+            return 200, {"code": "00000", "data": {"state": "filled", "baseVolume": "578.5", "priceAvg": "2.233",
+                                                    "fee": "-0.7687", "orderId": "9"}}
+        if "/order/fills" in url:
+            return 200, {"code": "00000", "data": {"fillList": [
+                {"price": "2.232", "baseVolume": "300", "quoteVolume": "669.6", "feeDetail": [{"totalFee": "-0.4"}]},
+                {"price": "2.234", "baseVolume": "278.5", "quoteVolume": "622.169", "feeDetail": [{"totalFee": "-0.3687"}]}]}}
+        return 200, {"code": "00000", "data": []}
+    ex = tr.BitgetExec("k", "s", "pp", None, 1, http=http, now=lambda: 1700000000.0, sleep=lambda x: None)
+    o = ex._order("EGLDUSDT", "c1")
+    assert abs(o["px"] - (669.6 + 622.169) / 578.5) < 1e-12 and o["px_avg"] == 2.233
+    assert abs(o["fee"] - 0.7687) < 1e-9 and o["qty"] == 578.5
+
+
+def test_bitget_recon_matches_and_applies(tmp_path, monkeypatch, capsys):
+    d = tmp_path / "live"
+    d.mkdir()
+    T = 1797000000
+    rows = [{"t": T + 1, "k": "enter", "id": "bitget|EGLDUSDT|%d" % T, "v": "bitget", "sym": "EGLDUSDT", "side": -1,
+             "qty": 578.5, "px": 2.2330, "usd": 1292.0, "mode": "LIVE"},
+            {"t": T + 900, "k": "close", "id": "bitget|EGLDUSDT|%d" % T, "v": "bitget", "sym": "EGLDUSDT", "px": 2.2010,
+             "net": 16.99, "fade_pnl": 18.51, "fees": 1.53, "usd": 1292.0, "mode": "LIVE"}]
+    (d / "trades.jsonl").write_text("\n".join(json.dumps(r) for r in rows) + "\n")
+    hist = [{"symbol": "EGLDUSDT", "openAvgPrice": "2.23345", "closeAvgPrice": "2.20063", "pnl": "18.98909999",
+             "netProfit": "17.463", "openFee": "-0.76870344", "closeFee": "-0.75730998", "utime": str((T + 901) * 1000)}]
+    monkeypatch.setattr(tr, "bitget_history", lambda ex, days=14: hist)
+    monkeypatch.setattr(tr, "force_ipv4", lambda: None)
+    for k in ("BITGET_DRIFT_KEY", "BITGET_DRIFT_SECRET", "BITGET_DRIFT_PASSPHRASE"):
+        monkeypatch.setenv(k, "x")
+    tr.main(["bitget-recon", "--dir", str(d)])
+    out = capsys.readouterr().out
+    assert "DRY RUN" in out and "diff +0.47" in out
+    tr.main(["bitget-recon", "--dir", str(d), "--apply"])
+    new = [json.loads(x) for x in (d / "trades.jsonl").read_text().splitlines()]
+    assert new[0]["px"] == 2.23345 and new[1]["net"] == 17.463 and new[1]["recon"] and new[1]["was"]["net"] == 16.99
+    lp, _ = tr.ledger(new, None)
+    assert abs(lp["bitget"] - 17.463) < 1e-9
