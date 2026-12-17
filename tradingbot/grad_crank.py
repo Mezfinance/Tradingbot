@@ -71,9 +71,25 @@ def parse_pump_global(raw: bytes) -> dict | None:
     enable_migrate (145), pool_migration_fee u64 (146)."""
     if not raw or len(raw) < 154:
         return None
-    return {"fee_recipient": cp.b58encode(raw[41:73]),
-            "withdraw_authority": cp.b58encode(raw[113:145]), "enable_migrate": bool(raw[145]),
-            "pool_migration_fee": int.from_bytes(raw[146:154], "little")}
+    out = {"fee_recipient": cp.b58encode(raw[41:73]),
+           "withdraw_authority": cp.b58encode(raw[113:145]), "enable_migrate": bool(raw[145]),
+           "pool_migration_fee": int.from_bytes(raw[146:154], "little"), "reserved_recipients": []}
+    # IDL Global: creator_fee_bps (154), fee_recipients 7 (162), set_creator_authority (386),
+    # admin_set_creator_authority (418), create_v2_enabled (450), whitelist_pda (451), reserved_fee_recipient (483),
+    # mayhem_mode_enabled (515), reserved_fee_recipients 7 (516..740). Mayhem-mode curves pay these.
+    if len(raw) >= 740:
+        keys = [cp.b58encode(raw[483:515])] + [cp.b58encode(raw[516 + 32 * i:548 + 32 * i]) for i in range(7)]
+        out["reserved_recipients"] = [k for k in keys if k != cp.NO_KEY]
+    return out
+
+
+def parse_amm_reserved(raw: bytes) -> list:
+    """pump_amm GlobalConfig reserved_fee_recipient (385) + reserved_fee_recipients 7 (418..642): the protocol fee
+    recipients a MAYHEM-mode pool must be paid to (a normal recipient there = 6013 InvalidProtocolFeeRecipient)."""
+    if not raw or len(raw) < 642:
+        return []
+    keys = [cp.b58encode(raw[385:417])] + [cp.b58encode(raw[418 + 32 * i:450 + 32 * i]) for i in range(7)]
+    return [k for k in keys if k != cp.NO_KEY]
 
 
 def parse_curve(raw: bytes) -> dict | None:
@@ -84,6 +100,8 @@ def parse_curve(raw: bytes) -> dict | None:
     u = lambda o: int.from_bytes(raw[o:o + 8], "little")  # noqa: E731
     out = {"virtual_token": u(8), "virtual_quote": u(16), "real_token": u(24), "real_quote": u(32),
            "complete": bool(raw[48]), "creator": cp.b58encode(raw[49:81])}
+    if len(raw) >= 83:
+        out["is_mayhem"], out["is_cashback"] = bool(raw[81]), bool(raw[82])
     if len(raw) >= 115:
         q = cp.b58encode(raw[83:115])
         out["quote_mint"] = WSOL if q == cp.NO_KEY else q
@@ -127,6 +145,7 @@ def event_for(acc: dict) -> dict:
             "base_vault": acc["pool_base_token_account"], "quote_vault": acc["pool_quote_token_account"]}
 
 
+PUMP_INIT_UVA = bytes.fromhex("5e06ca73ff60e8b7")  # pump init_user_volume_accumulator (no args)
 PUMP_BUY = bytes.fromhex("66063d1201daebea")  # pump (curve) buy: amount, max_sol_cost, track_volume, partial_fill
 
 
@@ -157,6 +176,17 @@ def curve_buy_ix(mint, user, creator, fee_recipient, amount, max_sol_cost, parti
                                        for n, a, w in curve_buy_accounts(mint, user, creator, fee_recipient, base_prog)])
 
 
+def init_uva_ix(user):
+    """pump init_user_volume_accumulator(payer=user, user): the curve buy needs our user_volume_accumulator to exist."""
+    from solders.instruction import AccountMeta, Instruction
+    from solders.pubkey import Pubkey
+    P = Pubkey.from_string
+    accs = [(user, True, True), (user, False, False),
+            (cp.pda([b"user_volume_accumulator", cp.key(user)], PUMP), False, True), (SYSTEM, False, False),
+            (cp.pda([b"__event_authority"], PUMP), False, False), (PUMP, False, False)]
+    return Instruction(P(PUMP), PUMP_INIT_UVA, [AccountMeta(P(a), s, w) for a, s, w in accs])
+
+
 def complete_cost(curve: dict, fee_bps=125) -> dict:
     """SOL to buy the curve's remaining real_token at its virtual reserves (constant product) + fee estimate.
     fee_bps is an estimate (protocol + creator); the tx caps the spend with max_sol_cost."""
@@ -168,7 +198,7 @@ def complete_cost(curve: dict, fee_bps=125) -> dict:
 
 
 def complete_crank_buy_ixs(builder, acc, st, creator, fee_recipient, complete_amount, complete_max_sol,
-                           lamports, min_out, micro, cu, tip=None):
+                           lamports, min_out, micro, cu, tip=None, init_uva=False):
     """ONE tx: [advance?] + budget + [tip] + completing curve buy + MigrateV2 + pool buy (Jerome 12-16: buy the
     last step of the curve, crank it and buy behind it atomically, so no one watching for completed curves
     can crank in between). Atomic everywhere, also on the non-Jito routes."""
@@ -176,7 +206,14 @@ def complete_crank_buy_ixs(builder, acc, st, creator, fee_recipient, complete_am
     ixs = crank_buy_ixs(builder, acc, st, lamports, min_out, micro, cu, tip=tip)
     cb = curve_buy_ix(acc["base_mint"], builder.me, creator, fee_recipient, complete_amount, complete_max_sol,
                       base_prog=acc["base_token_program"])
-    return ixs[:head_n] + [cb] + ixs[head_n:]
+    # 12-17 dry run: curve buy 3012 AccountNotInitialized = our token account (associated_user) did not exist yet:
+    # the pool buy's ATA create came AFTER the curve buy. Create it (idempotent) first; the later create is a no-op.
+    pre = [builder.create_ata_ix(cp.ata(builder.me, acc["base_token_program"], acc["base_mint"]), acc["base_mint"],
+                                 acc["base_token_program"])]
+    rest = [ix for ix in ixs[head_n:] if ix != pre[0]]  # the pool buy's own create of the same ATA (bytes)
+    if init_uva:
+        pre.append(init_uva_ix(builder.me))
+    return ixs[:head_n] + pre + [cb] + rest
 
 
 def crank_buy_ixs(builder, acc, st, lamports, min_out, micro, cu, tip=None):
@@ -516,7 +553,13 @@ def _alt_wanted(p):
     g = parse_pump_global(p.account(pump_global()))
     glob = p.refresh_global(force=True)
     me = str(_kp(p).pubkey())
-    return alt_static(glob, g["withdraw_authority"], me, cp.SENDER_TIPS, extra=[g["fee_recipient"]])
+    # 12-17: mayhem-mode coins pay the reserved fee recipients (pump curve buy: pump Global's; pool buy: pump_amm's +
+    # their WSOL ATAs); without them in the table a mayhem complete tx is ~64 bytes over the limit.
+    amm_res = parse_amm_reserved(p.account(cp.GLOBAL_CONFIG, "confirmed"))
+    extra = [g["fee_recipient"]] + list(g.get("reserved_recipients") or [])
+    for r in amm_res:
+        extra += [r, cp.ata(r, TOKEN, WSOL)]
+    return alt_static(glob, g["withdraw_authority"], me, cp.SENDER_TIPS, extra=extra)
 
 
 def _real_wallet(p):

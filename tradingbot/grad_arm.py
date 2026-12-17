@@ -127,10 +127,10 @@ class Arm(gp.GradProbe):
     """GradProbe's wallet / nonce / routes / sell, driven by curve pushes instead of the shred stream."""
 
     def setup(self, modes=("complete", "race"), complete_max_sol=0.5, complete_slip_bps=500, hold_s=300.0,
-              reserve_sol=0.01, cu_complete=600_000, cu_crank=450_000, alt=None, pump_g=None):
+              reserve_sol=0.01, cu_complete=600_000, cu_crank=450_000, alt=None, pump_g=None, amm_reserved=()):
         self.modes, self.complete_max_sol, self.complete_slip_bps = tuple(modes), complete_max_sol, complete_slip_bps
         self.hold_s, self.reserve_sol, self.cu_complete, self.cu_crank = hold_s, reserve_sol, cu_complete, cu_crank
-        self.alt, self.pump_g = alt, pump_g
+        self.alt, self.pump_g, self.amm_reserved = alt, pump_g, list(amm_reserved or [])
         self.curves: dict[str, dict] = {}
         self.fired: dict[tuple, float] = {}
         self.busy = threading.Lock()
@@ -143,7 +143,8 @@ class Arm(gp.GradProbe):
     def _prep(self, curve, raw):
         """mint + token program (curve's token account), creator, MigrateV2 accounts and pool swap state."""
         c = gc.parse_curve(raw) or {}
-        info = {"curve": curve, "creator": c.get("creator"), "quote_mint": c.get("quote_mint", gc.WSOL)}
+        info = {"curve": curve, "creator": c.get("creator"), "quote_mint": c.get("quote_mint", gc.WSOL),
+                "mayhem": c.get("is_mayhem"), "cashback": c.get("is_cashback")}
         # The curve owns several token accounts (its base ATA, its WSOL quote ATA, and any ATA anyone opened for it,
         # e.g. USDC): the real mint is the one whose bonding-curve PDA IS this curve (12-17: the first account
         # returned was often the wrong mint -> MigrateV2 on another curve 6006 / curve buy 3012 in the dry run).
@@ -163,7 +164,16 @@ class Arm(gp.GradProbe):
             info["mints_seen"] = seen[:6]
         if info.get("mint") and info["quote_mint"] == gc.WSOL and info["creator"]:
             info["acc"] = gc.derive(info["mint"], self.b.me, self.pump_g["withdraw_authority"], base_prog=info["prog"])
-            info["st"] = gp.state_for(gc.event_for(info["acc"]), self.glob, info["creator"], info["prog"],
+            glob = self.glob
+            info["fee_recipient"] = self.pump_g["fee_recipient"]
+            if info.get("mayhem"):
+                # 12-17 dry run: race pool buy 6013 InvalidProtocolFeeRecipient. Mayhem-mode coins pay the RESERVED
+                # fee recipients (pump Global + pump_amm GlobalConfig), not the normal ones (IDL; unverified on chain).
+                if self.amm_reserved:
+                    glob = dict(glob, protocol_recipients=list(self.amm_reserved))
+                if self.pump_g.get("reserved_recipients"):
+                    info["fee_recipient"] = cp._pick(self.pump_g["reserved_recipients"], curve)
+            info["st"] = gp.state_for(gc.event_for(info["acc"]), glob, info["creator"], info["prog"],
                                       self.seed_sol_lam, self.seed_tok_raw)
         self.curves[curve] = info
         return info
@@ -190,6 +200,7 @@ class Arm(gp.GradProbe):
                 info = self._prep(ev["curve"], ev["raw"])
                 rec["ms_prep"] = round(1000 * (self.clock() - t_p), 1)
             rec["mint"] = info.get("mint")
+            rec["mayhem"], rec["cashback"] = info.get("mayhem"), info.get("cashback")
             if "st" not in info:
                 if not info.get("mint"):
                     rec["mints_seen"] = info.get("mints_seen")
@@ -209,9 +220,10 @@ class Arm(gp.GradProbe):
         if mode == "complete":
             cost = gc.complete_cost(c, CURVE_FEE_BPS)
             max_cost = cost["with_fee"] * (10_000 + self.complete_slip_bps) // 10_000
-            ixs = gc.complete_crank_buy_ixs(self.b, info["acc"], st, info["creator"], self.pump_g["fee_recipient"],
+            ixs = gc.complete_crank_buy_ixs(self.b, info["acc"], st, info["creator"],
+                                            info.get("fee_recipient") or self.pump_g["fee_recipient"],
                                             c["real_token"], max_cost, lam, min_out, self.micro, self.cu_complete,
-                                            tip=tip)
+                                            tip=tip, init_uva=not self.pump_g.get("uva_exists", True))
             return ixs, {"exp_tokens": exp, "min_out": min_out, "curve_max_cost": max_cost / 1e9,
                          "need_sol": (max_cost + lam) / 1e9}
         ixs = gc.crank_buy_ixs(self.b, info["acc"], st, lam, min_out, self.micro, self.cu_crank, tip=tip)
@@ -310,10 +322,14 @@ class Arm(gp.GradProbe):
         """HOLD_S later: pool reserves, would-be sell value of the simulated bag, the pool's first txs."""
         self.sleep(self.hold_s)
         out = {"kind": "garm_after", "mode": mode, "curve": info["curve"], "mint": info.get("mint"),
-               "pool": info["acc"]["pool"], "t": round(self.clock(), 3)}
+               "pool": info["acc"]["pool"], "t": round(self.clock(), 3), "push_slot": rec.get("slot")}
         try:
             out.update(self.pool_report(info, (rec.get("sim") or {}).get("tokens"),
                                         (rec.get("sim") or {}).get("sol_spent")))
+            # 12-17 Jerome: 'if it's migrated within 1 to 2 slots we're still in the race'. The dry sim can't show
+            # that (node lags the push), so log where the winning migration landed vs the slot of our push.
+            if out.get("mig_slot") is not None and rec.get("slot") is not None:
+                out["mig_lag_slots"] = out["mig_slot"] - rec["slot"]
         except Exception as e:     # noqa: BLE001
             out["error"] = repr(e)[:200]
         self.write(out)
@@ -343,6 +359,9 @@ class Arm(gp.GradProbe):
         out["pool_txs_seen"] = len(sigs)
         mig = next((t for t in first if t["migration"] and not t["err"]), None)
         out["migrator"] = mig["payer"] if mig else None
+        out["mig_slot"] = mig["slot"] if mig else None
+        big = next((t for t in first if not t["migration"] and not t["err"] and (t["sol_in"] or 0) > 0), None)
+        out["first_buy_slot"] = big["slot"] if big else None
         buys = [t["sol_in"] for t in first if not t["migration"] and not t["err"]]
         out["first_buy_after_sol"] = buys[0] if buys else None
         return out
@@ -434,6 +453,9 @@ class Arm(gp.GradProbe):
         pump_g = gc.parse_pump_global(p.account(gc.pump_global(), "confirmed"))
         if not pump_g:
             raise RuntimeError("pump global unreadable")
+        amm_reserved = gc.parse_amm_reserved(p.account(cp.GLOBAL_CONFIG, "confirmed"))
+        uva = cp.pda([b"user_volume_accumulator", cp.key(p.b.me)], gc.PUMP)
+        pump_g["uva_exists"] = p.account(uva, "confirmed") is not None
         alt, n_alt = None, 0
         if os.path.exists(gc.ALT_FILE):
             table = json.load(open(gc.ALT_FILE)).get("table")
@@ -446,13 +468,16 @@ class Arm(gp.GradProbe):
                 complete_max_sol=_env("GRAD_COMPLETE_MAX_SOL", 0.5, float),
                 complete_slip_bps=_env("GRAD_COMPLETE_SLIP_BPS", 500, int), hold_s=_env("GRAD_HOLD_S", 300.0, float),
                 reserve_sol=_env("GRAD_RESERVE_SOL", 0.01, float), cu_complete=_env("GRAD_CU_COMPLETE", 600_000, int),
-                cu_crank=_env("GRAD_CU_CRANK", 450_000, int), alt=alt, pump_g=pump_g)
+                cu_crank=_env("GRAD_CU_CRANK", 450_000, int), alt=alt, pump_g=pump_g, amm_reserved=amm_reserved)
         p.start()
         log("[garm] %s | modes %s | complete at <= %.3f SOL left | lookup table %s (%d addresses) | pool migration "
             "fee %.4f SOL | hold %.0f s | min_out seed %.1f SOL, slip %d bps" % (
                 "ARMED (REAL MONEY)" if p.fire else "DRY RUN (simulates, never sends)", ",".join(p.modes),
                 p.complete_max_sol, "ok" if alt else "NONE", n_alt, pump_g["pool_migration_fee"] / 1e9, p.hold_s,
                 p.seed_sol_lam / 1e9, p.slip_bps))
+        log("[garm] mayhem reserved recipients: pump %d, amm %d | pump user_volume_accumulator %s" % (
+            len(pump_g["reserved_recipients"]), len(amm_reserved),
+            "exists" if pump_g["uva_exists"] else "missing (complete txs init it)"))
         return p
 
 
@@ -531,6 +556,32 @@ def summarize(path, out=print):
             out("   skipped: " + ", ".join("%s %d" % kv for kv in sorted(skips.items(), key=lambda kv: -kv[1])))
         for k, v in sorted(errs.items(), key=lambda kv: -kv[1])[:6]:
             out("   sim err %s: %d" % (k, v))
+        # which account an Anchor error names, and errors by coin kind (mayhem / cashback)
+        acct, kind = {}, {}
+        for r in rs:
+            s = r.get("sim") or {}
+            if not s.get("err"):
+                continue
+            for ln in s.get("logs") or []:
+                if "caused by account:" in ln:
+                    a = ln.split("caused by account:")[1].split(".")[0].strip()
+                    acct[a] = acct.get(a, 0) + 1
+            k = "%s / %s" % ("mayhem" if r.get("mayhem") else "normal", "cashback" if r.get("cashback") else "-")
+            kind.setdefault(k, {})
+            e = json.dumps(s["err"])[:40]
+            kind[k][e] = kind[k].get(e, 0) + 1
+        if acct:
+            out("   anchor error account: " + ", ".join("%s %d" % kv for kv in sorted(acct.items(), key=lambda kv: -kv[1])))
+        for k, d in sorted(kind.items()):
+            out("   %s: %s" % (k, ", ".join("%s %d" % kv for kv in sorted(d.items(), key=lambda kv: -kv[1]))))
+        lags = [after[(r["curve"], mode)].get("mig_lag_slots") for r in rs if (r["curve"], mode) in after]
+        lags = [x for x in lags if x is not None]
+        if lags:
+            b = {"<0": 0, "0": 0, "1": 0, "2": 0, "3+": 0}
+            for x in lags:
+                b["<0" if x < 0 else str(x) if x <= 2 else "3+"] += 1
+            out("   winning migration landed vs our push slot (n %d): %s | reachable (>= push+1) %d of %d" % (
+                len(lags), ", ".join("%s %d" % kv for kv in b.items()), sum(1 for x in lags if x >= 1), len(lags)))
         sz = [max(r["sizes"].values()) for r in rs if r.get("sizes")]
         out("   tx bytes max %s | units median %s max %s | rem SOL at trigger median %s | ms signed median %s" % (
             max(sz) if sz else None, med([s["units"] for s in ok]), max([s["units"] or 0 for s in ok] or [0]),

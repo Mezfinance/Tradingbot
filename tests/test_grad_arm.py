@@ -194,3 +194,67 @@ def test_race_not_complete_resims(tmp_path, monkeypatch, capsys):
     assert http.calls.count("simulateTransaction") == 1 + len(ga.RESIM_WAITS)
     ga.summarize(str(tmp_path / "a.jsonl"))
     assert "6006 (curve not complete) diagnostics: 1" in capsys.readouterr().out
+
+
+def test_complete_creates_token_ata_before_curve_buy(tmp_path, monkeypatch):
+    """12-17 dry run 3012 AccountNotInitialized: our token account must exist before the curve buy."""
+    p, http, routes, mint = _arm(tmp_path, monkeypatch)
+    info = p._prep(ga.curve_of(mint), _curve_raw(10 ** 11, 84 * 10 ** 9))
+    c = gc.parse_curve(_curve_raw(10 ** 11, 84 * 10 ** 9))
+    for init in (False, True):
+        p.pump_g["uva_exists"] = not init
+        ixs, _ = p.build("complete", c, info, None)
+        progs = [str(ix.program_id) for ix in ixs]
+        i_cb = next(i for i, ix in enumerate(ixs) if bytes(ix.data)[:8] == gc.PUMP_BUY)
+        tok = cp.ata(p.b.me, info["prog"], mint)
+        creates = [i for i, ix in enumerate(ixs) if str(ix.program_id) == cp.ATA_PROGRAM
+                   and str(ix.accounts[1].pubkey) == tok]
+        assert len(creates) == 1 and creates[0] < i_cb
+        inits = [i for i, ix in enumerate(ixs) if bytes(ix.data)[:8] == gc.PUMP_INIT_UVA]
+        assert (inits == [i_cb - 1]) if init else not inits
+        assert progs.count(gc.PUMP) >= 2
+
+
+def test_mayhem_uses_reserved_recipients(tmp_path, monkeypatch):
+    p, http, routes, mint = _arm(tmp_path, monkeypatch)
+    res_amm, res_pump = [str(Keypair().pubkey()) for _ in range(3)], [str(Keypair().pubkey()) for _ in range(2)]
+    p.amm_reserved, p.pump_g["reserved_recipients"] = res_amm, res_pump
+    raw = bytearray(_curve_raw(10 ** 11, 84 * 10 ** 9))
+    raw[81] = 1
+    info = p._prep(ga.curve_of(mint), bytes(raw))
+    assert info["mayhem"] and info["fee_recipient"] in res_pump
+    assert info["st"]["global"]["protocol_recipients"] == res_amm
+    assert p.glob["protocol_recipients"] != res_amm          # shared glob untouched
+    mint2 = str(Keypair().pubkey())
+    http.mints[ga.curve_of(mint2)] = mint2
+    info2 = p._prep(ga.curve_of(mint2), _curve_raw(10 ** 11, 84 * 10 ** 9))
+    assert not info2["mayhem"] and info2["fee_recipient"] == p.pump_g["fee_recipient"]
+    assert info2["st"]["global"]["protocol_recipients"] == p.glob["protocol_recipients"]
+
+
+def test_reserved_parsers():
+    ks = [Keypair().pubkey() for _ in range(8)]
+    g = bytearray(800)
+    g[483:515] = bytes(ks[0])
+    for i in range(7):
+        g[516 + 32 * i:548 + 32 * i] = bytes(ks[i + 1])
+    assert gc.parse_pump_global(bytes(g))["reserved_recipients"] == [str(k) for k in ks]
+    a = bytearray(700)
+    a[385:417] = bytes(ks[0])
+    a[418:450] = bytes(ks[1])
+    assert gc.parse_amm_reserved(bytes(a)) == [str(ks[0]), str(ks[1])]
+    assert gc.parse_amm_reserved(b"") == []
+
+
+def test_summary_migration_lag(tmp_path):
+    rows = [{"kind": "garm", "mode": "race", "curve": "C%d" % i, "slot": 100, "t": i, "rem_sol": 0,
+             "sim": {"err": {"x": 1}, "logs": ["Program log: AnchorError caused by account: associated_user. Error"]},
+             "mayhem": i == 0} for i in range(4)]
+    rows += [{"kind": "garm_after", "mode": "race", "curve": "C%d" % i, "mig_lag_slots": lag}
+             for i, lag in enumerate((0, 1, 2, 5))]
+    f = tmp_path / "s.jsonl"
+    f.write_text("\n".join(json.dumps(r) for r in rows))
+    out = []
+    ga.summarize(str(f), out.append)
+    txt = "\n".join(out)
+    assert "reachable (>= push+1) 3 of 4" in txt and "associated_user 4" in txt and "mayhem / -" in txt
