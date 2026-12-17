@@ -2,6 +2,10 @@
 
 Full dated status history of this repo, moved verbatim out of CLAUDE.md on 2026-11-28 to keep CLAUDE.md small. Newest entries first. Add detailed entries here; keep only a short summary in CLAUDE.md "Current state".
 
+## 2026-12-17 ~23:40 UTC: Grad sniper tab on the Supermeme dashboard
+
+Jerome: 'now that we're cooking, let's throw this up on the supermeme dashboard ... so I can watch it on my mobile'. Built the Dip book way: box shipper `deploy/box-patches/gradship.py` (md5 1be7a2a6, read-only) tails /root/ls/prev2/grad-ride.jsonl + grad-ride.log to `/api/boxgrad/ingest` (same token as the Dip book, `TB_BOXDIP_TOKEN` / ~/.dipship_token, so no new secret), with the sniper wallet's balance (`--wallet`) and the running grad_arm.py's GRAD_* / CONFIRM settings (secret-looking names never read). Server `tradingbot/boxgrad.py` (trades / slim events split, feed with trade + ride_after + hold-after join, stats all / 24 h / by day, hold-after per delay, skip reasons); dashboard top tab 'Grad sniper' (#/grad): tiles (sniper armed/dry + settings, wallet, net all / 24 h, per trade, exits), trades (net first for phones), if-held-longer table, by day, skip reasons, recent triggers, log. `boxdip.ingest` gained `names` / `append` params (Dip book unchanged). Checked: tests/test_boxgrad.py + boxdip + dashboard (58 pass), page JS node --check, Playwright render at 390 px and 1300 px with fake rows (no JS errors, page width 390 = no sideways scroll except inside tables). Not checked against the box's real rows (sandbox can't reach the box). Needs a supermeme deploy + gradship started on the box.
+
 ## 2026-12-17 ~23:15 UTC: ride hold shown at start
 
 Jerome re-armed with GRAD_RIDE_HOLD_S=120 and read '[gprobe] ARMED ... sell at landed+3 slots' as the hold. That banner is GradProbe's (old snipe mode, sell_after_slots); ride reads only self.ride_hold_s (from_env_arm, GRAD_RIDE_HOLD_S) in `_ride_hold_and_sell`. New start line '[garm] RIDE: wait W s | HOLD H s after a bot's migration ...'. Self-migrate hold: built locally, Jerome said 'hold off', not pushed (kept in a local git stash). grad_arm md5 5cd407f6.

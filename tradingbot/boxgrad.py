@@ -1,0 +1,204 @@
+"""Graduation ride sniper on the Supermeme dashboard (12-17, Jerome: "now that we're cooking, let's throw this up on the
+supermeme dashboard ... so I can watch it on my mobile").
+
+Same pipe as the Dip book (`boxdip.py`): the box ships the sniper's files with `deploy/box-patches/gradship.py` (a
+read-only tailer; it never touches grad_arm.py) to
+
+    POST /api/boxgrad/ingest   header X-Box-Token: $TB_BOXDIP_TOKEN   (the Dip book's token, reused)
+    {"name": "rows"|"log", "ident": ..., "start": <box byte offset>, "data": "<complete lines>", "status": {...}}
+
+with boxdip's resumable, idempotent offsets (`boxdip.ingest`). Box files: rows = /root/ls/prev2/grad-ride.jsonl
+(grad_arm.py --out), log = grad-ride.log. Rows are split on arrival: trade rows (garm_trade, garm_ride_after,
+garm_ride_hold) are kept whole in trades.jsonl; every other row (triggers, skips, lag rows) is kept slim in
+events.jsonl, trimmed to its last EVENTS_KEEP bytes. Files under <db dir>/boxgrad/. `feed(dir)` builds the page.
+Never trades, never reaches the box.
+"""
+from __future__ import annotations
+
+import json
+import os
+import statistics
+import time
+
+from tradingbot import boxdip
+
+NAMES = ("rows", "log")
+MAX_BODY = boxdip.MAX_BODY
+TRADE_KINDS = ("garm_trade", "garm_ride_after", "garm_ride_hold")
+EVENT_KEYS = ("kind", "mode", "trigger", "curve", "mint", "t", "slot", "skip", "armed", "rem_sol", "curve_max_cost",
+              "need_sol", "fee_sol", "error", "shred_fired", "ms_after")
+EVENTS_KEEP = 4_000_000
+
+
+def token() -> str:
+    return boxdip.token()
+
+
+def data_dir(cfg) -> str:
+    return os.path.join(os.path.dirname(boxdip.data_dir(cfg)), "boxgrad")
+
+
+def _append(d: str, name: str, raw: bytes, ident: str, now: float) -> None:
+    if name == "log":
+        boxdip._append(d, "log", raw, ident, now)       # log.txt in this dir, trimmed like the dip log
+        return
+    trades, events = [], []
+    for line in raw.decode("utf-8", "replace").splitlines():
+        try:
+            r = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(r, dict):
+            continue
+        if r.get("kind") in TRADE_KINDS:
+            r["_rx"], r["_run"] = now, ident
+            trades.append(json.dumps(r))
+        else:
+            e = {k: r[k] for k in EVENT_KEYS if k in r}
+            e["_rx"] = now
+            events.append(json.dumps(e))
+    for fn, rows in (("trades.jsonl", trades), ("events.jsonl", events)):
+        if not rows:
+            continue
+        p = os.path.join(d, fn)
+        with open(p, "a") as fh:
+            fh.write("\n".join(rows) + "\n")
+        if fn == "events.jsonl" and os.path.getsize(p) > 2 * EVENTS_KEEP:
+            with open(p, "rb") as fh:
+                fh.seek(-EVENTS_KEEP, os.SEEK_END)
+                tail = fh.read()
+            with open(p + ".tmp", "wb") as fh:
+                fh.write(tail[tail.find(b"\n") + 1:])
+            os.replace(p + ".tmp", p)
+
+
+def ingest(d: str, tok: str | None, body: bytes, now: float | None = None) -> tuple[int, dict]:
+    return boxdip.ingest(d, tok, body, now=now, names=NAMES, append=_append)
+
+
+def _ts(r: dict) -> float | None:
+    t = r.get("t")
+    return float(t) if isinstance(t, (int, float)) and t > 1e9 else r.get("_rx")
+
+
+def _trade_view(r: dict, after: dict | None, hold: dict | None) -> dict:
+    sell = r.get("sell") or {}
+    mig = r.get("mig_seen") or {}
+    tokens = r.get("tokens")
+    bag = bool(tokens) if "tokens" in r else bool(r.get("landed_sig"))
+    buy = r.get("curve_max_cost")
+    net = r.get("true_net_sol")
+    v = {"ts": _ts(r), "mint": r.get("mint"), "curve": r.get("curve"), "pool": r.get("pool"), "mode": r.get("mode"),
+         "ride": bool(r.get("ride")), "trigger": r.get("trigger"), "exit": r.get("exit"), "buy_sol": buy,
+         "tokens": tokens, "bag": bag, "counted": bag and r.get("trade_counted", True) is not False,
+         "landed_route": r.get("landed_route"), "landed_slot": r.get("landed_slot"),
+         "landed_err": r.get("landed_err"), "no_land": r.get("landed", 1) is None,
+         "mig_by": mig.get("by"), "mig_s": mig.get("s_after_land"), "hold_s": r.get("hold_s"),
+         "sold_by": sell.get("sold_by"), "sell_slot": sell.get("sell_slot"), "sell_sig": sell.get("sell_sig"),
+         "bag_left": r.get("bag_left"), "error": r.get("error"), "net_sol": net,
+         "net_pct": round(100 * net / buy, 2) if net is not None and buy else None,
+         "crank_won": (r.get("crank") or {}).get("won")}
+    if after:
+        v.update(sell_after_mig_slots=after.get("sell_after_mig_slots"), big_buy_sol=after.get("big_buy_sol"),
+                 mig_slot=after.get("mig_slot"))
+    if hold:
+        v["hold_after"] = [{"d": x.get("d"), "pct": x.get("vs_sold_pct"), "net_if_held_sol": x.get("net_if_held_sol"),
+                            "txs": x.get("txs_since"), "err": x.get("err")} for x in hold.get("hold") or []]
+        v["hold_error"] = hold.get("hold_error") or hold.get("error")
+    return v
+
+
+def _stats(ts: list[dict]) -> dict:
+    bag = [t for t in ts if t["bag"] and t["net_sol"] is not None]
+    nets = [t["net_sol"] for t in bag]
+    pcts = [t["net_pct"] for t in bag if t["net_pct"] is not None]
+    exits: dict = {}
+    for t in bag:
+        exits[t["exit"] or "-"] = exits.get(t["exit"] or "-", 0) + 1
+    fees = [t["net_sol"] for t in ts if not t["bag"] and t["net_sol"] is not None]
+    out = {"n": len(bag), "attempts": len(ts), "no_bag": len(ts) - len([t for t in ts if t["bag"]]),
+           "net_sol": round(sum(nets), 6) if nets else 0.0, "no_bag_sol": round(sum(fees), 6) if fees else 0.0,
+           "total_sol": round(sum(nets) + sum(fees), 6),
+           "mean_sol": statistics.fmean(nets) if nets else None,
+           "median_sol": statistics.median(nets) if nets else None,
+           "mean_pct": statistics.fmean(pcts) if pcts else None,
+           "median_pct": statistics.median(pcts) if pcts else None,
+           "win_pct": 100 * sum(x > 0 for x in nets) / len(nets) if nets else None,
+           "best_sol": max(nets) if nets else None, "worst_sol": min(nets) if nets else None,
+           "exits": exits, "bag_left": sum(1 for t in ts if t.get("bag_left")),
+           "errors": sum(1 for t in ts if t.get("error"))}
+    # hold-after: mean move vs our sell at each delay, and what holding would have made in sum
+    by: dict = {}
+    for t in bag:
+        for x in t.get("hold_after") or []:
+            if x.get("pct") is None:
+                continue
+            b = by.setdefault(x["d"], {"pcts": [], "held": 0.0, "sold": 0.0})
+            b["pcts"].append(x["pct"])
+            if x.get("net_if_held_sol") is not None:
+                b["held"] += x["net_if_held_sol"]
+                b["sold"] += t["net_sol"]
+    out["hold_after"] = [{"d": d, "n": len(b["pcts"]), "mean_pct": statistics.fmean(b["pcts"]),
+                          "median_pct": statistics.median(b["pcts"]), "up_pct": 100 * sum(p > 0 for p in b["pcts"])
+                          / len(b["pcts"]), "net_if_held_sol": round(b["held"], 6), "net_sold_sol": round(b["sold"], 6)}
+                         for d, b in sorted(by.items())]
+    return out
+
+
+def feed(d: str, now: float | None = None, n_events: int = 150, log_lines: int = 200) -> dict:
+    """Dashboard payload: trades joined with their ride_after / hold-after rows, stats overall / 24 h / by UTC day,
+    recent triggers with skip reasons, the log tail and the shipper's heartbeat (processes, settings, wallet)."""
+    now = time.time() if now is None else now
+    m = boxdip._meta(d)
+    rows = boxdip._rows(os.path.join(d, "trades.jsonl"))
+    afters, holds, trades = {}, {}, []
+    for r in rows:
+        k = r.get("kind")
+        if k == "garm_ride_after" and r.get("sell_sig"):
+            afters[r["sell_sig"]] = r
+        elif k == "garm_ride_after" and r.get("curve"):
+            afters.setdefault("curve:" + r["curve"], r)
+        elif k == "garm_ride_hold" and r.get("sell_sig") and r.get("v", 1) >= 3:
+            holds[r["sell_sig"]] = r                     # newest v3 row wins (v1/v2 had paging bugs)
+        elif k == "garm_trade":
+            trades.append(r)
+    seen, out = set(), []
+    for r in trades:
+        key = ((r.get("variants") or [{}])[0].get("sig"), r.get("curve"), r.get("t"))
+        if key in seen:                                  # shipped twice (should not happen; belt and braces)
+            continue
+        seen.add(key)
+        sig = (r.get("sell") or {}).get("sell_sig")
+        out.append(_trade_view(r, afters.get(sig) if sig else afters.get("curve:" + (r.get("curve") or "")),
+                               holds.get(sig) if sig else None))
+    out.sort(key=lambda t: t["ts"] or 0)
+    days: dict = {}
+    for t in out:
+        if t["ts"]:
+            days.setdefault(time.strftime("%Y-%m-%d", time.gmtime(t["ts"])), []).append(t)
+    ev = boxdip._rows(os.path.join(d, "events.jsonl"), max_bytes=3_000_000)
+    trig = [e for e in ev if e.get("kind") == "garm"]
+    t24 = [e for e in trig if (_ts(e) or 0) >= now - 86400]
+    skips: dict = {}
+    for e in t24:
+        if e.get("skip"):
+            s = str(e["skip"]).split(" (")[0][:60]
+            skips[s] = skips.get(s, 0) + 1
+    log = []
+    try:
+        with open(os.path.join(d, "log.txt"), "rb") as fh:
+            size = fh.seek(0, os.SEEK_END)
+            fh.seek(max(0, size - 200_000))
+            log = fh.read().decode("utf-8", "replace").splitlines()[-log_lines:]
+    except OSError:
+        pass
+    last = m.get("last_seen")
+    return {"built_ts": now, "last_seen": last, "age_s": (now - last) if last else None,
+            "rx": m.get("rx", {}), "status": m.get("status") or {},
+            "trades": out[-200:], "n_trades": len(out),
+            "stats": {"all": _stats(out), "last_24h": _stats([t for t in out if (t["ts"] or 0) >= now - 86400])},
+            "days": [{"day": k, **_stats(v)} for k, v in sorted(days.items())],
+            "triggers_24h": len(t24), "skips_24h": sorted(skips.items(), key=lambda kv: -kv[1])[:10],
+            "events": [{k: e.get(k) for k in ("kind", "mode", "trigger", "mint", "curve", "skip", "rem_sol",
+                                               "curve_max_cost", "error")} | {"ts": _ts(e)} for e in ev[-n_events:]],
+            "log": log}

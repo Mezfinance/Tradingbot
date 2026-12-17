@@ -66,9 +66,11 @@ def _save_meta(d: str, m: dict) -> None:
     os.replace(tmp, os.path.join(d, "meta.json"))
 
 
-def ingest(d: str, tok: str | None, body: bytes, now: float | None = None) -> tuple[int, dict]:
+def ingest(d: str, tok: str | None, body: bytes, now: float | None = None, names: tuple = NAMES,
+           append=None) -> tuple[int, dict]:
     """Apply one shipper POST. Returns (http code, reply). Reply always carries `known` = {ident: offset} for that
-    name so the shipper can resume, and `offset` for the ident it sent."""
+    name so the shipper can resume, and `offset` for the ident it sent. `names` / `append` let another box stream
+    (boxgrad, 12-17) reuse the same resumable protocol with its own files."""
     want = token()
     if not want:
         return 404, {"error": "box ingest off (no TB_BOXDIP_TOKEN)"}
@@ -82,7 +84,7 @@ def ingest(d: str, tok: str | None, body: bytes, now: float | None = None) -> tu
         start, data = int(req.get("start") or 0), req.get("data") or ""
     except (ValueError, TypeError, AttributeError):
         return 400, {"error": "bad json"}
-    if name not in NAMES or not IDENT_RE.match(ident) or start < 0 or not isinstance(data, str):
+    if name not in names or not IDENT_RE.match(ident) or start < 0 or not isinstance(data, str):
         return 400, {"error": "bad name/ident/start"}
     now = time.time() if now is None else now
     raw = data.encode()
@@ -106,7 +108,7 @@ def ingest(d: str, tok: str | None, body: bytes, now: float | None = None) -> tu
             skip = off - start
             new = raw[skip:] if skip < len(raw) else b""
             if new:
-                _append(d, name, new, ident, now)
+                (append or _append)(d, name, new, ident, now)
                 off = start + len(raw)
             known[ident] = off
             m.setdefault("rx", {})[name] = now if new else m.get("rx", {}).get(name)

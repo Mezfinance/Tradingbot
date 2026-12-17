@@ -1,0 +1,141 @@
+"""12-17 graduation ride sniper on the dashboard: boxgrad.ingest (rows split into trades / slim events), boxgrad.feed
+(trade + ride_after + hold-after join, stats, days, skips), the /api/boxgrad/ingest route and the box shipper
+deploy/box-patches/gradship.py end to end (incl. a log truncated in place)."""
+import importlib.util
+import json
+import os
+import urllib.request
+
+from tradingbot import boxdip, boxgrad
+from tradingbot import dashboard as dash
+from tradingbot import health
+from tradingbot.journal import Journal
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+T0 = 1_797_550_000.0
+
+
+def _rows():
+    return [
+        {"kind": "garm", "mode": "ride", "curve": "C1", "mint": "M1aaaaaaaa", "t": T0, "skip": "busy (a trade is open)",
+         "sim": {"big": "x" * 500}},
+        {"kind": "garm_trade", "ride": True, "mode": "ride", "curve": "C1", "mint": "M1aaaaaaaa", "t": T0 + 1,
+         "curve_max_cost": 0.5, "tokens": 1000, "exit": "bot_migrated", "pool": "P1",
+         "mig_seen": {"by": "shred", "s_after_land": 2.5}, "hold_s": 120,
+         "sell": {"sell_sig": "S1", "sell_slot": 105, "sold_by": "fanout"}, "true_net_sol": 0.05,
+         "variants": [{"sig": "B1"}]},
+        {"kind": "garm_trade", "ride": True, "mode": "ride", "curve": "C2", "mint": "M2bbbbbbbb", "t": T0 + 50,
+         "curve_max_cost": 0.2, "tokens": 0, "trade_counted": False, "true_net_sol": -0.0005,
+         "variants": [{"sig": "B2"}]},
+        {"kind": "garm_trade", "ride": True, "mode": "ride", "curve": "C3", "mint": "M3cccccccc", "t": T0 + 90000,
+         "curve_max_cost": 1.0, "tokens": 5, "exit": "self_crank", "pool": "P3",
+         "sell": {"sell_sig": "S3", "sell_slot": 900, "sold_by": "fanout"}, "true_net_sol": -0.02,
+         "variants": [{"sig": "B3"}]},
+        {"kind": "garm_ride_after", "curve": "C1", "sell_sig": "S1", "mig_slot": 103, "sell_after_mig_slots": 2,
+         "big_buy_sol": 40.0},
+        {"kind": "garm_ride_hold", "curve": "C1", "sell_sig": "S1", "v": 2,
+         "hold": [{"d": 60, "vs_sold_pct": 99.0}]},                                 # old version: ignored
+        {"kind": "garm_ride_hold", "curve": "C1", "sell_sig": "S1", "v": 3, "true_net_sol": 0.05,
+         "hold": [{"d": 60, "vs_sold_pct": 20.0, "net_if_held_sol": 0.15, "txs_since": 9},
+                  {"d": 300, "vs_sold_pct": -40.0, "net_if_held_sol": -0.1}]},
+        {"kind": "garm_ws_lag", "curve": "C9", "t": T0 + 2},
+    ]
+
+
+def _post(d, **kw):
+    return boxgrad.ingest(d, "t0k", json.dumps(kw).encode(), now=T0 + 100000)
+
+
+def test_ingest_splits_rows_and_feed_joins_trades(tmp_path, monkeypatch):
+    monkeypatch.setenv("TB_BOXDIP_TOKEN", "t0k")
+    d = str(tmp_path)
+    data = "".join(json.dumps(r) + "\n" for r in _rows())
+    code, rep = _post(d, name="rows", ident="1-a", start=0, data=data)
+    assert code == 200 and rep["offset"] == len(data.encode())
+    assert _post(d, name="rows", ident="1-a", start=0, data=data)[1]["offset"] == len(data.encode())  # repeat ignored
+    assert _post(d, name="fires", ident="1-a", start=0, data="")[0] == 400                            # dip names refused
+    ev = open(os.path.join(d, "events.jsonl")).read()
+    assert "sim" not in ev and ev.count("\n") == 2                       # slim, non-trade rows only
+    assert open(os.path.join(d, "trades.jsonl")).read().count("\n") == 6
+    f = boxgrad.feed(d, now=T0 + 100000)
+    t = {x["curve"]: x for x in f["trades"]}
+    assert t["C1"]["sell_after_mig_slots"] == 2 and t["C1"]["big_buy_sol"] == 40.0 and t["C1"]["net_pct"] == 10.0
+    assert [h["pct"] for h in t["C1"]["hold_after"]] == [20.0, -40.0]    # v3 row wins over v2
+    assert t["C2"]["bag"] is False and t["C2"]["counted"] is False
+    a = f["stats"]["all"]
+    assert a["n"] == 2 and a["no_bag"] == 1 and abs(a["total_sol"] - 0.0295) < 1e-9 and a["win_pct"] == 50.0
+    assert a["exits"] == {"bot_migrated": 1, "self_crank": 1}
+    assert a["hold_after"][0] == {"d": 60, "n": 1, "mean_pct": 20.0, "median_pct": 20.0, "up_pct": 100.0,
+                                  "net_if_held_sol": 0.15, "net_sold_sol": 0.05}
+    assert f["stats"]["last_24h"]["n"] == 1 and len(f["days"]) == 2
+    assert f["triggers_24h"] == 0 and f["n_trades"] == 3                 # trigger is > 24 h before 'now'
+    f2 = boxgrad.feed(d, now=T0 + 10)
+    assert f2["skips_24h"] == [("busy", 1)] and f2["triggers_24h"] == 1
+    assert boxdip.ingest(d, "t0k", json.dumps({"name": "rows", "ident": "1-a", "start": 0, "data": ""}).encode())[0] == 400
+
+
+def _load_shipper():
+    spec = importlib.util.spec_from_file_location("gradship", os.path.join(ROOT, "deploy/box-patches/gradship.py"))
+    m = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(m)
+    return m
+
+
+def test_route_and_shipper_end_to_end(cfg, tmp_path, monkeypatch):
+    monkeypatch.setenv("TB_BOXDIP_TOKEN", "t0k")
+    monkeypatch.setenv("DASHBOARD_TOKEN", "dash")
+    monkeypatch.setattr(boxdip, "data_dir", lambda c: str(tmp_path / "srv" / "boxdip"))
+    cfg.health_port = 18793
+    j = Journal(":memory:")
+    board = dash.Dashboard(j, cfg, in_child=False)
+    server = health.start_health_server(j, cfg, board)
+    box = tmp_path / "box"
+    box.mkdir()
+    try:
+        url = "http://127.0.0.1:18793/api/boxgrad/ingest"
+        req = urllib.request.Request(url, data=b"{}", method="POST", headers={"X-Box-Token": "wrong"})
+        try:
+            urllib.request.urlopen(req, timeout=5)
+            raise AssertionError("bad token accepted")
+        except urllib.error.HTTPError as e:
+            assert e.code == 401
+        gs = _load_shipper()
+        rows = box / "grad-ride.jsonl"
+        rows.write_text("".join(json.dumps(r) + "\n" for r in _rows()[:3]))
+        log = box / "grad-ride.log"
+        log.write_text("[garm] start\nline2\npartial")
+        sh = gs.Shipper(url, "t0k", str(box))
+        assert set(sh.pass_once()) == {"grad-ride.jsonl", "grad-ride.log"}
+        assert sh.pass_once() == {}
+        with open(rows, "a") as fh:
+            fh.write("".join(json.dumps(r) + "\n" for r in _rows()[3:]))
+        log.write_text("[garm] start\n")                                 # restarted with '>' : truncated in place
+        sent = sh.pass_once()
+        assert "grad-ride.jsonl" in sent and sent.get("grad-ride.log") == len("[garm] start\n")
+        sh2 = gs.Shipper(url, "t0k", str(box))                           # a restarted shipper finds the alias
+        assert sh2.pass_once() == {}
+        board.fetch_boxgrad()
+        b = board.boxgrad
+        assert b["n_trades"] == 3 and b["enabled"] and b["log"] == ["[garm] start", "line2", "[garm] start"]
+        assert b["status"]["procs"] == [] and b["age_s"] is not None and b["age_s"] < 5
+    finally:
+        server.shutdown()
+
+
+def test_shipper_reads_only_safe_settings(tmp_path, monkeypatch):
+    gs = _load_shipper()
+    env = b"GRAD_RIDE_HOLD_S=120\0CONFIRM=1\0GRAD_KEY=secret\0HELIUS_API_KEY=x\0GRAD_RPC_URL=u\0PATH=/bin\0"
+    real_open = open
+
+    def fake_open(p, *a, **k):
+        if p == "/proc/42/environ":
+            import io
+            return io.BytesIO(env)
+        return real_open(p, *a, **k)
+    monkeypatch.setattr("builtins.open", fake_open)
+    assert gs.safe_env("42") == {"GRAD_RIDE_HOLD_S": "120", "CONFIRM": "1"}
+
+
+def test_page_has_the_grad_tab():
+    assert 'id="v-boxgrad"' in dash.PAGE and "renderBoxgrad" in dash.PAGE and 'addEventListener("boxgrad"' in dash.PAGE
+    assert 'href="#/grad"' in dash.PAGE
