@@ -409,7 +409,7 @@ class Arm(gp.GradProbe):
         curve = m["curve"]
         if m["k"] == "mig":
             self.migs.setdefault(curve, {"t": t_q or t0, "slot": m.get("s"), "pos": m.get("n"), "payer": m.get("p"),
-                                         "by": "shred"})
+                                         "ms": m.get("ms"), "by": "shred"})
             sf = self.shred_fired.get(curve)
             self.write({"kind": "garm_shred_mig", "curve": curve, "mint": m.get("mint"), "pool": m.get("pool"),
                         "slot": m.get("s"), "pos": m.get("n"), "ms": m.get("ms"), "payer": m.get("p"),
@@ -1132,7 +1132,7 @@ class Arm(gp.GradProbe):
                 out["exit"] = "no migration in watch window (bag frozen)"
                 self.write(out)
                 return
-            out["mig_seen"] = {k: seen.get(k) for k in ("by", "slot", "pos", "payer", "ms_after_trigger")}
+            out["mig_seen"] = {k: seen.get(k) for k in ("by", "slot", "pos", "ms", "payer", "ms_after_trigger")}
             self.sleep(RIDE_SETTLE_S)
             out.update(self.ride_states(info, tokens, spent, rec.get("fee_sol") or 0.0))
             if out.get("mig_slot") and rec.get("slot"):
@@ -1612,6 +1612,23 @@ def ride_summary(rides, trig, out, med):
             round(max([x for x in lag if x is not None] or [0]) / 1000, 1),
             med([r.get("complete_to_mig_slots") for r in mig]),
             max([r.get("complete_to_mig_slots") or 0 for r in mig] or [0])))
+    # 12-17 Jerome: arming needs the MECHANICS confirmed (not profit): trigger, migration seen right, big buys read
+    out("   MECHANICS CHECKS")
+    sims = Counter("OK" if not (r.get("sim") or {}).get("err") else json.dumps((r.get("sim") or {}).get("err"))[:50]
+                   for r in trig if r.get("sim"))
+    out("   1 trigger: %d fired, curve tx sim %s" % (len(trig), dict(sims)))
+    sh = [r for r in mig if (r.get("mig_seen") or {}).get("by") == "shred"]
+    ok_slot = [r for r in sh if (r.get("mig_seen") or {}).get("slot") == r.get("mig_slot")]
+    ok_pay = [r for r in sh if (r.get("mig_seen") or {}).get("payer") == r.get("mig_payer")]
+    out("   2 migration seen: in shreds %d, only by pool poll %d, never %d | shred slot == on-chain migration slot "
+        "%d of %d, payer == on-chain migrator %d | shred ms into slot median %s, position in slot median %s" % (
+            len(sh), len(mig) - len(sh), len(rides) - len(mig), len(ok_slot), len(sh), len(ok_pay),
+            med([(r.get("mig_seen") or {}).get("ms") for r in sh]), med([(r.get("mig_seen") or {}).get("pos") for r in sh])))
+    big = [r for r in mig if (r.get("big_buy_sol") or 0) > 0]
+    out("   3 big buy (>= %.0f SOL in the migration's contiguous bundle, read on chain after the fact): %d of %d "
+        "migrations, sizes %s" % (BIG_BUY_SOL, len(big), len(mig), [r.get("big_buy_sol") for r in big][-10:]))
+    out("   4 where our sell lands: we send on the shred migration; best = right behind its bundle (same slot), "
+        "worst = next slot. Net shown below for both. Exit rule: sell at once either way (no waiting for a buy)")
     nb = [r for r in rides if r.get("bag_src") == "est"]
     if nb:
         out("   bag from the curve maths (curve sim failed) in %d rows" % len(nb))

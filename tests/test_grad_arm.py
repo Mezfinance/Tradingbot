@@ -779,6 +779,7 @@ def test_ride_dry_prices_after_migration_bundle(tmp_path, monkeypatch, capsys):
     assert v(97 * 10 ** 9) > v(79 * 10 ** 9)
     ga.summarize(str(tmp_path / "a.jsonl"))
     o = capsys.readouterr().out
+    assert "MECHANICS CHECKS" in o and "shred slot == on-chain migration slot 1 of 1" in o
     assert "== ride (DRY" in o and "migration came within" in o and "right behind the migration's bundle" in o
 
 
