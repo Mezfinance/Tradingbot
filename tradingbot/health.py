@@ -263,6 +263,16 @@ def start_health_server(journal: Journal, cfg: Config, dashboard=None) -> Thread
                 code, reply = boxdip.ingest(boxdip.data_dir(cfg), self.headers.get("X-Box-Token"), body)
                 self._send(code, json.dumps(reply).encode(), "application/json")
                 return
+            if path == "/api/boxgrad/ingest":  # 12-17: the box's grad ride sniper files (gradship.py), dip book token
+                from tradingbot import boxgrad
+                length = int(self.headers.get("Content-Length") or 0)
+                if length > boxgrad.MAX_BODY:
+                    self._send(413, b'{"error":"too large"}', "application/json")
+                    return
+                body = self.rfile.read(length) if length else b""
+                code, reply = boxgrad.ingest(boxgrad.data_dir(cfg), self.headers.get("X-Box-Token"), body)
+                self._send(code, json.dumps(reply).encode(), "application/json")
+                return
             from tradingbot import dashboard as dash
             from tradingbot import dashpasskey
             host = self.headers.get("Host")

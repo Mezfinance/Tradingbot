@@ -848,6 +848,9 @@ class Dashboard:
         self.boxdip: dict | None = None  # 12-11 Hetzner box dip runner (shipped in by dipship.py, boxdip.feed)
         self.boxdip_ver = 0
         self._boxdip_sig = None
+        self.boxgrad: dict | None = None  # 12-17 box graduation ride sniper (gradship.py -> boxgrad.feed)
+        self.boxgrad_ver = 0
+        self._boxgrad_sig = None
         self.market: dict | None = None  # the meme market monitor (market_monitor.payload), every MARKET_POLL_S
         self.market_ver = 0
         self.wallets: dict | None = None  # the canary wallets with chain balances, every WALLETS_POLL_S
@@ -970,6 +973,10 @@ class Dashboard:
                     self.fetch_boxdip()
                 except Exception as exc:  # noqa: BLE001 (display only: never take the dashboard down)
                     log.warning("dashboard: box dip feed failed: %s", exc)
+                try:
+                    self.fetch_boxgrad()
+                except Exception as exc:  # noqa: BLE001
+                    log.warning("dashboard: box grad feed failed: %s", exc)
                 self._stop.wait(BOXDIP_POLL_S)
         def market_loop():
             while not self._stop.is_set():
@@ -1018,6 +1025,25 @@ class Dashboard:
         data = {**boxdip.feed(d, now=now), "enabled": bool(boxdip.token())}
         with self._lock:
             self.boxdip, self.boxdip_ver, self._boxdip_sig = data, self.boxdip_ver + 1, sig
+
+    def fetch_boxgrad(self, now: float | None = None) -> None:
+        """12-17 box graduation ride sniper: rebuild from <db dir>/boxgrad/ when the shipped files changed (and every
+        BOXDIP_REFRESH_S so the 'last heard' age moves)."""
+        from tradingbot import boxgrad
+        d = boxgrad.data_dir(self.cfg)
+        sig = []
+        for f in ("trades.jsonl", "events.jsonl", "log.txt", "meta.json"):
+            try:
+                st = os.stat(os.path.join(d, f))
+                sig.append((st.st_size, st.st_mtime))
+            except OSError:
+                sig.append(None)
+        now = time.time() if now is None else now
+        if sig == self._boxgrad_sig and self.boxgrad is not None and now - self.boxgrad.get("built_ts", 0) < BOXDIP_REFRESH_S:
+            return
+        data = {**boxgrad.feed(d, now=now), "enabled": bool(boxgrad.token())}
+        with self._lock:
+            self.boxgrad, self.boxgrad_ver, self._boxgrad_sig = data, self.boxgrad_ver + 1, sig
 
     def fetch_drift(self, get=None) -> None:
         """MZFq funding drift paper books: the mzfq-drift app's read-only feed (`trader.py serve`) over Fly's private
@@ -1275,6 +1301,10 @@ class Dashboard:
         if self.boxdip is not None:
             send("boxdip", self.boxdip)
             boxdip_ver = self.boxdip_ver
+        boxgrad_ver = 0
+        if self.boxgrad is not None:
+            send("boxgrad", self.boxgrad)
+            boxgrad_ver = self.boxgrad_ver
         market_ver = 0
         if self.market is not None:
             send("market", self.market)
@@ -1326,6 +1356,10 @@ class Dashboard:
             if self.boxdip_ver != boxdip_ver and self.boxdip is not None:
                 send("boxdip", self.boxdip)
                 boxdip_ver = self.boxdip_ver
+                sent = True
+            if self.boxgrad_ver != boxgrad_ver and self.boxgrad is not None:
+                send("boxgrad", self.boxgrad)
+                boxgrad_ver = self.boxgrad_ver
                 sent = True
             if self.market_ver != market_ver and self.market is not None:
                 send("market", self.market)
@@ -1715,7 +1749,7 @@ th.l,td.l{text-align:left}.stat .v.nm{font-size:26px;letter-spacing:-.02em}.tag.
 <span id="built" class="label muted"></span>
 <button id="signout" onclick="signOut()" title="Sign out of this device" style="padding:4px 10px;border:2px solid var(--rule);background:var(--surface);color:var(--ink);cursor:pointer;font:inherit;font-weight:700;font-size:12px">Sign out</button></div>
 </header>
-<nav class="tabs" aria-label="Programs"><a href="#/" data-v="programs">MZFq</a><a href="#/supermeme" data-v="supermeme" id="tab-meme">Supermeme</a><a href="#/shorts" data-v="shorts">MZF Short Only</a><a href="#/drift" data-v="drift">Funding drift</a><a href="#/ipo" data-v="ipo">IPO shorts</a><a href="#/dipbook" data-v="boxdip">Dip book</a></nav>
+<nav class="tabs" aria-label="Programs"><a href="#/" data-v="programs">MZFq</a><a href="#/supermeme" data-v="supermeme" id="tab-meme">Supermeme</a><a href="#/shorts" data-v="shorts">MZF Short Only</a><a href="#/drift" data-v="drift">Funding drift</a><a href="#/ipo" data-v="ipo">IPO shorts</a><a href="#/dipbook" data-v="boxdip">Dip book</a><a href="#/grad" data-v="boxgrad">Grad sniper</a></nav>
 <nav class="tabs sub" id="subtabs" aria-label="Supermeme"><a href="#/supermeme" data-v="overview">Overview</a><a href="#/ledger" data-v="ledger">Trade ledger</a><a href="#/books" data-v="books">Books &amp; families</a><a href="#/market" data-v="market">Market</a><a href="#/wallets" data-v="wallets">Wallets</a><a href="#/pools" data-v="pools">Pool tracker</a><a href="#/settings" data-v="settings">Canary</a></nav>
 <main id="v-programs" hidden>
 <div><p class="label eyebrow">Quant programs · paper trading</p><h1>MZFq</h1>
@@ -1762,6 +1796,18 @@ th.l,td.l{text-align:left}.stat .v.nm{font-size:26px;letter-spacing:-.02em}.tag.
 <section class="card"><p class="label eyebrow">Pipeline</p><h2>Upcoming entries</h2><p class="sub">Dates estimated from the NYSE calendar; the entry is that day's US close. Borrow is the latest IBKR read.</p><div class="scroll"><table id="ipo-up"></table></div></section>
 <section class="card"><p class="label eyebrow">Positions</p><h2>Closed shorts</h2><p class="sub" id="ipo-csub"></p><div class="scroll"><table id="ipo-closed"></table></div></section>
 <section class="card"><p class="label eyebrow">Sync</p><h2>Sync log</h2><div class="scroll"><table id="ipo-log"></table></div></section>
+</main>
+<main id="v-boxgrad" hidden>
+<div><p class="label eyebrow"><a class="lk" href="#/">MZFq</a> · program · Hetzner box graduation ride sniper · real money only when armed</p><h1>Grad sniper</h1>
+<p class="lead">Trades from the box's graduation sniper (grad_arm.py ride mode), shipped here by <span class="mono">gradship.py</span> every few seconds. Ride = our buy completes a pump.fun curve, then we sell when a bot migrates it (or migrate it ourselves). Net = the sniper wallet's real SOL change over the trade. Times are UTC.</p></div>
+<div id="bg-note"></div>
+<div class="stats" id="bg-stats"></div>
+<section class="card"><p class="label eyebrow">Trades</p><h2>Trades</h2><p class="sub" id="bg-tsub">Newest first. Buy = the most our curve buy could cost (max SOL incl. slippage); Net % is of that. Mig = seconds from our buy landing to the bot's migration; After mig = slots from the migration to our sell landing. Hold-after = what the bag would have been worth that long after our sell vs what we sold it for (estimate, others' trades taken as they were).</p><div class="scroll"><table id="bg-trades"></table></div></section>
+<section class="card"><p class="label eyebrow">Hold-after</p><h2>If we had held longer</h2><p class="sub">Per delay after our pool sell: mean / median move of the bag's value vs our sell, share of trades up, and summed net if held vs net as sold (trades with a hold-after row only).</p><div class="scroll"><table id="bg-hold"></table></div></section>
+<section class="card"><p class="label eyebrow">Days</p><h2>By UTC day</h2><div class="scroll"><table id="bg-days"></table></div></section>
+<section class="card"><p class="label eyebrow">Triggers</p><h2>Why trades were skipped (24 h)</h2><p class="sub" id="bg-ssub"></p><div class="scroll"><table id="bg-skips"></table></div></section>
+<section class="card"><p class="label eyebrow">Triggers</p><h2>Recent triggers</h2><p class="sub">Newest first, last 150 rows the sniper logged other than trades.</p><div class="scroll"><table id="bg-events"></table></div></section>
+<section class="card"><p class="label eyebrow">Log</p><h2>Sniper log (tail)</h2><pre id="bg-log" style="white-space:pre-wrap;word-break:break-word;background:var(--sunken);border:2px solid var(--rule-soft);padding:10px;max-height:420px;overflow:auto;font:500 12px/1.5 var(--mono);margin:0"></pre></section>
 </main>
 <main id="v-boxdip" hidden>
 <div><p class="label eyebrow"><a class="lk" href="#/">MZFq</a> · program · Hetzner box dip runner · real money only when armed</p><h1>Dip book</h1>
@@ -2202,6 +2248,29 @@ $("ipo-csub").textContent=`Forward closes only in the totals ('*' = entered befo
 $("ipo-closed").innerHTML=c.length?'<tr><th class="l">Ticker</th><th class="l">Entry</th><th>Entry px</th><th class="l">Exit</th><th>Exit px</th><th>Size $</th><th>Net b0</th><th>Net b5</th><th>Net real</th><th>Avg fee</th><th>QQQ leg</th><th>Hedged b5</th><th>Hedged real</th><th>P&amp;L b5 $</th><th>Hedged $</th></tr>'+
 c.map(r=>`<tr><td class="l book">${esc(r.t)}${r.pre_start?" *":""}</td><td class="l mono">${r.entry_date}</td><td>${fmt(r.entry_px,2)}</td><td class="l mono">${r.exit_date}</td><td>${fmt(r.exit_px,2)}</td><td>${fmt(r.notional,0)}</td><td>${ipoP(r.net_b0)}</td><td>${ipoP(r.net_b5)}</td><td>${ipoP(r.net_real)}</td><td>${r.fee_avg==null?"-":fmt(r.fee_avg,2,"%")}</td><td>${ipoP(r.qqq_ret)}</td><td>${ipoP(r.hedged_b5)}</td><td>${ipoP(r.hedged_real)}</td><td class="${cls(r.pnl_b5_usd)}">${sgn(r.pnl_b5_usd,0,"")}</td><td class="${cls(r.pnl_hedged_b5_usd)}">${sgn(r.pnl_hedged_b5_usd,0,"")}</td></tr>`).join(""):'<tr><td class="muted">No closed shorts yet.</td></tr>';
 $("ipo-log").innerHTML=(I.log||[]).length?I.log.slice().reverse().map(l=>`<tr><td class="l mono">${esc(l)}</td></tr>`).join(""):'<tr><td class="muted">No syncs yet.</td></tr>'}
+/* 12-17 Hetzner box graduation ride sniper (boxgrad.feed) */
+function renderBoxgrad(){const B=S.boxgrad,ids=["bg-stats","bg-trades","bg-hold","bg-days","bg-skips","bg-events","bg-log"];
+if(!B){$("bg-note").innerHTML='<p class="note">Waiting for the first sniper update.</p>';ids.forEach(i=>$(i).innerHTML="");return}
+const age=B.age_s==null?null:B.age_s+Math.max(0,Date.now()/1000-(S.boxgradAt||Date.now()/1000)),st=B.status||{},procs=st.procs||[];
+$("bg-note").innerHTML=!B.enabled?'<p class="note">Box ingest is off: set the TB_BOXDIP_TOKEN secret on the Supermeme app.</p>':B.last_seen==null?'<p class="note">Nothing received from the box yet: start gradship.py on the box.</p>':age>60?`<p class="note">Last heard from the box ${agoStr(Math.round(age))} ago (${when(B.last_seen)} UTC): the shipper may be down; the sniper itself may still be running.</p>`:"";
+const pr=procs[0]||{},env=pr.env||{},armed=procs.some(p=>/--fire/.test(p.cmd||"")&&(p.env||{}).CONFIRM==="1"),W=st.wallet,A=B.stats.all||{},D=B.stats.last_24h||{},ex=A.exits||{};
+const set=["GRAD_MODES","GRAD_RIDE_HOLD_S","GRAD_RIDE_WAIT_S","GRAD_COMPLETE_MAX_SOL","GRAD_MAX_TRADES","GRAD_MAX_LOSS_SOL"].filter(k=>env[k]!=null).map(k=>`${k.replace("GRAD_","").toLowerCase()} ${esc(env[k])}`).join(" · ");
+tiles("bg-stats",[["Sniper",st._rx==null?"-":procs.length?(armed?"ARMED":"dry run"):"stopped",st._rx==null?"no status yet":procs.length?(set||"running")+` · shipper ${age==null?"-":agoStr(Math.round(age))} ago`:"no grad_arm.py run on the box",armed],
+["Wallet balance",W&&W.sol!=null?fmt(W.sol,4," SOL"):"-",W?`on-chain ${esc((W.addr||"").slice(0,6))}..${esc((W.addr||"").slice(-4))}${W.ts?` · read ${agoStr(Math.round(Date.now()/1000-W.ts))} ago`:" · not read yet"}`:"start gradship.py with --wallet to show it"],
+["Net, all trades",`<span class="${cls(A.total_sol)}">${sgn(A.total_sol,4," SOL")}</span>`,`${A.n||0} with a bag ${sgn(A.net_sol,4,"")} · ${A.no_bag||0} no bag ${sgn(A.no_bag_sol,4,"")}`],
+["Last 24 h",`<span class="${cls(D.total_sol)}">${sgn(D.total_sol,4," SOL")}</span>`,`${D.n||0} trades · win ${D.win_pct==null?"-":fmt(D.win_pct,0,"%")} · ${fmt(B.triggers_24h,0)} triggers`],
+["Per trade",A.n?`<span class="${cls(A.mean_sol)}">${sgn(A.mean_sol,4," SOL")}</span>`:"-",A.n?`mean · median ${sgn(A.median_sol,4,"")} · win ${fmt(A.win_pct,0,"%")} · best ${sgn(A.best_sol,4,"")} / worst ${sgn(A.worst_sol,4,"")}`:"no trades yet"],
+["Exits",A.n?Object.keys(ex).length:"-",Object.entries(ex).map(([k,v])=>`${esc(k)} ${v}`).join(" · ")+(A.bag_left?` · <span class="neg">${A.bag_left} bag left</span>`:"")+(A.errors?` · <span class="neg">${A.errors} errors</span>`:"")]]);
+const tr=[...(B.trades||[])].reverse(),ds=[...new Set(tr.flatMap(t=>(t.hold_after||[]).map(x=>x.d)))].sort((a,b)=>a-b);
+const tk=t=>esc((t.mint||t.curve||"").slice(0,8)),link=t=>t.pool?`<a href="https://dexscreener.com/solana/${esc(t.pool)}" target="_blank" rel="noopener">${tk(t)}</a>`:tk(t);
+$("bg-trades").innerHTML=tr.length?'<tr><th class="l">Time (UTC)</th><th class="l">Mint</th><th>Net SOL</th><th>Net %</th><th class="l">Exit</th><th>Buy SOL</th><th>Mig s</th><th>Hold s</th><th>After mig</th><th>Big buy</th><th class="l">Sold by</th>'+ds.map(d=>`<th>+${d}s</th>`).join("")+'</tr>'+tr.map(t=>{const h={};(t.hold_after||[]).forEach(x=>h[x.d]=x);
+return`<tr${t.bag?"":' class="muted"'}><td class="l mono">${t.ts?when(t.ts):"-"}</td><td class="l mono">${link(t)}</td><td class="${cls(t.net_sol)}">${t.net_sol==null?"-":sgn(t.net_sol,4,"")}</td><td class="${cls(t.net_pct)}">${t.net_pct==null||!t.bag?"-":sgn(t.net_pct,1)}</td><td class="l">${t.bag?esc(t.exit||"-"):t.no_land?"not landed":"no bag"}${t.bag_left?' <span class="neg">bag left</span>':""}${t.error?` <span class="neg" title="${esc(t.error)}">error</span>`:""}</td><td>${t.buy_sol==null?"-":fmt(t.buy_sol,3)}</td><td>${t.mig_s==null?"-":fmt(t.mig_s,1)}</td><td>${t.hold_s==null?"-":fmt(t.hold_s,0)}</td><td>${t.sell_after_mig_slots??"-"}</td><td>${t.big_buy_sol?fmt(t.big_buy_sol,1):"-"}</td><td class="l">${esc(t.sold_by||"-")}</td>`+ds.map(d=>{const x=h[d];return`<td class="${cls(x&&x.pct)}">${x&&x.pct!=null?sgn(x.pct,1):"-"}</td>`}).join("")+"</tr>"}).join(""):'<tr><td class="muted">No trades shipped yet.</td></tr>';
+const HA=A.hold_after||[];$("bg-hold").innerHTML=HA.length?'<tr><th>Delay</th><th>n</th><th>Mean</th><th>Median</th><th>Up</th><th>Net if held SOL</th><th>Net as sold SOL</th></tr>'+HA.map(x=>`<tr><td>+${x.d} s</td><td>${x.n}</td><td class="${cls(x.mean_pct)}">${sgn(x.mean_pct,1)}</td><td class="${cls(x.median_pct)}">${sgn(x.median_pct,1)}</td><td>${fmt(x.up_pct,0,"%")}</td><td class="${cls(x.net_if_held_sol)}">${sgn(x.net_if_held_sol,4,"")}</td><td class="${cls(x.net_sold_sol)}">${sgn(x.net_sold_sol,4,"")}</td></tr>`).join(""):'<tr><td class="muted">No hold-after rows yet (written ~5 min after each pool sell).</td></tr>';
+const DY=[...(B.days||[])].reverse();$("bg-days").innerHTML=DY.length?'<tr><th class="l">Day</th><th>Trades</th><th>No bag</th><th>Net SOL</th><th>Mean SOL</th><th>Win</th></tr>'+DY.map(x=>`<tr><td class="l mono">${esc(x.day)}</td><td>${x.n}</td><td>${x.no_bag}</td><td class="${cls(x.total_sol)}">${sgn(x.total_sol,4,"")}</td><td class="${cls(x.mean_sol)}">${x.mean_sol==null?"-":sgn(x.mean_sol,4,"")}</td><td>${x.win_pct==null?"-":fmt(x.win_pct,0,"%")}</td></tr>`).join(""):'<tr><td class="muted">No trades yet.</td></tr>';
+$("bg-ssub").textContent=`${fmt(B.triggers_24h,0)} triggers in the last 24 h; the reasons the sniper gave for not trading.`;
+$("bg-skips").innerHTML=(B.skips_24h||[]).length?'<tr><th class="l">Reason</th><th>Count</th></tr>'+B.skips_24h.map(([k,n])=>`<tr><td class="l">${esc(k)}</td><td>${n}</td></tr>`).join(""):'<tr><td class="muted">No skips in the last 24 h.</td></tr>';
+const EV=[...(B.events||[])].reverse();$("bg-events").innerHTML=EV.length?'<tr><th class="l">Time (UTC)</th><th class="l">Kind</th><th class="l">Mode</th><th class="l">Mint</th><th>SOL left</th><th class="l">Skip / error</th></tr>'+EV.map(e=>`<tr><td class="l mono">${e.ts?when(e.ts):"-"}</td><td class="l">${esc((e.kind||"").replace("garm_","").replace("garm","trigger"))}</td><td class="l">${esc([e.mode,e.trigger].filter(Boolean).join(" / "))}</td><td class="l mono">${esc((e.mint||e.curve||"").slice(0,8))}</td><td>${e.rem_sol==null?"-":fmt(e.rem_sol,3)}</td><td class="l muted">${esc(String(e.skip||e.error||"").slice(0,90))}</td></tr>`).join(""):'<tr><td class="muted">No triggers shipped yet.</td></tr>';
+const lg=$("bg-log"),atEnd=lg.scrollTop+lg.clientHeight>=lg.scrollHeight-8;lg.textContent=(B.log||[]).join("\n")||"(no log yet)";if(atEnd)lg.scrollTop=lg.scrollHeight}
 /* 12-11 Hetzner box dip runner (boxdip.feed) */
 function renderBoxdip(){const B=S.boxdip;
 if(!B){$("bd-note").innerHTML='<p class="note">Waiting for the first box dip update.</p>';["bd-stats","bd-groups","bd-cap","bd-runs","bd-trades","bd-fires","bd-log"].forEach(i=>$(i).innerHTML="");return}
@@ -2317,7 +2386,7 @@ $("mk-hours").innerHTML="<tr><th>Hour</th>"+HC.map(([,l])=>`<th>${l}</th>`).join
 const imp=m.impaired||[];$("mk-imp").innerHTML=imp.length?`<p class="note">Greyed hours (!) are left out of the comparison, the flags, the band totals and the charts: the scorer itself was impaired, so their pools are a biased subset. `+imp.map(x=>`${when(x.hour).slice(0,8)}h: ${esc(x.why||"")}`).join(" · ")+"</p>":""}
 /* router */
 function route(){const h=decodeURIComponent(location.hash.replace(/^#\/?/,"")),[v,...rest]=h.split("/");const arg=rest.join("/");
-R.v=({ipo:"ipo",dipbook:"boxdip",boxdip:"boxdip",supermeme:"overview",ledger:"ledger",books:"books",book:"book",family:"family",shorts:"shorts",drift:"drift",market:"market",wallets:"wallets",pools:"pools",settings:"settings"})[v]||"programs";R.arg=arg||null;LIM.b=LIM.f=200;
+R.v=({ipo:"ipo",grad:"boxgrad",boxgrad:"boxgrad",dipbook:"boxdip",boxdip:"boxdip",supermeme:"overview",ledger:"ledger",books:"books",book:"book",family:"family",shorts:"shorts",drift:"drift",market:"market",wallets:"wallets",pools:"pools",settings:"settings"})[v]||"programs";R.arg=arg||null;LIM.b=LIM.f=200;
 for(const m of document.querySelectorAll("main"))m.hidden=m.id!=="v-"+R.v;
 const meme=["overview","ledger","books","book","family","market","wallets","pools","settings"].includes(R.v);$("subtabs").hidden=!meme;
 document.querySelectorAll(".tabs:not(.sub) a").forEach(a=>a.classList.toggle("on",a.dataset.v===(meme?"supermeme":R.v)));
@@ -2624,7 +2693,7 @@ function render(){renderHealth();renderFeints();
 // The pool tracker / wallets / market / shorts / canary settings views do NOT depend on the books list, so they
 // must render even before (or without) books -- gating them on S.books left the Pools tab blank when books were
 // empty while the probe card (its own poller) still showed. Only the book-heavy views wait for books.
-if(R.v==="pools")renderPools();else if(R.v==="wallets")renderWallets();else if(R.v==="market")renderMarket();else if(R.v==="shorts")renderShorts();else if(R.v==="drift")renderDrift();else if(R.v==="ipo")renderIpo();else if(R.v==="boxdip")renderBoxdip();else if(R.v==="settings")renderSettings();
+if(R.v==="pools")renderPools();else if(R.v==="wallets")renderWallets();else if(R.v==="market")renderMarket();else if(R.v==="shorts")renderShorts();else if(R.v==="drift")renderDrift();else if(R.v==="ipo")renderIpo();else if(R.v==="boxdip")renderBoxdip();else if(R.v==="boxgrad")renderBoxgrad();else if(R.v==="settings")renderSettings();
 else if(!S.books.length){$("built").textContent="Updated "+new Date().toLocaleTimeString([],{hour12:false});return}
 else if(R.v==="programs")renderPrograms();else if(R.v==="ledger")renderLedger();else if(R.v==="books")renderFams();else if(R.v==="book")renderBook(R.arg);else if(R.v==="family")renderFamily(R.arg);else renderOverview();
 $("built").textContent="Updated "+new Date().toLocaleTimeString([],{hour12:false})}
@@ -2651,7 +2720,7 @@ S.shortsEnabled=!!d.shorts_enabled;S.driftEnabled=!!d.drift_enabled;S.ipoEnabled
 es.addEventListener("shorts",e=>{S.shorts=JSON.parse(e.data);schedule()});
 es.addEventListener("drift",e=>{S.drift=JSON.parse(e.data);schedule()});
 es.addEventListener("ipo",e=>{S.ipo=JSON.parse(e.data);schedule()});
-es.addEventListener("boxdip",e=>{S.boxdip=JSON.parse(e.data);S.boxdipAt=Date.now()/1000;schedule()});
+es.addEventListener("boxdip",e=>{S.boxdip=JSON.parse(e.data);S.boxdipAt=Date.now()/1000;schedule()});es.addEventListener("boxgrad",e=>{S.boxgrad=JSON.parse(e.data);S.boxgradAt=Date.now()/1000;schedule()});
 es.addEventListener("market",e=>{S.market=JSON.parse(e.data);schedule()});
 es.addEventListener("wallets",e=>{S.wallets=JSON.parse(e.data);schedule()});
 es.addEventListener("pools",e=>{S.pools=JSON.parse(e.data);S.poolsAt=Date.now()/1000;schedule()});
