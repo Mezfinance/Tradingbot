@@ -379,3 +379,30 @@ def test_curve_buy_v2_and_buyback_parse():
     assert bytes(comp[0][-1].data)[:8] == gc.PUMP_BUY_V2
     alt = gc.lookup_table(cp.SYSTEM, gc.alt_static(glob, WA, me, list(ga.gp.JITO_TIPS)))
     assert gc.compile_tx(kp, comp[0], cp.SYSTEM, [alt])[2] <= gc.TX_LIMIT
+
+
+def test_race_skips_long_migrated_pool(tmp_path, monkeypatch):
+    """12-17 box: a race fired on a curve migrated ~2.06M slots earlier (buy 6040 behind 9 days of trading)."""
+    p, http, routes, mint = _arm_split(tmp_path, monkeypatch)
+    orig = http.post
+
+    def post(url, payload, headers=None):
+        m = payload["method"]
+        if m == "getAccountInfo" and payload["params"][0] == gc.derive(
+                http.mints[cur], p.b.me, WA)["pool"]:
+            http.calls.append(m)
+            return {"result": {"value": {"data": ["", "base64"], "lamports": 1}}}
+        if m == "getSignaturesForAddress":
+            http.calls.append(m)
+            return {"result": [{"signature": "s", "slot": sig_slot}]}
+        return orig(url, payload, headers)
+    http.post = post
+    cur, sig_slot = http.new_curve(), 1_000            # old pool: tx 999,000 slots before the push
+    p.handle({"slot": 1_000_000, "curve": cur, "raw": _curve_raw(0, 85 * 10 ** 9, complete=True)}, None)
+    r = _rows(tmp_path, "garm")[-1]
+    assert r["skip"].startswith("pool migrated long ago") and r["pool_age_slots"] == 999_000
+    assert "simulateTransaction" not in http.calls
+    cur, sig_slot = http.new_curve(), 999_999          # rival migrated 1 slot ago: still in the race
+    p.handle({"slot": 1_000_000, "curve": cur, "raw": _curve_raw(0, 85 * 10 ** 9, complete=True)}, None)
+    r = [x for x in _rows(tmp_path, "garm") if x["curve"] == cur][-1]
+    assert not r.get("skip") and r["pool_existed"] is True and "ms_poolcheck" in r

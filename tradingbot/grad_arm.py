@@ -66,6 +66,7 @@ CURVE_FEE_BPS = 125            # estimate (protocol + creator); the tx caps the 
 NOT_COMPLETE = '"Custom": 6006'   # pump BondingCurveNotComplete in a simulateTransaction err
 RESIM_WAITS = (0.4, 0.8, 2.0)    # seconds between diagnostic re-sims (cumulative 0.4 / 1.2 / 3.2 s)
 STALE_S = 2.0                  # a push that waited longer than this in the queue never fires
+OLD_POOL_SLOTS = 150           # race: pool with a tx this many slots before the push = migrated long ago, skip
 
 
 BUNDLE_TX_NAMES = {2: ("crank", "buy"), 3: ("curve", "crank", "buy")}  # 12-17 Jito bundle split (Jerome)
@@ -222,6 +223,13 @@ class Arm(gp.GradProbe):
                     rec["mints_seen"] = info.get("mints_seen")
                     return self._skip(rec, "no mint maps to this curve")
                 return self._skip(rec, "not tradable (mint %s, quote %s)" % (info.get("mint"), info.get("quote_mint")))
+            if mode == "race":
+                t_o = self.clock()
+                old = self.pool_old(info["acc"]["pool"], ev["slot"])
+                rec["ms_poolcheck"] = round(1000 * (self.clock() - t_o), 1)
+                if old:
+                    rec.update(old)
+                    return self._skip(rec, "pool migrated long ago (tx %d slots before push)" % old["pool_age_slots"])
             self._fire(mode, c, info, rec, t0)
         except Exception as e:     # noqa: BLE001
             rec["error"] = repr(e)[:300]
@@ -448,6 +456,25 @@ class Arm(gp.GradProbe):
             mode, (info.get("mint") or "")[:8], rec["rem_sol"], (rec["sim"].get("err") or "OK"),
             rec["sim"].get("units"), rec["sim"].get("tokens"), rec["sim"].get("sol_spent"), rec["pool_existed"]))
         threading.Thread(target=self._after, args=(mode, info, rec), daemon=True).start()
+
+    def account(self, addr, commitment="processed"):
+        """getAccountInfo value (None = no account). 12-17: pool_existed called this, but it didn't exist, so the
+        AttributeError was swallowed and every row logged pool_existed None ('pool already existed 0')."""
+        r = self.rpc("getAccountInfo", [addr, {"encoding": "base64", "commitment": commitment}]) or {}
+        return r.get("value")
+
+    def pool_old(self, pool, push_slot):
+        """12-17: a race fired on a curve migrated ~2.06M slots (~9 days) earlier (pool 5bZEP9..., buy 6040 behind
+        9 days of trading). A pool that doesn't exist -> None (fast path, one read). A pool that exists may still be
+        a rival's migration 1-2 slots ago (Jerome: still in the race), so look at its txs: any tx more than
+        OLD_POOL_SLOTS before the push = old pool -> {pool_age_slots, pool_oldest_seen_slot}; else None."""
+        if self.account(pool) is None:
+            return None
+        r = self.rpc("getSignaturesForAddress", [pool, {"limit": 100, "commitment": "confirmed"}]) or []
+        slots = [x.get("slot") for x in (r if isinstance(r, list) else []) if x.get("slot")]
+        if slots and min(slots) < push_slot - OLD_POOL_SLOTS:
+            return {"pool_age_slots": push_slot - min(slots), "pool_oldest_seen_slot": min(slots)}
+        return None
 
     def simulate(self, raw, tok_ata):
         return self.rpc("simulateTransaction", [raw, {
