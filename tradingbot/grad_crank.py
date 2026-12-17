@@ -708,6 +708,67 @@ def _migrate_ix_accounts(tx):
     return out
 
 
+MAYHEM_PROGRAM = "MAyhSmzXzV1pTf7LsNkrNwkWKTo4ougAJ1PPg47MD4e"  # pump-rust-client constants (12-17)
+TOKEN_PROG = "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA"
+TOKEN22_PROG = "TokenzQdBNbLqP5VEhdkAS6EPFLC1PE9ZCwMwuVtYyN"
+ATA_PROG = "ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL"
+WIDE_SEEDS = [b"bonding-curve-v2", b"pool-v2", b"bonding-curve", b"pool-authority", b"sharing-config", b"mayhem-state",
+              b"holder-rewards", b"global-params", b"sol-vault", b"creator-vault", b"creator_vault", b"metadata",
+              b"user_volume_accumulator", b"global_volume_accumulator", b"fee_config", b"global", b"global_config",
+              b"__event_authority", b"mint-authority", b"token-agent-payments", b"global-config", b"pool_lp_mint",
+              b"bonding_curve_v2", b"pool_v2", b"cashback", b"buyback", b"quote-control"]
+
+
+def tx_writable(tx, addr):
+    """Is addr writable in this getTransaction json result (message header + loaded addresses)?"""
+    msg = tx["transaction"]["message"]
+    keys = [a if isinstance(a, str) else a.get("pubkey") for a in msg["accountKeys"]]
+    la = (tx.get("meta") or {}).get("loadedAddresses") or {}
+    if addr in la.get("writable", []):
+        return True
+    if addr in la.get("readonly", []) or addr not in keys:
+        return False
+    h = msg.get("header") or {}
+    i, ns = keys.index(addr), h.get("numRequiredSignatures", 0)
+    if i < ns:
+        return i < ns - h.get("numReadonlySignedAccounts", 0)
+    return i < len(keys) - h.get("numReadonlyUnsignedAccounts", 0)
+
+
+def label_wide(real, creator=None):
+    """Brute-force label for migrate_v2 extras: every seed in WIDE_SEEDS x (no key / each named account of the
+    ix / creator) x (pump, pump_amm, fees, mayhem) programs, plus ATAs of every named account for both token
+    programs over base / quote / lp mints. Seed list from pump-rust-client constants (12-17)."""
+    k = cp.key
+    names = dict(zip(NAMES, real))
+    if creator:
+        names["creator"] = creator
+    progs = {"pump": PUMP, "amm": PUMP_AMM, "fees": cp.FEE_PROGRAM, "mayhem": MAYHEM_PROGRAM}
+    out = {}
+    for pn, prog in progs.items():
+        for sd in WIDE_SEEDS:
+            sn = sd.decode()
+            out.setdefault(cp.pda([sd], prog), f"{pn} [{sn}]")
+            for an, av in names.items():
+                try:
+                    out.setdefault(cp.pda([sd, k(av)], prog), f"{pn} [{sn}, {an}]")
+                except Exception:
+                    pass
+    mints = {n: names[n] for n in ("base_mint", "quote_mint", "lp_mint") if names.get(n)}
+    for an, av in names.items():
+        for tn, tp in (("tok", TOKEN_PROG), ("tok22", TOKEN22_PROG)):
+            for mn, mv in mints.items():
+                try:
+                    out.setdefault(cp.pda([k(av), k(tp), k(mv)], ATA_PROG), f"ATA({an}, {tn}, {mn})")
+                except Exception:
+                    pass
+    sv = cp.pda([b"sol-vault"], MAYHEM_PROGRAM)
+    for tn, tp in (("tok", TOKEN_PROG), ("tok22", TOKEN22_PROG)):
+        for mn, mv in mints.items():
+            out.setdefault(cp.pda([k(sv), k(tp), k(mv)], ATA_PROG), f"ATA(mayhem sol_vault, {tn}, {mn})")
+    return out
+
+
 def label_candidates(mint, creator=None):
     """Known PDAs a migrate_v2 remaining account could be (12-17: 6027 NotEnoughRemainingAccounts on our crank)."""
     k = cp.key
@@ -784,11 +845,13 @@ def cmd_migcheck(args):
                   + ("first 27 MATCH" if not bad else "MISMATCH " + "; ".join(f"{a} real {r[:8]} ours {o[:8]}" for a, r, o in bad)))
             extra = real[len(NAMES):]
             if extra:
-                labels = label_candidates(mint, curve.get("creator"))
+                labels = label_wide(real, curve.get("creator"))
+                labels.update(label_candidates(mint, curve.get("creator")))
                 info = (p.rpc("getMultipleAccounts", [extra, {"encoding": "base64", "commitment": "confirmed",
                                                                "dataSlice": {"offset": 0, "length": 0}}]) or {}).get("value") or []
                 for i, (a, v) in enumerate(zip(extra, info + [None] * len(extra))):
-                    print(f"   extra[{i}] {a} {labels.get(a, '?')} | owner {(v or {}).get('owner', 'none')[:8]} "
+                    print(f"   extra[{i}] {a} {labels.get(a, '?')} | {'W' if tx_writable(tx, a) else 'r'} "
+                          f"| owner {(v or {}).get('owner', 'none')[:8]} "
                           f"lamports {(v or {}).get('lamports')}")
     print(f"migrate_v2 account counts seen: {seen_counts}")
     return 0

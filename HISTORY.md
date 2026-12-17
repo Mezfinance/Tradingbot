@@ -4,6 +4,10 @@ Full dated status history of this repo, moved verbatim out of CLAUDE.md on 2026-
 
 
 
+### 2026-12-17 ~02:20 UTC: migcheck read: real migrate_v2 = 29 accounts, 2 unknown extras (grad_crank md5 73aa6ce7)
+
+Jerome's migcheck on grad-arm-fix2 (6 pools; 2 still past the 20-page cap): 4 real migrate_v2 txs (3 mayhem, 1 normal), all top-level, all 29 accounts. Our 27 named accounts MATCH on every one, and every tx adds 2 remaining accounts, different per mint, with no account on chain at read time (owner none). None matched the first label list (pump bonding-curve-v2(mint) included, the seed pump-rust-client uses). That is why our 27-account MigrateV2 fails 6027 NotEnoughRemainingAccounts. `label_wide` now tries every seed from pump-rust-client constants (bonding-curve-v2, pool-v2, sharing-config, mayhem-state, ...) with no key or any of the 27 named accounts or the creator, under pump, pump_amm, fees and mayhem (MAyhSmzXzV1pTf7LsNkrNwkWKTo4ougAJ1PPg47MD4e) programs, plus ATAs of every named account over base / quote / lp mints; each extra also shows W/r from the tx header. Next: rerun migcheck; once both extras derive, append them to migrate_ix.
+
 ### 2026-12-17 ~02:15 UTC: migcheck crash fix: v1 transactions + paging to the real oldest sigs (grad_crank md5 0c6b645f, grad_arm md5 fdd42cc1)
 
 Jerome's first migcheck run died on getTransaction -32015 "Transaction version (1) is not supported" (Solana v1 transactions now land; our calls asked for max version 0). Every getTransaction in grad_crank / grad_arm / grad_probe / grad_watch / creation_probe now passes maxSupportedTransactionVersion 1. Five of six pools showed exactly 1,000 signatures, so one getSignaturesForAddress page never reached the migration: new `grad_crank.oldest_sigs` pages back with the before cursor (up to 20 pages = 20k sigs) and says when the cap was hit; migcheck and grad_arm pool_report (garm_after first txs) use it, pool_report logs pool_sigs_reached_start. Our own sends are MessageV0 and the box sims of them already ran (they returned program errors such as 6027), so v0 sends are still accepted. Test `test_oldest_sigs_pages_back`.

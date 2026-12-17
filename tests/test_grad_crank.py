@@ -230,3 +230,23 @@ def test_oldest_sigs_pages_back():
     assert sigs[0]["signature"] == "s2499"
     sigs, total, full = gc.oldest_sigs(rpc, "X", max_pages=2)
     assert not full and total == 2000
+
+
+def test_label_wide_finds_v2_pdas():
+    from tradingbot import grad_crank as gc
+    from tradingbot import creation_probe as cp
+    from solders.pubkey import Pubkey
+    real = [str(Pubkey.new_unique()) for _ in range(27)]
+    mint = real[2]
+    lab = gc.label_wide(real)
+    assert lab[cp.pda([b"bonding-curve-v2", cp.key(mint)], gc.PUMP)] == "pump [bonding-curve-v2, base_mint]"
+    assert lab[cp.pda([b"pool-v2", cp.key(mint)], gc.PUMP_AMM)] == "amm [pool-v2, base_mint]"
+
+
+def test_tx_writable():
+    from tradingbot import grad_crank as gc
+    tx = {"transaction": {"message": {"accountKeys": ["P", "S2", "W", "R"],
+                                      "header": {"numRequiredSignatures": 2, "numReadonlySignedAccounts": 1,
+                                                 "numReadonlyUnsignedAccounts": 1}}},
+          "meta": {"loadedAddresses": {"writable": ["LW"], "readonly": ["LR"]}}}
+    assert [gc.tx_writable(tx, a) for a in ("P", "S2", "W", "R", "LW", "LR")] == [True, False, True, False, True, False]
