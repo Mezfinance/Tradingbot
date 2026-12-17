@@ -116,6 +116,19 @@ def test_decide_modes():
     assert ga.decide(migrated, {}, ("complete", "race"), 0.5, "C") is None
 
 
+def test_decide_skips_near_empty_curves():
+    # 12-17 box: 'completing' curves with 0.37-0.47 SOL real, pools ended at 0.08 SOL
+    junk_done = ga.gc.parse_curve(_curve_raw(0, 470_000_000, complete=True))
+    assert ga.decide(junk_done, {}, ("complete", "race"), 0.5, "C", 60.0) is None
+    assert ga.decide(junk_done, {}, ("complete", "race"), 0.5, "C") == "race"
+    junk_near = ga.gc.parse_curve(_curve_raw(10 ** 11, 370_000_000))
+    assert ga.decide(junk_near, {}, ("complete", "race"), 0.5, "C", 60.0) is None
+    ok = ga.gc.parse_curve(_curve_raw(10 ** 11, 84 * 10 ** 9))
+    assert ga.decide(ok, {}, ("complete", "race"), 0.5, "C", 60.0) == "complete"
+    done = ga.gc.parse_curve(_curve_raw(0, 85 * 10 ** 9, complete=True))
+    assert ga.decide(done, {}, ("complete", "race"), 0.5, "C", 60.0) == "race"
+
+
 def test_dry_complete_simulates_sends_nothing(tmp_path, monkeypatch):
     p, http, routes, mint = _arm(tmp_path, monkeypatch, fire=True)   # fire without CONFIRM=1 stays dry
     assert not p.fire

@@ -29,7 +29,7 @@ dry net, the pool's first txs with SOL in), kind 'garm_trade' per armed trade.
     python grad_arm.py run [--fire] [--out grad-arm.jsonl]      dry unless --fire AND CONFIRM=1
     python grad_arm.py summary [grad-arm.jsonl]
 Env: GRAD_MODES complete,race | GRAD_COMPLETE_MAX_SOL 0.5 | GRAD_COMPLETE_SLIP_BPS 500 | GRAD_SOL 0.05 |
-GRAD_SLIP_BPS 2000 | GRAD_ARM_SEED_SOL 85 / GRAD_SEED_TOK 2.069e8 (min_out price, calibrate from the dry sims) |
+GRAD_SLIP_BPS 2000 | GRAD_MIN_CURVE_SOL 60 (skip near-empty curves) | GRAD_ARM_SEED_SOL 85 / GRAD_SEED_TOK 2.069e8 (min_out price, calibrate from the dry sims) |
 GRAD_PRIORITY_MICRO 2000000 | GRAD_CU_COMPLETE 600000 | GRAD_CU_CRANK 450000 | GRAD_HOLD_S 300 | GRAD_MAX_TRADES 3 |
 GRAD_MAX_LOSS_SOL 0.05 | GRAD_RESERVE_SOL 0.01 | GRAD_ROUTES jito,sender,staked | GRAD_TIP_JITO_SOL / _SENDER_SOL.
 GRAD_SPLIT 1 (12-17 default: ONE Jito bundle, race = crank tx + buy tx, complete = curve tx + crank tx + buy tx;
@@ -82,13 +82,18 @@ def token_amount(raw):
     return int.from_bytes(raw[64:72], "little") if raw and len(raw) >= 72 else None
 
 
-def decide(c, fired, modes, complete_max_sol, curve):
-    """Which trigger (if any) this curve state fires: 'complete', 'race' or None. Pure."""
+def decide(c, fired, modes, complete_max_sol, curve, min_curve_sol=0.0):
+    """Which trigger (if any) this curve state fires: 'complete', 'race' or None. Pure.
+    12-17: curves whose real SOL at completion is under min_curve_sol (GRAD_MIN_CURVE_SOL 60) are skipped: box dry
+    run saw 'completing' curves holding 0.37-0.47 SOL whose pools ended with 0.08 SOL (tokens 161-200x the seed)."""
     if c["complete"]:
-        if "race" in modes and c["real_quote"] > 0 and (curve, "race") not in fired:
+        if ("race" in modes and c["real_quote"] > 0 and c["real_quote"] >= min_curve_sol * 1e9
+                and (curve, "race") not in fired):
             return "race"
         return None
     rem = gc.complete_cost(c, CURVE_FEE_BPS)["with_fee"] / 1e9
+    if c["real_quote"] / 1e9 + rem < min_curve_sol:
+        return None
     if "complete" in modes and 0 < rem <= complete_max_sol and (curve, "complete") not in fired:
         return "complete"
     return None
@@ -135,7 +140,8 @@ class Arm(gp.GradProbe):
 
     def setup(self, modes=("complete", "race"), complete_max_sol=0.5, complete_slip_bps=500, hold_s=300.0,
               reserve_sol=0.01, cu_complete=600_000, cu_crank=450_000, alt=None, pump_g=None, amm_reserved=(),
-              split=False, cu_buy=200_000, cu_curve=200_000):
+              split=False, cu_buy=200_000, cu_curve=200_000, min_curve_sol=0.0):
+        self.min_curve_sol = min_curve_sol
         self.modes, self.complete_max_sol, self.complete_slip_bps = tuple(modes), complete_max_sol, complete_slip_bps
         self.hold_s, self.reserve_sol, self.cu_complete, self.cu_crank = hold_s, reserve_sol, cu_complete, cu_crank
         self.alt, self.pump_g, self.amm_reserved = alt, pump_g, list(amm_reserved or [])
@@ -193,7 +199,7 @@ class Arm(gp.GradProbe):
         c = gc.parse_curve(ev["raw"])
         if not c:
             return
-        mode = decide(c, self.fired, self.modes, self.complete_max_sol, ev["curve"])
+        mode = decide(c, self.fired, self.modes, self.complete_max_sol, ev["curve"], self.min_curve_sol)
         if mode is None:
             return
         self.fired[(ev["curve"], mode)] = t0
@@ -642,13 +648,13 @@ class Arm(gp.GradProbe):
                 reserve_sol=_env("GRAD_RESERVE_SOL", 0.01, float), cu_complete=_env("GRAD_CU_COMPLETE", 600_000, int),
                 cu_crank=_env("GRAD_CU_CRANK", 450_000, int), alt=alt, pump_g=pump_g, amm_reserved=amm_reserved,
                 split=_env("GRAD_SPLIT", 1, int) == 1, cu_buy=_env("GRAD_CU_BUY", 200_000, int),
-                cu_curve=_env("GRAD_CU_CURVE", 200_000, int))
+                cu_curve=_env("GRAD_CU_CURVE", 200_000, int), min_curve_sol=_env("GRAD_MIN_CURVE_SOL", 60.0, float))
         p.start()
         log("[garm] %s | modes %s | complete at <= %.3f SOL left | lookup table %s (%d addresses) | pool migration "
-            "fee %.4f SOL | hold %.0f s | min_out seed %.1f SOL, slip %d bps" % (
+            "fee %.4f SOL | hold %.0f s | min_out seed %.1f SOL, slip %d bps | skip curves < %.0f SOL" % (
                 "ARMED (REAL MONEY)" if p.fire else "DRY RUN (simulates, never sends)", ",".join(p.modes),
                 p.complete_max_sol, "ok" if alt else "NONE", n_alt, pump_g["pool_migration_fee"] / 1e9, p.hold_s,
-                p.seed_sol_lam / 1e9, p.slip_bps))
+                p.seed_sol_lam / 1e9, p.slip_bps, p.min_curve_sol))
         log("[garm] mayhem reserved recipients: pump %d, amm %d | pump user_volume_accumulator %s" % (
             len(pump_g["reserved_recipients"]), len(amm_reserved),
             "exists" if pump_g["uva_exists"] else "missing (complete txs init it)"))

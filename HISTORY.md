@@ -2,6 +2,11 @@
 
 Full dated status history of this repo, moved verbatim out of CLAUDE.md on 2026-11-28 to keep CLAUDE.md small. Newest entries first. Add detailed entries here; keep only a short summary in CLAUDE.md "Current state".
 
+## 2026-12-17 ~03:30 UTC: graduation arm skips near-empty curves (grad_arm md5 4ba68955)
+
+Box dry run after the bundle split: summary 'tokens / expected median 200.76' was real, not a units bug. Per-coin re-sims: 2kXXPTvY 200.76x (curve real SOL 0.47 at the push, pool 0.076 SOL after, mig lag 2 slots, first buy after 0.0001 SOL), HNDUhy6U 161x (curve 0.37 SOL), 6VT4h8rw 0.89x and 8zFNMngi 0.82x (curves ~70-71 SOL, normal), 4Xj26fWm no buy OK. So normal graduations fill at 0.82-0.89 of the 85 SOL seed price behind the winner's buy, inside min_out (0.8x at 2000 bps); the 160-200x ones are near-empty curves that 'complete' with < 0.5 SOL. Fix: `decide(..., min_curve_sol)` / env GRAD_MIN_CURVE_SOL 60 skips race triggers with real SOL < 60 and complete triggers whose real SOL + cost to finish < 60. Test test_decide_skips_near_empty_curves. min_out stays on the fixed seed (0.82-0.89 measured vs 0.8 floor: thin margin, 2 coins).
+
+
 
 
 ### 2026-12-17 ~02:20 UTC: migcheck read: real migrate_v2 = 29 accounts, 2 unknown extras (grad_crank md5 73aa6ce7)
