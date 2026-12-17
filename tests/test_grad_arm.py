@@ -181,3 +181,16 @@ def test_wrong_mint_never_used(tmp_path, monkeypatch):
     r = _rows(tmp_path, "garm")[-1]
     assert r["skip"] == "no mint maps to this curve" and gc.WSOL in r["mints_seen"]
     assert "simulateTransaction" not in http.calls
+
+
+def test_race_not_complete_resims(tmp_path, monkeypatch, capsys):
+    """12-17: race sim 6006 although the push said complete -> curve state before the sim + delayed re-sims."""
+    p, http, routes, mint = _arm(tmp_path, monkeypatch, sim_err={"InstructionError": [4, {"Custom": 6006}]})
+    p.handle({"slot": 9, "curve": http.new_curve(), "raw": _curve_raw(0, 85 * 10 ** 9, complete=True)}, None)
+    r = _rows(tmp_path, "garm")[-1]
+    assert r["mode"] == "race" and r["sim_curve"] == {"slot": None, "exists": False}
+    rs = _rows(tmp_path, "garm_resim")[-1]
+    assert [t["wait_s"] for t in rs["tries"]] == list(ga.RESIM_WAITS) and rs["push_slot"] == 9
+    assert http.calls.count("simulateTransaction") == 1 + len(ga.RESIM_WAITS)
+    ga.summarize(str(tmp_path / "a.jsonl"))
+    assert "6006 (curve not complete) diagnostics: 1" in capsys.readouterr().out

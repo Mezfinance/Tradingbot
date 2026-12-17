@@ -35,6 +35,7 @@ GRAD_MAX_LOSS_SOL 0.05 | GRAD_RESERVE_SOL 0.01 | GRAD_ROUTES jito,sender,staked 
 """
 from __future__ import annotations
 
+import base64
 import json
 import os
 import statistics
@@ -59,6 +60,8 @@ except ImportError:  # pragma: no cover - repo
 
 _env = cp._env
 CURVE_FEE_BPS = 125            # estimate (protocol + creator); the tx caps the spend with max_sol_cost
+NOT_COMPLETE = '"Custom": 6006'   # pump BondingCurveNotComplete in a simulateTransaction err
+RESIM_WAITS = (0.4, 0.8, 2.0)    # seconds between diagnostic re-sims (cumulative 0.4 / 1.2 / 3.2 s)
 STALE_S = 2.0                  # a push that waited longer than this in the queue never fires
 
 
@@ -246,14 +249,16 @@ class Arm(gp.GradProbe):
         tok_ata = cp.ata(self.b.me, info["prog"], info["mint"])
         try:
             pre = self.balance()
-            sim = self.rpc("simulateTransaction", [v["raw"], {
-                "encoding": "base64", "sigVerify": False, "replaceRecentBlockhash": True, "commitment": "processed",
-                "accounts": {"encoding": "base64", "addresses": [self.b.me, tok_ata]}}])
+            rec["sim_curve"] = self.curve_seen(info["curve"])
+            sim = self.simulate(v["raw"], tok_ata)
             rec["sim_route"] = v["route"]
             rec["sim"] = sim_view((sim or {}).get("value") or {}, pre)
+            rec["sim"]["slot"] = ((sim or {}).get("context") or {}).get("slot")
             rec["wallet_sol"] = pre / 1e9
         except Exception as e:     # noqa: BLE001
             rec["sim"] = {"error": repr(e)[:200]}
+        if mode == "race" and NOT_COMPLETE in json.dumps((rec.get("sim") or {}).get("err")):
+            threading.Thread(target=self._resim, args=(mode, info, rec, v, tok_ata), daemon=True).start()
         try:
             rec["pool_existed"] = self.account(info["acc"]["pool"], "processed") is not None
         except Exception:          # noqa: BLE001
@@ -264,6 +269,42 @@ class Arm(gp.GradProbe):
             mode, (info.get("mint") or "")[:8], rec["rem_sol"], (rec["sim"].get("err") or "OK"),
             rec["sim"].get("units"), rec["sim"].get("tokens"), rec["sim"].get("sol_spent"), rec["pool_existed"]))
         threading.Thread(target=self._after, args=(mode, info, rec), daemon=True).start()
+
+    def simulate(self, raw, tok_ata):
+        return self.rpc("simulateTransaction", [raw, {
+            "encoding": "base64", "sigVerify": False, "replaceRecentBlockhash": True, "commitment": "processed",
+            "accounts": {"encoding": "base64", "addresses": [self.b.me, tok_ata]}}])
+
+    def curve_seen(self, curve):
+        """The curve as the RPC node sees it right before the sim (slot, complete, real reserves)."""
+        r = self.rpc("getAccountInfo", [curve, {"encoding": "base64", "commitment": "processed"}]) or {}
+        v = r.get("value")
+        c = gc.parse_curve(base64.b64decode(v["data"][0])) if v else None
+        out = {"slot": (r.get("context") or {}).get("slot"), "exists": bool(v)}
+        if c:
+            out.update(complete=c["complete"], rq=c["real_quote"], rt=c["real_token"])
+        return out
+
+    def _resim(self, mode, info, rec, v, tok_ata):
+        """12-17 diagnostic: race sim said BondingCurveNotComplete although the push said complete. Re-run the same
+        tx a few times: if it turns OK / 'already migrated', the RPC node was behind the push (timing), not a bug."""
+        tries = []
+        for wait in RESIM_WAITS:
+            self.sleep(wait)
+            try:
+                cs = self.curve_seen(info["curve"])
+                sim = self.simulate(v["raw"], tok_ata) or {}
+                sv = sim_view(sim.get("value") or {}, None)
+                tries.append({"wait_s": wait, "curve": cs, "slot": (sim.get("context") or {}).get("slot"),
+                              "err": sv["err"], "crank_noop": sv["crank_noop"], "logs": sv["logs"][:4]})
+            except Exception as e:  # noqa: BLE001
+                tries.append({"wait_s": wait, "error": repr(e)[:200]})
+        self.write({"kind": "garm_resim", "mode": mode, "curve": info["curve"], "mint": info.get("mint"),
+                    "push_slot": rec.get("slot"), "first": rec.get("sim_curve"), "tries": tries})
+        self.log("[garm] RESIM %s push slot %s: %s" % ((info.get("mint") or "")[:8], rec.get("slot"), " | ".join(
+            "%.1fs slot %s complete %s -> %s" % (t["wait_s"], t.get("slot"), (t.get("curve") or {}).get("complete"),
+                                                  "noop" if t.get("crank_noop") else (t.get("err") or "OK"))
+            for t in tries)))
 
     def _after(self, mode, info, rec, our_sig=None):
         """HOLD_S later: pool reserves, would-be sell value of the simulated bag, the pool's first txs."""
@@ -448,7 +489,7 @@ def run(fire, out, log=print, stop=None):  # pragma: no cover - box I/O
 
 
 def summarize(path, out=print):
-    trig, after = [], {}
+    trig, after, resims = [], {}, []
     for line in open(path):
         try:
             r = json.loads(line)
@@ -456,6 +497,8 @@ def summarize(path, out=print):
             continue
         if r.get("kind") in ("garm", "garm_trade"):
             trig.append(r)
+        elif r.get("kind") == "garm_resim":
+            resims.append(r)
         elif r.get("kind") == "garm_after":
             after[(r["curve"], r["mode"])] = r
     if not trig:
@@ -508,6 +551,16 @@ def summarize(path, out=print):
         if fb:
             out("   first buy after the migration: median %.2f SOL, >= 10 SOL in %d of %d pools" % (
                 statistics.median(fb), sum(1 for x in fb if x >= 10), len(fb)))
+    if resims:
+        out("\n== race 6006 (curve not complete) diagnostics: %d" % len(resims))
+        for r in resims[-8:]:
+            f = r.get("first") or {}
+            out("   %s push slot %s | node before sim: slot %s complete %s rq %s | %s" % (
+                (r.get("mint") or "")[:8], r.get("push_slot"), f.get("slot"), f.get("complete"), f.get("rq"),
+                " ; ".join("+%.1fs slot %s complete %s -> %s" % (
+                    t["wait_s"], t.get("slot"), (t.get("curve") or {}).get("complete"),
+                    "noop" if t.get("crank_noop") else json.dumps(t.get("err"))[:30] if t.get("err") else "OK")
+                    for t in r.get("tries") or [])))
     trades = [r for r in trig if r.get("kind") == "garm_trade"]
     if trades:
         out("\n== armed trades %d: landed %d, crank won %d, true net SOL %+.4f" % (

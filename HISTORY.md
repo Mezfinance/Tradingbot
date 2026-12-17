@@ -4,6 +4,10 @@ Full dated status history of this repo, moved verbatim out of CLAUDE.md on 2026-
 
 
 
+### 2026-12-17 ~01:40 UTC: grad_arm race 6006 diagnostics (md5 7143da6a)
+- First trigger after the mint fix: race sim still `[4, Custom 6006]` BondingCurveNotComplete. Not yet known whether the box ran e48de79c or the old file, nor whether the RPC node was behind the processed push.
+- Dry rows now record `sim_curve` (getAccountInfo processed right before the sim: node slot, exists, complete, real reserves) and the sim's context slot. A race 6006 starts a thread that re-simulates the same tx at +0.4 / +1.2 / +3.2 s and writes `garm_resim` (curve state + err + crank no-op per try); `summary` prints the last 8. OK or 'already migrated' on a re-sim = node lag; complete false for good = the push or decode is wrong.
+
 ### 2026-12-17 ~01:30 UTC: grad_arm dry run, all sims failed = wrong mint; fixed (md5 e48de79c)
 - Jerome's first `grad_arm.py summary`: complete 13 triggers / 11 simulated / 0 OK (all `[4, Custom 3012]` = pump curve buy AccountNotInitialized); race 57 / 47 / 0 OK (42 x `[4, Custom 6006]` BondingCurveNotComplete on MigrateV2, 3 x 6027 NotEnoughRemainingAccounts, 1 x pool buy 6040 BuySlippageBelowMinBaseAmountOut, 1 x pool buy 6013 InvalidProtocolFeeRecipient).
 - Cause (code read, consistent with both codes): `_prep` took the first token account owned by the curve as the mint. A curve also owns its WSOL quote ATA, and anyone can open ATAs for it (skips listed USDC EPjF... as 'mint'), so MigrateV2 / curve buy were derived for another (uninitialised or incomplete) curve.
