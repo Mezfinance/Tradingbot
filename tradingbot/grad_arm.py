@@ -69,6 +69,13 @@ except ImportError:  # pragma: no cover - repo
     from tradingbot import grad_crank as gc  # type: ignore
     from tradingbot import grad_curve as gcv  # type: ignore
     from tradingbot import grad_probe as gp  # type: ignore
+try:  # 12-17 local mainnet fork (LiteSVM): curve tx then crank tx, sequentially
+    import grad_fork as gfork  # type: ignore
+except ImportError:  # pragma: no cover - repo
+    try:
+        from tradingbot import grad_fork as gfork  # type: ignore
+    except ImportError:
+        gfork = None
 
 _env = cp._env
 CURVE_FEE_BPS = 125            # estimate (protocol + creator); the tx caps the spend with max_sol_cost
@@ -245,6 +252,7 @@ class Arm(gp.GradProbe):
               split=False, cu_buy=200_000, cu_curve=200_000, min_curve_sol=0.0):
         self.min_curve_sol = min_curve_sol
         self.sim_standin = _env("GRAD_SIM_STANDIN", 1, int) == 1
+        self.sim_fork = _env("GRAD_SIM_FORK", 1, int) == 1     # dry complete: curve tx then crank tx on a local fork
         self.sim_joint = _env("GRAD_SIM_JOINT", 1, int) == 1   # dry complete: curve buy + MigrateV2 in ONE sim   # dry complete sims on a funded stand-in payer
         self._sp_cache = None
         self.modes, self.complete_max_sol, self.complete_slip_bps = tuple(modes), complete_max_sol, complete_slip_bps
@@ -786,6 +794,15 @@ class Arm(gp.GradProbe):
         out["slot"] = (sim.get("context") or {}).get("slot")
         if mode == "complete":
             out["curve_check"] = self._curve_check(b, addr, txs, info, c, me_pre)
+            if getattr(self, "sim_fork", False) and gfork is not None and gfork.available():
+                try:
+                    a = info["acc"]
+                    out["fork"] = gfork.run(self.rpc, addr, [txs[0], txs[1]], min_slot=rec.get("slot"), watch={
+                        "pool": a["pool"], "pool_base": a["pool_base_token_account"],
+                        "pool_quote": a["pool_quote_token_account"], "curve": a["bonding_curve"],
+                        "tok": cp.ata(addr, info["prog"], info["mint"])})
+                except Exception as e:  # noqa: BLE001
+                    out["fork"] = {"ok": False, "error": repr(e)[:160]}
         return out
 
     def _curve_check(self, b, addr, txs, info, c, me_pre):
@@ -1523,6 +1540,35 @@ def summarize(path, out=print):
                                    max([x.get("size") or 0 for x in js])))
             for x in [x for x in js if x.get("err")][-3:]:
                 out("      fail: %s | %s" % (json.dumps(x["err"])[:80], " / ".join(x.get("logs") or [])[:300]))
+            fks = [x["fork"] for x in js if x.get("fork")]
+            if fks:
+                def fk_class(f):
+                    if f.get("error"):
+                        return "fork error"
+                    if f.get("ok") and f.get("pool_created"):
+                        return "POOL CREATED"
+                    t = f.get("txs") or []
+                    if not t:
+                        return "no txs"
+                    i = len(t) - 1
+                    return "%s tx: %s" % (("curve", "crank")[min(i, 1)], (t[-1].get("err") or "?")[:70])
+                fc = Counter(fk_class(f) for f in fks)
+                good = [f for f in fks if f.get("ok") and f.get("pool_created")]
+                out("   FORK (local mainnet copy at >= push slot: curve tx, THEN crank tx): n %d: %s" % (
+                    len(fks), ", ".join("%s %d" % kv for kv in fc.most_common())))
+                out("      created: pool opens %s SOL / %s tokens (median) | our tokens median %s | curve tx CU %s, "
+                    "crank tx CU %s | fork ms median %s" % (
+                        med([f["pool_quote"] / 1e9 for f in good if f.get("pool_quote")]),
+                        med([f["pool_base"] / 1e6 for f in good if f.get("pool_base")]),
+                        med([f["tok"] / 1e6 for f in good if f.get("tok")]),
+                        med([f["txs"][0].get("cu") for f in good if f.get("txs")]),
+                        med([f["txs"][1].get("cu") for f in good if len(f.get("txs") or []) > 1]),
+                        med([f.get("ms") for f in fks if f.get("ms")])))
+                for f in [f for f in fks if not (f.get("ok") and f.get("pool_created"))][-3:]:
+                    t = (f.get("txs") or [{}])[-1]
+                    out("      fail: %s | curve after: complete %s left %s | %s" % (
+                        fk_class(f), f.get("curve_complete"), f.get("curve_left"),
+                        f.get("error") or " / ".join(t.get("logs") or [])[:260]))
             ccs = [x["curve_check"] for x in js if x.get("curve_check")]
             if ccs:
                 post_c = Counter("no post" if not (k.get("post")) else

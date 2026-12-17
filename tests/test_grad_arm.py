@@ -645,7 +645,8 @@ def test_complete_without_pool_buy(tmp_path, monkeypatch):
         ga.summarize(str(tmp_path / "a.jsonl"))
     o = buf.getvalue()
     assert "COMPLETION + MIGRATION in one sim" in o and "first curve sim by trigger" in o and "fires per curve" in o
-    assert "CURVE AFTER OUR BUY" in o
+    assert "CURVE AFTER OUR BUY" in o and "FORK (local mainnet copy" in o
+    assert "fork" in j and "ok" in j["fork"]
     assert r["exp_tokens"] == 10 ** 11 and abs(r["need_sol"] - r["curve_max_cost"]) < 1e-9
     assert not any(rt.sent or rt.bundles for rt in routes)
 
