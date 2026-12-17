@@ -2,6 +2,11 @@
 
 Full dated status history of this repo, moved verbatim out of CLAUDE.md on 2026-11-28 to keep CLAUDE.md small. Newest entries first. Add detailed entries here; keep only a short summary in CLAUDE.md "Current state".
 
+## 2026-12-17 ~20:55 UTC: size sweep read, completers.py, going live
+
+- holdsweep4 (boost, pooled own/none + not-bundled, +1 min): 2.5 SOL +3.1% (+0.08 SOL/trade), 5 SOL +2.4% (+0.12, best SOL/trade), 10 +0.7%, 20 -3.0%, 30 -6.4%; +2 min worse pooled, +30 s ~-0.2%. No-buy pools (n 9) -22%; same-bundle pools after OUR completion unknown (with no-buy pooled 5 SOL ~+0.1%).
+- Jerome: why crank at all, let the bots migrate + big-buy behind our completion? bundlefix had 95/98 same-bundle completions inside the migration bundle, paid by the cranker 27, big buyer 0 (so ~68 by another wallet). `research/creationbuy/completers.py` (md5 4677e152, free) splits those completers (one-off vs repeat wallets). Not run: Jerome 20:52 'let's just go on our completion trade and see what happens', 'the time for thinking and studying is done'. Arm steps sent (1 SOL cap, 3 trades, 60 s hold, 0.3 SOL loss stop). The Jito tip sits on the crank tx, so a failed MigrateV2 sinks the whole bundle (no curve buy, no tip).
+
 ## 2026-12-17 ~20:45 UTC: gradcomplete None-bundle fix (md5 b97a6f30)
 
 Rerun with --bundles: 192 pools took bundlefix ids but 'lookup err' stayed 71, own/none 21. Cause: bundle_kind counted a None bundle id (looked up, tx in no Jito bundle) as a lookup error; bundlefix uses None for 'no bundle'. Now only 'err ...' or a missing lookup is an error, so the 71 move to own/none. Pooled from the boost table (5 SOL): +30 s ~-0.2% mean, +1 min ~+2.4%, +2 min ~+1.1%, +3 min ~+0.8%, +4/+5 min negative; the 21 big-buy-own-bundle pools are better (+1 min +10.3% / +8.6%, +2 min +17.2% / +12.8%), the 71 migration-not-bundled pools ~flat. Rerun to confirm.
