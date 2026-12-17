@@ -1146,7 +1146,9 @@ def shred_summary(trig, lags, smigs, out, med):
                     sum(1 for r in miss if not (r.get("unwatched_cb") or r.get("touches") or r.get("shred_buys_seen")))))
         tch = [r for r in trig if r.get("trigger") == "touch"]
         if tch:
-            progs = Counter(p for r in tch for p in (r.get("touch_progs") or [])[:1])
+            infra = ("ComputeBudget", "Tokenkeg", "TokenzQd", "ATokenGP", "11111111", "Memo")
+            progs = Counter(next((p for p in (r.get("touch_progs") or []) if not p.startswith(infra)), "none")
+                            for r in tch)     # first non-infra program = the router (12-17: Tokenkeg was shown)
             out("   race fired on CPI touches %d (speculative), shred pos med %s, ms into slot med %s | top program: %s"
                 % (len(tch), med([r.get("shred_pos") for r in tch]), med([r.get("shred_ms") for r in tch]),
                    ", ".join("%s %d" % (k[:8], v) for k, v in progs.most_common(4))))

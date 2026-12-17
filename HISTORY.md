@@ -2,6 +2,10 @@
 
 Full dated status history of this repo, moved verbatim out of CLAUDE.md on 2026-11-28 to keep CLAUDE.md small. Newest entries first. Add detailed entries here; keep only a short summary in CLAUDE.md "Current state".
 
+## 2026-12-17 ~07:05 UTC: first CPI-touch summary (grad_arm md5 348504a5)
+
+Box 30 min after the runner + grad_arm restarts: missed, why = first WS push already complete 2 (final buy jumped past the ~10.8 SOL window) | completing buy top-level in shreds but curve unwatched 3 | CPI touches seen 2 | nothing in shreds 0; race fired on CPI touches 1 (top program shown as Tokenkeg = the first top-level program, i.e. a token instruction, not the router); migrations on watched curves 40, 3 after our shred trigger (median 326 slots / 70 s later). Fix: the summary now names the first non-infra top-level program (skips ComputeBudget / Token / Token-2022 / ATA / System / Memo). Display only; no restart needed.
+
 ## 2026-12-17 ~05:20 UTC: shred complete predictions no longer chained (grad_arm md5 3b6c6898)
 
 Jerome's 05:11 box summary (pre-cb4814d, ~50 min): race 13 triggers (4 from shreds); slot position 6 of 8 races = migration the very next tx after the completing buy in the same slot (completer's own bundle), 2 of 8 migrated a slot later; buy behind the winner re-sims 0.99x expected; big first buy (>= 10 SOL) in 1 of 12 pools. Complete 5 triggers: the 2 from WS simmed OK (SOL spent 0.438 / 0.349 vs estimate 0.448 / 0.459, tokens 1.08e12 / 1.11e12), dry +5 min 1 win 1 loss, +0.22 SOL total; the 2 from shreds simmed 6002 TooMuchSolRequired with the node's curve at rt 5.2e13 / 1.4e13 raw (~25 / ~5.5 SOL left) vs our predicted 0.25 / 0.14 SOL: grad_arm chained every forwarded buy into cstate (shreds include failed and never-landed txs, sells are not forwarded), so the prediction drifted far below the real curve. Fix: each shred buy is predicted on the last WS state only, cstate is WS-only. 6005 on complete re-sims = another bot completed it first.
