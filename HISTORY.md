@@ -2,6 +2,10 @@
 
 Full dated status history of this repo, moved verbatim out of CLAUDE.md on 2026-11-28 to keep CLAUDE.md small. Newest entries first. Add detailed entries here; keep only a short summary in CLAUDE.md "Current state".
 
+## 2026-12-17 ~23:30 UTC: ride trade 93KwZ3ew read-out (ridepool.py)
+
+First ride trade with GRAD_RIDE_HOLD_S=120: 93KwZ3ew, buy ~0.73 SOL (cap 0.728), migration by 9C4nRvhh seen in shreds 0.008 s after our landing (slot 482786381), our fan-out sell landed slot 482786937 (~556 slots after the migration, ~3.7 min: hold 120 s + sell time, unexplained), true net -0.4399 SOL. Loss cap (start balance re-read at each restart - last balance >= 0.3 SOL) blocks new trades; Jerome killed the run. Its garm_ride_after row had none of the ride_states fields (exception or ride_error, unread). New read-only `deploy/box-patches/ridepool.py` (md5 d149b517): prints the trade's raw after/shred_mig rows, every pool tx from the migration to our sell (Helius getTransactionsForAddress full, asc, blockTime window), bag value after each (constant product with boost, before fees), marks at +0/30/60/90/120 s, net SOL per payer. Results pending.
+
 ## 2026-12-17 ~23:15 UTC: ride hold shown at start
 
 Jerome re-armed with GRAD_RIDE_HOLD_S=120 and read '[gprobe] ARMED ... sell at landed+3 slots' as the hold. That banner is GradProbe's (old snipe mode, sell_after_slots); ride reads only self.ride_hold_s (from_env_arm, GRAD_RIDE_HOLD_S) in `_ride_hold_and_sell`. New start line '[garm] RIDE: wait W s | HOLD H s after a bot's migration ...'. Self-migrate hold: built locally, Jerome said 'hold off', not pushed (kept in a local git stash). grad_arm md5 5cd407f6.
