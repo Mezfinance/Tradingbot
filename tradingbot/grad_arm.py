@@ -127,6 +127,7 @@ RIDE_WAIT_S = 180.0
 RIDE_SELL_MAX_S = 20.0         # fan-out sell: resend 50 ms, fresh tx + Jito each new slot at 2x fee (cap 8x)
 RIDE_CRANK_MAX_S = 30.0        # self-crank bundle resent each slot for this long, then plain fan-out sells
 RIDE_JITO_GAP_S = 1.0          # Jito default rate limit ~1 req/s per IP
+RIDE_MIN_SOL = 0.05           # 12-17: skip dust ride completions (fees > any gain); GRAD_RIDE_MIN_SOL
 RIDE_SENDER_TIP = 5_000        # lamports, Helius Sender swqos_only minimum
 RIDE_BUY_RESEND_S = 3.0        # ride curve buy resent to staked + Sender every 50 ms until it lands or this long
 WATCH_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "grad-watched.txt")
@@ -337,6 +338,7 @@ class Arm(gp.GradProbe):
         self.migs: dict[str, dict] = {}          # curve -> first migration seen in shreds (ride mode)
         self.ride_watch_s = RIDE_WATCH_S
         self.ride_wait_s, self.ride_sell_max_s, self.ride_crank_max_s = RIDE_WAIT_S, RIDE_SELL_MAX_S, RIDE_CRANK_MAX_S
+        self.ride_min_sol = RIDE_MIN_SOL
         return self
 
     # websocket thread: queue only (+ remember the curve's state for the shred trigger, queue a prep-ahead)
@@ -771,6 +773,10 @@ class Arm(gp.GradProbe):
                     "nonce": False, "bundle": True, "pool": info["acc"]["pool"]})
         if not variants:
             return self._skip(rec, "no bundle route (GRAD_ROUTES needs jito) or a tx over %d bytes" % gc.TX_LIMIT)
+        if mode == "ride" and meta.get("curve_max_cost", 1.0) < self.ride_min_sol:
+            # 12-17 first live ride: a dust completion (15k tokens) lost -0.0047 SOL in fees, no upside
+            return self._skip(rec, "ride: completion costs %.4f < GRAD_RIDE_MIN_SOL %.3f (dust)" % (
+                meta.get("curve_max_cost", 0.0), self.ride_min_sol))
         if not self.fire:
             return self._dry_bundle(mode, info, rec, variants[0], c)
         why = self._armed_block(rec, meta["need_sol"] + fee_sol + self.reserve_sol)
@@ -1612,6 +1618,11 @@ class Arm(gp.GradProbe):
                 rec["landed"] = None
             tokens = self._token_balance(tok_acct)
             rec["tokens"] = tokens
+            if not tokens:
+                # 12-17 Jerome's live run: ride trades that land with no bag (e.g. 6002: the shred buy we predicted
+                # on hadn't landed ahead of ours; ~0.0005 SOL) don't use up GRAD_MAX_TRADES (the loss cap counts them)
+                self.trades -= 1
+                rec["trade_counted"] = False
             if tokens:
                 t_land = self.clock()
                 cab = self._ride_curve_after(info, rec.get("landed_slot"))
@@ -1739,6 +1750,7 @@ class Arm(gp.GradProbe):
         p.touch_race_sol = _env("GRAD_TOUCH_RACE_SOL", TOUCH_RACE_SOL, float)
         p.ride_watch_s = _env("GRAD_RIDE_WATCH_S", RIDE_WATCH_S, float)
         p.ride_wait_s = _env("GRAD_RIDE_WAIT_S", RIDE_WAIT_S, float)
+        p.ride_min_sol = _env("GRAD_RIDE_MIN_SOL", RIDE_MIN_SOL, float)
         p.ride_sell_max_s = _env("GRAD_RIDE_SELL_MAX_S", RIDE_SELL_MAX_S, float)
         p.ride_crank_max_s = _env("GRAD_RIDE_CRANK_MAX_S", RIDE_CRANK_MAX_S, float)
         p.start()

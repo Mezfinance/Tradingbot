@@ -13,6 +13,8 @@ from tradingbot import grad_arm as ga  # noqa: E402
 from tradingbot import grad_crank as gc  # noqa: E402
 from tests.test_creation_probe import _glob_raw  # noqa: E402
 
+ga.RIDE_MIN_SOL = 0.0   # test curves complete for tiny amounts; the dust floor has its own test
+
 WA = "39azUYFWPz3VHgKCf3VChUwbpURdCHRxjWVowf5jUJjg"
 
 
@@ -875,3 +877,13 @@ def test_decide_ride():
     c = gc.parse_curve(_curve_raw(10 ** 11, 84 * 10 ** 9))
     assert ga.decide(c, {}, ("ride",), 0.5, "C") == "ride"
     assert ga.decide(c, {("C", "ride"): 1}, ("ride",), 0.5, "C") is None
+
+
+def test_ride_dust_floor_and_no_bag_not_counted(tmp_path, monkeypatch):
+    """12-17 live: dust completions skipped (GRAD_RIDE_MIN_SOL); a landing with no bag doesn't use a trade."""
+    p, http, routes, mint, bal = _ride_armed(tmp_path, monkeypatch)
+    p.ride_min_sol = 1000.0
+    p.handle({"slot": 9, "curve": ga.curve_of(mint), "raw": _curve_raw(10 ** 11, 84 * 10 ** 9)}, None)
+    r = [x for x in _rows(tmp_path, "garm") if x.get("mode") == "ride"][-1]
+    assert "dust" in (r.get("skip") or r.get("why") or json.dumps(r))
+    assert p.trades == 0
