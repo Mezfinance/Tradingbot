@@ -424,7 +424,7 @@ def cmd_selftest(args):
     fails = 0
     last = None
     for it in items:
-        tx = p.rpc("getTransaction", [it, {"encoding": "json", "maxSupportedTransactionVersion": 0,
+        tx = p.rpc("getTransaction", [it, {"encoding": "json", "maxSupportedTransactionVersion": 1,
                                            "commitment": "confirmed"}])
         if not tx:
             print(f"{it[:12]}: no transaction")
@@ -675,6 +675,23 @@ def cmd_alt(args):
     return 1
 
 
+def oldest_sigs(rpc, addr, max_pages=20):
+    """Page getSignaturesForAddress back (before cursor) to the address's real
+    oldest signatures. Returns (sigs oldest first, total seen, reached_start).
+    A busy pool has > 1000 sigs; one page never reaches its migration."""
+    allp, before = [], None
+    for _ in range(max_pages):
+        opt = {"limit": 1000, "commitment": "confirmed"}
+        if before:
+            opt["before"] = before
+        page = rpc("getSignaturesForAddress", [addr, opt]) or []
+        allp += page
+        if len(page) < 1000:
+            return list(reversed(allp)), len(allp), True
+        before = page[-1]["signature"]
+    return list(reversed(allp)), len(allp), False
+
+
 def _migrate_ix_accounts(tx):
     """Every pump migrate_v2 ix (top-level or inner/CPI) in a getTransaction json result -> account lists."""
     msg = tx["transaction"]["message"]
@@ -742,13 +759,13 @@ def cmd_migcheck(args):
             print(f"cannot read {path}")
             return 1
         for pool in pools[-n:]:
-            ss = p.rpc("getSignaturesForAddress", [pool, {"limit": 1000, "commitment": "confirmed"}]) or []
-            ok = [x["signature"] for x in reversed(ss) if not x.get("err")][:3]
-            print(f"pool {pool[:8]}: {len(ss)} sigs, checking oldest {len(ok)}")
+            ss, total, full = oldest_sigs(p.rpc, pool)
+            ok = [x["signature"] for x in ss if not x.get("err")][:3]
+            print(f"pool {pool[:8]}: {total} sigs{'' if full else ' (page cap hit, NOT the real oldest)'}, checking oldest {len(ok)}")
             sigs += ok
     seen_counts = {}
     for sig in sigs:
-        tx = p.rpc("getTransaction", [sig, {"encoding": "json", "maxSupportedTransactionVersion": 0,
+        tx = p.rpc("getTransaction", [sig, {"encoding": "json", "maxSupportedTransactionVersion": 1,
                                             "commitment": "confirmed"}])
         if not tx:
             print(f"{sig[:12]}: no transaction")

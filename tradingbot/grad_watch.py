@@ -387,7 +387,7 @@ def make_fetch_tx(rpc_url, timeout=10, max_tries=12):
         first = None
         for i, sig in enumerate(cands[:max_tries]):
             tx = call("getTransaction", [sig, {"encoding": "json", "commitment": "confirmed",
-                                               "maxSupportedTransactionVersion": 0}])
+                                               "maxSupportedTransactionVersion": 1}])
             if not tx:
                 continue
             first = first or tx

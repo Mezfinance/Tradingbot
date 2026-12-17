@@ -350,9 +350,10 @@ class Arm(gp.GradProbe):
                 if sol_spent is not None:
                     out["net_sol"] = round(val - sol_spent, 6)
                     out["net_pct"] = round(100 * (val - sol_spent) / sol_spent, 2) if sol_spent > 0 else None
-        sigs = self.rpc("getSignaturesForAddress", [st["addr"], {"limit": 1000, "commitment": "confirmed"}]) or []
-        oldest = [s["signature"] for s in reversed(sigs)][:4]
-        txs = [self.rpc("getTransaction", [s, {"encoding": "json", "maxSupportedTransactionVersion": 0,
+        sigs, _n, full = gc.oldest_sigs(self.rpc, st["addr"])
+        oldest = [s["signature"] for s in sigs][:4]
+        out["pool_sigs_reached_start"] = full
+        txs = [self.rpc("getTransaction", [s, {"encoding": "json", "maxSupportedTransactionVersion": 1,
                                                "commitment": "confirmed"}]) for s in oldest]
         first = pool_first_txs(txs, st["addr"])
         out["first_txs"] = first
@@ -434,7 +435,7 @@ class Arm(gp.GradProbe):
 
     def _crank_result(self, sig):
         for _ in range(10):
-            tx = self.rpc("getTransaction", [sig, {"encoding": "json", "maxSupportedTransactionVersion": 0,
+            tx = self.rpc("getTransaction", [sig, {"encoding": "json", "maxSupportedTransactionVersion": 1,
                                                    "commitment": "confirmed"}])
             if tx:
                 logs = " ".join((tx.get("meta") or {}).get("logMessages") or []).lower()

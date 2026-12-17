@@ -4,6 +4,10 @@ Full dated status history of this repo, moved verbatim out of CLAUDE.md on 2026-
 
 
 
+### 2026-12-17 ~02:15 UTC: migcheck crash fix: v1 transactions + paging to the real oldest sigs (grad_crank md5 0c6b645f, grad_arm md5 fdd42cc1)
+
+Jerome's first migcheck run died on getTransaction -32015 "Transaction version (1) is not supported" (Solana v1 transactions now land; our calls asked for max version 0). Every getTransaction in grad_crank / grad_arm / grad_probe / grad_watch / creation_probe now passes maxSupportedTransactionVersion 1. Five of six pools showed exactly 1,000 signatures, so one getSignaturesForAddress page never reached the migration: new `grad_crank.oldest_sigs` pages back with the before cursor (up to 20 pages = 20k sigs) and says when the cap was hit; migcheck and grad_arm pool_report (garm_after first txs) use it, pool_report logs pool_sigs_reached_start. Our own sends are MessageV0 and the box sims of them already ran (they returned program errors such as 6027), so v0 sends are still accepted. Test `test_oldest_sigs_pages_back`.
+
 ### 2026-12-17 ~02:05 UTC: grad_crank migcheck for MigrateV2 6027 (md5 6842c600)
 - First summary after the 02:00 fixes (1 race trigger): sim `[4, Custom 6027]` NotEnoughRemainingAccounts on MigrateV2, coin normal (not mayhem, not cashback). The pump IDL lists 27 named accounts for migrate_v2 and no remaining accounts; the 12-17 selftest compared only those 27 ("ALL 26 MATCH", user excluded), so any trailing accounts on real migrations were never looked at.
 - `grad_crank.py migcheck [grad-arm.jsonl] [N]` (or SIGs): for the last N pools in the arm's rows, reads the pool's oldest txs, finds the winning migrate_v2 (top-level or inner/CPI), prints its account count, our derived 27 vs real, and each extra account with a label from known PDAs (pump sharing_config / holder_rewards / mayhem_state / guessed bonding_curve_v2 seeds, fee configs, creator vaults, programs), owner and lamports. Next: append the extras the real txs carry (if derivable from the mint) to `migrate_ix`.

@@ -392,7 +392,7 @@ class GradProbe:
         try:
             self.sleep(2.0)
             blk = self.rpc("getBlock", [landed["slot"], {"encoding": "json", "transactionDetails": "accounts",
-                                                         "maxSupportedTransactionVersion": 0, "rewards": False,
+                                                         "maxSupportedTransactionVersion": 1, "rewards": False,
                                                          "commitment": "confirmed"}]) or {}
             touch = []
             for i, t in enumerate(blk.get("transactions") or []):

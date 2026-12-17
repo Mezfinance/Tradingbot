@@ -212,3 +212,21 @@ def test_migrate_ix_accounts_top_and_inner():
     assert [(w, len(a)) for w, a in got] == [("top", 29), ("inner", 27)]
     mint = keys[2]
     assert len(gc.label_candidates(mint, keys[5])) >= 19
+
+
+def test_oldest_sigs_pages_back():
+    from tradingbot import grad_crank as gc
+    data = [{"signature": f"s{i}"} for i in range(2500)]  # newest first
+    calls = []
+
+    def rpc(method, params):
+        opt = params[1]
+        calls.append(opt.get("before"))
+        start = 0 if not opt.get("before") else int(opt["before"][1:]) + 1
+        return data[start:start + opt["limit"]]
+
+    sigs, total, full = gc.oldest_sigs(rpc, "X")
+    assert full and total == 2500 and len(calls) == 3
+    assert sigs[0]["signature"] == "s2499"
+    sigs, total, full = gc.oldest_sigs(rpc, "X", max_pages=2)
+    assert not full and total == 2000

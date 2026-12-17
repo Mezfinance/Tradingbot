@@ -690,7 +690,7 @@ class CreationProbe:
         try:
             self.sleep(2.0)
             blk = self.rpc("getBlock", [landed["slot"], {"encoding": "json", "transactionDetails": "accounts",
-                                                         "maxSupportedTransactionVersion": 0, "rewards": False,
+                                                         "maxSupportedTransactionVersion": 1, "rewards": False,
                                                          "commitment": "confirmed"}]) or {}
             txs = blk.get("transactions") or []
             rec["block_txs"] = len(txs)
