@@ -47,3 +47,13 @@ def test_failure_stops_and_reports():
     r = gf.run(rpc, str(a), [t1, t3, t1])
     assert not r["ok"] and len(r["txs"]) == 2 and r["txs"][1]["err"]
     assert any("insufficient" in ln for ln in r["txs"][1]["logs"])
+
+
+def test_fund_lamports_tops_up_payer_on_fork_only():
+    a, b = Keypair().pubkey(), Keypair().pubkey()
+    rpc, _ = _rpc(a)                                     # payer holds 10 SOL
+    t = [transfer(TransferParams(from_pubkey=a, to_pubkey=b, lamports=50 * 10 ** 9))]
+    assert not gf.run(rpc, str(a), [t])["ok"]
+    r = gf.run(rpc, str(a), [t], fund_lamports=60 * 10 ** 9, watch={"pool": str(b)})
+    assert r["ok"] and r["funded_to"] == 60 * 10 ** 9
+    assert r["pool_existed_before"] is False and r["pool_created"] is True

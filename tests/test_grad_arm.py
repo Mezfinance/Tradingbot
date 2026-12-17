@@ -318,9 +318,20 @@ def test_bundle_ixs_split():
 
 def test_dry_bundle_race_and_complete(tmp_path, monkeypatch, capsys):
     p, http, routes, mint = _arm_split(tmp_path, monkeypatch)
+    seen = {}
+    if ga.gfork is not None:
+        def fake_run(rpc, payer, txs, min_slot=None, watch=None, clock_ts=None, fund_lamports=None):
+            seen.update(n=len(txs), fund=fund_lamports, payer=payer, slot=min_slot)
+            return {"ok": True, "txs": [{"ok": True, "cu": 1}, {"ok": True, "cu": 2}], "pool_existed_before": False,
+                    "pool_created": True, "tok_before": 0, "tok": 100, "pool_quote": 90 * 10 ** 9, "ms": 5}
+        monkeypatch.setattr(ga.gfork, "run", fake_run)
+        monkeypatch.setattr(ga.gfork, "available", lambda: True)
     p.handle({"slot": 9, "curve": http.new_curve(), "raw": _curve_raw(0, 85 * 10 ** 9, complete=True)}, None)
     r = _rows(tmp_path, "garm")[-1]
     assert r["mode"] == "race" and r["bundle"] and set(r["sizes"]) == {"jito:crank", "jito:buy"}
+    if ga.gfork is not None:                                    # 12-17 race fork: crank tx then buy tx, funded
+        assert seen["n"] == 2 and seen["slot"] == 9 and seen["fund"] >= int(p.sol * 1e9)
+        assert r["race_fork"]["tokens"] == 100 and r["race_fork"]["tok_vs_exp"] is not None
     assert [x["tx"] for x in r["sims"]] == ["crank", "buy"] and r["sim"]["tx"] == "crank"
     rs = _rows(tmp_path, "garm_resim")[-1]
     assert rs["bundle"] and len(rs["tries"]) == len(ga.RESIM_WAITS) and rs["buy_tokens"] == 123_456
@@ -335,6 +346,8 @@ def test_dry_bundle_race_and_complete(tmp_path, monkeypatch, capsys):
     ga.summarize(str(tmp_path / "a.jsonl"))
     out = capsys.readouterr().out
     assert "BUNDLE first sims" in out and "buy tx OK on a re-sim in 1 of 1" in out
+    if ga.gfork is not None:
+        assert "RACE FORK (local mainnet copy" in out and "WE MIGRATED + bought 1" in out
 
 
 def test_armed_bundle_sends_one_bundle(tmp_path, monkeypatch):

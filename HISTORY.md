@@ -5,6 +5,25 @@ Full dated status history of this repo, moved verbatim out of CLAUDE.md on 2026-
 ## 2026-12-17 ~20:30 UTC: bitget-recon shows Bitget funding (trader md5 1cf4ca53)
 
 Jerome's recon dry run (69 trades): book net -478.23, Bitget netProfit -492.44 (diff -14.22). Moves are mostly a little better on Bitget; the gap sits in ~9 trades where Bitget's net is far below pnl - fees (BABY 12-11 16:15 -4.49 move / -14.72 net, NATGAS, BARD same batch, CFG and MIRA 12-15 08:15, EVAA and IOTX 12-11 12:15), all on multi-coin settlements. Suspect: Bitget's netProfit includes totalFunding, and shorts opened at T+1 s were charged the settlement when Bitget processed it after our entry (negative funding = shorts pay). recon now prints Bitget fees, FUNDING, residual netProfit - (pnl + fees + funding), position open time - T, Bitget size / book qty, and lists '*' rows with the reason; --apply also writes funding. Hold --apply until the rerun shows the cause.
+## 2026-12-17 ~20:40 UTC: race fork + completion hold sweep (grad_arm 3584b6f4, grad_fork b5d32731, gradcomplete dec16601, gradcheck 59f17065)
+
+Jerome 20:07 asked whether the fork test covers the race side ('I do plan to arm the race side too'). It didn't: only
+complete fires ran the fork. Now race fires run it too: `_race_fork` = crank tx THEN buy tx on a local mainnet copy at
+>= the push slot, real wallet as payer, topped up on the FORK ONLY to the buy + 0.1 SOL (`grad_fork.run(...,
+fund_lamports=)`; nothing is sent). Row `race_fork`: ok, pool_existed_before (a rival had already migrated at the fork
+slot -> our crank no-op, buy behind the winner), tokens / tok_vs_exp vs min_out, CU per tx, pool after. grad_fork
+also reads every watched account BEFORE the first tx (`*_before` keys). Summary 'RACE FORK (local mainnet copy ...)'
+line per class (WE MIGRATED + bought / buy behind a rival / crank or buy tx error / fork error), tokens / expected,
+below min_out count, fail lines. GRAD_SIM_FORK 0 turns off both modes.
+
+Jerome 20:08: test completion holds up to 5 min ('the shorter the hold, the more of these we can do').
+gradcomplete.py `--flows flows-grad2.jsonl` (FREE) = hold sweep at slot holds C+1..C+400 (~0.4..160 s) from the
+fetch_grad per-tx reserves (first ~180 s after the migration), plus minute holds from grbase x1..x5; one table per
+size and pricing (vault / vault + boost) split by first-buy bundle class (same-bundle rows optimistic: that bundle
+fails when we complete). gradcheck `--baseline grbase.jsonl --base-min 1,2,3,4` (ON CHAIN, 10 credits per pool per
+minute, ~8k credits for 199 pools, atomic rewrite every 20 pools, resumes) adds the minute reserves the flows window
+can't reach. Results pending (Jerome runs on hx). test_dry_complete_sims_curve_on_funded_standin is flaky in a full
+test_grad_arm run (1 in ~4, before and after this change: background writer thread), passes alone.
 
 ## 2026-12-17 ~20:20 UTC: live Bitget fills booked at the exact fill VWAP + bitget-recon
 

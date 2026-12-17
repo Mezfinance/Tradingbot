@@ -735,6 +735,11 @@ class Arm(gp.GradProbe):
                 if j:
                     rec["sims"].append(j)
                     rec["joint"] = j
+            if mode == "race" and getattr(self, "sim_fork", False) and gfork is not None and gfork.available():
+                try:
+                    rec["race_fork"] = self._race_fork(info, rec)
+                except Exception as e:  # noqa: BLE001
+                    rec["race_fork"] = {"ok": False, "error": repr(e)[:160]}
             rec["wallet_sol"] = pre / 1e9
         except Exception as e:     # noqa: BLE001
             rec["sim"] = {"error": repr(e)[:200]}
@@ -804,6 +809,26 @@ class Arm(gp.GradProbe):
                 except Exception as e:  # noqa: BLE001
                     out["fork"] = {"ok": False, "error": repr(e)[:160]}
         return out
+
+    def _race_fork(self, info, rec):
+        """12-17 Jerome ('I do plan to arm the race side too'): the race bundle's txs are simmed ALONE on the RPC
+        node, so our MigrateV2 sims 6006 until the node sees the completion and our pool buy can only be simmed
+        after a rival migrated. This runs crank tx THEN buy tx on a local mainnet copy (grad_fork) at >= the push
+        slot, our real wallet as payer, topped up ON THE FORK ONLY to the buy + 0.1 SOL. pool_existed_before = a
+        rival had already migrated at the fork slot (our crank is then a no-op, the buy lands behind the winner);
+        tokens = our token account after - before, compared with exp_tokens / min_out."""
+        txs, meta = self.build_bundle("race", None, info, None)
+        a = info["acc"]
+        tok = cp.ata(self.b.me, info["prog"], info["mint"])
+        f = gfork.run(self.rpc, self.b.me, [txs[0], txs[1]], min_slot=rec.get("slot"),
+                      fund_lamports=int((meta["need_sol"] + 0.1) * 1e9), watch={
+                          "pool": a["pool"], "pool_base": a["pool_base_token_account"],
+                          "pool_quote": a["pool_quote_token_account"], "curve": a["bonding_curve"], "tok": tok})
+        got = (f.get("tok") or 0) - (f.get("tok_before") or 0)
+        f["tokens"] = got if f.get("ok") else None
+        f["exp_tokens"], f["min_out"] = meta.get("exp_tokens"), meta.get("min_out")
+        f["tok_vs_exp"] = round(got / meta["exp_tokens"], 4) if f.get("ok") and meta.get("exp_tokens") else None
+        return f
 
     def _curve_check(self, b, addr, txs, info, c, me_pre):
         """12-17 (joint sim: our curve buy passes, our MigrateV2 then fails 6006 BondingCurveNotComplete in 13 of 26):
@@ -1486,6 +1511,39 @@ def summarize(path, out=print):
                  if s.get("tokens") and r.get("exp_tokens") and not s.get("err") and mode == "race"]
         out("   sim SOL spent median %s | crank no-op in OK sims %d | race: sim tokens / expected median %s" % (
             med([s["sol_spent"] for s in ok]), sum(1 for s in ok if s.get("crank_noop")), med(ratio)))
+        rfs = [r["race_fork"] for r in rs if isinstance(r.get("race_fork"), dict)]
+        if rfs:
+            def rf_class(f):
+                if f.get("error"):
+                    return "fork error"
+                t = f.get("txs") or []
+                if f.get("ok"):
+                    return ("buy behind a rival (pool existed at fork slot)" if f.get("pool_existed_before")
+                            else "WE MIGRATED + bought")
+                if not t:
+                    return "no txs"
+                return "%s tx: %s" % (("crank", "buy")[min(len(t) - 1, 1)], (t[-1].get("err") or "?")[:70])
+            rc = Counter(rf_class(f) for f in rfs)
+            out("   RACE FORK (local mainnet copy at >= push slot: crank tx, THEN buy tx): n %d: %s" % (
+                len(rfs), ", ".join("%s %d" % kv for kv in rc.most_common())))
+            for lab, sel in (("we migrated", False), ("behind a rival", True)):
+                g = [f for f in rfs if f.get("ok") and bool(f.get("pool_existed_before")) == sel]
+                if g:
+                    out("      %s: n %d | tokens / expected median %s (min_out %.2fx) | below min_out %d | crank CU %s, "
+                        "buy CU %s | pool after %s SOL | fork ms %s" % (
+                            lab, len(g), med([f["tok_vs_exp"] for f in g if f.get("tok_vs_exp") is not None]),
+                            (g[0]["min_out"] / g[0]["exp_tokens"]) if g[0].get("min_out") and g[0].get("exp_tokens")
+                            else 0, sum(1 for f in g if f.get("tokens") is not None and f.get("min_out")
+                                        and f["tokens"] < f["min_out"]),
+                            med([f["txs"][0].get("cu") for f in g if f.get("txs")]),
+                            med([f["txs"][1].get("cu") for f in g if len(f.get("txs") or []) > 1]),
+                            med([f["pool_quote"] / 1e9 for f in g if f.get("pool_quote")]),
+                            med([f.get("ms") for f in g if f.get("ms")])))
+            for f in [f for f in rfs if not f.get("ok")][-3:]:
+                t = (f.get("txs") or [{}])[-1]
+                out("      fail: %s | pool existed before %s | curve before: complete %s left %s | %s" % (
+                    rf_class(f), f.get("pool_existed_before"), f.get("curve_complete_before"),
+                    f.get("curve_left_before"), f.get("error") or " / ".join(t.get("logs") or [])[:260]))
         aa = [after.get((r["curve"], mode)) for r in rs if not (r.get("sim") or {}).get("err") and r.get("sim")]
         aa = [a for a in aa if a]
         nets = [a.get("net_pct") for a in aa if a.get("net_pct") is not None]
