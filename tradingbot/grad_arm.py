@@ -1,0 +1,522 @@
+"""Graduation crank, TRIGGERS + ARMED mode (12-17, Jerome: race the crank AND complete curves ourselves, "we can do
+both"). REAL MONEY only with --fire AND env CONFIRM=1. Without both (the default) it is a DRY RUN: on every trigger it
+builds and signs the real transactions (real wallet, real durable nonce, real lookup table), SIMULATES one of them on
+chain (simulateTransaction, sigVerify off, nothing sent) and HOLD_S later reads what the pool did, so the log shows
+whether each trade would have worked and roughly what it would have made.
+
+Own process with its own Helius websocket (same curve subscription as grad_curve.py: BondingCurve accounts with
+< ~1.8 SOL left, pushed at `processed`). No runner restart, the shred proxy is untouched. Two triggers per curve,
+each at most once:
+  * complete  curve NOT complete and the SOL to buy the rest (fee incl.) <= GRAD_COMPLETE_MAX_SOL:
+              ONE tx = completing curve buy (amount = remaining real_token, partial_fill, max_sol_cost = estimate +
+              GRAD_COMPLETE_SLIP_BPS) + MigrateV2 + our pool buy of GRAD_SOL. Atomic: if anyone completes the curve
+              first, our curve buy fails and the whole tx fails (fees only).
+  * race      curve complete and its real SOL still in it (not migrated yet): ONE tx = MigrateV2 + our pool buy.
+              If someone migrated first, MigrateV2 is a no-op success and our buy runs behind the winner's big buy;
+              min_out (expected tokens at the seed price - GRAD_SLIP_BPS) is what makes that tx fail instead.
+Every route signs the same instruction list on the same durable nonce (so at most one version lands, only its tip
+is paid): jito (bundle of the one tx, Jito tip inside), sender (Helius Sender tip inside), staked (no tip).
+
+Armed: one trade at a time, GRAD_MAX_TRADES, GRAD_MAX_LOSS_SOL (wallet vs start), wallet must cover the trade +
+GRAD_RESERVE_SOL, halt file grad.halt beside this file. After landing: crank won? (our tx's logs: MigrateV2 did the
+migration vs 'already migrated'), sell the whole balance GRAD_HOLD_S (300) later, then the pool's first txs (who
+migrated, did a big buy follow) and true net from the wallet balance.
+
+Rows (grad-arm.jsonl): kind 'garm' per trigger (timings, sizes per route, expected tokens / min_out, sim result:
+err, units, SOL spent, tokens out, crank no-op), kind 'garm_after' HOLD_S later (pool reserves, would-be sell value,
+dry net, the pool's first txs with SOL in), kind 'garm_trade' per armed trade.
+
+    python grad_arm.py run [--fire] [--out grad-arm.jsonl]      dry unless --fire AND CONFIRM=1
+    python grad_arm.py summary [grad-arm.jsonl]
+Env: GRAD_MODES complete,race | GRAD_COMPLETE_MAX_SOL 0.5 | GRAD_COMPLETE_SLIP_BPS 500 | GRAD_SOL 0.05 |
+GRAD_SLIP_BPS 2000 | GRAD_ARM_SEED_SOL 85 / GRAD_SEED_TOK 2.069e8 (min_out price, calibrate from the dry sims) |
+GRAD_PRIORITY_MICRO 2000000 | GRAD_CU_COMPLETE 600000 | GRAD_CU_CRANK 450000 | GRAD_HOLD_S 300 | GRAD_MAX_TRADES 3 |
+GRAD_MAX_LOSS_SOL 0.05 | GRAD_RESERVE_SOL 0.01 | GRAD_ROUTES jito,sender,staked | GRAD_TIP_JITO_SOL / _SENDER_SOL.
+"""
+from __future__ import annotations
+
+import json
+import os
+import statistics
+import sys
+import threading
+import time
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+if HERE not in sys.path:
+    sys.path.insert(0, HERE)
+
+try:  # box-flat
+    import creation_probe as cp  # type: ignore
+    import grad_crank as gc  # type: ignore
+    import grad_curve as gcv  # type: ignore
+    import grad_probe as gp  # type: ignore
+except ImportError:  # pragma: no cover - repo
+    from tradingbot import creation_probe as cp  # type: ignore
+    from tradingbot import grad_crank as gc  # type: ignore
+    from tradingbot import grad_curve as gcv  # type: ignore
+    from tradingbot import grad_probe as gp  # type: ignore
+
+_env = cp._env
+CURVE_FEE_BPS = 125            # estimate (protocol + creator); the tx caps the spend with max_sol_cost
+STALE_S = 2.0                  # a push that waited longer than this in the queue never fires
+
+
+def token_amount(raw):
+    """SPL / Token-2022 token account amount (u64 at 64)."""
+    return int.from_bytes(raw[64:72], "little") if raw and len(raw) >= 72 else None
+
+
+def decide(c, fired, modes, complete_max_sol, curve):
+    """Which trigger (if any) this curve state fires: 'complete', 'race' or None. Pure."""
+    if c["complete"]:
+        if "race" in modes and c["real_quote"] > 0 and (curve, "race") not in fired:
+            return "race"
+        return None
+    rem = gc.complete_cost(c, CURVE_FEE_BPS)["with_fee"] / 1e9
+    if "complete" in modes and 0 < rem <= complete_max_sol and (curve, "complete") not in fired:
+        return "complete"
+    return None
+
+
+def sim_view(v, me_pre, tok_dec=6):
+    """simulateTransaction value -> compact dict (err, units, SOL spent, tokens out, crank no-op, log tail)."""
+    logs = v.get("logs") or []
+    accs = v.get("accounts") or []
+    post_me = (accs[0] or {}).get("lamports") if accs else None
+    tok = None
+    if len(accs) > 1 and accs[1] and accs[1].get("data"):
+        import base64
+        tok = token_amount(base64.b64decode(accs[1]["data"][0]))
+    text = " ".join(logs).lower()
+    keep = [ln[:160] for ln in logs if any(w in ln.lower() for w in ("error", "failed", "already", "insufficient",
+                                                                      "slippage", "exceed", "complete"))][:8]
+    return {"err": v.get("err"), "units": v.get("unitsConsumed"),
+            "sol_spent": (me_pre - post_me) / 1e9 if (post_me is not None and me_pre is not None) else None,
+            "tokens": tok, "crank_noop": "already migrated" in text, "logs": keep or [ln[:160] for ln in logs[-4:]]}
+
+
+def pool_first_txs(txs, pool):
+    """getTransaction results (oldest first) -> [{slot, payer, sol_in, migration}] with the pool's WSOL change."""
+    out = []
+    for tx in txs:
+        if not tx:
+            continue
+        meta = tx.get("meta") or {}
+        keys = ((tx.get("transaction") or {}).get("message") or {}).get("accountKeys") or []
+        keys = [k.get("pubkey") if isinstance(k, dict) else k for k in keys]
+
+        def wsol(bals):
+            return sum(float((b.get("uiTokenAmount") or {}).get("amount") or 0) / 1e9 for b in bals or []
+                       if b.get("owner") == pool and b.get("mint") == gc.WSOL)
+        out.append({"slot": tx.get("slot"), "payer": keys[0] if keys else None, "err": bool(meta.get("err")),
+                    "sol_in": round(wsol(meta.get("postTokenBalances")) - wsol(meta.get("preTokenBalances")), 4),
+                    "migration": gc.PUMP in keys})
+    return out
+
+
+class Arm(gp.GradProbe):
+    """GradProbe's wallet / nonce / routes / sell, driven by curve pushes instead of the shred stream."""
+
+    def setup(self, modes=("complete", "race"), complete_max_sol=0.5, complete_slip_bps=500, hold_s=300.0,
+              reserve_sol=0.01, cu_complete=600_000, cu_crank=450_000, alt=None, pump_g=None):
+        self.modes, self.complete_max_sol, self.complete_slip_bps = tuple(modes), complete_max_sol, complete_slip_bps
+        self.hold_s, self.reserve_sol, self.cu_complete, self.cu_crank = hold_s, reserve_sol, cu_complete, cu_crank
+        self.alt, self.pump_g = alt, pump_g
+        self.curves: dict[str, dict] = {}
+        self.fired: dict[tuple, float] = {}
+        self.busy = threading.Lock()
+        return self
+
+    # websocket thread: queue only
+    def on_curve(self, slot, curve, raw):
+        self.q.put((self.clock(), {"slot": slot, "curve": curve, "raw": raw}))
+
+    def _prep(self, curve, raw):
+        """mint + token program (curve's token account), creator, MigrateV2 accounts and pool swap state."""
+        c = gc.parse_curve(raw) or {}
+        info = {"curve": curve, "creator": c.get("creator"), "quote_mint": c.get("quote_mint", gc.WSOL)}
+        for prog in (gc.TOKEN, gc.TOKEN_2022):
+            r = self.rpc("getTokenAccountsByOwner", [curve, {"programId": prog}, {"encoding": "jsonParsed"}]) or {}
+            for v in r.get("value") or []:
+                m = (((v.get("account") or {}).get("data") or {}).get("parsed") or {}).get("info", {}).get("mint")
+                if m:
+                    info.update(mint=m, prog=prog)
+                    break
+            if info.get("mint"):
+                break
+        if info.get("mint") and info["quote_mint"] == gc.WSOL and info["creator"]:
+            info["acc"] = gc.derive(info["mint"], self.b.me, self.pump_g["withdraw_authority"], base_prog=info["prog"])
+            info["st"] = gp.state_for(gc.event_for(info["acc"]), self.glob, info["creator"], info["prog"],
+                                      self.seed_sol_lam, self.seed_tok_raw)
+        self.curves[curve] = info
+        return info
+
+    def handle(self, ev, t_q=None):
+        t0 = self.clock()
+        c = gc.parse_curve(ev["raw"])
+        if not c:
+            return
+        mode = decide(c, self.fired, self.modes, self.complete_max_sol, ev["curve"])
+        if mode is None:
+            return
+        self.fired[(ev["curve"], mode)] = t0
+        rec = {"kind": "garm", "mode": mode, "curve": ev["curve"], "slot": ev["slot"], "t": round(t0, 3),
+               "ms_queue": round(1000 * (t0 - (t_q or t0)), 1), "armed": self.fire,
+               "rem_sol": round(gc.complete_cost(c, CURVE_FEE_BPS)["with_fee"] / 1e9, 6), "rt": c["real_token"],
+               "rq": c["real_quote"]}
+        try:
+            if t_q is not None and t0 - t_q > STALE_S:
+                return self._skip(rec, "stale push (%.1f s in queue)" % (t0 - t_q))
+            info = self.curves.get(ev["curve"])
+            if info is None or "st" not in info:
+                t_p = self.clock()
+                info = self._prep(ev["curve"], ev["raw"])
+                rec["ms_prep"] = round(1000 * (self.clock() - t_p), 1)
+            rec["mint"] = info.get("mint")
+            if "st" not in info:
+                return self._skip(rec, "not tradable (mint %s, quote %s)" % (info.get("mint"), info.get("quote_mint")))
+            self._fire(mode, c, info, rec, t0)
+        except Exception as e:     # noqa: BLE001
+            rec["error"] = repr(e)[:300]
+            self.write(rec)
+
+    def build(self, mode, c, info, tip):
+        """Instruction list for one route (nonce first when the wallet has one)."""
+        lam = int(self.sol * 1e9)
+        st = info["st"]
+        exp = cp.expected_tokens(st, lam)
+        min_out = max(1, exp * (10_000 - self.slip_bps) // 10_000)
+        if mode == "complete":
+            cost = gc.complete_cost(c, CURVE_FEE_BPS)
+            max_cost = cost["with_fee"] * (10_000 + self.complete_slip_bps) // 10_000
+            ixs = gc.complete_crank_buy_ixs(self.b, info["acc"], st, info["creator"], self.pump_g["fee_recipient"],
+                                            c["real_token"], max_cost, lam, min_out, self.micro, self.cu_complete,
+                                            tip=tip)
+            return ixs, {"exp_tokens": exp, "min_out": min_out, "curve_max_cost": max_cost / 1e9,
+                         "need_sol": (max_cost + lam) / 1e9}
+        ixs = gc.crank_buy_ixs(self.b, info["acc"], st, lam, min_out, self.micro, self.cu_crank, tip=tip)
+        return ixs, {"exp_tokens": exp, "min_out": min_out, "need_sol": lam / 1e9}
+
+    def _fire(self, mode, c, info, rec, t0):
+        bh = self.nonce_bh or self.recent_bh
+        variants, sizes = [], {}
+        meta = {}
+        for r in self.routes:
+            tip = r.tip(info["curve"] + r.name)
+            ixs, meta = self.build(mode, c, info, tip)
+            raw, sig, size = gc.compile_tx(self.b.kp, ixs, bh, [self.alt] if self.alt else [])
+            sizes[r.name] = size
+            if size <= gc.TX_LIMIT:
+                variants.append({"route": r.name, "raw": raw, "sig": sig, "tip_sol": (tip[1] / 1e9) if tip else 0.0,
+                                 "route_obj": r})
+        cu = self.cu_complete if mode == "complete" else self.cu_crank
+        fee_sol = self.micro * cu / 1e15 + max([v["tip_sol"] for v in variants] or [0])
+        rec.update(meta)
+        rec.update({"sizes": sizes, "fee_sol": round(fee_sol, 6), "ms_signed": round(1000 * (self.clock() - t0), 1),
+                    "nonce": bool(self.nonce_bh), "pool": info["acc"]["pool"]})
+        if not variants:
+            return self._skip(rec, "no route fits %d bytes" % gc.TX_LIMIT)
+        if not self.fire:
+            return self._dry(mode, c, info, rec, variants)
+        why = self._armed_block(rec, meta["need_sol"] + fee_sol + self.reserve_sol)
+        if why:
+            return self._skip(rec, why)
+        threading.Thread(target=self._trade, args=(mode, info, rec, variants), daemon=True).start()
+
+    # -- dry run ------------------------------------------------------------------------------------------------
+    def _dry(self, mode, c, info, rec, variants):
+        v = variants[0]
+        tok_ata = cp.ata(self.b.me, info["prog"], info["mint"])
+        try:
+            pre = self.balance()
+            sim = self.rpc("simulateTransaction", [v["raw"], {
+                "encoding": "base64", "sigVerify": False, "replaceRecentBlockhash": True, "commitment": "processed",
+                "accounts": {"encoding": "base64", "addresses": [self.b.me, tok_ata]}}])
+            rec["sim_route"] = v["route"]
+            rec["sim"] = sim_view((sim or {}).get("value") or {}, pre)
+            rec["wallet_sol"] = pre / 1e9
+        except Exception as e:     # noqa: BLE001
+            rec["sim"] = {"error": repr(e)[:200]}
+        try:
+            rec["pool_existed"] = self.account(info["acc"]["pool"], "processed") is not None
+        except Exception:          # noqa: BLE001
+            rec["pool_existed"] = None
+        rec["would_trade"] = True
+        self.write(rec)
+        self.log("[garm] DRY %s %s rem %.3f SOL: sim %s units %s tokens %s spent %s | pool existed %s" % (
+            mode, (info.get("mint") or "")[:8], rec["rem_sol"], (rec["sim"].get("err") or "OK"),
+            rec["sim"].get("units"), rec["sim"].get("tokens"), rec["sim"].get("sol_spent"), rec["pool_existed"]))
+        threading.Thread(target=self._after, args=(mode, info, rec), daemon=True).start()
+
+    def _after(self, mode, info, rec, our_sig=None):
+        """HOLD_S later: pool reserves, would-be sell value of the simulated bag, the pool's first txs."""
+        self.sleep(self.hold_s)
+        out = {"kind": "garm_after", "mode": mode, "curve": info["curve"], "mint": info.get("mint"),
+               "pool": info["acc"]["pool"], "t": round(self.clock(), 3)}
+        try:
+            out.update(self.pool_report(info, (rec.get("sim") or {}).get("tokens"),
+                                        (rec.get("sim") or {}).get("sol_spent")))
+        except Exception as e:     # noqa: BLE001
+            out["error"] = repr(e)[:200]
+        self.write(out)
+        return out
+
+    def pool_report(self, info, tokens, sol_spent):
+        st, out = info["st"], {}
+        accs = (self.rpc("getMultipleAccounts", [[st["pool"]["base_vault"], st["pool"]["quote_vault"]],
+                                                 {"encoding": "base64", "commitment": "confirmed"}]) or {}).get("value")
+        if accs and accs[0] and accs[1]:
+            import base64
+            b = token_amount(base64.b64decode(accs[0]["data"][0]))
+            q = token_amount(base64.b64decode(accs[1]["data"][0]))
+            out.update(base_res=b, quote_sol=round(q / 1e9, 4))
+            if tokens and b and q:
+                val = cp.amount_out(int(tokens), b, q, st["fee_bps"]) / 1e9
+                out["sell_value_sol"] = round(val, 6)
+                if sol_spent is not None:
+                    out["net_sol"] = round(val - sol_spent, 6)
+                    out["net_pct"] = round(100 * (val - sol_spent) / sol_spent, 2) if sol_spent > 0 else None
+        sigs = self.rpc("getSignaturesForAddress", [st["addr"], {"limit": 1000, "commitment": "confirmed"}]) or []
+        oldest = [s["signature"] for s in reversed(sigs)][:4]
+        txs = [self.rpc("getTransaction", [s, {"encoding": "json", "maxSupportedTransactionVersion": 0,
+                                               "commitment": "confirmed"}]) for s in oldest]
+        first = pool_first_txs(txs, st["addr"])
+        out["first_txs"] = first
+        out["pool_txs_seen"] = len(sigs)
+        mig = next((t for t in first if t["migration"] and not t["err"]), None)
+        out["migrator"] = mig["payer"] if mig else None
+        buys = [t["sol_in"] for t in first if not t["migration"] and not t["err"]]
+        out["first_buy_after_sol"] = buys[0] if buys else None
+        return out
+
+    # -- armed --------------------------------------------------------------------------------------------------
+    def _armed_block(self, rec, need_sol):
+        if os.path.exists(self.halt_path):
+            return "halt file"
+        if self.trades >= self.max_trades:
+            return "max trades reached"
+        if self.nonce_bh is None:
+            return "no nonce"
+        if self.start_bal - (self._last_bal or 0) >= self.max_loss_sol * 1e9:
+            return "max loss reached"
+        if (self._last_bal or 0) < need_sol * 1e9:
+            return "wallet %.4f SOL < needed %.4f" % ((self._last_bal or 0) / 1e9, need_sol)
+        if not self.busy.acquire(blocking=False):
+            return "busy (a trade is open)"
+        return None
+
+    def _trade(self, mode, info, rec, variants):
+        try:
+            bal0 = self._last_bal
+            sent = []
+            t_send = self.clock()
+            for v in variants:
+                v["route_obj"].send(v["raw"], sent.append)
+            self.trades += 1
+            rec.update({"kind": "garm_trade", "bal_before": bal0,
+                        "ms_signed_to_sent": round(1000 * (self.clock() - t_send), 1),
+                        "variants": [{k: v[k] for k in ("route", "sig", "tip_sol")} for v in variants]})
+            landed = self._await_land(variants)
+            rec["send_results"] = list(sent)
+            prog = info["prog"]
+            tok_acct = cp.ata(self.b.me, prog, info["mint"])
+            if landed is None:
+                rec["landed"] = None
+                rec["nonce_kill"] = cp.CreationProbe._kill_nonce(self)
+            else:
+                rec.update({"landed_route": landed["route"], "landed_sig": landed["sig"],
+                            "landed_slot": landed["slot"], "landed_err": landed["err"]})
+                if not landed["err"]:
+                    rec["crank"] = self._crank_result(landed["sig"])
+            if self._token_balance(tok_acct):
+                self.sleep(max(0.0, self.hold_s - (self.clock() - t_send)))
+                rec["sell"] = self._sell(info["st"], tok_acct, None)
+            rec["close"] = self._close_token(tok_acct, prog)
+            self.sleep(1.0)
+            rec["bal_after"] = self.balance()
+            self._last_bal = rec["bal_after"]
+            rec["true_net_sol"] = (rec["bal_after"] - bal0) / 1e9
+            try:
+                rec["pool"] = info["acc"]["pool"]
+                rec["after"] = self.pool_report(info, None, None)
+            except Exception as e:  # noqa: BLE001
+                rec["after_error"] = repr(e)[:160]
+            try:
+                self.refresh_nonce()
+            except Exception as e:  # noqa: BLE001
+                rec["nonce_refresh_error"] = repr(e)[:160]
+            self.write(rec)
+            self.log("[garm] TRADE %s %s landed %s crank %s net %+.4f SOL" % (
+                mode, (info.get("mint") or "")[:8], rec.get("landed_route"), (rec.get("crank") or {}).get("won"),
+                rec["true_net_sol"]))
+        except Exception as e:      # noqa: BLE001
+            rec["error"] = repr(e)[:300]
+            self.write(rec)
+        finally:
+            self.busy.release()
+
+    def _crank_result(self, sig):
+        for _ in range(10):
+            tx = self.rpc("getTransaction", [sig, {"encoding": "json", "maxSupportedTransactionVersion": 0,
+                                                   "commitment": "confirmed"}])
+            if tx:
+                logs = " ".join((tx.get("meta") or {}).get("logMessages") or []).lower()
+                return {"won": "already migrated" not in logs, "fee": (tx.get("meta") or {}).get("fee")}
+            self.sleep(1.0)
+        return {"won": None}
+
+    # -- factory ------------------------------------------------------------------------------------------------
+    @classmethod
+    def from_env_arm(cls, fire=False, out="grad-arm.jsonl", log=print):
+        os.environ.setdefault("GRAD_SEED_SOL", os.environ.get("GRAD_ARM_SEED_SOL", "85"))
+        os.environ.setdefault("GRAD_SLIP_BPS", "2000")
+        os.environ.setdefault("GRAD_PRIORITY_MICRO", "2000000")
+        p = gp.GradProbe.from_env.__func__(cls, fire=fire, out=out, log=log, slot_now=lambda: int(time.time() / 0.4),
+                                           start=False)
+        pump_g = gc.parse_pump_global(p.account(gc.pump_global(), "confirmed"))
+        if not pump_g:
+            raise RuntimeError("pump global unreadable")
+        alt, n_alt = None, 0
+        if os.path.exists(gc.ALT_FILE):
+            table = json.load(open(gc.ALT_FILE)).get("table")
+            addrs = gc.parse_alt(p.account(table, "confirmed")) if table else []
+            if addrs:
+                alt, n_alt = gc.lookup_table(table, addrs), len(addrs)
+        if alt is None and fire:
+            raise RuntimeError("no lookup table (%s): the txs don't fit without it" % gc.ALT_FILE)
+        p.setup(modes=[m.strip() for m in _env("GRAD_MODES", "complete,race").split(",") if m.strip()],
+                complete_max_sol=_env("GRAD_COMPLETE_MAX_SOL", 0.5, float),
+                complete_slip_bps=_env("GRAD_COMPLETE_SLIP_BPS", 500, int), hold_s=_env("GRAD_HOLD_S", 300.0, float),
+                reserve_sol=_env("GRAD_RESERVE_SOL", 0.01, float), cu_complete=_env("GRAD_CU_COMPLETE", 600_000, int),
+                cu_crank=_env("GRAD_CU_CRANK", 450_000, int), alt=alt, pump_g=pump_g)
+        p.start()
+        log("[garm] %s | modes %s | complete at <= %.3f SOL left | lookup table %s (%d addresses) | pool migration "
+            "fee %.4f SOL | hold %.0f s | min_out seed %.1f SOL, slip %d bps" % (
+                "ARMED (REAL MONEY)" if p.fire else "DRY RUN (simulates, never sends)", ",".join(p.modes),
+                p.complete_max_sol, "ok" if alt else "NONE", n_alt, pump_g["pool_migration_fee"] / 1e9, p.hold_s,
+                p.seed_sol_lam / 1e9, p.slip_bps))
+        return p
+
+
+def run(fire, out, log=print, stop=None):  # pragma: no cover - box I/O
+    import dip_feed  # type: ignore
+    p = Arm.from_env_arm(fire=fire, out=out, log=log)
+    url = dip_feed.ws_url_from_env()
+    n, t_sum = 0, time.time()
+    while not (stop and stop.is_set()):
+        try:
+            ws = dip_feed.ws_connect(url)
+            for f in gcv.subscribe_frames():
+                ws.send(json.dumps(f))
+            log("[garm] subscribed (curves < ~1.8 SOL from completion)")
+            while not (stop and stop.is_set()):
+                txt = ws.recv(5.0)
+                if txt is not None:
+                    msg = json.loads(txt)
+                    if "error" in msg:
+                        log("[garm] ws error %s" % msg["error"])
+                    push = gcv.parse_push(msg)
+                    if push:
+                        n += 1
+                        p.on_curve(*push)
+                if time.time() - t_sum >= 60:
+                    log("[garm] %s pushes %d | curves %d | fired complete %d race %d | trades %d | queue %d" % (
+                        time.strftime("%H:%M:%S", time.gmtime()), n, len(p.curves),
+                        sum(1 for k in p.fired if k[1] == "complete"), sum(1 for k in p.fired if k[1] == "race"),
+                        p.trades, p.q.qsize()))
+                    t_sum = time.time()
+        except Exception as e:      # noqa: BLE001
+            log("[garm] ws dropped: %r; reconnect in 3 s" % (e,))
+            time.sleep(3)
+
+
+def summarize(path, out=print):
+    trig, after = [], {}
+    for line in open(path):
+        try:
+            r = json.loads(line)
+        except ValueError:
+            continue
+        if r.get("kind") in ("garm", "garm_trade"):
+            trig.append(r)
+        elif r.get("kind") == "garm_after":
+            after[(r["curve"], r["mode"])] = r
+    if not trig:
+        out("no trigger rows")
+        return
+
+    def med(xs):
+        xs = [x for x in xs if x is not None]
+        return round(statistics.median(xs), 4) if xs else None
+    span = (trig[-1]["t"] - trig[0]["t"]) / 3600 if len(trig) > 1 else 0
+    out("triggers %d over %.1f h" % (len(trig), span))
+    for mode in ("complete", "race"):
+        rs = [r for r in trig if r["mode"] == mode]
+        if not rs:
+            continue
+        skips = {}
+        for r in rs:
+            if r.get("skip") and r.get("skip") != "not armed":
+                skips[r["skip"][:40]] = skips.get(r["skip"][:40], 0) + 1
+        sims = [r["sim"] for r in rs if isinstance(r.get("sim"), dict) and "err" in r["sim"]]
+        ok = [s for s in sims if not s["err"]]
+        errs = {}
+        for s in sims:
+            if s["err"]:
+                k = json.dumps(s["err"])[:60]
+                errs[k] = errs.get(k, 0) + 1
+        out("\n== %s: %d triggers, %d simulated, %d sim OK; pool already existed %d" % (
+            mode, len(rs), len(sims), len(ok), sum(1 for r in rs if r.get("pool_existed"))))
+        if skips:
+            out("   skipped: " + ", ".join("%s %d" % kv for kv in sorted(skips.items(), key=lambda kv: -kv[1])))
+        for k, v in sorted(errs.items(), key=lambda kv: -kv[1])[:6]:
+            out("   sim err %s: %d" % (k, v))
+        sz = [max(r["sizes"].values()) for r in rs if r.get("sizes")]
+        out("   tx bytes max %s | units median %s max %s | rem SOL at trigger median %s | ms signed median %s" % (
+            max(sz) if sz else None, med([s["units"] for s in ok]), max([s["units"] or 0 for s in ok] or [0]),
+            med([r["rem_sol"] for r in rs]), med([r.get("ms_signed") for r in rs])))
+        ratio = [s["tokens"] / r["exp_tokens"] for r in rs for s in [r.get("sim") or {}]
+                 if s.get("tokens") and r.get("exp_tokens") and not s.get("err") and mode == "race"]
+        out("   sim SOL spent median %s | crank no-op in OK sims %d | race: sim tokens / expected median %s" % (
+            med([s["sol_spent"] for s in ok]), sum(1 for s in ok if s.get("crank_noop")), med(ratio)))
+        aa = [after.get((r["curve"], mode)) for r in rs if not (r.get("sim") or {}).get("err") and r.get("sim")]
+        aa = [a for a in aa if a]
+        nets = [a.get("net_pct") for a in aa if a.get("net_pct") is not None]
+        if nets:
+            out("   +hold dry net (OK sims): n %d, median %+.2f%%, mean %+.2f%%, win %.0f%%, SOL sum %+.4f" % (
+                len(nets), statistics.median(nets), statistics.mean(nets), 100 * sum(1 for x in nets if x > 0) / len(nets),
+                sum(a.get("net_sol") or 0 for a in aa)))
+        fb = [a.get("first_buy_after_sol") for a in after.values() if a["mode"] == mode]
+        fb = [x for x in fb if x is not None]
+        if fb:
+            out("   first buy after the migration: median %.2f SOL, >= 10 SOL in %d of %d pools" % (
+                statistics.median(fb), sum(1 for x in fb if x >= 10), len(fb)))
+    trades = [r for r in trig if r.get("kind") == "garm_trade"]
+    if trades:
+        out("\n== armed trades %d: landed %d, crank won %d, true net SOL %+.4f" % (
+            len(trades), sum(1 for r in trades if r.get("landed_sig")),
+            sum(1 for r in trades if (r.get("crank") or {}).get("won")), sum(r.get("true_net_sol") or 0 for r in trades)))
+
+
+def main(argv=None):
+    a = list(sys.argv[1:] if argv is None else argv)
+    if not a:
+        print(__doc__)
+        return 0
+
+    def opt(name, default):
+        return a[a.index(name) + 1] if name in a and a.index(name) + 1 < len(a) else default
+    if a[0] == "run":
+        run("--fire" in a, opt("--out", os.path.join(HERE, "grad-arm.jsonl")), log=lambda s: print(s, flush=True))
+        return 0
+    if a[0] == "summary":
+        path = a[1] if len(a) > 1 and not a[1].startswith("--") else os.path.join(HERE, "grad-arm.jsonl")
+        summarize(path)
+        return 0
+    print(__doc__)
+    return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1,0 +1,167 @@
+import base64
+import json
+import time
+
+import pytest
+
+solders = pytest.importorskip("solders")
+from solders.keypair import Keypair  # noqa: E402
+
+from tradingbot import creation_probe as cp  # noqa: E402
+from tradingbot import grad_arm as ga  # noqa: E402
+from tradingbot import grad_crank as gc  # noqa: E402
+from tests.test_creation_probe import _glob_raw  # noqa: E402
+
+WA = "39azUYFWPz3VHgKCf3VChUwbpURdCHRxjWVowf5jUJjg"
+
+
+def _curve_raw(rt, rq, complete=False, vt=None, vq=None, creator=None):
+    raw = bytearray(151)
+    raw[:8] = bytes([23, 183, 248, 55, 96, 216, 172, 96])
+    vt = vt if vt is not None else rt + 279 * 10 ** 12
+    vq = vq if vq is not None else rq + 30 * 10 ** 9
+    for o, v in ((8, vt), (16, vq), (24, rt), (32, rq), (40, 10 ** 15)):
+        raw[o:o + 8] = int(v).to_bytes(8, "little")
+    raw[48] = 1 if complete else 0
+    raw[49:81] = bytes(creator or Keypair().pubkey())
+    return bytes(raw)
+
+
+class Http:
+    def __init__(self, mint, sim_err=None, logs=None):
+        self.mint, self.sim_err, self.logs, self.calls = mint, sim_err, logs or ["Program log: ok"], []
+
+    def post(self, url, payload, headers=None):
+        m = payload["method"]
+        self.calls.append(m)
+        if m == "getTokenAccountsByOwner":
+            prog = payload["params"][1]["programId"]
+            if prog != cp.TOKEN_2022:
+                return {"result": {"value": []}}
+            return {"result": {"value": [{"account": {"data": {"parsed": {"info": {"mint": self.mint}}}}}]}}
+        if m == "getBalance":
+            return {"result": {"value": 100_000_000}}
+        if m == "simulateTransaction":
+            tok = bytearray(165)
+            tok[64:72] = (123_456).to_bytes(8, "little")
+            return {"result": {"value": {"err": self.sim_err, "logs": self.logs, "unitsConsumed": 321_000,
+                                         "accounts": [{"lamports": 40_000_000},
+                                                      {"data": [base64.b64encode(bytes(tok)).decode(), "base64"]}]}}}
+        if m == "getMultipleAccounts":
+            b, q = bytearray(165), bytearray(165)
+            b[64:72] = (200 * 10 ** 12).to_bytes(8, "little")
+            q[64:72] = (90 * 10 ** 9).to_bytes(8, "little")
+            return {"result": {"value": [{"data": [base64.b64encode(bytes(b)).decode()]},
+                                         {"data": [base64.b64encode(bytes(q)).decode()]}]}}
+        if m == "getSignaturesForAddress":
+            return {"result": [{"signature": "s2"}, {"signature": "s1"}]}
+        if m == "getTransaction":
+            return {"result": None}
+        return {"result": None}
+
+
+def _arm(tmp_path, monkeypatch, fire=False, confirm="0", sim_err=None, logs=None):
+    monkeypatch.setenv("CONFIRM", confirm)
+    mint = str(Keypair().pubkey())
+    http = Http(mint, sim_err, logs)
+    routes = []
+    for name, tips, tip in (("jito", ga.gp.JITO_TIPS, 0.002), ("sender", cp.SENDER_TIPS, 0.001), ("staked", [], 0.0)):
+        r = cp.Route.__new__(cp.Route)
+        r.name, r.tips, r.tip_sol, r.sent = name, tips, tip, []
+        r.send = (lambda rr: (lambda raw, done: rr.sent.append(raw)))(r)
+        routes.append(r)
+    kp = Keypair()
+    p = ga.Arm(kp, "https://rpc", routes, str(tmp_path / "a.jsonl"), fire=fire, http=http, log=lambda x: None,
+               nonce_pub="11111111111111111111111111111113", sleep=lambda s: None, seed_sol=85.0)
+    p.glob = cp.parse_global(_glob_raw())
+    fr = str(Keypair().pubkey())
+    alt = gc.lookup_table(cp.SYSTEM, gc.alt_static(p.glob, WA, p.b.me, cp.SENDER_TIPS, extra=[fr]))
+    p.setup(complete_max_sol=0.5, hold_s=0.0, alt=alt,
+            pump_g={"withdraw_authority": WA, "fee_recipient": fr, "pool_migration_fee": 0})
+    p.recent_bh = p.nonce_bh = str(Keypair().pubkey())
+    p.start_bal = p._last_bal = 100_000_000
+    return p, http, routes, mint
+
+
+def _rows(tmp_path, kind=None, wait=2.0):
+    t_end = time.time() + wait
+    while True:
+        rows = [json.loads(x) for x in open(tmp_path / "a.jsonl").read().splitlines()] \
+            if (tmp_path / "a.jsonl").exists() else []
+        sel = [r for r in rows if kind is None or r["kind"] == kind]
+        if sel or time.time() > t_end:
+            return sel
+        time.sleep(0.02)
+
+
+def test_decide_modes():
+    c = ga.gc.parse_curve(_curve_raw(10 ** 11, 84 * 10 ** 9))       # 0.1M tokens left: tiny cost
+    assert ga.decide(c, {}, ("complete", "race"), 0.5, "C") == "complete"
+    assert ga.decide(c, {("C", "complete"): 1}, ("complete", "race"), 0.5, "C") is None
+    assert ga.decide(c, {}, ("race",), 0.5, "C") is None
+    far = ga.gc.parse_curve(_curve_raw(4 * 10 ** 12, 80 * 10 ** 9))  # ~1.2 SOL left
+    assert ga.decide(far, {}, ("complete",), 0.5, "C") is None
+    done = ga.gc.parse_curve(_curve_raw(0, 85 * 10 ** 9, complete=True))
+    assert ga.decide(done, {}, ("complete", "race"), 0.5, "C") == "race"
+    migrated = ga.gc.parse_curve(_curve_raw(0, 0, complete=True))
+    assert ga.decide(migrated, {}, ("complete", "race"), 0.5, "C") is None
+
+
+def test_dry_complete_simulates_sends_nothing(tmp_path, monkeypatch):
+    p, http, routes, mint = _arm(tmp_path, monkeypatch, fire=True)   # fire without CONFIRM=1 stays dry
+    assert not p.fire
+    curve = str(Keypair().pubkey())
+    p.handle({"slot": 9, "curve": curve, "raw": _curve_raw(10 ** 11, 84 * 10 ** 9)}, None)
+    r = _rows(tmp_path, "garm")[-1]
+    assert r["mode"] == "complete" and r["mint"] == mint and r["would_trade"]
+    assert set(r["sizes"]) == {"jito", "sender", "staked"} and max(r["sizes"].values()) <= gc.TX_LIMIT
+    assert r["sim"]["units"] == 321_000 and r["sim"]["tokens"] == 123_456 and abs(r["sim"]["sol_spent"] - 0.06) < 1e-9
+    assert r["need_sol"] > 0.05 and r["curve_max_cost"] > 0
+    assert http.calls.count("simulateTransaction") == 1
+    assert not any(rt.sent for rt in routes) and "sendTransaction" not in http.calls
+    a = _rows(tmp_path, "garm_after")[-1]
+    assert a["quote_sol"] == 90.0 and "net_sol" in a and a["pool_txs_seen"] == 2
+    # one fire per curve per mode
+    p.handle({"slot": 10, "curve": curve, "raw": _curve_raw(5 * 10 ** 10, 84 * 10 ** 9)}, None)
+    assert len(_rows(tmp_path, "garm")) == 1
+
+
+def test_dry_race_noop_flag(tmp_path, monkeypatch):
+    p, http, routes, mint = _arm(tmp_path, monkeypatch, logs=["Program log: Bonding curve already migrated"])
+    p.handle({"slot": 9, "curve": str(Keypair().pubkey()), "raw": _curve_raw(0, 85 * 10 ** 9, complete=True)}, None)
+    r = _rows(tmp_path, "garm")[-1]
+    assert r["mode"] == "race" and r["sim"]["crank_noop"] and r["min_out"] < r["exp_tokens"]
+
+
+def test_armed_blocks(tmp_path, monkeypatch):
+    p, http, routes, mint = _arm(tmp_path, monkeypatch, fire=True, confirm="1")
+    assert p.fire
+    p.nonce_bh = None
+    p.handle({"slot": 9, "curve": str(Keypair().pubkey()), "raw": _curve_raw(10 ** 11, 84 * 10 ** 9)}, None)
+    assert _rows(tmp_path, "garm")[-1]["skip"] == "no nonce"
+    p.nonce_bh = str(Keypair().pubkey())
+    p._last_bal = p.start_bal = 20_000_000                          # 0.02 SOL < 0.05 + curve + reserve
+    p.handle({"slot": 9, "curve": str(Keypair().pubkey()), "raw": _curve_raw(10 ** 11, 84 * 10 ** 9)}, None)
+    assert _rows(tmp_path, "garm")[-1]["skip"].startswith("wallet")
+    p.handle({"slot": 9, "curve": str(Keypair().pubkey()), "raw": _curve_raw(10 ** 11, 84 * 10 ** 9)}, 0.0)
+    assert _rows(tmp_path, "garm")[-1]["skip"].startswith("stale push")
+    assert not any(rt.sent for rt in routes)
+
+
+def test_pure_helpers_and_summary(tmp_path, monkeypatch, capsys):
+    pool = "P"
+    txs = [{"slot": 5, "transaction": {"message": {"accountKeys": ["mig", gc.PUMP]}}, "meta": {
+        "preTokenBalances": [], "postTokenBalances": [{"owner": pool, "mint": gc.WSOL,
+                                                        "uiTokenAmount": {"amount": str(67 * 10 ** 9)}}]}},
+           {"slot": 5, "transaction": {"message": {"accountKeys": [{"pubkey": "big"}]}}, "meta": {
+               "preTokenBalances": [{"owner": pool, "mint": gc.WSOL, "uiTokenAmount": {"amount": str(67 * 10 ** 9)}}],
+               "postTokenBalances": [{"owner": pool, "mint": gc.WSOL,
+                                      "uiTokenAmount": {"amount": str(131 * 10 ** 9)}}]}}]
+    f = ga.pool_first_txs(txs, pool)
+    assert f[0]["migration"] and f[0]["sol_in"] == 67.0 and f[1]["payer"] == "big" and f[1]["sol_in"] == 64.0
+    p, http, routes, mint = _arm(tmp_path, monkeypatch)
+    p.handle({"slot": 9, "curve": str(Keypair().pubkey()), "raw": _curve_raw(10 ** 11, 84 * 10 ** 9)}, None)
+    _rows(tmp_path, "garm_after")
+    ga.summarize(str(tmp_path / "a.jsonl"))
+    out = capsys.readouterr().out
+    assert "== complete: 1 triggers, 1 simulated, 1 sim OK" in out and "+hold dry net" in out
