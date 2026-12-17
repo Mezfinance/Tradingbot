@@ -2,7 +2,7 @@
 """12-17 Jerome (ride trade 93KwZ3ew lost -0.44 SOL on a 120 s hold): read one ride trade's pool on chain from the
 migration to our sell. Read-only. Run from /root/ls/prev2 (imports grad_arm / grad_probe beside it):
 
-    cd /root/ls/prev2 && set -a; . ~/.shredenv; set +a; ~/sv/bin/python -u ridepool.py grad-ride.jsonl 93KwZ3ew
+    cd /root/ls/prev2 && set -a; . ~/.shredenv; set +a; ~/sv/bin/python -u ridepool.py grad-ride.jsonl 93KwZ3ew [MAX_PAGES 200] [MIN_PRINT_SOL 3]
 
 Prints: the raw garm_ride_after / garm_shred_mig rows (why the after row was empty), the pool, every pool tx between
 the migration and our sell (Helius getTransactionsForAddress, full, ~10 credits per 100 txs) with the bag value
@@ -15,7 +15,7 @@ import grad_arm as ga
 import grad_probe as gp
 
 
-def main(path, prefix, max_pages=20):
+def main(path, prefix, max_pages=200, min_print=3.0, step=5):
     rows = []
     for line in open(path):
         try:
@@ -56,7 +56,27 @@ def main(path, prefix, max_pages=20):
     if not bt_lo or not bt_hi:
         print("missing block times")
         return
-    txs, tok, pages = [], None, 0
+    def val_at(tx):
+        v = ga._tx_pool_view(tx, pool, mint)
+        if v.get("b1") is None or v.get("q1") is None:
+            return None, None
+        return (v["q1"] + vq) * tokens / (v["b1"] + tokens) / 1e9, v["q1"] / 1e9
+    print("bag value by time (newest pool tx with reserves at or before each mark; cp with boost, before fees):")
+    for m in range(0, int(bt_hi - bt_lo) + step, step):
+        res = rpc("getTransactionsForAddress", [pool, {
+            "transactionDetails": "full", "sortOrder": "desc", "limit": 25, "encoding": "json",
+            "maxSupportedTransactionVersion": 1,
+            "filters": {"blockTime": {"lte": int(bt_lo) + m}, "status": "succeeded"}}]) or {}
+        got = None
+        for x in res.get("data") or []:
+            val, q = val_at(x)
+            if val is not None:
+                got = (x.get("slot"), val, q)
+                break
+        print("  +%3ss  %s" % (m, "slot %s  pool quote %8.3f  bag value %.4f SOL" % (got[0], got[2], got[1])
+                                if got else "no reserve tx in the newest 25"))
+    flows, n, nread, tok, pages = {}, 0, 0, None, 0
+    print("pool txs from the migration to our sell, trades >= %.1f SOL listed:" % min_print)
     while pages < max_pages:
         q = {"transactionDetails": "full", "sortOrder": "asc", "limit": 100, "encoding": "json",
              "maxSupportedTransactionVersion": 1,
@@ -66,42 +86,31 @@ def main(path, prefix, max_pages=20):
         res = rpc("getTransactionsForAddress", [pool, q]) or {}
         pages += 1
         data = res.get("data") or []
-        txs += data
+        nread += len(data)
+        for x in data:      # streamed per page (a busy pool has ~10k+ txs in 2 min)
+            if (x.get("meta") or {}).get("err"):
+                continue
+            v = ga._tx_pool_view(x, pool, mint)
+            if v.get("b1") is None or v.get("q1") is None:
+                continue
+            keys = ((x.get("transaction") or {}).get("message") or {}).get("accountKeys") or []
+            payer = keys[0] if keys else "?"
+            payer = payer.get("pubkey") if isinstance(payer, dict) else payer
+            d_sol = ((v["q1"] or 0) - (v["q0"] or 0)) / 1e9
+            val = (v["q1"] + vq) * tokens / (v["b1"] + tokens) / 1e9 if tokens else 0.0
+            t = (x.get("blockTime") or bt_lo) - bt_lo
+            n += 1
+            f = flows.setdefault(payer, [0.0, 0])
+            f[0] += d_sol
+            f[1] += 1
+            tag = " OURS" if (x.get("transaction") or {}).get("signatures", [None])[0] == sig else ""
+            if abs(d_sol) >= min_print or tag:
+                print("  +%3ss slot %s %-10s %+9.3f SOL  pool quote %8.3f  bag value %.4f SOL%s" % (
+                    t, x.get("slot"), payer[:10], d_sol, v["q1"] / 1e9, val, tag))
         tok = res.get("paginationToken")
         if not tok or not data:
             break
-    print("pool txs read %d (%d pages%s)" % (len(txs), pages, ", MORE NOT READ" if tok else ""))
-    flows, marks, n = {}, {}, 0
-    first_val = None
-    for x in txs:
-        if (x.get("meta") or {}).get("err"):
-            continue
-        v = ga._tx_pool_view(x, pool, mint)
-        if v.get("b1") is None or v.get("q1") is None:
-            continue
-        keys = ((x.get("transaction") or {}).get("message") or {}).get("accountKeys") or []
-        payer = keys[0] if keys else "?"
-        payer = payer.get("pubkey") if isinstance(payer, dict) else payer
-        d_sol = ((v["q1"] or 0) - (v["q0"] or 0)) / 1e9
-        q = v["q1"] + vq
-        val = q * tokens / (v["b1"] + tokens) / 1e9 if tokens else 0.0
-        if first_val is None:
-            first_val = val
-        t = (x.get("blockTime") or bt_lo) - bt_lo
-        n += 1
-        f = flows.setdefault(payer, [0.0, 0])
-        f[0] += d_sol
-        f[1] += 1
-        for m in (0, 30, 60, 90, 120):
-            if t <= m:
-                marks[m] = val
-        tag = " OURS" if x.get("transaction", {}).get("signatures", [None])[0] == sig else ""
-        if abs(d_sol) >= 0.5 or tag or n <= 3:
-            print("  +%3ss slot %s %-10s %+9.3f SOL  pool quote %8.3f  bag value %.4f SOL%s" % (
-                t, x.get("slot"), payer[:10], d_sol, v["q1"] / 1e9, val, tag))
-    print("bag value (cp, before fees): %s" % " | ".join("+%ss %.4f" % (m, marks[m]) for m in sorted(marks)))
-    if first_val:
-        print("change from the first pool read: last mark %+.1f%%" % (100 * (marks[max(marks)] / first_val - 1)))
+    print("pool txs read %d (%d pages%s)" % (nread, pages, ", MORE NOT READ: flows below are partial" if tok else ", complete"))
     print("net SOL into the pool per payer (negative = took SOL out), top 12 out:")
     for payer, (s, c) in sorted(flows.items(), key=lambda kv: kv[1][0])[:12]:
         print("  %-44s %+9.3f SOL  %d txs%s" % (payer, s, c, "  (us)" if payer == me else ""))
@@ -109,4 +118,5 @@ def main(path, prefix, max_pages=20):
 
 
 if __name__ == "__main__":
-    main(sys.argv[1], sys.argv[2])
+    a = sys.argv
+    main(a[1], a[2], int(a[3]) if len(a) > 3 else 200, float(a[4]) if len(a) > 4 else 3.0)

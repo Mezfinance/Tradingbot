@@ -2,6 +2,10 @@
 
 Full dated status history of this repo, moved verbatim out of CLAUDE.md on 2026-11-28 to keep CLAUDE.md small. Newest entries first. Add detailed entries here; keep only a short summary in CLAUDE.md "Current state".
 
+## 2026-12-17 ~23:35 UTC: ridepool v2 (93KwZ3ew read past +15 s)
+
+First ridepool run: the pool traded ~2,000 txs in the first 15 s, so the 20-page cap stopped there; bag (1.677M tokens, cost ~0.73 SOL) was worth 0.67 SOL at the migration (pool opened at 67.4 SOL vault + 16.5 SOL boost) and ~1.1 SOL at +13-15 s (13.9 / 9.0 / 8 SOL buys), so the -60% happened between +15 s and our sell at +120 s (block times: exactly 120 s). garm_ride_after said 'migration tx not found among the pool's first txs': the migration (9C4n, +67.4 SOL) IS the pool's first tx, so pool_states' migration flag (pump program in the static account keys) likely misses it when the program comes through a lookup table (unverified). ridepool md5 9203e7b1: bag value every 5 s by point queries (desc, limit 25, blockTime <= mark), then the full pass streamed per page up to MAX_PAGES 200 (arg), trades >= MIN_PRINT_SOL 3 (arg) listed, flows marked partial if not complete.
+
 ## 2026-12-17 ~23:30 UTC: ride trade 93KwZ3ew read-out (ridepool.py)
 
 First ride trade with GRAD_RIDE_HOLD_S=120: 93KwZ3ew, buy ~0.73 SOL (cap 0.728), migration by 9C4nRvhh seen in shreds 0.008 s after our landing (slot 482786381), our fan-out sell landed slot 482786937 (~556 slots after the migration, ~3.7 min: hold 120 s + sell time, unexplained), true net -0.4399 SOL. Loss cap (start balance re-read at each restart - last balance >= 0.3 SOL) blocks new trades; Jerome killed the run. Its garm_ride_after row had none of the ride_states fields (exception or ride_error, unread). New read-only `deploy/box-patches/ridepool.py` (md5 d149b517): prints the trade's raw after/shred_mig rows, every pool tx from the migration to our sell (Helius getTransactionsForAddress full, asc, blockTime window), bag value after each (constant product with boost, before fees), marks at +0/30/60/90/120 s, net SOL per payer. Results pending.
