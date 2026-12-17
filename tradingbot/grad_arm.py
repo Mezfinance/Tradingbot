@@ -45,7 +45,13 @@ Ride (12-17 Jerome, DRY ONLY): GRAD_MODES=ride = complete the curve with a plain
 crank: 'no incentive to be the migrator'); holders are frozen until a bot migrates; we'd sell the moment the
 migration shows in shreds. Dry row 'garm_ride': did a migration come within GRAD_RIDE_WATCH_S (900), how long
 after the outside completion (slots), big buy in the migration's bundle, bag priced (vault + boost) at the opening
-state / right behind the migration's bundle / after the migration slot; summary block '== ride'. Armed refuses.
+state / right behind the migration's bundle / after the migration slot; summary block '== ride'.
+ARMED ride (12-17 ~21:35, Jerome 'arm it and go'): curve tx as a Jito bundle; once our bag lands wait up to
+GRAD_RIDE_WAIT_S (180) for a bot's migration (shred, else pool poll) and sell the whole bag at once: one tx with a
+Sender tip + Jito tip, resent every 50 ms to staked + Sender, fresh tx at 2x fee each new slot, Jito <= 1/s
+(GRAD_RIDE_SELL_MAX_S 20); no migration -> ONE Jito bundle [MigrateV2 tx, sell tx] rebuilt each ~1 s for
+GRAD_RIDE_CRANK_MAX_S 30 ('we migrate and dump immediately'), then plain fan-out sells. Row garm_trade ride=true
+(exit bot_migrated / self_crank, mig_seen, sell.sold_by, bag_left), garm_ride_after (ride_states of the pool).
 """
 from __future__ import annotations
 
@@ -114,6 +120,14 @@ RECENT_S = 30.0
 RIDE_WATCH_S = float(os.environ.get("GRAD_RIDE_WATCH_S", "900"))
 RIDE_SETTLE_S = 20.0           # wait after the migration is seen before reading its txs (confirmed)
 RIDE_BUNDLE_MAX = 4            # txs right behind the migration in the block counted as its bundle
+# 12-17 ~21:30 Jerome ARMED ride: after our completing buy lands, wait up to GRAD_RIDE_WAIT_S (180, 'if they can't
+# sell give it a few minutes') for a bot's migration, sell at once fanned out (staked + Sender + Jito); none ->
+# 'we migrate and dump immediately': ONE Jito bundle [crank tx, our sell tx + tip], resent each slot.
+RIDE_WAIT_S = 180.0
+RIDE_SELL_MAX_S = 20.0         # fan-out sell: resend 50 ms, fresh tx + Jito each new slot at 2x fee (cap 8x)
+RIDE_CRANK_MAX_S = 30.0        # self-crank bundle resent each slot for this long, then plain fan-out sells
+RIDE_JITO_GAP_S = 1.0          # Jito default rate limit ~1 req/s per IP
+RIDE_SENDER_TIP = 5_000        # lamports, Helius Sender swqos_only minimum
 WATCH_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "grad-watched.txt")
 
 
@@ -321,6 +335,7 @@ class Arm(gp.GradProbe):
         self.first_seen: dict[str, int] = {}
         self.migs: dict[str, dict] = {}          # curve -> first migration seen in shreds (ride mode)
         self.ride_watch_s = RIDE_WATCH_S
+        self.ride_wait_s, self.ride_sell_max_s, self.ride_crank_max_s = RIDE_WAIT_S, RIDE_SELL_MAX_S, RIDE_CRANK_MAX_S
         return self
 
     # websocket thread: queue only (+ remember the curve's state for the shred trigger, queue a prep-ahead)
@@ -747,12 +762,11 @@ class Arm(gp.GradProbe):
             return self._skip(rec, "no bundle route (GRAD_ROUTES needs jito) or a tx over %d bytes" % gc.TX_LIMIT)
         if not self.fire:
             return self._dry_bundle(mode, info, rec, variants[0], c)
-        if mode == "ride":     # 12-17 Jerome: 'done losing money on tests', ride must prove itself dry first
-            return self._skip(rec, "ride mode is dry-only (no armed path built)")
         why = self._armed_block(rec, meta["need_sol"] + fee_sol + self.reserve_sol)
         if why:
             return self._skip(rec, why)
-        threading.Thread(target=self._trade, args=(mode, info, rec, variants), daemon=True).start()
+        target = self._trade_ride if mode == "ride" else self._trade
+        threading.Thread(target=target, args=(mode, info, rec, variants), daemon=True).start()
 
     def _sim_txs(self, v, tok_ata, pre):
         """v['sim_payer'] (dry complete, 12-17): the curve tx (first) is simmed as a funded stand-in's tx."""
@@ -1093,12 +1107,13 @@ class Arm(gp.GradProbe):
         rem = rec.get("rem_sol_after") if rec.get("trigger") in ("shred", "touch") else rec.get("rem_sol")
         return int(rec.get("rt") or 0), float(rem or 0), "est"
 
-    def _ride_wait(self, info, t0):
+    def _ride_wait(self, info, t0, limit_s=None):
         """First sign of the migration: forwarded shred migration, else the pool account appearing (poll 0.25 s).
-        None after GRAD_RIDE_WATCH_S."""
+        None after limit_s (default GRAD_RIDE_WATCH_S)."""
         pool, curve = info["acc"]["pool"], info["curve"]
+        limit_s = self.ride_watch_s if limit_s is None else limit_s
         n = 0
-        while self.clock() - t0 < self.ride_watch_s:
+        while self.clock() - t0 < limit_s:
             m = self.migs.get(curve)
             if m:
                 return dict(m, ms_after_trigger=round(1000 * (m["t"] - t0), 1))
@@ -1406,6 +1421,195 @@ class Arm(gp.GradProbe):
         finally:
             self.busy.release()
 
+    # -- ride (armed) -------------------------------------------------------------------------------------------
+    def _jito_route(self):
+        return next((r for r in self.routes if r.mode == "bundle"), None)
+
+    def _ride_sell_tx(self, info, qty, micro, jr, n):
+        """Whole-bag sell (min_out 1: we bail at any price) with a Sender tip and a Jito tip in the SAME tx, so one
+        signature goes everywhere and only one sell can land."""
+        st = info["st"]
+        ixs = self.b.sell_ixs(st, qty, micro, None)
+        if self.sender_swqos_url:
+            ixs.append(self.b.tip_ix(cp._pick(cp.SENDER_TIPS, st["addr"] + str(n)), RIDE_SENDER_TIP))
+        jtip = jr.tip(st["addr"] + "sell" + str(n)) if jr else None
+        if jtip:
+            ixs.append(self.b.tip_ix(jtip[0], jtip[1]))
+        raw, sig, _ = gc.compile_tx(self.b.kp, ixs, self.latest_blockhash(), [self.alt] if self.alt else [])
+        return raw, sig
+
+    def _ride_crank_tx(self, info, micro):
+        raw, sig, _ = gc.compile_tx(self.b.kp, self.b.budget(micro, self.cu_crank) + [gc.migrate_ix(info["acc"])],
+                                    self.latest_blockhash(), [self.alt] if self.alt else [])
+        return raw, sig
+
+    def _ride_landed(self, tries):
+        try:
+            ss = self._statuses([t["sig"] for t in tries])
+        except Exception:          # noqa: BLE001
+            return None
+        return next(((t, s) for t, s in zip(tries, ss) if s and not s.get("err")), None)
+
+    def _ride_sell(self, info, tok_acct, self_crank=False):
+        """Sell the whole bag. self_crank: ONE Jito bundle [MigrateV2 tx, sell tx + tips] rebuilt each new slot (the
+        sell can't go out alone before the pool exists: a failed landing of that signature would kill the bundle),
+        until it lands or the pool shows up (a bot migrated meanwhile) or GRAD_RIDE_CRANK_MAX_S. Then the fan-out:
+        newest sell resent every 50 ms to staked RPC + Sender, a fresh sell at 2x fee (cap 8x) each new slot, each
+        fresh one also to Jito, until the balance reads 0 or GRAD_RIDE_SELL_MAX_S."""
+        jr = self._jito_route()
+        out = {"self_crank": self_crank, "tries": [], "send_slot": self.slot_now()}
+        pool = info["acc"]["pool"]
+        mult, n = 1, 0
+        if self_crank:
+            t0, last_slot, cur = self.clock(), None, None
+            while self.clock() - t0 < self.ride_crank_max_s:
+                slot = self.slot_now()
+                # Jito's default limit is ~1 request/s per IP: one bundle per ~1 s, not per slot
+                if cur is None or (slot != last_slot and self.clock() - cur["t"] >= RIDE_JITO_GAP_S):
+                    qty = self._token_balance(tok_acct)
+                    if not qty:
+                        break
+                    micro = self.micro * mult
+                    craw, csig = self._ride_crank_tx(info, micro)
+                    raw, sig = self._ride_sell_tx(info, qty, micro, jr, n)
+                    n += 1
+                    cur = {"raw": raw, "sig": sig, "t": self.clock()}
+                    out["tries"].append({"sig": sig, "crank_sig": csig, "qty": qty, "micro": micro, "slot": slot,
+                                         "route": "bundle"})
+                    if jr:
+                        self._send_bundle({"route_obj": jr, "raws": [craw, raw]}, out.setdefault("bundle_sends", []).append)
+                    mult, last_slot = min(mult * 2, 8), slot
+                self.sleep(0.1)
+                hit = self._ride_landed(out["tries"])
+                if hit:
+                    out.update({"sell_sig": hit[0]["sig"], "sell_slot": hit[1].get("slot"), "crank_sig": hit[0]["crank_sig"],
+                                "sold_by": "self_crank_bundle"})
+                    return out
+                try:
+                    if self.account(pool, "processed") is not None:
+                        out["pool_seen_during_crank"] = True
+                        break
+                except Exception:  # noqa: BLE001
+                    pass
+        t0, last_slot, cur = self.clock(), None, None
+        while self.clock() - t0 < self.ride_sell_max_s:
+            slot = self.slot_now()
+            if cur is None or (slot is not None and slot != last_slot and self.clock() - cur["t"] >= gp.SLOT_S * 0.75):
+                qty = self._token_balance(tok_acct)
+                if not qty:
+                    if cur is None:
+                        self.sleep(0.1)
+                        qty = self._token_balance(tok_acct)
+                    if not qty:
+                        break
+                micro = self.micro * mult
+                raw, sig = self._ride_sell_tx(info, qty, micro, jr, n)
+                n += 1
+                cur = {"raw": raw, "sig": sig, "t": self.clock()}
+                out["tries"].append({"sig": sig, "qty": qty, "micro": micro, "slot": slot, "route": "fanout"})
+                if jr and self.clock() - out.get("_jito_t", -9.0) >= RIDE_JITO_GAP_S:
+                    jr.send(raw, None)
+                    out["_jito_t"] = self.clock()
+                    out["jito_sends"] = out.get("jito_sends", 0) + 1
+                mult, last_slot = min(mult * 2, 8), slot
+            for url in [self.rpc_url] + ([self.sender_swqos_url] if self.sender_swqos_url else []):
+                try:
+                    self.http.post(url, {"jsonrpc": "2.0", "id": 1, "method": "sendTransaction",
+                                         "params": [cur["raw"], {"encoding": "base64", "skipPreflight": True,
+                                                                 "maxRetries": 0}]})
+                except Exception:  # noqa: BLE001
+                    pass
+            self.sleep(0.05)
+            hit = self._ride_landed(out["tries"])
+            if hit:
+                out.update({"sell_sig": hit[0]["sig"], "sell_slot": hit[1].get("slot"), "sold_by": "fanout"})
+                out.pop("_jito_t", None)
+                return out
+        out.update({"sell_sig": None, "sell_slot": None})
+        out.pop("_jito_t", None)
+        return out
+
+    def _trade_ride(self, mode, info, rec, variants):
+        """12-17 Jerome armed ride: our curve tx (completing buy + Jito tip) as a Jito bundle; once it lands holders
+        are frozen; sell the moment a bot migrates; no migration within GRAD_RIDE_WAIT_S -> crank + sell bundle."""
+        try:
+            bal0 = self._last_bal
+            sent = []
+            t_send = self.clock()
+            for v in variants:
+                self._send_bundle(v, sent.append)
+            self.trades += 1
+            rec.update({"kind": "garm_trade", "ride": True, "bal_before": bal0, "wait_s": self.ride_wait_s,
+                        "variants": [{k: v[k] for k in ("route", "sig", "tip_sol", "sigs") if k in v} for v in variants]})
+            landed = self._await_land(variants)
+            if landed is None:
+                saved, self.land_wait_s = self.land_wait_s, NO_NONCE_WAIT_S
+                try:
+                    landed = self._await_land(variants, poll=0.5)
+                finally:
+                    self.land_wait_s = saved
+                rec["no_nonce_waited"] = True
+            rec["send_results"] = list(sent)
+            prog = info["prog"]
+            tok_acct = cp.ata(self.b.me, prog, info["mint"])
+            if landed is not None:
+                rec.update({"landed_route": landed["route"], "landed_sig": landed["sig"],
+                            "landed_slot": landed["slot"], "landed_err": landed["err"]})
+            else:
+                rec["landed"] = None
+            tokens = self._token_balance(tok_acct)
+            rec["tokens"] = tokens
+            if tokens:
+                t_land = self.clock()
+                try:
+                    rec["curve_after_buy"] = self.curve_seen(info["curve"])
+                except Exception as e:  # noqa: BLE001
+                    rec["curve_after_buy"] = {"error": repr(e)[:160]}
+                self.log("[garm] RIDE ARMED %s bag %s tokens landed slot %s, waiting up to %.0f s for a bot migration" % (
+                    (info.get("mint") or "")[:8], tokens, rec.get("landed_slot"), self.ride_wait_s))
+                seen = self._ride_wait(info, t_land, self.ride_wait_s)
+                if seen:
+                    rec["mig_seen"] = {k: seen.get(k) for k in ("by", "slot", "pos", "ms", "payer")}
+                    rec["mig_seen"]["s_after_land"] = round(seen["t"] - t_land, 3)
+                    rec["exit"] = "bot_migrated"
+                    rec["sell"] = self._ride_sell(info, tok_acct, self_crank=False)
+                else:
+                    rec["exit"] = "self_crank"
+                    rec["sell"] = self._ride_sell(info, tok_acct, self_crank=True)
+                if self._token_balance(tok_acct):
+                    rec["bag_left"] = self._token_balance(tok_acct)
+                    self.log("[garm] RIDE BAG LEFT %s: %s tokens unsold (sell by hand or rerun)" % (
+                        (info.get("mint") or "")[:8], rec["bag_left"]))
+            rec["close"] = self._close_token(tok_acct, prog)
+            self.sleep(1.0)
+            rec["bal_after"] = self.balance()
+            self._last_bal = rec["bal_after"]
+            rec["true_net_sol"] = (rec["bal_after"] - bal0) / 1e9
+            self.write(rec)
+            self.log("[garm] TRADE ride %s landed %s exit %s sold %s net %+.4f SOL" % (
+                (info.get("mint") or "")[:8], rec.get("landed_route"), rec.get("exit"),
+                (rec.get("sell") or {}).get("sold_by"), rec["true_net_sol"]))
+            threading.Thread(target=self._ride_after_trade, args=(info, rec), daemon=True).start()
+        except Exception as e:      # noqa: BLE001
+            rec["error"] = repr(e)[:300]
+            self.write(rec)
+        finally:
+            self.busy.release()
+
+    def _ride_after_trade(self, info, rec):
+        """Where our sell sat vs the migration bundle (ride_states needs the confirmed txs: wait first)."""
+        try:
+            self.sleep(RIDE_SETTLE_S)
+            out = {"kind": "garm_ride_after", "curve": info["curve"], "mint": info.get("mint"),
+                   "exit": rec.get("exit"), "sell_slot": (rec.get("sell") or {}).get("sell_slot"),
+                   "sell_sig": (rec.get("sell") or {}).get("sell_sig")}
+            out.update(self.ride_states(info, rec.get("tokens") or 0, 0.0, 0.0))
+            if out.get("mig_slot") and out.get("sell_slot"):
+                out["sell_after_mig_slots"] = out["sell_slot"] - out["mig_slot"]
+            self.write(out)
+        except Exception as e:      # noqa: BLE001
+            self.write({"kind": "garm_ride_after", "curve": info["curve"], "error": repr(e)[:200]})
+
     def _crank_result(self, sig):
         for _ in range(10):
             tx = self.rpc("getTransaction", [sig, {"encoding": "json", "maxSupportedTransactionVersion": 1,
@@ -1449,6 +1653,9 @@ class Arm(gp.GradProbe):
         p.prep_sol = max(_env("GRAD_PREP_SOL", PREP_SOL, float), p.complete_max_sol + 0.5)   # prep before complete
         p.touch_race_sol = _env("GRAD_TOUCH_RACE_SOL", TOUCH_RACE_SOL, float)
         p.ride_watch_s = _env("GRAD_RIDE_WATCH_S", RIDE_WATCH_S, float)
+        p.ride_wait_s = _env("GRAD_RIDE_WAIT_S", RIDE_WAIT_S, float)
+        p.ride_sell_max_s = _env("GRAD_RIDE_SELL_MAX_S", RIDE_SELL_MAX_S, float)
+        p.ride_crank_max_s = _env("GRAD_RIDE_CRANK_MAX_S", RIDE_CRANK_MAX_S, float)
         p.start()
         log("[garm] %s | modes %s | complete at <= %.3f SOL left (%s) | lookup table %s (%d addresses) | pool migration "
             "fee %.4f SOL | hold %.0f s | min_out seed %.1f SOL, slip %d bps | skip curves < %.0f SOL" % (

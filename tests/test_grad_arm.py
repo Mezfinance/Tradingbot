@@ -783,12 +783,54 @@ def test_ride_dry_prices_after_migration_bundle(tmp_path, monkeypatch, capsys):
     assert "== ride (DRY" in o and "migration came within" in o and "right behind the migration's bundle" in o
 
 
-def test_ride_armed_refuses(tmp_path, monkeypatch):
+def _ride_armed(tmp_path, monkeypatch, sell_ok_after=1):
     p, http, routes, mint = _arm_split(tmp_path, monkeypatch, fire=True, confirm="1")
+    p.nonce_bh = None
     p.modes = ("ride",)
+    bal = {"tok": 7_000_000}
+    p._await_land = lambda variants, poll=0.05: {"route": "jito", "sig": variants[0]["sig"], "slot": 10, "err": None,
+                                                 "seen": 0.0}
+    p._token_balance = lambda acct: bal["tok"]
+    p.latest_blockhash = lambda: str(Keypair().pubkey())
+    p._close_token = lambda acct, prog: {"sig": "close"}
+    calls = {"n": 0}
+
+    def statuses(sigs):
+        calls["n"] += 1
+        if calls["n"] >= sell_ok_after:
+            bal["tok"] = 0
+            return [{"slot": 12, "err": None}] + [None] * (len(sigs) - 1)
+        return [None] * len(sigs)
+    p._statuses = statuses
+    p._ride_after_trade = lambda info, rec: None
+    return p, http, routes, mint, bal
+
+
+def test_ride_armed_sells_after_bot_migration(tmp_path, monkeypatch):
+    """12-17 Jerome armed ride: curve tx alone as a Jito bundle; a bot's shred migration -> fan-out sell at once."""
+    p, http, routes, mint, bal = _ride_armed(tmp_path, monkeypatch)
+    curve = ga.curve_of(mint)
+    p.migs[curve] = {"t": 0.0, "slot": 11, "pos": 3, "payer": "B", "ms": 5, "by": "shred"}
+    p.handle({"slot": 9, "curve": curve, "raw": _curve_raw(10 ** 11, 84 * 10 ** 9)}, None)
+    t = _rows(tmp_path, "garm_trade")[-1]
+    jito = next(r for r in routes if r.name == "jito")
+    assert len(jito.bundles) == 1 and len(jito.bundles[0]) == 1          # curve tx only, no crank
+    assert t["ride"] and t["exit"] == "bot_migrated" and t["mig_seen"]["by"] == "shred"
+    assert t["sell"]["sold_by"] == "fanout" and t["sell"]["sell_slot"] == 12
+    assert jito.sent                                                      # the sell also went to Jito
+    assert "sendTransaction" in http.calls                               # and to staked / Sender
+
+
+def test_ride_armed_self_cranks_after_wait(tmp_path, monkeypatch):
+    """No migration within GRAD_RIDE_WAIT_S -> 'we migrate and dump immediately': [crank, sell] in ONE bundle."""
+    p, http, routes, mint, bal = _ride_armed(tmp_path, monkeypatch)
+    p.ride_wait_s = 0.0
     p.handle({"slot": 9, "curve": ga.curve_of(mint), "raw": _curve_raw(10 ** 11, 84 * 10 ** 9)}, None)
-    r = [x for x in _rows(tmp_path, "garm") if x["mode"] == "ride"][-1]
-    assert "dry-only" in r["skip"] and not any(rt.bundles for rt in routes)
+    t = _rows(tmp_path, "garm_trade")[-1]
+    jito = next(r for r in routes if r.name == "jito")
+    assert len(jito.bundles) == 2 and len(jito.bundles[1]) == 2          # curve bundle, then crank + sell bundle
+    assert t["exit"] == "self_crank" and t["sell"]["sold_by"] == "self_crank_bundle"
+    assert t["sell"]["crank_sig"] and "sendTransaction" not in http.calls  # sell never sent alone before the pool
 
 
 def test_decide_ride():

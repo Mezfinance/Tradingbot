@@ -2,6 +2,13 @@
 
 Full dated status history of this repo, moved verbatim out of CLAUDE.md on 2026-11-28 to keep CLAUDE.md small. Newest entries first. Add detailed entries here; keep only a short summary in CLAUDE.md "Current state".
 
+## 2026-12-17 ~21:35 UTC: armed ride built
+
+- Jerome 21:29 'no need to measure, let's just arm it and go'; 21:30 wait before migrating ourselves = 'a few minutes' (GRAD_RIDE_WAIT_S 180: holders are frozen while the curve is complete and unmigrated); 21:31 self-migration = 'migrate and dump immediately'.
+- `grad_arm.py` md5 687079bb: `_trade_ride` sends the curve tx (completing buy_v2 + Jito tip) as a Jito bundle, waits for land (95 s blockhash window), then up to 180 s for a bot migration (shred forward, else pool account poll). Bot migrated -> `_ride_sell` fan-out: one sell tx carrying a Sender tip and a Jito tip, resent every 50 ms to staked RPC + Sender, fresh tx at 2x fee (cap 8x) each new slot, Jito at most 1/s, up to 20 s. No migration -> Jito bundle [MigrateV2 tx, sell tx] rebuilt every ~1 s for 30 s (the sell never goes out alone before the pool exists), then fan-out. min_out 1. Rows garm_trade ride=true (exit, mig_seen, sell.sold_by, bag_left), garm_ride_after.
+- Price impact of the self-migrate dump (curve fee 1.25%, pool vault 67.4 + boost 17.6 SOL vs 206.9M tokens; pool fee 0.30-1.25%, live tier unread): 0.5 SOL -1.7..-2.6%, 1 SOL -1.8..-2.8%, 2 SOL -2.1..-3.0%, 3 SOL -2.4..-3.3%, 5 SOL -3.0..-3.9%, before migration fee, tips and priority fees.
+- Edge not handled: if our curve buy lands but does not complete the curve, the crank bundle fails 6006 and the bag stays (no curve sell built); logged as bag_left.
+
 ## 2026-12-17 ~21:20 UTC: live completion halted, RIDE mode (dry only)
 
 - Jerome armed complete mode at a 1 SOL cap (the armed start first failed: HELIUS_MAIN_KEY missing; ~/.shredenv holds the Helius URL as `RPC`, so a one-line env edit copied its api-key into HELIUS_MAIN_KEY). The first summary showed the dry complete rows' +hold net at a -60% median (no big buy after the migration: n 7, -71%; big buy: n 3, +36%). Vault-only pricing understates by ~20%, but the vault drained from ~67 SOL to 12-52 SOL within the hold in 7 of 10 pools (curve holders dumping), so Jerome halted it (grad.halt) at 21:01. The 199-pool study came from watch.db (GeckoTerminal-listed pools = survivors; 12-05: 713 of 1,703 ever listed), which is the likely cause of the gap.
