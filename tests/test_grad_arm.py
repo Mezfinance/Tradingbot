@@ -442,6 +442,7 @@ def test_shred_trigger_fires_race_on_completing_buy(tmp_path, monkeypatch, capsy
     """12-17 Jerome: fire from the shred stream when the completing curve buy shows, not from the WS push."""
     import threading
     p, http, routes, mint = _arm_split(tmp_path, monkeypatch)
+    p.modes = ("race",)                                         # complete-from-shreds has its own test
     curve = ga.curve_of(mint)
     rt, rq = 10 ** 11, 84 * 10 ** 9
     p.on_curve(9, curve, _curve_raw(rt, rq))
@@ -502,3 +503,30 @@ def test_shred_sol_buy_covers():
     c = gc.parse_curve(_curve_raw(10 ** 11, 84 * 10 ** 9))
     cost = gc.complete_cost(c, ga.CURVE_FEE_BPS)
     assert cost["with_fee"] > cost["lamports"] > 0
+
+
+def test_shred_complete_fires_when_buy_leaves_little(tmp_path, monkeypatch):
+    """12-17 (completing buy + migration adjacent in one block = one bundle): complete mode fires from shreds when a
+    buy leaves <= GRAD_COMPLETE_MAX_SOL; it asks for the pre-buy remainder, SOL capped at the post-buy cost."""
+    p, http, routes, mint = _arm_split(tmp_path, monkeypatch)
+    curve = ga.curve_of(mint)
+    rt, rq = 5 * 10 ** 12, 80 * 10 ** 9
+    p.on_curve(9, curve, _curve_raw(rt, rq))
+    c = p.cstate[curve][1]
+    assert ga.decide(c, {}, p.modes, 0.5, curve) is None          # WS view: too much left for complete
+    buy = rt - rt // 100                                            # leaves 1% of the tokens
+    after = ga.predict_after_buy(c, "tok", buy)
+    assert after["real_token"] == rt - buy and gc.complete_cost(after, ga.CURVE_FEE_BPS)["with_fee"] <= 0.5e9
+    _drain(p)
+    p.on_shred_msg(json.dumps({"k": "cb", "curve": curve, "kind": "tok", "a0": buy, "a1": 10 ** 12, "s": 10,
+                               "n": 3, "ms": 90.0, "w": time.time()}))
+    for t_q, ev in _drain(p):
+        p.handle(ev, t_q)
+    r = _rows(tmp_path, "garm")[-1]
+    assert r["trigger"] == "shred" and r["mode"] == "complete" and r["rem_sol_after"] <= 0.5
+    assert set(r["sizes"]) == {"jito:curve", "jito:crank", "jito:buy"}
+    assert p.cstate[curve][0] == 10 and p.cstate[curve][1]["real_token"] == rt - buy
+    p.on_curve(9, curve, _curve_raw(rt, rq))                       # a lagging push never undoes the prediction
+    assert p.cstate[curve][1]["real_token"] == rt - buy
+    sol = ga.predict_after_buy(c, "sol", 10 ** 9)
+    assert 0 < c["real_token"] - sol["real_token"] < c["real_token"]

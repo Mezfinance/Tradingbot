@@ -112,6 +112,25 @@ def decide(c, fired, modes, complete_max_sol, curve, min_curve_sol=0.0):
     return None
 
 
+def predict_after_buy(c, kind, a0, fee_bps=CURVE_FEE_BPS):
+    """Curve after one curve buy (constant product on virtual reserves). kind 'tok' = a0 tokens, 'sol' = a0
+    lamports spendable incl. the fee estimate. Partial fill caps tokens at real_token. Estimate: fee split and
+    same-slot order unknown."""
+    vt, vq, rt = c["virtual_token"], c["virtual_quote"], c["real_token"]
+    if kind == "tok":
+        tok = min(int(a0), rt)
+    else:
+        net = int(a0) * 10_000 // (10_000 + fee_bps)
+        tok = min(rt, vt - (vt * vq) // (vq + net) if vq + net > 0 else 0)
+    if tok <= 0 or vt <= tok:
+        return dict(c)
+    sol = vq * tok // (vt - tok) + 1
+    out = dict(c, virtual_token=vt - tok, virtual_quote=vq + sol, real_token=rt - tok, real_quote=c["real_quote"] + sol)
+    if out["real_token"] <= 0:
+        out["complete"] = True
+    return out
+
+
 def sim_view(v, me_pre, tok_dec=6):
     """simulateTransaction value -> compact dict (err, units, SOL spent, tokens out, crank no-op, log tail)."""
     logs = v.get("logs") or []
@@ -222,7 +241,9 @@ class Arm(gp.GradProbe):
         t = self.clock()
         c = gc.parse_curve(raw)
         if c:
-            self.cstate[curve] = (slot, c, t, raw)
+            old = self.cstate.get(curve)
+            if old is None or slot >= old[0]:   # never let a lagging push undo a newer shred prediction
+                self.cstate[curve] = (slot, c, t, raw)
             if (not c["complete"] and curve not in self.curves and curve not in self.prep_pending
                     and c["real_quote"] / 1e9 + gc.complete_cost(c, CURVE_FEE_BPS)["with_fee"] / 1e9
                     >= self.min_curve_sol):
@@ -310,16 +331,35 @@ class Arm(gp.GradProbe):
         else:
             covers = m["a0"] >= cost["with_fee"]
         if not covers:
-            return
+            # 12-17 (slotpos: the completing buy sat at block idx 228, the migration at 229 = one bundle, so the
+            # race is likely lost before it starts): predict the curve after this buy and fire COMPLETE from shreds
+            # as soon as the rest costs <= GRAD_COMPLETE_MAX_SOL, without waiting for the WS push.
+            c_new = predict_after_buy(c, m["kind"], m["a0"])
+            # ask for the PRE-buy remainder (partial_fill buys whatever is left) but cap the SOL at the predicted
+            # post-buy cost + slip: if that buy didn't land before ours, ours costs more than the cap and fails.
+            c_new["req_token"] = c.get("req_token", c["real_token"])
+            self.cstate[curve] = (max(st[0], m.get("s") or 0), c_new, t0, st[3])
+            if decide(c_new, self.fired, self.modes, self.complete_max_sol, curve, self.min_curve_sol) != "complete":
+                return
+            return self._shred_fire("complete", c_new, st, m, t0, t_q)
         self.sn["covers"] += 1
         c_pred = dict(c, complete=True, real_token=0, real_quote=c["real_quote"] + cost["lamports"])
         if decide(c_pred, self.fired, self.modes, self.complete_max_sol, curve, self.min_curve_sol) != "race":
             return
-        self.fired[(curve, "race")] = t0
-        self.shred_fired[curve] = {"t": t_q or t0, "shred_slot": m.get("s")}
-        rec = {"kind": "garm", "mode": "race", "trigger": "shred", "curve": curve, "slot": m.get("s"),
+        return self._shred_fire("race", c_pred, st, m, t0, t_q)
+
+    def _shred_fire(self, mode, c, st, m, t0, t_q):
+        """Fire `mode` from a shred buy. race: c = predicted completed curve (no pool_old check: the curve completes
+        in that very tx). complete: c = curve predicted after the buy (rest <= GRAD_COMPLETE_MAX_SOL)."""
+        curve = m["curve"]
+        self.fired[(curve, mode)] = t0
+        self.shred_fired[curve] = {"t": t_q or t0, "shred_slot": m.get("s"), "mode": mode}
+        self.sn["fire_" + mode] = self.sn.get("fire_" + mode, 0) + 1
+        rec = {"kind": "garm", "mode": mode, "trigger": "shred", "curve": curve, "slot": m.get("s"),
                "t": round(t0, 3), "ms_queue": round(1000 * (t0 - (t_q or t0)), 1), "armed": self.fire,
-               "rem_sol": round(cost["with_fee"] / 1e9, 6), "rt": c["real_token"], "rq": c["real_quote"],
+               "rem_sol": round(gc.complete_cost(st[1], CURVE_FEE_BPS)["with_fee"] / 1e9, 6),
+               "rem_sol_after": round(gc.complete_cost(c, CURVE_FEE_BPS)["with_fee"] / 1e9, 6) if mode == "complete"
+               else 0.0, "rt": c["real_token"], "rq": c["real_quote"],
                "ws_slot": st[0], "ws_age_ms": round(1000 * (t0 - st[2]), 1), "shred_ms": m.get("ms"),
                "shred_pos": m.get("n"), "shred_buyer": m.get("user"), "shred_kind": m.get("kind"),
                "shred_amount": m.get("a0"), "shred_max": m.get("a1"),
@@ -330,8 +370,7 @@ class Arm(gp.GradProbe):
             info = self._info(curve, None, rec)
             if info is None:
                 return
-            # no pool_old check: the curve completes in this very tx, so the pool can't exist yet
-            self._fire("race", c_pred, info, rec, t0)
+            self._fire(mode, c, info, rec, t0)
         except Exception as e:     # noqa: BLE001
             rec["error"] = repr(e)[:300]
             self.write(rec)
@@ -453,7 +492,8 @@ class Arm(gp.GradProbe):
             max_cost = cost["with_fee"] * (10_000 + self.complete_slip_bps) // 10_000
             ixs = gc.complete_crank_buy_ixs(self.b, info["acc"], st, info["creator"],
                                             info.get("fee_recipient") or self.pump_g["fee_recipient"],
-                                            c["real_token"], max_cost, lam, min_out, self.micro, self.cu_complete,
+                                            c.get("req_token", c["real_token"]), max_cost, lam, min_out, self.micro,
+                                            self.cu_complete,
                                             tip=tip, init_uva=not self.pump_g.get("uva_exists", True),
                                             buyback_recipient=self._buyback(info))
             return ixs, {"exp_tokens": exp, "min_out": min_out, "curve_max_cost": max_cost / 1e9,
@@ -478,7 +518,7 @@ class Arm(gp.GradProbe):
         if mode == "complete":
             cost = gc.complete_cost(c, CURVE_FEE_BPS)
             max_cost = cost["with_fee"] * (10_000 + self.complete_slip_bps) // 10_000
-            complete = {"creator": info["creator"], "amount": c["real_token"], "max_cost": max_cost,
+            complete = {"creator": info["creator"], "amount": c.get("req_token", c["real_token"]), "max_cost": max_cost,
                         "fee_recipient": info.get("fee_recipient") or self.pump_g["fee_recipient"],
                         "init_uva": not self.pump_g.get("uva_exists", True), "cu": self.cu_curve,
                         "buyback_recipient": self._buyback(info)}
@@ -988,6 +1028,10 @@ def shred_summary(trig, lags, smigs, out, med):
     ws = [r for r in trig if r.get("mode") == "race" and r.get("trigger") == "ws"]
     if not (sh or lags or smigs):
         return
+    out("shred trigger: complete fired from shreds %d, from WS %d" % (
+        sum(1 for r in sh if r.get("mode") == "complete"),
+        sum(1 for r in trig if r.get("mode") == "complete" and r.get("trigger") == "ws")))
+    sh_all, sh = sh, [r for r in sh if r.get("mode") == "race"]
     out("shred trigger: race fired from shreds %d, from WS %d | shred pos in slot med %s, ms into slot med %s, "
         "forward ms med %s, signed ms med %s" % (
             len(sh), len(ws), med([r.get("shred_pos") for r in sh]), med([r.get("shred_ms") for r in sh]),
