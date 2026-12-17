@@ -107,8 +107,10 @@ def report(base, timing, sizes=(1.0, 2.5, 5.0), fee_bps=125.0, fixed=0.01, tip=0
            boost_mode=False):
     rows = [b for b in base.values() if b.get("e0") and b["e0"][0] > 1 and tok_lo <= (b["e0"][1] or 0) <= tok_hi]
     rows.sort(key=lambda b: b.get("t0") or 0)            # time order for halves
-    print(f"\n\n######## PRICING: {'VAULT + BOOST (pool quote priced as vault + (85.0 - opening vault SOL), '
-          'UNVERIFIED: matches the 0.88-0.94 cp ratio seen on real buys)' if boost_mode else 'VAULT reserves only (conservative, as the 12-16 baseline)'}")
+    title = ("VAULT + BOOST (pool quote priced as vault + (85.0 - opening vault SOL), "
+             "UNVERIFIED: matches the 0.88-0.94 cp ratio seen on real buys)" if boost_mode
+             else "VAULT reserves only (conservative, as the 12-16 baseline)")
+    print("\n\n######## PRICING: " + title)
     print(f"=== COMPLETION BUY vs BUY AFTER THE MIGRATION ({len(rows)} real migrations with baseline reserves,"
           f" of {len(base)} baseline rows)")
     print(f"  curve end: virtual {VQ_END:.2f} SOL / {VT_END / 1e6:.1f}M tokens, last price {VQ_END / VT_END:.3e} SOL/token;"
