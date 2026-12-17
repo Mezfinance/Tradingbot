@@ -199,3 +199,16 @@ def test_send_ixs_confirmed_and_recent_slot():
     assert d["getLatestBlockhash"] == [{"commitment": "confirmed"}]
     assert d["sendTransaction"][1]["preflightCommitment"] == "confirmed"
     assert gc._alt_recent_slot(p) == 999          # a block before the finalized one, never the finalized slot
+
+
+def test_migrate_ix_accounts_top_and_inner():
+    from solders.keypair import Keypair
+    keys = [str(Keypair().pubkey()) for _ in range(30)] + [gc.PUMP]
+    data = gc.cp.b58encode(gc.MIGRATE_V2)
+    ix = {"programIdIndex": 30, "data": data, "accounts": list(range(29))}
+    tx = {"transaction": {"message": {"accountKeys": keys, "instructions": [ix]}},
+          "meta": {"innerInstructions": [{"instructions": [dict(ix, accounts=list(range(27)))]}]}}
+    got = gc._migrate_ix_accounts(tx)
+    assert [(w, len(a)) for w, a in got] == [("top", 29), ("inner", 27)]
+    mint = keys[2]
+    assert len(gc.label_candidates(mint, keys[5])) >= 19

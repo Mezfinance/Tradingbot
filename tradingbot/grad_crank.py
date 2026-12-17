@@ -20,6 +20,7 @@ withdraw_authority stored in pump's Global account (byte 113). The pool is pump_
     python grad_crank.py alt-create [--send]        create the table (needs the funded GRAD_KEY wallet; real SOL only
                                                     with --send AND CONFIRM=1), address saved to grad_alt.json
     python grad_crank.py alt-extend [--send]        add the missing addresses (20 per tx)
+    python grad_crank.py migcheck [grad-arm.jsonl] [N] | SIG...   real migrate_v2 accounts vs ours + extras (6027)
 """
 from __future__ import annotations
 
@@ -674,6 +675,108 @@ def cmd_alt(args):
     return 1
 
 
+def _migrate_ix_accounts(tx):
+    """Every pump migrate_v2 ix (top-level or inner/CPI) in a getTransaction json result -> account lists."""
+    msg = tx["transaction"]["message"]
+    keys = [a if isinstance(a, str) else a.get("pubkey") for a in msg["accountKeys"]]
+    la = (tx.get("meta") or {}).get("loadedAddresses") or {}
+    keys += la.get("writable", []) + la.get("readonly", [])
+    ixs = [("top", ix) for ix in msg["instructions"]]
+    for inner in (tx.get("meta") or {}).get("innerInstructions") or []:
+        ixs += [("inner", ix) for ix in inner.get("instructions") or []]
+    out = []
+    for where, ix in ixs:
+        if keys[ix["programIdIndex"]] == PUMP and _b58decode(ix["data"])[:8] == MIGRATE_V2:
+            out.append((where, [keys[i] for i in ix["accounts"]]))
+    return out
+
+
+def label_candidates(mint, creator=None):
+    """Known PDAs a migrate_v2 remaining account could be (12-17: 6027 NotEnoughRemainingAccounts on our crank)."""
+    k = cp.key
+    c = {cp.pda([b"sharing-config", k(mint)], PUMP): "pump sharing_config(mint)",
+         cp.pda([b"holder-rewards", k(mint)], PUMP): "pump holder_rewards(mint)",
+         cp.pda([b"mayhem-state", k(mint)], PUMP): "pump mayhem_state(mint)",
+         cp.pda([b"bonding-curve-v2", k(mint)], PUMP): "pump bonding-curve-v2(mint) (guessed seed)",
+         cp.pda([b"bonding_curve_v2", k(mint)], PUMP): "pump bonding_curve_v2(mint) (guessed seed)",
+         cp.pda([b"sharing-config", k(mint)], PUMP_AMM): "amm sharing_config(mint)",
+         cp.pda([b"global-params"], PUMP): "pump global_params", cp.pda([b"sol-vault"], PUMP): "pump sol_vault",
+         cp.pda([b"quote-control"], PUMP): "pump quote_control",
+         cp.pda([b"global_volume_accumulator"], PUMP): "pump global_volume_accumulator",
+         cp.pda([b"global_volume_accumulator"], PUMP_AMM): "amm global_volume_accumulator",
+         cp.pda([b"fee_config", k(PUMP)], cp.FEE_PROGRAM): "fees fee_config(pump)",
+         cp.pda([b"fee_config", k(PUMP_AMM)], cp.FEE_PROGRAM): "fees fee_config(pump_amm)",
+         cp.FEE_PROGRAM: "pump fees program", PUMP: "pump program", PUMP_AMM: "pump_amm program",
+         cp.pda([b"__event_authority"], cp.FEE_PROGRAM): "fees event_authority"}
+    if creator:
+        c[cp.pda([b"creator-vault", k(creator)], PUMP)] = "pump creator_vault(curve creator)"
+        c[cp.pda([b"creator_vault", k(creator)], PUMP_AMM)] = "amm coin_creator_vault_authority(creator)"
+    return c
+
+
+def cmd_migcheck(args):
+    """migcheck [grad-arm.jsonl] [N] | migcheck SIG ...: the real migrate_v2 of the last N pools our arm saw:
+    account count, our 27 derived vs real, and every EXTRA (remaining) account with a label, owner and size."""
+    gp, p = _probe()
+    me = str(_kp(p).pubkey())
+    g = parse_pump_global(p.account(pump_global()))
+    sigs, path, n = [], os.path.join(HERE, "grad-arm.jsonl"), 6
+    for a in args:
+        if a.endswith(".jsonl"):
+            path = a
+        elif a.isdigit():
+            n = int(a)
+        else:
+            sigs.append(a)
+    if not sigs:
+        pools = []
+        try:
+            for line in open(path):
+                try:
+                    r = json.loads(line)
+                except ValueError:
+                    continue
+                if r.get("kind") == "garm" and r.get("pool") and r["pool"] not in pools:
+                    pools.append(r["pool"])
+        except OSError:
+            print(f"cannot read {path}")
+            return 1
+        for pool in pools[-n:]:
+            ss = p.rpc("getSignaturesForAddress", [pool, {"limit": 1000, "commitment": "confirmed"}]) or []
+            ok = [x["signature"] for x in reversed(ss) if not x.get("err")][:3]
+            print(f"pool {pool[:8]}: {len(ss)} sigs, checking oldest {len(ok)}")
+            sigs += ok
+    seen_counts = {}
+    for sig in sigs:
+        tx = p.rpc("getTransaction", [sig, {"encoding": "json", "maxSupportedTransactionVersion": 0,
+                                            "commitment": "confirmed"}])
+        if not tx:
+            print(f"{sig[:12]}: no transaction")
+            continue
+        found = _migrate_ix_accounts(tx)
+        if not found:
+            continue
+        for where, real in found:
+            mint = real[2]
+            seen_counts[len(real)] = seen_counts.get(len(real), 0) + 1
+            acc = derive(mint, me, g["withdraw_authority"], base_prog=real[19], quote_mint=real[3], quote_prog=real[20])
+            bad = compare(real, acc)
+            curve = parse_curve(p.account(acc["bonding_curve"], "confirmed")) or {}
+            print(f"{sig[:12]} ({where}, err {bool((tx.get('meta') or {}).get('err'))}) mint {mint[:8]} accounts {len(real)} "
+                  f"(named {len(NAMES)}) mayhem {curve.get('is_mayhem')} cashback {curve.get('is_cashback')}: "
+                  + ("first 27 MATCH" if not bad else "MISMATCH " + "; ".join(f"{a} real {r[:8]} ours {o[:8]}" for a, r, o in bad)))
+            extra = real[len(NAMES):]
+            if extra:
+                labels = label_candidates(mint, curve.get("creator"))
+                info = (p.rpc("getMultipleAccounts", [extra, {"encoding": "base64", "commitment": "confirmed",
+                                                               "dataSlice": {"offset": 0, "length": 0}}]) or {}).get("value") or []
+                for i, (a, v) in enumerate(zip(extra, info + [None] * len(extra))):
+                    print(f"   extra[{i}] {a} {labels.get(a, '?')} | owner {(v or {}).get('owner', 'none')[:8]} "
+                          f"lamports {(v or {}).get('lamports')}")
+    print(f"migrate_v2 account counts seen: {seen_counts}")
+    return 0
+
+
 def main(argv=None):
     a = list(sys.argv[1:] if argv is None else argv)
     if not a:
@@ -681,6 +784,8 @@ def main(argv=None):
         return 0
     if a[0] == "selftest":
         return cmd_selftest(a[1:])
+    if a[0] == "migcheck":
+        return cmd_migcheck(a[1:])
     if a[0] in ("alt-show", "alt-create", "alt-extend"):
         return cmd_alt(a)
     if a[0] == "accounts" and len(a) > 1:
