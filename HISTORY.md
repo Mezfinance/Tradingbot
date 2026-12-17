@@ -3,6 +3,15 @@
 Full dated status history of this repo, moved verbatim out of CLAUDE.md on 2026-11-28 to keep CLAUDE.md small. Newest entries first. Add detailed entries here; keep only a short summary in CLAUDE.md "Current state".
 
 
+
+### 2026-12-17 ~00:10 UTC: grad_crank selftest PASS + lookup-table commands (md5 a2ce4c61)
+Box selftest on 1eb6e0ad PASSED: derive ALL 26 MATCH on 5 migrations, MigrateV2 on a migrated curve = 'already
+migrated' success no-op, sizes with the table: crank+buy 1,081 B (Sender, nonce + tip) / 1,052 B (Jito), complete+
+crank+buy 1,162 / 1,133 (limit 1,232). Only mint/pool accounts, programs, the signer and the nonce stay static. Added
+`alt-show` (table vs wanted addresses, flags a missing GRAD_KEY wallet), `alt-create [--send]` (create ix built by
+hand: tag 0 + recent finalized slot + bump, PDA [authority, slot]; saves grad_alt.json atomically) and `alt-extend
+[--send]` (tag 2, 20 addresses per tx); real SOL only with --send AND CONFIRM=1. The table holds wallet-specific
+PDAs, so it is built for the funded sniper wallet (grad_probe.py keygen), never the dry ephemeral key.
 ### 2026-12-17 ~00:10 UTC: grad_crank selftest read + size fix (md5 1eb6e0ad)
 Box selftest (md5 0d49a637): pump global read, 5 real migrations ALL 26 MATCH, MigrateV2 simulation on an
 already-migrated mint logged "Bonding curve already migrated" and returned SUCCESS after 73,140 CU (a no-op, not

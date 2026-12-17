@@ -16,6 +16,10 @@ withdraw_authority stored in pump's Global account (byte 113). The pool is pump_
                                                     account; then simulate our crank+buy tx (expects the program to
                                                     refuse it as already migrated, i.e. every account check passed)
                                                     and print its size. Default: newest ok rows in grad-events.jsonl.
+    python grad_crank.py alt-show                   sniper wallet's lookup table vs the addresses the txs need
+    python grad_crank.py alt-create [--send]        create the table (needs the funded GRAD_KEY wallet; real SOL only
+                                                    with --send AND CONFIRM=1), address saved to grad_alt.json
+    python grad_crank.py alt-extend [--send]        add the missing addresses (20 per tx)
 """
 from __future__ import annotations
 
@@ -472,6 +476,132 @@ def cmd_selftest(args):
     return 0 if verdict == "PASS" else 1
 
 
+ALT_PROGRAM = "AddressLookupTab1e1111111111111111111111111"
+ALT_FILE = os.environ.get("GRAD_ALT_FILE") or os.path.join(HERE, "grad_alt.json")
+ALT_CHUNK = 20  # addresses per extend tx (20 x 32 bytes keeps the tx well under 1,232)
+
+
+def alt_create_ix(authority: str, payer: str, recent_slot: int):
+    """(table address, create ix) per the address-lookup-table program (no solders helper in our version)."""
+    from solders.instruction import AccountMeta, Instruction
+    from solders.pubkey import Pubkey
+    P = Pubkey.from_string
+    table, bump = Pubkey.find_program_address([cp.key(authority), int(recent_slot).to_bytes(8, "little")],
+                                              P(ALT_PROGRAM))
+    data = (0).to_bytes(4, "little") + int(recent_slot).to_bytes(8, "little") + bytes([bump])
+    return str(table), Instruction(P(ALT_PROGRAM), data, [
+        AccountMeta(table, False, True), AccountMeta(P(authority), True, False), AccountMeta(P(payer), True, True),
+        AccountMeta(P(SYSTEM), False, False)])
+
+
+def alt_extend_ix(table: str, authority: str, payer: str, addrs: list):
+    from solders.instruction import AccountMeta, Instruction
+    from solders.pubkey import Pubkey
+    P = Pubkey.from_string
+    data = (2).to_bytes(4, "little") + len(addrs).to_bytes(8, "little") + b"".join(cp.key(a) for a in addrs)
+    return Instruction(P(ALT_PROGRAM), data, [
+        AccountMeta(P(table), False, True), AccountMeta(P(authority), True, False), AccountMeta(P(payer), True, True),
+        AccountMeta(P(SYSTEM), False, False)])
+
+
+def parse_alt(raw: bytes) -> list:
+    """Addresses held by a lookup table account (56-byte header, then 32 bytes each)."""
+    if not raw or len(raw) < 56:
+        return []
+    return [cp.b58encode(raw[i:i + 32]) for i in range(56, len(raw) - 31, 32)]
+
+
+def _alt_wanted(p):
+    g = parse_pump_global(p.account(pump_global()))
+    glob = p.refresh_global(force=True)
+    me = str(_kp(p).pubkey())
+    return alt_static(glob, g["withdraw_authority"], me, cp.SENDER_TIPS, extra=[g["fee_recipient"]])
+
+
+def _real_wallet(p):
+    """The ALT holds wallet-specific PDAs, so it must be built for the sniper wallet, never the dry ephemeral key."""
+    import grad_probe as gp  # type: ignore
+    path = os.environ.get("GRAD_KEY") or "/root/grad_key.json"
+    if not os.path.exists(path):
+        print("no sniper wallet at %s: run grad_probe.py keygen and fund it first" % path)
+        return False
+    if str(gp.load_keypair(path).pubkey()) != str(_kp(p).pubkey()):
+        print("probe signer is not the wallet in %s" % path)
+        return False
+    return True
+
+
+def _send_ixs(p, ixs):
+    b64, sig, size = compile_tx(_kp(p), ixs, p.latest_blockhash())
+    return p.rpc("sendTransaction", [b64, {"encoding": "base64"}]), size
+
+
+def cmd_alt(args):
+    """alt-show | alt-create [--send] | alt-extend [--send]. Real SOL only with --send AND CONFIRM=1."""
+    gp, p = _probe()
+    me = str(_kp(p).pubkey())
+    want = _alt_wanted(p)
+    have, table = [], None
+    if os.path.exists(ALT_FILE):
+        table = json.load(open(ALT_FILE)).get("table")
+        have = parse_alt(p.account(table, "confirmed")) if table else []
+    missing = [a for a in want if a not in set(have)]
+    print(f"wallet {me}; table {table or 'none'} ({ALT_FILE}); holds {len(have)}, wanted {len(want)}, "
+          f"missing {len(missing)}")
+    cmd = args[0] if args else "alt-show"
+    send = "--send" in args and os.environ.get("CONFIRM") == "1"
+    if cmd == "alt-show":
+        kpath = os.environ.get("GRAD_KEY") or "/root/grad_key.json"
+        print("sniper wallet file %s: %s" % (kpath, "present" if os.path.exists(kpath) else
+                                             "MISSING (wallet above is a throwaway dry key)"))
+        for a in missing:
+            print("   missing", a)
+        return 0
+    if not _real_wallet(p):
+        return 1
+    if cmd == "alt-create":
+        if table:
+            print("table already recorded in %s; use alt-extend (nothing done)" % ALT_FILE)
+            return 1
+        slot = p.rpc("getSlot", [{"commitment": "finalized"}])
+        addr, ix = alt_create_ix(me, me, slot)
+        rent = p.rpc("getMinimumBalanceForRentExemption", [56 + 32 * len(want)])
+        print(f"create table {addr} (slot {slot}); rent for {len(want)} addresses ~{rent / 1e9:.5f} SOL "
+              f"(refundable: deactivate + close later)")
+        if not send:
+            print("DRY: add --send with CONFIRM=1 to create it")
+            return 0
+        sig, size = _send_ixs(p, [ix])
+        tmp = ALT_FILE + ".tmp"
+        json.dump({"table": addr, "authority": me, "slot": slot, "create_sig": sig}, open(tmp, "w"))
+        os.replace(tmp, ALT_FILE)
+        print(f"sent create tx {sig} ({size} B); saved {ALT_FILE}. Wait ~10 s, then: grad_crank.py alt-extend --send")
+        return 0
+    if cmd == "alt-extend":
+        if not table:
+            print("no table yet: run alt-create first")
+            return 1
+        if not have and p.account(table, "confirmed") is None:
+            print("table account not found on chain yet (create tx not landed?); retry in a few seconds")
+            return 1
+        if not missing:
+            print("table complete, nothing to add")
+            return 0
+        for i in range(0, len(missing), ALT_CHUNK):
+            chunk = missing[i:i + ALT_CHUNK]
+            ix = alt_extend_ix(table, me, me, chunk)
+            if not send:
+                print(f"DRY: extend {len(chunk)} addresses ({compile_tx(_kp(p), [ix], p.latest_blockhash())[2]} B)")
+                continue
+            sig, size = _send_ixs(p, [ix])
+            print(f"sent extend {len(chunk)} addresses tx {sig} ({size} B)")
+        if send:
+            print("rerun grad_crank.py alt-show in ~10 s: expect 'missing 0'")
+        return 0
+    print(cmd_alt.__doc__)
+    return 1
+
+
 def main(argv=None):
     a = list(sys.argv[1:] if argv is None else argv)
     if not a:
@@ -479,6 +609,8 @@ def main(argv=None):
         return 0
     if a[0] == "selftest":
         return cmd_selftest(a[1:])
+    if a[0] in ("alt-show", "alt-create", "alt-extend"):
+        return cmd_alt(a)
     if a[0] == "accounts" and len(a) > 1:
         _, p = _probe()
         return cmd_accounts(p, a[1]) or 0

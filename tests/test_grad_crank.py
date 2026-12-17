@@ -149,3 +149,19 @@ def test_route_sizes_and_alt_report():
     assert c_jito <= gc.TX_LIMIT
     t = gc.tip_only_ixs(bj, tip)
     assert len(t) == 3 and gc.compile_tx(kp, t, cp.SYSTEM)[2] < 400
+
+
+def test_alt_ixs_and_parse():
+    kp = _kp()
+    me = str(kp.pubkey())
+    table, ix = gc.alt_create_ix(me, me, 123456789)
+    d = bytes(ix.data)
+    assert d[:4] == b"\0\0\0\0" and int.from_bytes(d[4:12], "little") == 123456789 and len(d) == 13
+    assert str(ix.accounts[0].pubkey) == table and ix.accounts[1].is_signer and ix.accounts[2].is_writable
+    addrs = [str(_kp().pubkey()) for _ in range(gc.ALT_CHUNK)]
+    ex = gc.alt_extend_ix(table, me, me, addrs)
+    e = bytes(ex.data)
+    assert e[:4] == (2).to_bytes(4, "little") and int.from_bytes(e[4:12], "little") == len(addrs)
+    assert gc.compile_tx(kp, [ex], cp.SYSTEM)[2] <= gc.TX_LIMIT
+    raw = bytes(56) + b"".join(cp.key(a) for a in addrs)
+    assert gc.parse_alt(raw) == addrs and gc.parse_alt(b"") == []
