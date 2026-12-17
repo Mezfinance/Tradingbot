@@ -244,7 +244,8 @@ class Arm(gp.GradProbe):
               reserve_sol=0.01, cu_complete=600_000, cu_crank=450_000, alt=None, pump_g=None, amm_reserved=(),
               split=False, cu_buy=200_000, cu_curve=200_000, min_curve_sol=0.0):
         self.min_curve_sol = min_curve_sol
-        self.sim_standin = _env("GRAD_SIM_STANDIN", 1, int) == 1   # dry complete sims on a funded stand-in payer
+        self.sim_standin = _env("GRAD_SIM_STANDIN", 1, int) == 1
+        self.sim_joint = _env("GRAD_SIM_JOINT", 1, int) == 1   # dry complete: curve buy + MigrateV2 in ONE sim   # dry complete sims on a funded stand-in payer
         self._sp_cache = None
         self.modes, self.complete_max_sol, self.complete_slip_bps = tuple(modes), complete_max_sol, complete_slip_bps
         self.hold_s, self.reserve_sol, self.cu_complete, self.cu_crank = hold_s, reserve_sol, cu_complete, cu_crank
@@ -453,6 +454,10 @@ class Arm(gp.GradProbe):
         curve = ev["curve"]
         sf = self.shred_fired.get(curve)
         if not sf or sf.get("released") or not sf.get("shred_slot") or ev["slot"] < sf["shred_slot"] + FALSE_FIRE_SLOTS:
+            return
+        # 12-17 box: one curve fired complete ~14 times: a complete fire only needs <= GRAD_COMPLETE_MAX_SOL left,
+        # so 'still not complete 10 slots later' is normal there, not a false fire. Release race / touch keys only.
+        if sf["mode"] == "complete":
             return
         if self.fire and self.busy.locked():
             return
@@ -714,6 +719,14 @@ class Arm(gp.GradProbe):
             rec["sims"] = self._sim_txs(v, tok_ata, pre)
             rec["sim"] = rec["sims"][0]
             rec["sim_route"] = v["route"]
+            if mode == "complete" and getattr(self, "sim_joint", True):
+                try:
+                    j = self._joint_sim(mode, c, info, rec, v, pre)
+                except Exception as e:  # noqa: BLE001
+                    j = {"tx": "curve+crank", "err": {"error": repr(e)[:160]}}
+                if j:
+                    rec["sims"].append(j)
+                    rec["joint"] = j
             rec["wallet_sol"] = pre / 1e9
         except Exception as e:     # noqa: BLE001
             rec["sim"] = {"error": repr(e)[:200]}
@@ -727,8 +740,51 @@ class Arm(gp.GradProbe):
             mode, (info.get("mint") or "")[:8], rec["rem_sol"], " ".join(
                 "%s=%s" % (x.get("tx"), "noop" if x.get("crank_noop") else (x.get("err") or "OK"))
                 for x in rec.get("sims") or []), rec["pool_existed"]))
-        threading.Thread(target=self._resim_bundle, args=(mode, info, rec, v, tok_ata), daemon=True).start()
+        threading.Thread(target=self._resim_bundle, args=(mode, info, rec, v, tok_ata, c), daemon=True).start()
         threading.Thread(target=self._after, args=(mode, info, rec), daemon=True).start()
+
+    def _joint_sim(self, mode, c, info, rec, v, pre):
+        """12-17 Jerome ('make sure the simulated completion and migration is working first'): bundle txs are simmed
+        ALONE, so the crank tx always says 6006 BondingCurveNotComplete before the completion (and 'already
+        migrated' after a rival's), i.e. our MigrateV2 never actually ran in the dry run. This sims the curve buy AND
+        MigrateV2 in ONE unsigned tx (sigVerify off, never sent) by the same payer (stand-in if the wallet is short,
+        it is also the crank's user), so the node runs our completion then our migration on the same state.
+        Returns a sims entry tx 'curve+crank' with err / units / SOL spent / tokens + pool_created (pool account
+        exists after the sim) + size; 'too big' if the joint tx is over the packet limit (then a local fork is
+        needed)."""
+        sp = v.get("sim_payer")
+        addr = sp["addr"] if sp else self.b.me
+        if sp:
+            import copy
+            b = copy.copy(self.b)
+            b.me = addr
+            b.nonce_pub = None
+            uva = cp.pda([b"user_volume_accumulator", cp.key(addr)], gc.PUMP)
+            init_uva = self.account(uva, "processed") is None
+        else:
+            b, init_uva = self.b, None
+        info2 = dict(info, acc=dict(info["acc"], user=addr))
+        txs, _ = self.build_bundle(mode, c, info2, None, builder=b, init_uva=init_uva)
+        cu = min(1_400_000, self.cu_curve + self.cu_crank)
+        ixs = b.budget(self.micro, cu) + list(txs[0][2:]) + list(txs[1][2:])
+        raw = gc.unsigned_tx(addr, ixs, self.recent_bh, [self.alt] if self.alt else [])
+        size = len(base64.b64decode(raw))
+        out = {"tx": "curve+crank", "size": size, "standin": bool(sp)}
+        if size > gc.TX_LIMIT:
+            out["err"] = {"too_big": size}
+            return out
+        tok_ata = cp.ata(addr, info["prog"], info["mint"])
+        pool = info["acc"]["pool"]
+        me_pre = pre if not sp else (self.rpc("getBalance", [addr, {"commitment": "processed"}]) or {}).get("value")
+        sim = self.rpc("simulateTransaction", [raw, {
+            "encoding": "base64", "sigVerify": False, "replaceRecentBlockhash": True, "commitment": "processed",
+            "accounts": {"encoding": "base64", "addresses": [addr, tok_ata, pool]}}]) or {}
+        val = sim.get("value") or {}
+        out.update(sim_view(val, me_pre))
+        accs = val.get("accounts") or []
+        out["pool_created"] = bool(len(accs) > 2 and accs[2])
+        out["slot"] = (sim.get("context") or {}).get("slot")
+        return out
 
     def sim_payer(self, need_lam, exclude=()):
         """12-17 (Jerome's wallet ~0.59 SOL, complete buys ~4.7 SOL: curve sims failed Custom 1 = insufficient funds):
@@ -775,14 +831,23 @@ class Arm(gp.GradProbe):
         rec["sim_payer_sol"] = round(lam / 1e9, 3)
         return dict(v, sim_payer={"addr": addr, "tok_ata": cp.ata(addr, info["prog"], info["mint"])}, sim_raw=raw)
 
-    def _resim_bundle(self, mode, info, rec, v, tok_ata):
+    def _resim_bundle(self, mode, info, rec, v, tok_ata, c=None):
         tries = []
+        keys = ("tx", "err", "units", "tokens", "crank_noop", "slot", "pool_created", "sol_spent")
         for wait in RESIM_WAITS:
             self.sleep(wait)
             try:
+                sims = self._sim_txs(v, tok_ata, None)
+                if mode == "complete" and c is not None and getattr(self, "sim_joint", True):
+                    try:
+                        j = self._joint_sim(mode, c, info, rec, v, None)
+                    except Exception as e:  # noqa: BLE001
+                        j = {"tx": "curve+crank", "err": {"error": repr(e)[:160]}}
+                    if j:
+                        sims.append(j)
                 tries.append({"wait_s": wait, "curve": self.curve_seen(info["curve"]),
-                              "sims": [{k: x.get(k) for k in ("tx", "err", "units", "tokens", "crank_noop", "slot")}
-                                       | {"logs": (x.get("logs") or [])[-3:]} for x in self._sim_txs(v, tok_ata, None)]})
+                              "sims": [{k: x.get(k) for k in keys} | {"logs": (x.get("logs") or [])[-3:]}
+                                       for x in sims]})
             except Exception as e:  # noqa: BLE001
                 tries.append({"wait_s": wait, "error": repr(e)[:200]})
         buy_ok = [x for t in tries for x in t.get("sims") or [] if x["tx"] == "buy" and not x.get("err")]
@@ -1392,6 +1457,37 @@ def summarize(path, out=print):
             out("   curve tx simmed on a funded STAND-IN payer (wallet short, sigVerify off) in %d of %d%s" % (
                 len(ok_sp), len(sp), "" if len(ok_sp) == len(sp) else " (rest: %s)" % Counter(
                     r.get("sim_payer_why") for r in sp if not r.get("sim_payer")).most_common(2)))
+        if mode == "complete":
+            bt = {}
+            for r in rs:
+                if isinstance(r.get("sim"), dict) and "err" in r["sim"]:
+                    k = "OK" if not r["sim"]["err"] else json.dumps(r["sim"]["err"])[:44]
+                    d = bt.setdefault(r.get("trigger") or "?", Counter())
+                    d[k] += 1
+            if bt:
+                out("   first curve sim by trigger (shred = fired on a PREDICTED state; 6002 is expected until the "
+                    "buy it fired on lands, see re-sims): " + " | ".join(
+                        "%s: %s" % (t, ", ".join("%s %d" % kv for kv in d.most_common())) for t, d in bt.items()))
+            pc = Counter(r.get("curve") for r in rs)
+            rep_c = [(k, n) for k, n in pc.most_common() if n > 1]
+            out("   fires per curve: %d curves, %d fired more than once%s" % (
+                len(pc), len(rep_c), (" (top %s)" % ", ".join("%s x%d" % ((k or "?")[:8], n) for k, n in rep_c[:3]))
+                if rep_c else ""))
+        js = [r["joint"] for r in rs if isinstance(r.get("joint"), dict)]
+        if js:
+            jc = Counter("noop (already migrated)" if x.get("crank_noop") else ("OK" if not x.get("err") else
+                         json.dumps(x["err"])[:60]) for x in js)
+            jok = [x for x in js if not x.get("err") and not x.get("crank_noop")]
+            out("   COMPLETION + MIGRATION in one sim (curve buy then our MigrateV2, same state): n %d: %s" % (
+                len(js), ", ".join("%s %d" % kv for kv in jc.most_common())))
+            out("      OK sims: pool created %d of %d | SOL spent median %s | tokens median %s | units median %s | "
+                "size max %s B" % (sum(1 for x in jok if x.get("pool_created")), len(jok),
+                                   med([x["sol_spent"] for x in jok if x.get("sol_spent") is not None]),
+                                   med([x["tokens"] for x in jok if x.get("tokens")]),
+                                   med([x["units"] for x in jok if x.get("units")]),
+                                   max([x.get("size") or 0 for x in js])))
+            for x in [x for x in js if x.get("err")][-3:]:
+                out("      fail: %s | %s" % (json.dumps(x["err"])[:80], " / ".join(x.get("logs") or [])[:300]))
         if brs:
             per = {}
             for r in brs:

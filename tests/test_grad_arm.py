@@ -328,7 +328,8 @@ def test_dry_bundle_race_and_complete(tmp_path, monkeypatch, capsys):
     p.handle({"slot": 9, "curve": ga.curve_of(mint), "raw": _curve_raw(10 ** 11, 84 * 10 ** 9)}, None)
     r = [x for x in _rows(tmp_path, "garm") if x["mode"] == "complete"][-1]
     assert set(r["sizes"]) == {"jito:curve", "jito:crank", "jito:buy"} and max(r["sizes"].values()) <= gc.TX_LIMIT
-    assert [x["tx"] for x in r["sims"]] == ["curve", "crank", "buy"]
+    assert [x["tx"] for x in r["sims"]] == ["curve", "crank", "buy", "curve+crank"]
+    assert r["joint"]["size"] <= gc.TX_LIMIT and "pool_created" in r["joint"]
     assert not any(rt.sent or rt.bundles for rt in routes) and "sendTransaction" not in http.calls
     _rows(tmp_path, "garm_after")
     ga.summarize(str(tmp_path / "a.jsonl"))
@@ -631,7 +632,17 @@ def test_complete_without_pool_buy(tmp_path, monkeypatch):
     p.handle({"slot": 9, "curve": ga.curve_of(mint), "raw": _curve_raw(10 ** 11, 84 * 10 ** 9)}, None)
     r = [x for x in _rows(tmp_path, "garm") if x["mode"] == "complete"][-1]
     assert set(r["sizes"]) == {"jito:curve", "jito:crank"} and max(r["sizes"].values()) <= gc.TX_LIMIT
-    assert [x["tx"] for x in r["sims"]] == ["curve", "crank"] and r["pool_buy"] is False
+    assert [x["tx"] for x in r["sims"]] == ["curve", "crank", "curve+crank"] and r["pool_buy"] is False
+    j = r["joint"]
+    assert j["tx"] == "curve+crank" and j["size"] <= gc.TX_LIMIT and "pool_created" in j
+    rs = [x for x in _rows(tmp_path, "garm_resim") if x["mode"] == "complete"][-1]
+    assert all("curve+crank" in [y["tx"] for y in t["sims"]] for t in rs["tries"] if "sims" in t)
+    import io, contextlib
+    buf = io.StringIO()
+    with contextlib.redirect_stdout(buf):
+        ga.summarize(str(tmp_path / "a.jsonl"))
+    o = buf.getvalue()
+    assert "COMPLETION + MIGRATION in one sim" in o and "first curve sim by trigger" in o and "fires per curve" in o
     assert r["exp_tokens"] == 10 ** 11 and abs(r["need_sol"] - r["curve_max_cost"]) < 1e-9
     assert not any(rt.sent or rt.bundles for rt in routes)
 
@@ -683,3 +694,15 @@ def test_dry_complete_sims_curve_on_funded_standin(tmp_path, monkeypatch, capsys
     assert not any(rt.sent or rt.bundles for rt in routes) and "sendTransaction" not in http.calls
     ga.summarize(str(tmp_path / "a.jsonl"))
     assert "funded STAND-IN payer" in capsys.readouterr().out
+
+
+def test_complete_fire_never_released(tmp_path, monkeypatch):
+    """12-17 box: one curve fired complete ~14 times: 'not complete 10 slots later' is normal for a complete fire
+    (<= GRAD_COMPLETE_MAX_SOL left), so only race / touch keys are released."""
+    p, http, routes, mint = _arm_split(tmp_path, monkeypatch)
+    curve = ga.curve_of(mint)
+    c = gc.parse_curve(_curve_raw(10 ** 11, 84 * 10 ** 9))
+    p.fired[(curve, "complete")] = 1.0
+    p.shred_fired[curve] = {"t": 1.0, "shred_slot": 10, "mode": "complete", "trigger": "shred", "key": "complete"}
+    p._release_false_fire({"curve": curve, "slot": 10 + ga.FALSE_FIRE_SLOTS + 5}, c)
+    assert (curve, "complete") in p.fired and not p.sn.get("false_fire")
