@@ -86,3 +86,46 @@ def test_summary_position(tmp_path, monkeypatch, capsys):
     (tmp_path / "e.jsonl").write_text(json.dumps(ev) + "\n")
     out = gp.summarize(str(tmp_path / "g.jsonl"), str(tmp_path / "e.jsonl"))
     assert any("signed before the first outside slot-C swap reached the stream in 1 of 1" in x for x in out)
+
+
+def test_nonce_create_reuses_saved_key_and_confirmed_commitment(tmp_path):
+    import json as _j
+    from solders.keypair import Keypair
+    from tradingbot import grad_probe as gp
+    nk = Keypair()
+    npath = str(tmp_path / "n.json")
+    _j.dump(list(bytes(nk)), open(npath, "w"))
+    calls = []
+
+    class B:
+        kp = Keypair()
+
+    class P:
+        b = B()
+
+        def rpc(self, m, params):
+            calls.append((m, params))
+            if m == "getAccountInfo":
+                return {"value": None}
+            if m == "getMinimumBalanceForRentExemption":
+                return 1447680
+            if m == "getBalance":
+                return {"value": 10**8}
+            if m == "getLatestBlockhash":
+                return {"value": {"blockhash": "11111111111111111111111111111111"}}
+            if m == "sendTransaction":
+                return "SIG"
+            if m == "getSignatureStatuses":
+                return {"value": [{"confirmationStatus": "confirmed", "err": None}]}
+    assert gp.nonce_create(P(), npath, sleep=lambda s: None) == 0
+    names = [c[0] for c in calls]
+    assert calls[names.index("getLatestBlockhash")][1] == [{"commitment": "confirmed"}]
+    assert calls[names.index("sendTransaction")][1][1]["preflightCommitment"] == "confirmed"
+    assert calls[0][1][0] == str(nk.pubkey())          # reused the saved key
+
+    class P2(P):
+        def rpc(self, m, params):
+            calls.append((m, params))
+            return {"value": {"data": ["", "base64"]}} if m == "getAccountInfo" else None
+    calls.clear()
+    assert gp.nonce_create(P2(), npath) == 0 and [c[0] for c in calls] == ["getAccountInfo"]

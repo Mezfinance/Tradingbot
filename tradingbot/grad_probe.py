@@ -475,8 +475,64 @@ def cmd_keygen():
 def cmd_nonce(p, which):
     os.environ.setdefault("CREATION_NONCE_KEY", _env("GRAD_NONCE_KEY", os.path.join(HERE, "grad_nonce.json")))
     os.environ["CREATION_NONCE_KEY"] = _env("GRAD_NONCE_KEY", os.path.join(HERE, "grad_nonce.json"))
-    return {"nonce-create": cp.cmd_nonce_create, "nonce-show": cp.cmd_nonce_show,
-            "nonce-close": cp.cmd_nonce_close}[which](p)
+    if which == "nonce-create":
+        return nonce_create(p, os.environ["CREATION_NONCE_KEY"])
+    return {"nonce-show": cp.cmd_nonce_show, "nonce-close": cp.cmd_nonce_close}[which](p)
+
+
+def nonce_create(p, npath, wait_s=60.0, sleep=time.sleep):
+    """Create the sniper's durable nonce account (12-17 fix: creation_probe's version took a PROCESSED blockhash
+    and sent with default preflight, so Helius simulated at finalized -> BlockhashNotFound, after it had already
+    saved the key). Here: blockhash + preflight at confirmed, key saved atomically and REUSED if a saved key has
+    no account on chain yet, wait for confirmation. Idempotent: an existing nonce account = nothing sent."""
+    import base64
+    from solders.hash import Hash
+    from solders.keypair import Keypair
+    from solders.message import MessageV0
+    from solders.system_program import create_nonce_account
+    from solders.transaction import VersionedTransaction
+    if os.path.exists(npath):
+        nk = Keypair.from_bytes(bytes(json.load(open(npath))))
+        info = (p.rpc("getAccountInfo", [str(nk.pubkey()), {"encoding": "base64", "commitment": "confirmed"}])
+                or {}).get("value")
+        if info:
+            print("nonce account %s already exists on chain; nothing sent (nonce-show to read it)" % nk.pubkey())
+            return 0
+        print("saved nonce key %s has no account on chain yet: creating it with that key" % nk.pubkey())
+    else:
+        nk = Keypair()
+        tmp = npath + ".tmp"
+        with open(tmp, "w") as fh:
+            json.dump(list(bytes(nk)), fh)
+        os.chmod(tmp, 0o600)
+        os.replace(tmp, npath)
+    payer = p.b.kp
+    rent = p.rpc("getMinimumBalanceForRentExemption", [cp.NONCE_SPACE])
+    bal = (p.rpc("getBalance", [str(payer.pubkey()), {"commitment": "confirmed"}]) or {}).get("value", 0)
+    if bal < rent + 10_000:
+        print("ABORT: sniper wallet %s has %.6f SOL, needs %.6f (rent + fee); fund it first"
+              % (payer.pubkey(), bal / 1e9, (rent + 10_000) / 1e9))
+        return 1
+    ixs = list(create_nonce_account(payer.pubkey(), nk.pubkey(), payer.pubkey(), rent))
+    bh = p.rpc("getLatestBlockhash", [{"commitment": "confirmed"}])["value"]["blockhash"]
+    tx = VersionedTransaction(MessageV0.try_compile(payer.pubkey(), ixs, [], Hash.from_string(bh)), [payer, nk])
+    sig = p.rpc("sendTransaction", [base64.b64encode(bytes(tx)).decode(),
+                                    {"encoding": "base64", "preflightCommitment": "confirmed"}])
+    print("sent nonce create %s (rent %.5f SOL, refundable with nonce-close) https://solscan.io/tx/%s"
+          % (nk.pubkey(), rent / 1e9, sig), flush=True)
+    t0 = time.time()
+    while time.time() - t0 < wait_s:
+        v = ((p.rpc("getSignatureStatuses", [[sig]]) or {}).get("value") or [None])[0]
+        if v and v.get("confirmationStatus") in ("confirmed", "finalized"):
+            if v.get("err"):
+                print("FAILED on chain: %s" % (v["err"],))
+                return 1
+            print("nonce account confirmed; key %s" % npath)
+            return 0
+        sleep(2)
+    print("not confirmed after %.0f s; rerun nonce-create (it checks the chain first, never makes a second one)"
+          % wait_s)
+    return 1
 
 
 def newest_pool(path):

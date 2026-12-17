@@ -4,6 +4,12 @@ Full dated status history of this repo, moved verbatim out of CLAUDE.md on 2026-
 
 
 
+### 2026-12-17 ~00:12 UTC: grad_probe nonce-create fix (md5 1820da75)
+Jerome's `grad_probe.py nonce-create` failed 'Transaction simulation failed: Blockhash not found' (creation_probe.cmd_nonce_create: processed blockhash, default preflight = finalized simulation) AFTER saving grad_nonce.json, so the retry refused and nonce-show read blockhash None (no account, key 2zos5y3D...). grad_probe now has its own `nonce_create`: blockhash + preflightCommitment confirmed, key saved atomically, a saved key with no account on chain is reused, an existing account = nothing sent, balance check, waits up to 60 s for confirmation. creation_probe unchanged.
+
+### 2026-12-17 ~00:15 UTC: curve-completion watch grad_curve.py (md5 90e3b980), measure only
+Jerome wants both crank modes (race at completion, and complete the curve ourselves). New box-flat `tradingbot/grad_curve.py` (needs creation_probe.py, grad_crank.py, dip_feed.py beside it): its own Helius websocket (no runner restart, shred proxy untouched), programSubscribe on the pump program filtered to BondingCurve accounts (disc at 0) whose real_token has byte 29 < 4 and bytes 30-31 = 0 (real_token < 4 x 2^40 raw, ~4.4M tokens, ~1.8 SOL to complete), commitment processed. Every change -> grad-curves.jsonl row (slot, rt/rq/vt/vq, complete, rem_sol = complete_cost with fee, step_sol = SOL taken in since the curve's previous row), mint looked up once per curve (getTokenAccountsByOwner, background thread), minute line `[gcurve]`. `summary` = completions/day, remaining SOL on the row before completion, completing step size, per 0.5/1/2 SOL: share of completed curves first seen within it + slots to completion, curves near but not completed. Unverified: Helius accepts the memcmp filters and the credit cost of the stream (watch the first minutes). Gives Jerome's 'complete it ourselves' trigger its numbers before the armed mode. Jerome also asked for 0.1 SOL from the dip wallet to the sniper wallet 9LEnwHyA...: given as `boxsend.py --to ... --amount 0.1` (dry run, then --send + CONFIRM=1). Tests tests/test_grad_curve.py.
+
 ### 2026-12-17 ~00:10 UTC: grad_crank selftest PASS + lookup-table commands (md5 a2ce4c61)
 Box selftest on 1eb6e0ad PASSED: derive ALL 26 MATCH on 5 migrations, MigrateV2 on a migrated curve = 'already
 migrated' success no-op, sizes with the table: crank+buy 1,081 B (Sender, nonce + tip) / 1,052 B (Jito), complete+
