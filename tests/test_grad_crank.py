@@ -165,3 +165,37 @@ def test_alt_ixs_and_parse():
     assert gc.compile_tx(kp, [ex], cp.SYSTEM)[2] <= gc.TX_LIMIT
     raw = bytes(56) + b"".join(cp.key(a) for a in addrs)
     assert gc.parse_alt(raw) == addrs and gc.parse_alt(b"") == []
+
+
+def test_send_ixs_confirmed_and_recent_slot():
+    from solders.keypair import Keypair
+    from solders.system_program import TransferParams, transfer
+    from tradingbot import grad_crank as gc
+    calls = []
+
+    class B:
+        kp = Keypair()
+
+    class P:
+        b = B()
+
+        def rpc(self, m, params):
+            calls.append((m, params))
+            if m == "getLatestBlockhash":
+                return {"value": {"blockhash": "11111111111111111111111111111111"}}
+            if m == "sendTransaction":
+                return "SIG"
+            if m == "getSignatureStatuses":
+                return {"value": [{"confirmationStatus": "confirmed", "err": None}]}
+            if m == "getSlot":
+                return 1000
+            if m == "getBlocks":
+                return [990, 995, 999, 1000]
+    p = P()
+    ix = transfer(TransferParams(from_pubkey=p.b.kp.pubkey(), to_pubkey=Keypair().pubkey(), lamports=1))
+    sig, size, st = gc._send_ixs(p, [ix], sleep=lambda s: None)
+    assert (sig, st) == ("SIG", "confirmed") and size > 0
+    d = dict((m, a) for m, a in calls)
+    assert d["getLatestBlockhash"] == [{"commitment": "confirmed"}]
+    assert d["sendTransaction"][1]["preflightCommitment"] == "confirmed"
+    assert gc._alt_recent_slot(p) == 999          # a block before the finalized one, never the finalized slot

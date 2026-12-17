@@ -25,6 +25,7 @@ from __future__ import annotations
 
 import base64
 import json
+import time
 import os
 import sys
 
@@ -531,9 +532,28 @@ def _real_wallet(p):
     return True
 
 
-def _send_ixs(p, ixs):
-    b64, sig, size = compile_tx(_kp(p), ixs, p.latest_blockhash())
-    return p.rpc("sendTransaction", [b64, {"encoding": "base64"}]), size
+def _send_ixs(p, ixs, wait_s=60.0, sleep=time.sleep):
+    """Blockhash + preflight at CONFIRMED (12-17: processed blockhash vs default finalized preflight failed the
+    nonce create), then wait for confirmation so the next step sees the account. Returns (sig, size, status)."""
+    bh = p.rpc("getLatestBlockhash", [{"commitment": "confirmed"}])["value"]["blockhash"]
+    b64, sig, size = compile_tx(_kp(p), ixs, bh)
+    sig = p.rpc("sendTransaction", [b64, {"encoding": "base64", "preflightCommitment": "confirmed"}]) or sig
+    t0 = time.time()
+    while time.time() - t0 < wait_s:
+        v = ((p.rpc("getSignatureStatuses", [[sig]]) or {}).get("value") or [None])[0]
+        if v and v.get("confirmationStatus") in ("confirmed", "finalized"):
+            return sig, size, ("FAILED %s" % (v["err"],) if v.get("err") else "confirmed")
+        sleep(2)
+    return sig, size, "not confirmed after %.0f s" % wait_s
+
+
+def _alt_recent_slot(p):
+    """A slot the lookup-table program accepts as recent: it must be in the SlotHashes sysvar of the bank that runs
+    the tx, i.e. a real block BEFORE that bank (12-17: the finalized slot itself failed 'is not a recent slot' in
+    a finalized-commitment simulation). Take the second-newest finalized block."""
+    fin = p.rpc("getSlot", [{"commitment": "finalized"}])
+    blocks = p.rpc("getBlocks", [fin - 40, fin, {"commitment": "finalized"}]) or []
+    return blocks[-2] if len(blocks) >= 2 else fin - 8
 
 
 def cmd_alt(args):
@@ -560,10 +580,12 @@ def cmd_alt(args):
     if not _real_wallet(p):
         return 1
     if cmd == "alt-create":
-        if table:
-            print("table already recorded in %s; use alt-extend (nothing done)" % ALT_FILE)
+        if table and p.account(table, "confirmed") is not None:
+            print("table already on chain (%s); use alt-extend (nothing done)" % ALT_FILE)
             return 1
-        slot = p.rpc("getSlot", [{"commitment": "finalized"}])
+        if table:
+            print("recorded table %s has no account on chain (create never landed): making a new one" % table)
+        slot = _alt_recent_slot(p)
         addr, ix = alt_create_ix(me, me, slot)
         rent = p.rpc("getMinimumBalanceForRentExemption", [56 + 32 * len(want)])
         print(f"create table {addr} (slot {slot}); rent for {len(want)} addresses ~{rent / 1e9:.5f} SOL "
@@ -571,11 +593,15 @@ def cmd_alt(args):
         if not send:
             print("DRY: add --send with CONFIRM=1 to create it")
             return 0
-        sig, size = _send_ixs(p, [ix])
+        sig, size, st = _send_ixs(p, [ix])
+        print(f"create tx {sig} ({size} B): {st}")
+        if st != "confirmed":
+            print("table not saved; rerun alt-create (it checks the chain first)")
+            return 1
         tmp = ALT_FILE + ".tmp"
         json.dump({"table": addr, "authority": me, "slot": slot, "create_sig": sig}, open(tmp, "w"))
         os.replace(tmp, ALT_FILE)
-        print(f"sent create tx {sig} ({size} B); saved {ALT_FILE}. Wait ~10 s, then: grad_crank.py alt-extend --send")
+        print(f"saved {ALT_FILE}. Next: grad_crank.py alt-extend --send")
         return 0
     if cmd == "alt-extend":
         if not table:
@@ -593,10 +619,13 @@ def cmd_alt(args):
             if not send:
                 print(f"DRY: extend {len(chunk)} addresses ({compile_tx(_kp(p), [ix], p.latest_blockhash())[2]} B)")
                 continue
-            sig, size = _send_ixs(p, [ix])
-            print(f"sent extend {len(chunk)} addresses tx {sig} ({size} B)")
+            sig, size, st = _send_ixs(p, [ix])
+            print(f"extend {len(chunk)} addresses tx {sig} ({size} B): {st}")
+            if st != "confirmed":
+                print("stopped; rerun alt-extend (it only adds what is still missing)")
+                return 1
         if send:
-            print("rerun grad_crank.py alt-show in ~10 s: expect 'missing 0'")
+            print("rerun grad_crank.py alt-show: expect 'missing 0' (new addresses are usable from the next slot)")
         return 0
     print(cmd_alt.__doc__)
     return 1

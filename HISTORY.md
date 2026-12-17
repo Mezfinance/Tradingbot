@@ -4,6 +4,9 @@ Full dated status history of this repo, moved verbatim out of CLAUDE.md on 2026-
 
 
 
+### 2026-12-17 ~00:20 UTC: grad_crank alt-create fix (md5 f25c1f0f)
+Jerome's `alt-create --send` failed in simulation: 'Program log: 482399271 is not a recent slot' (InvalidInstructionData). The table's recent_slot must be in the SlotHashes sysvar of the bank running the tx, which holds only blocks BEFORE that bank; we passed the finalized slot itself and the default preflight simulated at finalized. Now `_alt_recent_slot` = second-newest finalized block (getBlocks), `_send_ixs` uses a confirmed blockhash + preflightCommitment confirmed and waits for confirmation; grad_alt.json is written only after the create confirms (nothing was saved on the failed run), and a recorded table whose account isn't on chain is recreated. alt-extend stops at the first unconfirmed chunk.
+
 ### 2026-12-17 ~00:12 UTC: grad_probe nonce-create fix (md5 1820da75)
 Jerome's `grad_probe.py nonce-create` failed 'Transaction simulation failed: Blockhash not found' (creation_probe.cmd_nonce_create: processed blockhash, default preflight = finalized simulation) AFTER saving grad_nonce.json, so the retry refused and nonce-show read blockhash None (no account, key 2zos5y3D...). grad_probe now has its own `nonce_create`: blockhash + preflightCommitment confirmed, key saved atomically, a saved key with no account on chain is reused, an existing account = nothing sent, balance check, waits up to 60 s for confirmation. creation_probe unchanged.
 
