@@ -406,3 +406,26 @@ def test_race_skips_long_migrated_pool(tmp_path, monkeypatch):
     p.handle({"slot": 1_000_000, "curve": cur, "raw": _curve_raw(0, 85 * 10 ** 9, complete=True)}, None)
     r = [x for x in _rows(tmp_path, "garm") if x["curve"] == cur][-1]
     assert not r.get("skip") and r["pool_existed"] is True and "ms_poolcheck" in r
+
+
+def test_account_is_creation_probe_bytes():
+    """12-17: a dict-returning Arm.account override broke from_env_arm (parse_pump_global needs bytes)."""
+    assert ga.Arm.account is ga.gp.GradProbe.account and "account" not in ga.Arm.__dict__
+
+
+def test_slot_position_same_slot_gap():
+    blk = {100: ["a", "comp", "x", "y", "mig", "z"], 99: ["q", "w"]}
+    sigs = [{"signature": "late", "slot": 105, "err": None},          # later curve touch: ignored
+            {"signature": "mig", "slot": 100, "err": None},
+            {"signature": "fail", "slot": 100, "err": {"x": 1}},       # rival's failed migrate: ignored
+            {"signature": "comp", "slot": 100, "err": None},
+            {"signature": "w", "slot": 99, "err": None}]
+
+    def rpc(m, params):
+        return sigs if m == "getSignaturesForAddress" else {"signatures": blk[params[0]]}
+    r = ga.slot_position(rpc, "curve", "mig", 100)
+    assert (r["complete_sig"], r["complete_idx"], r["mig_idx"], r["idx_gap"], r["mig_block_txs"]) == \
+        ("comp", 1, 4, 3, 6) and r["mig_after_complete_slots"] == 0
+    sigs.pop(3)                                                     # completion one slot earlier
+    r = ga.slot_position(rpc, "curve", "mig", 100)
+    assert r["complete_slot"] == 99 and r["complete_idx"] == 1 and "idx_gap" not in r

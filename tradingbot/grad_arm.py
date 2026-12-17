@@ -28,6 +28,7 @@ dry net, the pool's first txs with SOL in), kind 'garm_trade' per armed trade.
 
     python grad_arm.py run [--fire] [--out grad-arm.jsonl]      dry unless --fire AND CONFIRM=1
     python grad_arm.py summary [grad-arm.jsonl]
+    python grad_arm.py slotpos [grad-arm.jsonl] [--n 5]          where in the slot the winning migration landed
 Env: GRAD_MODES complete,race | GRAD_COMPLETE_MAX_SOL 0.5 | GRAD_COMPLETE_SLIP_BPS 500 | GRAD_SOL 0.05 |
 GRAD_SLIP_BPS 2000 | GRAD_MIN_CURVE_SOL 60 (skip near-empty curves) | GRAD_ARM_SEED_SOL 85 / GRAD_SEED_TOK 2.069e8 (min_out price, calibrate from the dry sims) |
 GRAD_PRIORITY_MICRO 2000000 | GRAD_CU_COMPLETE 600000 | GRAD_CU_CRANK 450000 | GRAD_HOLD_S 300 | GRAD_MAX_TRADES 3 |
@@ -117,10 +118,12 @@ def sim_view(v, me_pre, tok_dec=6):
             "tokens": tok, "crank_noop": "already migrated" in text, "logs": keep or [ln[:160] for ln in logs[-4:]]}
 
 
-def pool_first_txs(txs, pool):
-    """getTransaction results (oldest first) -> [{slot, payer, sol_in, migration}] with the pool's WSOL change."""
+def pool_first_txs(txs, pool, sigs=None):
+    """getTransaction results (oldest first) -> [{slot, payer, sol_in, migration}] with the pool's WSOL change.
+    12-17: + sig (when sigs given) and curve_buy_in_tx (the migration tx also ran a pump curve buy, i.e. one tx
+    completed the curve AND migrated, the way our complete mode does)."""
     out = []
-    for tx in txs:
+    for i, tx in enumerate(txs):
         if not tx:
             continue
         meta = tx.get("meta") or {}
@@ -130,9 +133,51 @@ def pool_first_txs(txs, pool):
         def wsol(bals):
             return sum(float((b.get("uiTokenAmount") or {}).get("amount") or 0) / 1e9 for b in bals or []
                        if b.get("owner") == pool and b.get("mint") == gc.WSOL)
-        out.append({"slot": tx.get("slot"), "payer": keys[0] if keys else None, "err": bool(meta.get("err")),
-                    "sol_in": round(wsol(meta.get("postTokenBalances")) - wsol(meta.get("preTokenBalances")), 4),
-                    "migration": gc.PUMP in keys})
+        logs = " ".join(meta.get("logMessages") or [])
+        row = {"slot": tx.get("slot"), "payer": keys[0] if keys else None, "err": bool(meta.get("err")),
+               "sol_in": round(wsol(meta.get("postTokenBalances")) - wsol(meta.get("preTokenBalances")), 4),
+               "migration": gc.PUMP in keys}
+        if sigs is not None and i < len(sigs):
+            row["sig"] = sigs[i]
+        if row["migration"]:
+            row["curve_buy_in_tx"] = ("Instruction: Buy" in logs) or ("Instruction: BuyV2" in logs)
+        out.append(row)
+    return out
+
+
+def slot_position(rpc, curve, mig_sig, mig_slot):
+    """12-17 Jerome: 'we can sometimes land in the same slot if we see the completion early enough. How far after
+    the completion in the slot did it land?' The completing tx = the newest successful curve tx before the
+    winning migration (same slot: earlier in the block). Block positions from getBlock signatures (index in the
+    block's tx list = execution order; Jito bundles sit together). Returns complete_* / mig_* / idx_gap."""
+    out = {}
+    sigs = rpc("getSignaturesForAddress", [curve, {"limit": 1000, "commitment": "confirmed"}]) or []
+    blocks = {}
+
+    def block(slot):
+        if slot not in blocks:
+            r = rpc("getBlock", [slot, {"encoding": "json", "transactionDetails": "signatures", "rewards": False,
+                                        "maxSupportedTransactionVersion": 1, "commitment": "confirmed"}]) or {}
+            blocks[slot] = r.get("signatures") or []
+        return blocks[slot]
+    mb = block(mig_slot)
+    mi = mb.index(mig_sig) if mig_sig in mb else None
+    out.update(mig_idx=mi, mig_block_txs=len(mb))
+    comp = None
+    for s in sigs:                                   # newest first
+        if s.get("err") or s.get("slot") is None or s["signature"] == mig_sig or s["slot"] > mig_slot:
+            continue
+        if s["slot"] == mig_slot and (mi is None or s["signature"] not in mb or mb.index(s["signature"]) > mi):
+            continue
+        comp = s
+        break
+    if comp:
+        cb = block(comp["slot"])
+        ci = cb.index(comp["signature"]) if comp["signature"] in cb else None
+        out.update(complete_sig=comp["signature"], complete_slot=comp["slot"], complete_idx=ci,
+                   complete_block_txs=len(cb), mig_after_complete_slots=mig_slot - comp["slot"])
+        if comp["slot"] == mig_slot and ci is not None and mi is not None:
+            out["idx_gap"] = mi - ci
     return out
 
 
@@ -457,12 +502,6 @@ class Arm(gp.GradProbe):
             rec["sim"].get("units"), rec["sim"].get("tokens"), rec["sim"].get("sol_spent"), rec["pool_existed"]))
         threading.Thread(target=self._after, args=(mode, info, rec), daemon=True).start()
 
-    def account(self, addr, commitment="processed"):
-        """getAccountInfo value (None = no account). 12-17: pool_existed called this, but it didn't exist, so the
-        AttributeError was swallowed and every row logged pool_existed None ('pool already existed 0')."""
-        r = self.rpc("getAccountInfo", [addr, {"encoding": "base64", "commitment": commitment}]) or {}
-        return r.get("value")
-
     def pool_old(self, pool, push_slot):
         """12-17: a race fired on a curve migrated ~2.06M slots (~9 days) earlier (pool 5bZEP9..., buy 6040 behind
         9 days of trading). A pool that doesn't exist -> None (fast path, one read). A pool that exists may still be
@@ -524,6 +563,8 @@ class Arm(gp.GradProbe):
             # that (node lags the push), so log where the winning migration landed vs the slot of our push.
             if out.get("mig_slot") is not None and rec.get("slot") is not None:
                 out["mig_lag_slots"] = out["mig_slot"] - rec["slot"]
+            if out.get("complete_slot") is not None and rec.get("slot") is not None:
+                out["push_lag_slots"] = rec["slot"] - out["complete_slot"]   # our WS push slot - completing slot
         except Exception as e:     # noqa: BLE001
             out["error"] = repr(e)[:200]
         self.write(out)
@@ -549,12 +590,19 @@ class Arm(gp.GradProbe):
         out["pool_sigs_reached_start"] = full
         txs = [self.rpc("getTransaction", [s, {"encoding": "json", "maxSupportedTransactionVersion": 1,
                                                "commitment": "confirmed"}]) for s in oldest]
-        first = pool_first_txs(txs, st["addr"])
+        first = pool_first_txs(txs, st["addr"], oldest)
         out["first_txs"] = first
         out["pool_txs_seen"] = len(sigs)
         mig = next((t for t in first if t["migration"] and not t["err"]), None)
         out["migrator"] = mig["payer"] if mig else None
         out["mig_slot"] = mig["slot"] if mig else None
+        out["mig_sig"] = mig.get("sig") if mig else None
+        out["mig_tx_curve_buy"] = mig.get("curve_buy_in_tx") if mig else None
+        if mig and mig.get("sig"):
+            try:
+                out.update(slot_position(self.rpc, info["curve"], mig["sig"], mig["slot"]))
+            except Exception as e:     # noqa: BLE001
+                out["slotpos_error"] = repr(e)[:160]
         big = next((t for t in first if not t["migration"] and not t["err"] and (t["sol_in"] or 0) > 0), None)
         out["first_buy_slot"] = big["slot"] if big else None
         buys = [t["sol_in"] for t in first if not t["migration"] and not t["err"]]
@@ -731,6 +779,39 @@ def run(fire, out, log=print, stop=None):  # pragma: no cover - box I/O
             time.sleep(3)
 
 
+def slotpos_cli(path, n=5, out=print, p=None):  # pragma: no cover - box I/O
+    """Last n garm_after rows with a migration slot: find the migration tx on the curve, then slot_position."""
+    p = p or gp.GradProbe.from_env(start=False)
+    trig = {}
+    rows = []
+    for line in open(path):
+        try:
+            r = json.loads(line)
+        except ValueError:
+            continue
+        if r.get("kind") == "garm":
+            trig[(r["curve"], r["mode"])] = r
+        if r.get("kind") == "garm_after" and r.get("mig_slot"):
+            rows.append(r)
+    for r in rows[-n:]:
+        sig = r.get("mig_sig")
+        if not sig:      # old rows: the migration = the curve's successful tx in mig_slot that touched the pool
+            for s in p.rpc("getSignaturesForAddress", [r["curve"], {"limit": 1000, "commitment": "confirmed"}]) or []:
+                if s.get("slot") == r["mig_slot"] and not s.get("err"):
+                    tx = p.rpc("getTransaction", [s["signature"], {"encoding": "json", "commitment": "confirmed",
+                                                                   "maxSupportedTransactionVersion": 1}]) or {}
+                    keys = (tx.get("transaction") or {}).get("message", {}).get("accountKeys") or []
+                    la = (tx.get("meta") or {}).get("loadedAddresses") or {}
+                    if r["pool"] in keys + la.get("writable", []) + la.get("readonly", []):
+                        sig = s["signature"]
+                        break
+        res = slot_position(p.rpc, r["curve"], sig, r["mig_slot"]) if sig else {"error": "migration tx not found"}
+        t = trig.get((r["curve"], r["mode"])) or {}
+        if res.get("complete_slot") is not None and t.get("slot") is not None:
+            res["push_lag_slots"] = t["slot"] - res["complete_slot"]
+        out("%s %s mig %s | %s" % (r["mode"], (r.get("mint") or "")[:8], (sig or "")[:12], json.dumps(res)))
+
+
 def summarize(path, out=print):
     trig, after, resims = [], {}, []
     for line in open(path):
@@ -800,6 +881,14 @@ def summarize(path, out=print):
                 b["<0" if x < 0 else str(x) if x <= 2 else "3+"] += 1
             out("   winning migration landed vs our push slot (n %d): %s | reachable (>= push+1) %d of %d" % (
                 len(lags), ", ".join("%s %d" % kv for kv in b.items()), sum(1 for x in lags if x >= 1), len(lags)))
+        for r in rs:                     # 12-17 Jerome: where in the slot the winning migration landed
+            a = after.get((r["curve"], mode)) or {}
+            if a.get("complete_slot") is not None or a.get("mig_idx") is not None:
+                out("   slot pos %s: completing tx slot %s #%s of %s | migration slot %s #%s of %s | same-slot gap %s"
+                    " txs | our push slot - completing slot %s | migration tx also bought the curve %s" % (
+                        (r.get("mint") or "")[:8], a.get("complete_slot"), a.get("complete_idx"),
+                        a.get("complete_block_txs"), a.get("mig_slot"), a.get("mig_idx"), a.get("mig_block_txs"),
+                        a.get("idx_gap"), a.get("push_lag_slots"), a.get("mig_tx_curve_buy")))
         sz = [max(r["sizes"].values()) for r in rs if r.get("sizes")]  # bundle: largest single tx
         out("   tx bytes max %s | units median %s max %s | rem SOL at trigger median %s | ms signed median %s" % (
             max(sz) if sz else None, med([s["units"] for s in ok]), max([s["units"] or 0 for s in ok] or [0]),
@@ -875,6 +964,10 @@ def main(argv=None):
         return a[a.index(name) + 1] if name in a and a.index(name) + 1 < len(a) else default
     if a[0] == "run":
         run("--fire" in a, opt("--out", os.path.join(HERE, "grad-arm.jsonl")), log=lambda s: print(s, flush=True))
+        return 0
+    if a[0] == "slotpos":         # 12-17: slot position for rows logged before garm_after carried it
+        path = a[1] if len(a) > 1 and not a[1].startswith("--") else os.path.join(HERE, "grad-arm.jsonl")
+        slotpos_cli(path, int(opt("--n", "5")))
         return 0
     if a[0] == "summary":
         path = a[1] if len(a) > 1 and not a[1].startswith("--") else os.path.join(HERE, "grad-arm.jsonl")
