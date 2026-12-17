@@ -2,6 +2,10 @@
 
 Full dated status history of this repo, moved verbatim out of CLAUDE.md on 2026-11-28 to keep CLAUDE.md small. Newest entries first. Add detailed entries here; keep only a short summary in CLAUDE.md "Current state".
 
+## 2026-12-17 ~20:45 UTC: gradcomplete None-bundle fix (md5 b97a6f30)
+
+Rerun with --bundles: 192 pools took bundlefix ids but 'lookup err' stayed 71, own/none 21. Cause: bundle_kind counted a None bundle id (looked up, tx in no Jito bundle) as a lookup error; bundlefix uses None for 'no bundle'. Now only 'err ...' or a missing lookup is an error, so the 71 move to own/none. Pooled from the boost table (5 SOL): +30 s ~-0.2% mean, +1 min ~+2.4%, +2 min ~+1.1%, +3 min ~+0.8%, +4/+5 min negative; the 21 big-buy-own-bundle pools are better (+1 min +10.3% / +8.6%, +2 min +17.2% / +12.8%), the 71 migration-not-bundled pools ~flat. Rerun to confirm.
+
 ## 2026-12-17 ~20:50 UTC: completion hold sweep read; completion only; gradcomplete --bundles (md5 559f591c)
 
 Jerome 20:20: race side most likely can't win (completer migrates in the next tx of the completing slot, own bundle) -> COMPLETION ONLY; race not armed, race fork stays dry (box switch GRAD_MODES=complete).

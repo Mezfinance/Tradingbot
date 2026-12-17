@@ -76,7 +76,9 @@ def load(path):
 
 
 def _err(v):
-    return v is None or str(v).startswith("err")
+    """A failed Jito lookup ('err ...'). None = looked up, tx not in any bundle (12-17 fix: None was counted as an
+    error, so 71 pools whose migration had no bundle sat in 'lookup err' instead of 'own/none')."""
+    return isinstance(v, str) and v.startswith("err")
 
 
 def merge_bundles(timing, bund):
@@ -102,7 +104,7 @@ def bundle_kind(t):
     if not t.get("big_sig"):
         return "no first buy"
     mb, bb = t.get("mig_bundle"), t.get("big_bundle")
-    if _err(mb) or (bb is not None and str(bb).startswith("err")):
+    if "mig_bundle" not in t or _err(mb) or _err(bb):
         return "bundle lookup error"
     if bb and bb == mb:
         return "big buy SAME bundle as migration"
