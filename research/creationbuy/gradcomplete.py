@@ -103,6 +103,106 @@ def line(name, rs, S):
             f"  halves {100 * statistics.mean(rs[:h]):+6.1f} / {100 * statistics.mean(rs[h:]):+6.1f}")
 
 
+SLOT_S = 0.4                          # seconds per slot, for labels only
+
+
+def flow_exits(paths, pools, holds):
+    """FREE: per pool in `pools`, the pool's vault reserves (SOL, tokens) after the last successful tx at or before
+    the end of slot C + h for each h in `holds` (C = the migration's slot = the pool's first successful row), from the
+    fetch_grad flows files (rows [sec, slot, payer, tokd, sold, tok_after, sol_after, vis, failed], first ~180 s).
+    A hold past the file's window is left out (needs the RPC minutes from gradcheck --base-min). Streams the file:
+    one line in memory at a time. Returns {pool: {"C": slot, "e0": (X, Y), "last_slot": s, "h": {h: (X, Y)}}}."""
+    out = {}
+    for path in paths:
+        if not path or not os.path.exists(path):
+            continue
+        with open(path) as fh:
+            for line_ in fh:
+                if '"pool"' not in line_:
+                    continue
+                try:
+                    r = json.loads(line_)
+                except ValueError:
+                    continue
+                pool = r.get("pool")
+                if pool not in pools or pool in out:
+                    continue
+                rec = r.get("rec") or {}
+                rows = [x for x in (rec.get("txs") or []) if x and len(x) > 6 and x[1] is not None
+                        and not (len(x) > 8 and x[8]) and x[5] and x[6] is not None]
+                if not rows:
+                    continue
+                rows.sort(key=lambda x: (x[1], x[0]))
+                C = rows[0][1]
+                last = rows[-1][1]
+                span = max(float(x[0] or 0) for x in rows)
+                d = {"C": C, "e0": (rows[0][6], rows[0][5]), "last_slot": last, "span_s": span, "h": {}}
+                for h in holds:
+                    if h * SLOT_S > max(span, 170.0):          # past the fetched window
+                        continue
+                    res = None
+                    for x in rows:
+                        if x[1] > C + h:
+                            break
+                        res = (x[6], x[5])
+                    d["h"][h] = res
+                out[pool] = d
+    return out
+
+
+def hold_sweep(base, timing, fx, S=5.0, fee_bps=125.0, fixed=0.01, tip=0.01, tok_lo=1.9e8, tok_hi=2.2e8,
+               boost_mode=False, holds=(), minutes=()):
+    """Jerome 12-17: completion trade at every hold up to 5 min (shorter hold = more trades). One row per hold:
+    completion buy of S SOL sold into the pool at C + hold (flows, slot holds) or at +m min (grbase x<m>)."""
+    rows = [b for b in base.values() if b.get("e0") and b["e0"][0] > 1 and tok_lo <= (b["e0"][1] or 0) <= tok_hi]
+    rows.sort(key=lambda b: b.get("t0") or 0)
+    tc = curve_tokens(S, fee_bps)
+    tag = "VAULT + BOOST" if boost_mode else "VAULT only"
+    print(f"\n\n######## HOLD SWEEP, {S:g} SOL completion buy, pricing {tag} (fixed {fixed} + tip {tip} SOL)")
+    have = [b for b in rows if b["pool"] in fx]
+    print(f"  {len(rows)} real migrations in grbase, {len(have)} with flows rows (slot holds); minute holds from grbase")
+    if have:
+        dx = [fx[b["pool"]]["e0"][0] / b["e0"][0] - 1 for b in have if b["e0"][0]]
+        print(f"  check: flows opening SOL vs grbase opening SOL median {100 * statistics.median(dx):+.2f}% "
+              f"(|diff| > 2%: {sum(abs(v) > 0.02 for v in dx)})  flows window median "
+              f"{statistics.median(fx[b['pool']]['span_s'] for b in have):.0f} s")
+    specs = [(f"C+{h} slots (~{h * SLOT_S:.0f} s)", lambda b, h=h: (fx.get(b["pool"]) or {}).get("h", {}).get(h))
+             for h in holds]
+    specs += [(f"+{m:g} min", lambda b, m=m: b.get(f"x{m:g}")) for m in minutes]
+    groups = ("all", "big buy SAME bundle as migration", "big buy own bundle / none", "no first buy",
+              "bundle lookup error")
+    short = {"all": "all", "big buy SAME bundle as migration": "same-bundle", "big buy own bundle / none": "own/none",
+             "no first buy": "no buy", "bundle lookup error": "lookup err"}
+    print(f"  {'hold':24s} " + "  ".join(f"{short[g]:>27s}" for g in groups))
+    print(f"  {'':24s} " + "  ".join(f"{'n  mean  median  win  SOL/tr':>27s}" for _ in groups))
+    for name, get in specs:
+        acc = {g: [] for g in groups}
+        for b in rows:
+            x = get(b)
+            if not x:
+                continue
+            V = max(0.0, REAL_END - b["e0"][0]) if boost_mode else 0.0
+            v = sell(tc, x, V)
+            if v is None:
+                continue
+            r = (v - fixed - tip) / S - 1
+            acc["all"].append(r)
+            k = bundle_kind(timing.get(b["pool"]))
+            if k in acc:
+                acc[k].append(r)
+        cells = []
+        for g in groups:
+            rs = acc[g]
+            if len(rs) < 3:
+                cells.append(f"{len(rs):3d}" + " " * 24)
+                continue
+            cells.append(f"{len(rs):3d} {100 * statistics.mean(rs):+6.1f}% {100 * statistics.median(rs):+6.1f}% "
+                         f"{100 * sum(v > 0 for v in rs) / len(rs):3.0f}% {S * statistics.mean(rs):+5.2f}")
+        print(f"  {name:24s} " + "  ".join(f"{c:>27s}" for c in cells))
+    print("  'same-bundle' = the big first buy rode the migration's own Jito bundle: when WE complete, that bundle "
+          "fails, so those rows are optimistic; 'own/none' is the closest to what follows our completion.")
+
+
 def report(base, timing, sizes=(1.0, 2.5, 5.0), fee_bps=125.0, fixed=0.01, tip=0.01, tok_lo=1.9e8, tok_hi=2.2e8,
            boost_mode=False):
     rows = [b for b in base.values() if b.get("e0") and b["e0"][0] > 1 and tok_lo <= (b["e0"][1] or 0) <= tok_hi]
@@ -207,8 +307,21 @@ def main(argv=None):
     ap.add_argument("--curve-fee-bps", type=float, default=125.0)
     ap.add_argument("--fixed-sol", type=float, default=0.01)
     ap.add_argument("--tip-sol", type=float, default=0.01)
+    ap.add_argument("--flows", nargs="*", default=[], help="flows-grad2.jsonl: slot holds up to ~3 min (free)")
+    ap.add_argument("--hold-slots", default="1,2,3,5,10,25,50,75,150,225,300,400")
+    ap.add_argument("--hold-min", default="1,2,3,4,5", help="minute holds read from grbase x<m> (gradcheck --base-min)")
+    ap.add_argument("--sweep-only", action="store_true", help="print only the hold sweep")
     a = ap.parse_args(argv)
     base, timing = load(a.base), load(a.timing)
+    holds = [int(x) for x in a.hold_slots.split(",") if x]
+    fx = flow_exits(a.flows, set(base), holds) if a.flows else {}
+    mins = [float(x) for x in a.hold_min.split(",") if x]
+    for S in [float(x) for x in a.sizes.split(",")]:
+        for bm in (False, True):
+            hold_sweep(base, timing, fx, S, a.curve_fee_bps, a.fixed_sol, a.tip_sol, boost_mode=bm,
+                       holds=holds if fx else [], minutes=mins)
+    if a.sweep_only:
+        return
     for bm in (False, True):
         report(base, timing, [float(x) for x in a.sizes.split(",")], a.curve_fee_bps, a.fixed_sol, a.tip_sol,
                boost_mode=bm)

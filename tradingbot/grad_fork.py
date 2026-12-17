@@ -25,6 +25,7 @@ LOADER2 = "BPFLoader2111111111111111111111111111111111"
 LOADER1 = "BPFLoader1111111111111111111111111111111111"
 NATIVE = "NativeLoader1111111111111111111111111111111"
 SYSVAR_OWNER = "Sysvar1111111111111111111111111111111111111"
+NATIVE_SYSTEM = "11111111111111111111111111111111"
 PROG_TTL_S = 600
 _PROGS: dict = {}            # program id -> (t, elf bytes)
 
@@ -101,9 +102,11 @@ def _program_elf(rpc, pid, v, now):
     return elf
 
 
-def run(rpc, payer: str, txs, min_slot=None, watch=None, clock_ts=None):
+def run(rpc, payer: str, txs, min_slot=None, watch=None, clock_ts=None, fund_lamports=None):
     """txs = list of instruction lists, run in order on a fresh fork. watch = {'pool': addr, 'pool_base': addr,
-    'pool_quote': addr, 'curve': addr, 'tok': addr} read after the last tx. -> dict (never raises on tx errors)."""
+    'pool_quote': addr, 'curve': addr, 'tok': addr} read before the first tx (*_before) and after the last tx.
+    fund_lamports (12-17, race fork: the wallet is short of the 5 SOL buy) = the payer holds at least this much ON
+    THE FORK ONLY (a local copy, nothing is sent). -> dict (never raises on tx errors)."""
     from solders.clock import Clock
     from solders.hash import Hash
     from solders.litesvm import LiteSVM
@@ -142,13 +145,24 @@ def run(rpc, payer: str, txs, min_slot=None, watch=None, clock_ts=None):
                 progs.append(k)
             continue
         svm.set_account(Pubkey.from_string(k), _acct(v))
+    funded = None
+    if fund_lamports:
+        from solders.account import Account
+        pa = svm.get_account(payer_pk)
+        have = int(pa.lamports) if pa is not None else 0
+        if have < int(fund_lamports):
+            svm.set_account(payer_pk, Account(lamports=int(fund_lamports), data=bytes(pa.data) if pa is not None else b"",
+                                              owner=pa.owner if pa is not None else Pubkey.from_string(NATIVE_SYSTEM),
+                                              executable=False, rent_epoch=0))
+            funded = int(fund_lamports)
     if slot:
         svm.warp_to_slot(int(slot))
         c = svm.get_clock()
         svm.set_clock(Clock(int(slot), c.epoch_start_timestamp, int(slot) // 432_000, int(slot) // 432_000 + 1,
                             int(clock_ts or time.time())))
     out = {"fork_slot": slot, "min_slot": min_slot, "n_accounts": len(keys), "programs": len(progs),
-           "missing": len(missing), "txs": []}
+           "missing": len(missing), "txs": [], "funded_to": funded}
+    _read(svm, watch or {}, out, "_before")
     ok_all = True
     for i, m in enumerate(msgs):
         mm = MessageV0.try_compile(payer_pk, list(txs[i]), [], svm.latest_blockhash())
@@ -168,16 +182,23 @@ def run(rpc, payer: str, txs, min_slot=None, watch=None, clock_ts=None):
             ok_all = False
             break
     out["ok"] = ok_all
-    w = watch or {}
+    _read(svm, watch or {}, out, "")
+    out["ms"] = round(1000 * (time.time() - t0), 1)
+    return out
+
+
+def _read(svm, w, out, sfx):
+    """Watched accounts on the fork: pool exists (key pool_created after the run, pool_existed before), token
+    amounts, curve complete flag + real tokens left."""
+    from solders.pubkey import Pubkey
     if w.get("pool"):
-        out["pool_created"] = svm.get_account(Pubkey.from_string(w["pool"])) is not None
+        out["pool_created" if not sfx else "pool_existed" + sfx] = \
+            svm.get_account(Pubkey.from_string(w["pool"])) is not None
     for name in ("pool_base", "pool_quote", "tok"):
         if w.get(name):
-            out[name] = _token_amount(svm.get_account(Pubkey.from_string(w[name])))
+            out[name + sfx] = _token_amount(svm.get_account(Pubkey.from_string(w[name])))
     if w.get("curve"):
         ca = svm.get_account(Pubkey.from_string(w["curve"]))
         d = bytes(ca.data) if ca is not None else b""
-        out["curve_complete"] = bool(d[48]) if len(d) > 48 else None
-        out["curve_left"] = int.from_bytes(d[24:32], "little") if len(d) >= 32 else None
-    out["ms"] = round(1000 * (time.time() - t0), 1)
-    return out
+        out["curve_complete" + sfx] = bool(d[48]) if len(d) > 48 else None
+        out["curve_left" + sfx] = int.from_bytes(d[24:32], "little") if len(d) >= 32 else None

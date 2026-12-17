@@ -2,6 +2,26 @@
 
 Full dated status history of this repo, moved verbatim out of CLAUDE.md on 2026-11-28 to keep CLAUDE.md small. Newest entries first. Add detailed entries here; keep only a short summary in CLAUDE.md "Current state".
 
+## 2026-12-17 ~20:40 UTC: race fork + completion hold sweep (grad_arm 3584b6f4, grad_fork b5d32731, gradcomplete dec16601, gradcheck 59f17065)
+
+Jerome 20:07 asked whether the fork test covers the race side ('I do plan to arm the race side too'). It didn't: only
+complete fires ran the fork. Now race fires run it too: `_race_fork` = crank tx THEN buy tx on a local mainnet copy at
+>= the push slot, real wallet as payer, topped up on the FORK ONLY to the buy + 0.1 SOL (`grad_fork.run(...,
+fund_lamports=)`; nothing is sent). Row `race_fork`: ok, pool_existed_before (a rival had already migrated at the fork
+slot -> our crank no-op, buy behind the winner), tokens / tok_vs_exp vs min_out, CU per tx, pool after. grad_fork
+also reads every watched account BEFORE the first tx (`*_before` keys). Summary 'RACE FORK (local mainnet copy ...)'
+line per class (WE MIGRATED + bought / buy behind a rival / crank or buy tx error / fork error), tokens / expected,
+below min_out count, fail lines. GRAD_SIM_FORK 0 turns off both modes.
+
+Jerome 20:08: test completion holds up to 5 min ('the shorter the hold, the more of these we can do').
+gradcomplete.py `--flows flows-grad2.jsonl` (FREE) = hold sweep at slot holds C+1..C+400 (~0.4..160 s) from the
+fetch_grad per-tx reserves (first ~180 s after the migration), plus minute holds from grbase x1..x5; one table per
+size and pricing (vault / vault + boost) split by first-buy bundle class (same-bundle rows optimistic: that bundle
+fails when we complete). gradcheck `--baseline grbase.jsonl --base-min 1,2,3,4` (ON CHAIN, 10 credits per pool per
+minute, ~8k credits for 199 pools, atomic rewrite every 20 pools, resumes) adds the minute reserves the flows window
+can't reach. Results pending (Jerome runs on hx). test_dry_complete_sims_curve_on_funded_standin is flaky in a full
+test_grad_arm run (1 in ~4, before and after this change: background writer thread), passes alone.
+
 ## 2026-12-17 ~20:10 UTC: grad_arm read-back result + local mainnet fork (grad_arm 4d51f8a6, grad_fork a32408a1)
 
 Box (655aecca, 113 complete triggers): joint 6006 49 / 6002 42 / trace limit 12 / 6005 10; CURVE AFTER OUR BUY: no post 54 (6002 + 6005), NOT complete 43, complete 16. Reading: our completing buy and its amount are right. Complete rows: left 0, curve real SOL 85.005, spent 3.22-4.59 SOL vs max 4.2-4.8. NOT complete rows: the sim node is BEHIND our WS push (ask 11.78M = push remainder, node pre 19.74M, our buy took 11.78M, left 7.96M = 19.74 - 11.78); on chain at push time our buy would have emptied it. Shred fires 6002 = trigger buy not landed on the node (by design). Every joint sim where our buy completed the curve hit MaxInstructionTraceLengthExceeded at CreatePool (single-tx artefact; the bundle sends two txs). Fix: `tradingbot/grad_fork.py` runs the curve tx and then the crank tx on a LiteSVM copy of mainnet (solders 0.29, confirmed on the box): accounts from one getMultipleAccounts at minContextSlot = push slot (retry 2 s), executables from programdata (cached 600 s), sigverify + blockhash check off, no lookup table; reports per-tx ok / err / CU / logs, pool_created, pool vault reserves, our tokens, curve complete / left. grad_arm runs it in every dry complete joint sim (row joint.fork, GRAD_SIM_FORK 0 off); summary 'FORK (local mainnet copy at >= push slot: curve tx, THEN crank tx)'. Tests tests/test_grad_fork.py (second tx sees the first tx's state; failure stops the chain).

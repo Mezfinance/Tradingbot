@@ -685,6 +685,37 @@ def baseline_rows(trows, out, hl):
     return list(done.values())
 
 
+def fill_minutes(out, mins, hl):
+    """ON CHAIN, 12-17 (Jerome: completion hold sweep up to 5 min): add pool reserves at +m min after the migration
+    (last tx at or before, 10 credits per pool per minute) to every saved --baseline row that has t0 and lacks x<m>.
+    Rewrites `out` atomically (.tmp + os.replace) every 20 pools, so a rerun resumes where it stopped."""
+    import json
+    rows = [json.loads(x) for x in open(out) if x.strip()]
+    todo = [r for r in rows if r.get("t0") and any(f"x{m}" not in r for m in mins)]
+    print(f"{len(todo)} of {len(rows)} saved pools need minutes {','.join(map(str, mins))} "
+          f"(~{10 * len(todo) * len(mins)} credits max)", flush=True)
+
+    def save():
+        with open(out + ".tmp", "w") as f:
+            for r in rows:
+                f.write(json.dumps(r) + "\n")
+        os.replace(out + ".tmp", out)
+
+    for j, r in enumerate(todo):
+        for m in mins:
+            if f"x{m}" in r:
+                continue
+            tx = hl.last_before(r["pool"], r["t0"] + 60 * m)
+            if tx is False:                                  # call failed: leave it for the rerun
+                continue
+            r[f"x{m}"] = _pool_res(tx, r["pool"]) if tx else None
+        if (j + 1) % 20 == 0:
+            save()
+            print(f"  {j + 1}/{len(todo)}  credits ~{hl.credits_used}", flush=True)
+    save()
+    return rows
+
+
 def _cp_trade(ent, ex, S):
     """Buy S SOL into reserves `ent`, sell the tokens into reserves `ex` (1% fee each side). Return as a fraction."""
     X0, Y0 = ent
@@ -823,6 +854,8 @@ def main(argv=None):
     ap.add_argument("--holds", default="", help="ON CHAIN: big first buyers' real sells to --span-h, saved here")
     ap.add_argument("--timing-rows", default="grtiming.jsonl", help="with --holds: rows written by --timing")
     ap.add_argument("--span-h", type=float, default=24.0)
+    ap.add_argument("--base-min", default="", help="with --baseline FILE: only add reserves at these extra minutes"
+                    " (e.g. 1,2,3,4) to the saved rows, 10 credits per pool per minute, resumes")
     ap.add_argument("--baseline", default="", help="ON CHAIN: fixed buy behind every migration, rows saved here")
     ap.add_argument("--rebuy", default="", help="FREE: --baseline rows file; with --flows + --timing-rows: do"
                     " crank losers still buy, E0 by bundle status")
@@ -842,6 +875,10 @@ def main(argv=None):
         if not key:
             raise SystemExit("HELIUS_API_KEY is not set (main key only)")
         hl = he.Helius(api_key=key)
+        if a.base_min:
+            fill_minutes(a.baseline, [int(x) for x in a.base_min.split(",") if x], hl)
+            print(f"\ncredits used this run ~{hl.credits_used}")
+            return 0
         trows = [json.loads(x) for x in open(a.timing_rows) if x.strip()]
         baseline_report(baseline_rows(trows, a.baseline, hl))
         print(f"\ncredits used this run ~{hl.credits_used}")
