@@ -723,3 +723,74 @@ def test_complete_fire_never_released(tmp_path, monkeypatch):
     p.shred_fired[curve] = {"t": 1.0, "shred_slot": 10, "mode": "complete", "trigger": "shred", "key": "complete"}
     p._release_false_fire({"curve": curve, "slot": 10 + ga.FALSE_FIRE_SLOTS + 5}, c)
     assert (curve, "complete") in p.fired and not p.sn.get("false_fire")
+
+
+def test_ride_dry_prices_after_migration_bundle(tmp_path, monkeypatch, capsys):
+    """12-17 Jerome ride: complete with a plain buy (curve tx only, tip inside, no crank), wait for a bot's
+    migration, price the bag on the pool's opening / behind-its-bundle / next-slot states with the boost."""
+    monkeypatch.setattr(ga, "RIDE_SETTLE_S", 0.0)
+    p, http, routes, mint = _arm_split(tmp_path, monkeypatch)
+    p.modes = ("ride",)
+    p.ride_watch_s = 5.0
+    curve = ga.curve_of(mint)
+    pool_holder = {}
+
+    def bals(pool, base, quote):
+        return [{"owner": pool, "mint": gc.WSOL, "uiTokenAmount": {"amount": str(quote)}},
+                {"owner": pool, "mint": "MINT", "uiTokenAmount": {"amount": str(base)}}]
+
+    def tx(slot, payer, pre, post, mig=False):
+        keys = [{"pubkey": payer}] + ([{"pubkey": gc.PUMP}] if mig else [])
+        return {"slot": slot, "transaction": {"message": {"accountKeys": keys}},
+                "meta": {"err": None, "logMessages": [], "preTokenBalances": pre, "postTokenBalances": post}}
+    orig = http.post
+
+    def post(url, payload, headers=None):
+        m, prm = payload["method"], payload.get("params") or []
+        pool = pool_holder.get("pool")
+        if pool and m == "getSignaturesForAddress" and prm[0] == pool:
+            return {"result": [{"signature": s, "slot": 50} for s in ("d3", "b2", "m1")]}
+        if pool and m == "getTransaction":
+            o, b, d = bals(pool, 2 * 10 ** 14, 67 * 10 ** 9), bals(pool, 17 * 10 ** 13, 79 * 10 ** 9), \
+                bals(pool, 19 * 10 ** 13, 70 * 10 ** 9)
+            return {"result": {"m1": tx(50, "MIGR", [], o, True), "b2": tx(50, "BIG", o, b),
+                               "d3": tx(51, "DUMP", b, d)}[prm[0]]}
+        if m == "getBlock":
+            return {"result": {"signatures": ["x", "m1", "b2"]}}
+        if pool and m == "getAccountInfo" and prm[0] == pool and prm[1].get("commitment") == "confirmed":
+            raw = bytearray(300)
+            raw[245:261] = (18 * 10 ** 9).to_bytes(16, "little", signed=True)
+            return {"result": {"value": {"data": [base64.b64encode(bytes(raw)).decode(), "base64"]}}}
+        return orig(url, payload, headers)
+    http.post = post
+    p.handle({"slot": 9, "curve": curve, "raw": _curve_raw(10 ** 11, 84 * 10 ** 9)}, None)
+    r = [x for x in _rows(tmp_path, "garm") if x["mode"] == "ride"][-1]
+    assert set(r["sizes"]) == {"jito:curve"}          # no crank tx
+    assert not any(rt.sent or rt.bundles for rt in routes)
+    p.migs[curve] = {"t": time.time(), "slot": 50, "by": "shred"}
+    pool_holder["pool"] = r["pool"]
+    rd = _rows(tmp_path, "garm_ride", wait=5.0)[-1]
+    assert rd["migrated"] and rd["mig_seen"]["by"] == "shred" and rd["mig_slot"] == 50
+    assert rd["big_buy_sol"] == 12.0 and [b["sol_in"] for b in rd["bundle_txs"]] == [12.0]
+    assert rd["virtual_quote_sol"] == 18.0
+    assert rd["quote_open_sol"] == 67.0 and rd["quote_bundle_sol"] == 79.0
+    assert rd["tokens"] == 123_456 and rd["bag_src"] == "sim" and rd["net_bundle_pct"] is not None
+    v = lambda q: cp.amount_out(123_456, 17 * 10 ** 13, q, 100)   # noqa: E731 bundle state beats open (boost in)
+    assert v(97 * 10 ** 9) > v(79 * 10 ** 9)
+    ga.summarize(str(tmp_path / "a.jsonl"))
+    o = capsys.readouterr().out
+    assert "== ride (DRY" in o and "migration came within" in o and "right behind the migration's bundle" in o
+
+
+def test_ride_armed_refuses(tmp_path, monkeypatch):
+    p, http, routes, mint = _arm_split(tmp_path, monkeypatch, fire=True, confirm="1")
+    p.modes = ("ride",)
+    p.handle({"slot": 9, "curve": ga.curve_of(mint), "raw": _curve_raw(10 ** 11, 84 * 10 ** 9)}, None)
+    r = [x for x in _rows(tmp_path, "garm") if x["mode"] == "ride"][-1]
+    assert "dry-only" in r["skip"] and not any(rt.bundles for rt in routes)
+
+
+def test_decide_ride():
+    c = gc.parse_curve(_curve_raw(10 ** 11, 84 * 10 ** 9))
+    assert ga.decide(c, {}, ("ride",), 0.5, "C") == "ride"
+    assert ga.decide(c, {("C", "ride"): 1}, ("ride",), 0.5, "C") is None

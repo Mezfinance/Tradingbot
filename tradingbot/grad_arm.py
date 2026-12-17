@@ -41,6 +41,11 @@ GRAD_MAX_LOSS_SOL 0.05 | GRAD_RESERVE_SOL 0.01 | GRAD_ROUTES jito,sender,staked 
 GRAD_SPLIT 1 (12-17 default: ONE Jito bundle, race = crank tx + buy tx, complete = curve tx + crank tx + buy tx;
 one tx overflowed the 64-entry instruction trace; non-bundle routes skipped; 0 = old single tx) |
 GRAD_CU_BUY 200000 | GRAD_CU_CURVE 200000 (GRAD_CU_CRANK = the crank tx in bundle mode).
+Ride (12-17 Jerome, DRY ONLY): GRAD_MODES=ride = complete the curve with a plain curve buy (curve tx + Jito tip, no
+crank: 'no incentive to be the migrator'); holders are frozen until a bot migrates; we'd sell the moment the
+migration shows in shreds. Dry row 'garm_ride': did a migration come within GRAD_RIDE_WATCH_S (900), how long
+after the outside completion (slots), big buy in the migration's bundle, bag priced (vault + boost) at the opening
+state / right behind the migration's bundle / after the migration slot; summary block '== ride'. Armed refuses.
 """
 from __future__ import annotations
 
@@ -102,6 +107,13 @@ BIG_BUY_SOL = float(os.environ.get("GRAD_BIG_BUY_SOL", "5"))  # first buy this s
 FALSE_FIRE_SLOTS = int(os.environ.get("GRAD_FALSE_FIRE_SLOTS", "10"))   # WS push this many slots after a shred fire
                                                                        # with the curve still not complete = false fire
 RECENT_S = 30.0
+# 12-17 ride mode (Jerome): complete the curve with a plain buy (holders are frozen: a complete curve can't be sold
+# on), never crank, and sell into the pool the moment a bot's migration shows. Dry row 'garm_ride' waits up to
+# GRAD_RIDE_WATCH_S for the migration (shreds, else the pool account appearing), then prices our bag on the pool's
+# first post-migration states (vault + boost virtual quote).
+RIDE_WATCH_S = float(os.environ.get("GRAD_RIDE_WATCH_S", "900"))
+RIDE_SETTLE_S = 20.0           # wait after the migration is seen before reading its txs (confirmed)
+RIDE_BUNDLE_MAX = 4            # txs right behind the migration in the block counted as its bundle
 WATCH_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "grad-watched.txt")
 
 
@@ -132,8 +144,9 @@ def decide(c, fired, modes, complete_max_sol, curve, min_curve_sol=0.0):
     rem = gc.complete_cost(c, CURVE_FEE_BPS)["with_fee"] / 1e9
     if c["real_quote"] / 1e9 + rem < min_curve_sol:
         return None
-    if "complete" in modes and 0 < rem <= complete_max_sol and (curve, "complete") not in fired:
-        return "complete"
+    for m in ("ride", "complete"):     # 12-17 ride: complete with a plain curve buy, no crank (DRY only)
+        if m in modes and 0 < rem <= complete_max_sol and (curve, m) not in fired:
+            return m
     return None
 
 
@@ -208,6 +221,35 @@ def pool_first_txs(txs, pool, sigs=None):
     return out
 
 
+def pool_states(txs, pool, sigs):
+    """12-17 ride: pool's reserves AFTER each tx (post token balances owned by the pool): base (raw), quote
+    (lamports), SOL in, migration flag. Failed / missing txs dropped."""
+    out = []
+    for i, tx in enumerate(txs):
+        if not tx or (tx.get("meta") or {}).get("err"):
+            continue
+        meta = tx["meta"]
+        keys = ((tx.get("transaction") or {}).get("message") or {}).get("accountKeys") or []
+        keys = [k.get("pubkey") if isinstance(k, dict) else k for k in keys]
+
+        def bal(bals, wsol):
+            v = [int((b.get("uiTokenAmount") or {}).get("amount") or 0) for b in bals or []
+                 if b.get("owner") == pool and (b.get("mint") == gc.WSOL) == wsol]
+            return max(v) if v else None
+        q1, q0 = bal(meta.get("postTokenBalances"), True), bal(meta.get("preTokenBalances"), True)
+        out.append({"slot": tx.get("slot"), "sig": sigs[i] if i < len(sigs) else None, "payer": keys[0] if keys else None,
+                    "migration": gc.PUMP in keys, "base": bal(meta.get("postTokenBalances"), False), "quote": q1,
+                    "sol_in": round(((q1 or 0) - (q0 or 0)) / 1e9, 4)})
+    return out
+
+
+def gc_pool_virtual_quote(raw):
+    """pump_amm Pool.virtual_quote_reserves (boost), i128 at 245 (pumpswap_direct); None if the account is short."""
+    if not raw or len(raw) < 261:
+        return None
+    return int.from_bytes(raw[245:261], "little", signed=True)
+
+
 def slot_position(rpc, curve, mig_sig, mig_slot):
     """12-17 Jerome: 'we can sometimes land in the same slot if we see the completion early enough. How far after
     the completion in the slot did it land?' The completing tx = the newest successful curve tx before the
@@ -277,6 +319,8 @@ class Arm(gp.GradProbe):
         self.touches: dict[str, list] = {}       # watched curve -> CPI touches seen (last 5)
         self._w_last = None
         self.first_seen: dict[str, int] = {}
+        self.migs: dict[str, dict] = {}          # curve -> first migration seen in shreds (ride mode)
+        self.ride_watch_s = RIDE_WATCH_S
         return self
 
     # websocket thread: queue only (+ remember the curve's state for the shred trigger, queue a prep-ahead)
@@ -364,6 +408,8 @@ class Arm(gp.GradProbe):
         t0 = self.clock()
         curve = m["curve"]
         if m["k"] == "mig":
+            self.migs.setdefault(curve, {"t": t_q or t0, "slot": m.get("s"), "pos": m.get("n"), "payer": m.get("p"),
+                                         "by": "shred"})
             sf = self.shred_fired.get(curve)
             self.write({"kind": "garm_shred_mig", "curve": curve, "mint": m.get("mint"), "pool": m.get("pool"),
                         "slot": m.get("s"), "pos": m.get("n"), "ms": m.get("ms"), "payer": m.get("p"),
@@ -397,9 +443,10 @@ class Arm(gp.GradProbe):
             # failed / never-landed ones (shreds carry them) and ignored sells. Now each buy is predicted on the last
             # WS state ONLY (cstate is never overwritten by a prediction), so one buy must take the curve to the line.
             c_new["req_token"] = c["real_token"]
-            if decide(c_new, self.fired, self.modes, self.complete_max_sol, curve, self.min_curve_sol) != "complete":
+            mode = decide(c_new, self.fired, self.modes, self.complete_max_sol, curve, self.min_curve_sol)
+            if mode not in ("complete", "ride"):
                 return
-            return self._shred_fire("complete", c_new, st, m, t0, t_q)
+            return self._shred_fire(mode, c_new, st, m, t0, t_q)
         self.sn["covers"] += 1
         c_pred = dict(c, complete=True, real_token=0, real_quote=c["real_quote"] + cost["lamports"])
         if decide(c_pred, self.fired, self.modes, self.complete_max_sol, curve, self.min_curve_sol) != "race":
@@ -437,8 +484,8 @@ class Arm(gp.GradProbe):
         rec = {"kind": "garm", "mode": mode, "trigger": trigger, "curve": curve, "slot": m.get("s"),
                "t": round(t0, 3), "ms_queue": round(1000 * (t0 - (t_q or t0)), 1), "armed": self.fire,
                "rem_sol": round(gc.complete_cost(st[1], CURVE_FEE_BPS)["with_fee"] / 1e9, 6),
-               "rem_sol_after": round(gc.complete_cost(c, CURVE_FEE_BPS)["with_fee"] / 1e9, 6) if mode == "complete"
-               else 0.0, "rt": c["real_token"], "rq": c["real_quote"],
+               "rem_sol_after": round(gc.complete_cost(c, CURVE_FEE_BPS)["with_fee"] / 1e9, 6)
+               if mode in ("complete", "ride") else 0.0, "rt": c["real_token"], "rq": c["real_quote"],
                "ws_slot": st[0], "ws_age_ms": round(1000 * (t0 - st[2]), 1), "shred_ms": m.get("ms"),
                "shred_pos": m.get("n"), "shred_buyer": m.get("user"), "shred_kind": m.get("kind"),
                "shred_amount": m.get("a0"), "shred_max": m.get("a1"), "touch_progs": m.get("progs"),
@@ -465,7 +512,7 @@ class Arm(gp.GradProbe):
             return
         # 12-17 box: one curve fired complete ~14 times: a complete fire only needs <= GRAD_COMPLETE_MAX_SOL left,
         # so 'still not complete 10 slots later' is normal there, not a false fire. Release race / touch keys only.
-        if sf["mode"] == "complete":
+        if sf["mode"] in ("complete", "ride"):
             return
         if self.fire and self.busy.locked():
             return
@@ -645,7 +692,7 @@ class Arm(gp.GradProbe):
         min_out = max(1, exp * (10_000 - self.slip_bps) // 10_000)
         meta = {"exp_tokens": exp, "min_out": min_out, "need_sol": lam / 1e9}
         complete = None
-        if mode == "complete":
+        if mode in ("complete", "ride"):
             cost = gc.complete_cost(c, CURVE_FEE_BPS)
             max_cost = cost["with_fee"] * (10_000 + self.complete_slip_bps) // 10_000
             complete = {"creator": info["creator"], "amount": c.get("req_token", c["real_token"]), "max_cost": max_cost,
@@ -653,8 +700,16 @@ class Arm(gp.GradProbe):
                         "init_uva": (not self.pump_g.get("uva_exists", True)) if init_uva is None else init_uva,
                         "cu": self.cu_curve, "buyback_recipient": self._buyback(info)}
             meta.update(curve_max_cost=max_cost / 1e9, need_sol=(max_cost + lam) / 1e9)
-            if not self.complete_pool_buy:     # Jerome 12-17: the budget completes the curve, no buy after
+            if not self.complete_pool_buy or mode == "ride":   # Jerome 12-17: the budget completes the curve only
                 meta.update(exp_tokens=complete["amount"], min_out=None, need_sol=max_cost / 1e9, pool_buy=False)
+        if mode == "ride":
+            # 12-17 Jerome: complete the curve with a plain buy and never crank ('no incentive to be the migrator'):
+            # one tx = curve buy + Jito tip; the crank tx bundle_ixs builds is dropped
+            txs = gc.bundle_ixs(b, info["acc"], st, lam, min_out, self.micro, self.cu_crank, self.cu_buy, tip=None,
+                                complete=complete, pool_buy=False)[:1]
+            if tip:
+                txs[0].append(b.tip_ix(tip[0], tip[1]))
+            return txs, meta
         txs = gc.bundle_ixs(b, info["acc"], st, lam, min_out, self.micro, self.cu_crank, self.cu_buy, tip=tip,
                             complete=complete, pool_buy=self.complete_pool_buy or mode != "complete")
         return txs, meta
@@ -668,7 +723,8 @@ class Arm(gp.GradProbe):
                 continue
             tip = r.tip(info["curve"] + r.name)
             txs, meta = self.build_bundle(mode, c, info, tip)
-            names = (COMPLETE_ONLY_NAMES if mode == "complete" and not self.complete_pool_buy
+            names = (("curve",) if mode == "ride" else
+                     COMPLETE_ONLY_NAMES if mode == "complete" and not self.complete_pool_buy
                      else BUNDLE_TX_NAMES[len(txs)])
             raws, sigs = [], []
             for name, ixs in zip(names, txs):
@@ -678,11 +734,11 @@ class Arm(gp.GradProbe):
                 sizes["%s:%s" % (r.name, name)] = size
             if all(sizes["%s:%s" % (r.name, n)] <= gc.TX_LIMIT for n in names):
                 variants.append({"route": r.name, "raws": raws, "sigs": sigs, "tx_names": list(names),
-                                 "raw": raws[0], "sig": sigs[-1], "crank_sig": sigs[names.index("crank")],
+                                 "raw": raws[0], "sig": sigs[-1], "crank_sig": sigs[names.index("crank")] if "crank" in names else None,
                                  "tip_sol": (tip[1] / 1e9) if tip else 0.0, "route_obj": r, "no_nonce": True,
                                  "bundle": True})
-        cu = self.cu_crank + (self.cu_curve if mode == "complete" else 0) + (
-            0 if mode == "complete" and not self.complete_pool_buy else self.cu_buy)
+        cu = (self.cu_curve if mode == "ride" else self.cu_crank + (self.cu_curve if mode == "complete" else 0) + (
+            0 if mode == "complete" and not self.complete_pool_buy else self.cu_buy))
         fee_sol = self.micro * cu / 1e15 + max([v["tip_sol"] for v in variants] or [0])
         rec.update(meta)
         rec.update({"sizes": sizes, "fee_sol": round(fee_sol, 6), "ms_signed": round(1000 * (self.clock() - t0), 1),
@@ -691,6 +747,8 @@ class Arm(gp.GradProbe):
             return self._skip(rec, "no bundle route (GRAD_ROUTES needs jito) or a tx over %d bytes" % gc.TX_LIMIT)
         if not self.fire:
             return self._dry_bundle(mode, info, rec, variants[0], c)
+        if mode == "ride":     # 12-17 Jerome: 'done losing money on tests', ride must prove itself dry first
+            return self._skip(rec, "ride mode is dry-only (no armed path built)")
         why = self._armed_block(rec, meta["need_sol"] + fee_sol + self.reserve_sol)
         if why:
             return self._skip(rec, why)
@@ -722,7 +780,7 @@ class Arm(gp.GradProbe):
         try:
             pre = self.balance()
             rec["sim_curve"] = self.curve_seen(info["curve"])
-            if mode == "complete" and getattr(self, "sim_standin", False) and pre < int(rec.get("need_sol", 0) * 1e9) + 10_000_000:
+            if mode in ("complete", "ride") and getattr(self, "sim_standin", False) and pre < int(rec.get("need_sol", 0) * 1e9) + 10_000_000:
                 v = self._standin(mode, c, info, rec, v)
             rec["sims"] = self._sim_txs(v, tok_ata, pre)
             rec["sim"] = rec["sims"][0]
@@ -753,6 +811,9 @@ class Arm(gp.GradProbe):
             mode, (info.get("mint") or "")[:8], rec["rem_sol"], " ".join(
                 "%s=%s" % (x.get("tx"), "noop" if x.get("crank_noop") else (x.get("err") or "OK"))
                 for x in rec.get("sims") or []), rec["pool_existed"]))
+        if mode == "ride":
+            threading.Thread(target=self._ride_dry, args=(info, rec), daemon=True).start()
+            return
         threading.Thread(target=self._resim_bundle, args=(mode, info, rec, v, tok_ata, c), daemon=True).start()
         threading.Thread(target=self._after, args=(mode, info, rec), daemon=True).start()
 
@@ -1023,6 +1084,129 @@ class Arm(gp.GradProbe):
             rec["sim"].get("units"), rec["sim"].get("tokens"), rec["sim"].get("sol_spent"), rec["pool_existed"]))
         threading.Thread(target=self._after, args=(mode, info, rec), daemon=True).start()
 
+    # -- ride (dry only) ----------------------------------------------------------------------------------------
+    def _ride_bag(self, rec):
+        """Our bag + SOL spent: the curve sim if it passed, else the curve maths at the trigger (est)."""
+        sim = rec.get("sim") or {}
+        if not sim.get("err") and sim.get("tokens") and sim.get("sol_spent"):
+            return int(sim["tokens"]), float(sim["sol_spent"]), "sim"
+        rem = rec.get("rem_sol_after") if rec.get("trigger") in ("shred", "touch") else rec.get("rem_sol")
+        return int(rec.get("rt") or 0), float(rem or 0), "est"
+
+    def _ride_wait(self, info, t0):
+        """First sign of the migration: forwarded shred migration, else the pool account appearing (poll 0.25 s).
+        None after GRAD_RIDE_WATCH_S."""
+        pool, curve = info["acc"]["pool"], info["curve"]
+        n = 0
+        while self.clock() - t0 < self.ride_watch_s:
+            m = self.migs.get(curve)
+            if m:
+                return dict(m, ms_after_trigger=round(1000 * (m["t"] - t0), 1))
+            if n % 4 == 0:       # pool poll every ~1 s (RPC); shreds checked every 0.25 s
+                try:
+                    if self.account(pool, "processed") is not None:
+                        t = self.clock()
+                        return {"t": t, "by": "pool_poll", "ms_after_trigger": round(1000 * (t - t0), 1)}
+                except Exception:  # noqa: BLE001
+                    pass
+            n += 1
+            self.sleep(0.25)
+        return None
+
+    def _ride_dry(self, info, rec):
+        """12-17 Jerome ride: we'd complete the curve (plain buy, no crank), holders are frozen until someone
+        migrates, and we sell the moment the migration shows. Dry: wait for the real migration, then price our bag
+        on the pool's first states: 'open' (right after the migration tx), 'bundle' (after the txs sitting right
+        behind the migration in the block = its bundle, e.g. a big first buy: where our sell lands at best) and
+        'slot_end' (after every pool tx of the migration slot: our sell lands in the next slot). Vault + boost."""
+        t0 = rec.get("t") or self.clock()
+        tokens, spent, bag_src = self._ride_bag(rec)
+        out = {"kind": "garm_ride", "curve": info["curve"], "mint": info.get("mint"), "pool": info["acc"]["pool"],
+               "trigger": rec.get("trigger"), "push_slot": rec.get("slot"), "rem_sol": rec.get("rem_sol"),
+               "tokens": tokens, "spent_sol": round(spent, 6), "bag_src": bag_src, "fee_sol": rec.get("fee_sol"),
+               "watch_s": self.ride_watch_s}
+        try:
+            seen = self._ride_wait(info, t0)
+            out["migrated"] = bool(seen)
+            if not seen:
+                out["exit"] = "no migration in watch window (bag frozen)"
+                self.write(out)
+                return
+            out["mig_seen"] = {k: seen.get(k) for k in ("by", "slot", "pos", "payer", "ms_after_trigger")}
+            self.sleep(RIDE_SETTLE_S)
+            out.update(self.ride_states(info, tokens, spent, rec.get("fee_sol") or 0.0))
+            if out.get("mig_slot") and rec.get("slot"):
+                out["mig_lag_slots"] = out["mig_slot"] - rec["slot"]
+            try:     # who completed the curve vs the migration (dry: a rival completer bundled with the
+                     # migration would have FAILED if we had completed first, so those rows say little)
+                if out.get("mig_sig"):
+                    sp = slot_position(self.rpc, info["curve"], out["mig_sig"], out["mig_slot"])
+                    out["slotpos"] = sp
+                    same = sp.get("complete_slot") == out["mig_slot"] and sp.get("idx_gap") is not None \
+                        and 0 < sp["idx_gap"] <= RIDE_BUNDLE_MAX
+                    out["completer_bundled"] = bool(same)
+                    out["complete_to_mig_slots"] = sp.get("mig_after_complete_slots")
+            except Exception as e:  # noqa: BLE001
+                out["slotpos_error"] = repr(e)[:160]
+            out["exit"] = "migrated"
+        except Exception as e:      # noqa: BLE001
+            out["error"] = repr(e)[:300]
+        self.write(out)
+        b = out.get("net_bundle_pct")
+        self.log("[garm] RIDE %s mig %s (%s, lag %s slots) big buy %s | net open %s%% bundle %s%% slot_end %s%%" % (
+            (info.get("mint") or "")[:8], out.get("migrated"), (out.get("mig_seen") or {}).get("by"),
+            out.get("mig_lag_slots"), out.get("big_buy_sol"), out.get("net_open_pct"), b, out.get("net_slot_end_pct")))
+
+    def ride_states(self, info, tokens, spent, fee_sol):
+        st, pool = info["st"], info["acc"]["pool"]
+        sigs, _n, _full = gc.oldest_sigs(self.rpc, pool)
+        sigs = [x for x in sigs if not x.get("err")][:12]
+        txs = [self.rpc("getTransaction", [x["signature"], {"encoding": "json", "maxSupportedTransactionVersion": 1,
+                                                            "commitment": "confirmed"}]) for x in sigs]
+        rows = pool_states(txs, pool, [x["signature"] for x in sigs])
+        acc = self.account(pool, "confirmed")
+        vq = gc_pool_virtual_quote(acc)
+        out = {"virtual_quote_sol": round(vq / 1e9, 4) if vq is not None else None}
+        mig = next((r for r in rows if r["migration"]), None)
+        if not mig or mig.get("base") is None:
+            out["ride_error"] = "migration tx not found among the pool's first txs"
+            return out
+        out.update(mig_slot=mig["slot"], mig_sig=mig["sig"], mig_payer=mig["payer"])
+        blk = self.rpc("getBlock", [mig["slot"], {"encoding": "json", "transactionDetails": "signatures",
+                                                  "rewards": False, "maxSupportedTransactionVersion": 1,
+                                                  "commitment": "confirmed"}]) or {}
+        order = {sg: i for i, sg in enumerate(blk.get("signatures") or [])}
+        mi = order.get(mig["sig"])
+        same = [r for r in rows if r["slot"] == mig["slot"] and r is not mig and r.get("base") is not None]
+        same.sort(key=lambda r: order.get(r["sig"], 1 << 30))
+        bund = [r for r in same if mi is not None and r["sig"] in order and 0 < order[r["sig"]] - mi <= RIDE_BUNDLE_MAX]
+        # contiguous only: stop at the first gap
+        keep, want = [], (mi or 0) + 1
+        for r in bund:
+            if order[r["sig"]] != want:
+                break
+            keep.append(r)
+            want += 1
+        out["bundle_txs"] = [{"idx_after_mig": order[r["sig"]] - mi, "payer": r["payer"], "sol_in": r["sol_in"]}
+                             for r in keep]
+        out["slot_txs_after_mig"] = [{"idx": order.get(r["sig"]), "payer": r["payer"], "sol_in": r["sol_in"]}
+                                     for r in same]
+        big = [r["sol_in"] for r in keep if (r["sol_in"] or 0) >= BIG_BUY_SOL]
+        out["big_buy_sol"] = max(big) if big else 0.0
+        nxt = [r for r in rows if r["slot"] > mig["slot"] and r.get("base") is not None]
+        out["next_slot_first"] = {"slot": nxt[0]["slot"], "payer": nxt[0]["payer"], "sol_in": nxt[0]["sol_in"]} \
+            if nxt else None
+        boost = vq or 0
+        for name, r in (("open", mig), ("bundle", keep[-1] if keep else mig), ("slot_end", same[-1] if same else mig)):
+            val = cp.amount_out(int(tokens), r["base"], r["quote"] + boost, st["fee_bps"]) / 1e9 if tokens else None
+            out["val_%s_sol" % name] = round(val, 6) if val is not None else None
+            out["quote_%s_sol" % name] = round(r["quote"] / 1e9, 4)
+            if val is not None and spent > 0:
+                net = val - spent - fee_sol
+                out["net_%s_sol" % name] = round(net, 6)
+                out["net_%s_pct" % name] = round(100 * net / spent, 2)
+        return out
+
     def pool_old(self, pool, push_slot):
         """12-17: a race fired on a curve migrated ~2.06M slots (~9 days) earlier (pool 5bZEP9..., buy 6040 behind
         9 days of trading). A pool that doesn't exist -> None (fast path, one read). A pool that exists may still be
@@ -1264,6 +1448,7 @@ class Arm(gp.GradProbe):
         p.complete_pool_buy = _env("GRAD_COMPLETE_POOL_BUY", 0, int) == 1
         p.prep_sol = max(_env("GRAD_PREP_SOL", PREP_SOL, float), p.complete_max_sol + 0.5)   # prep before complete
         p.touch_race_sol = _env("GRAD_TOUCH_RACE_SOL", TOUCH_RACE_SOL, float)
+        p.ride_watch_s = _env("GRAD_RIDE_WATCH_S", RIDE_WATCH_S, float)
         p.start()
         log("[garm] %s | modes %s | complete at <= %.3f SOL left (%s) | lookup table %s (%d addresses) | pool migration "
             "fee %.4f SOL | hold %.0f s | min_out seed %.1f SOL, slip %d bps | skip curves < %.0f SOL" % (
@@ -1409,8 +1594,58 @@ def shred_summary(trig, lags, smigs, out, med):
                                  med([r.get("ms_after_our_trigger") for r in f])))
 
 
+def ride_summary(rides, trig, out, med):
+    """12-17 ride (dry): complete with a plain buy, never crank, sell the moment a bot migrates."""
+    out("\n== ride (DRY: complete with a plain buy, no crank, sell right after the migration): %d triggers, %d "
+        "priced rows" % (len(trig), len(rides)))
+    sk = Counter(r.get("skip") for r in trig if r.get("skip"))
+    if sk:
+        out("   skipped: " + ", ".join("%s %d" % kv for kv in sk.most_common(5)))
+    mig = [r for r in rides if r.get("migrated")]
+    out("   migration came within %.0f s: %d of %d | seen by %s" % (
+        max([r.get("watch_s") or 0 for r in rides] or [0]), len(mig), len(rides),
+        dict(Counter((r.get("mig_seen") or {}).get("by") for r in mig))))
+    lag = [(r.get("mig_seen") or {}).get("ms_after_trigger") for r in mig]
+    out("   trigger -> migration seen: median %s s, max %s s | outside completion -> migration: median %s slots "
+        "(0 = same slot), max %s" % (
+            round(med(lag) / 1000, 1) if med(lag) is not None else None,
+            round(max([x for x in lag if x is not None] or [0]) / 1000, 1),
+            med([r.get("complete_to_mig_slots") for r in mig]),
+            max([r.get("complete_to_mig_slots") or 0 for r in mig] or [0])))
+    nb = [r for r in rides if r.get("bag_src") == "est"]
+    if nb:
+        out("   bag from the curve maths (curve sim failed) in %d rows" % len(nb))
+
+    def block(name, rows):
+        if not rows:
+            return
+        big = [r for r in rows if (r.get("big_buy_sol") or 0) > 0]
+        out("   %s n %d | big buy in the migration's bundle %d (median %s SOL)" % (
+            name, len(rows), len(big), med([r.get("big_buy_sol") for r in big])))
+        for k, lab in (("open", "sold at the opening state (nobody behind the migration)"),
+                       ("bundle", "sold right behind the migration's bundle (best case)"),
+                       ("slot_end", "sold in the next slot (after every tx of the migration slot)")):
+            xs = [r.get("net_%s_pct" % k) for r in rows if r.get("net_%s_pct" % k) is not None]
+            ss = [r.get("net_%s_sol" % k) for r in rows if r.get("net_%s_sol" % k) is not None]
+            if xs:
+                out("      %-62s median %+.2f%% mean %+.2f%% win %d%% | SOL sum %+.4f" % (
+                    lab, statistics.median(xs), statistics.mean(xs), round(100 * sum(1 for x in xs if x > 0) / len(xs)),
+                    sum(ss)))
+    block("ALL migrated", mig)
+    block("outside completer NOT in the migration's bundle (closest to what happens after OUR completion)",
+          [r for r in mig if r.get("completer_bundled") is False])
+    block("outside completer bundled with the migration (dry says little: their bundle fails if we complete)",
+          [r for r in mig if r.get("completer_bundled")])
+    for r in mig[-6:]:
+        out("   %s lag %s slots | migrator %s | bundle %s | next-slot first %s | net open %s / bundle %s / slot_end %s %%" % (
+            (r.get("mint") or "")[:8], r.get("complete_to_mig_slots"), (r.get("mig_payer") or "")[:6],
+            [(b.get("idx_after_mig"), b.get("sol_in")) for b in r.get("bundle_txs") or []],
+            (r.get("next_slot_first") or {}).get("sol_in"), r.get("net_open_pct"), r.get("net_bundle_pct"),
+            r.get("net_slot_end_pct")))
+
+
 def summarize(path, out=print):
-    trig, after, resims, lags, smigs, ffs = [], {}, [], [], [], []
+    trig, after, resims, lags, smigs, ffs, rides = [], {}, [], [], [], [], []
     for line in open(path):
         try:
             r = json.loads(line)
@@ -1428,6 +1663,8 @@ def summarize(path, out=print):
             resims.append(r)
         elif r.get("kind") == "garm_after":
             after[(r["curve"], r["mode"])] = r
+        elif r.get("kind") == "garm_ride":
+            rides.append(r)
     if not trig:
         out("no trigger rows")
         return
@@ -1682,6 +1919,8 @@ def summarize(path, out=print):
                     t["wait_s"], t.get("slot"), (t.get("curve") or {}).get("complete"),
                     "noop" if t.get("crank_noop") else json.dumps(t.get("err"))[:30] if t.get("err") else "OK")
                     for t in r.get("tries") or [])))
+    if rides:
+        ride_summary(rides, [r for r in trig if r.get("mode") == "ride"], out, med)
     trades = [r for r in trig if r.get("kind") == "garm_trade"]
     if trades:
         out("\n== armed trades %d: landed %d, crank won %d, true net SOL %+.4f" % (

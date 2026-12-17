@@ -2,6 +2,12 @@
 
 Full dated status history of this repo, moved verbatim out of CLAUDE.md on 2026-11-28 to keep CLAUDE.md small. Newest entries first. Add detailed entries here; keep only a short summary in CLAUDE.md "Current state".
 
+## 2026-12-17 ~21:20 UTC: live completion halted, RIDE mode (dry only)
+
+- Jerome armed complete mode at a 1 SOL cap (the armed start first failed: HELIUS_MAIN_KEY missing; ~/.shredenv holds the Helius URL as `RPC`, so a one-line env edit copied its api-key into HELIUS_MAIN_KEY). The first summary showed the dry complete rows' +hold net at a -60% median (no big buy after the migration: n 7, -71%; big buy: n 3, +36%). Vault-only pricing understates by ~20%, but the vault drained from ~67 SOL to 12-52 SOL within the hold in 7 of 10 pools (curve holders dumping), so Jerome halted it (grad.halt) at 21:01. The 199-pool study came from watch.db (GeckoTerminal-listed pools = survivors; 12-05: 713 of 1,703 ever listed), which is the likely cause of the gap.
+- 21:11-21:17 Jerome: complete the curve with a plain buy (holders can't sell a complete curve, 6005), never crank ('no incentive to be the migrator'), and sell the moment a bot's migration shows in shreds, through every route incl. Jito. 'I'm done losing money on tests': must prove itself in DRY first.
+- Built `grad_arm.py` md5 3882b29a: GRAD_MODES=ride (dry only; armed refuses). Each trigger sims the curve tx (stand-in payer when the wallet is short), then `garm_ride` = did a migration come within GRAD_RIDE_WATCH_S 900 (shred mig or pool poll), trigger -> migration time, outside completion -> migration slots, big buy in the migration's contiguous bundle, bag priced with boost at open / behind the bundle / next slot. Dry caveat: in the dry run a rival completes; where that completer sits in the migration's own bundle, its bundle would fail if we had completed, so the summary splits rows by `completer_bundled`; the not-bundled rows are the closest to what follows our completion.
+
 ## 2026-12-17 ~20:55 UTC: size sweep read, completers.py, going live
 
 - holdsweep4 (boost, pooled own/none + not-bundled, +1 min): 2.5 SOL +3.1% (+0.08 SOL/trade), 5 SOL +2.4% (+0.12, best SOL/trade), 10 +0.7%, 20 -3.0%, 30 -6.4%; +2 min worse pooled, +30 s ~-0.2%. No-buy pools (n 9) -22%; same-bundle pools after OUR completion unknown (with no-buy pooled 5 SOL ~+0.1%).
