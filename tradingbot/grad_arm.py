@@ -1425,11 +1425,18 @@ class Arm(gp.GradProbe):
     def _jito_route(self):
         return next((r for r in self.routes if r.mode == "bundle"), None)
 
-    def _ride_sell_tx(self, info, qty, micro, jr, n):
+    def _ride_sell_tx(self, info, qty, micro, jr, n, on_curve=False):
         """Whole-bag sell (min_out 1: we bail at any price) with a Sender tip and a Jito tip in the SAME tx, so one
-        signature goes everywhere and only one sell can land."""
+        signature goes everywhere and only one sell can land. on_curve: pump sell_v2 back into the bonding curve
+        (our buy landed but did not complete it), else the pool sell."""
         st = info["st"]
-        ixs = self.b.sell_ixs(st, qty, micro, None)
+        if on_curve:
+            acc = info["acc"]
+            ixs = self.b.budget(micro, self.cu_curve) + [gc.curve_sell_v2_ix(
+                acc["base_mint"], self.b.me, info["creator"], info.get("fee_recipient") or self.pump_g["fee_recipient"],
+                self._buyback(info), qty, 1, base_prog=acc["base_token_program"])]
+        else:
+            ixs = self.b.sell_ixs(st, qty, micro, None)
         if self.sender_swqos_url:
             ixs.append(self.b.tip_ix(cp._pick(cp.SENDER_TIPS, st["addr"] + str(n)), RIDE_SENDER_TIP))
         jtip = jr.tip(st["addr"] + "sell" + str(n)) if jr else None
@@ -1450,14 +1457,14 @@ class Arm(gp.GradProbe):
             return None
         return next(((t, s) for t, s in zip(tries, ss) if s and not s.get("err")), None)
 
-    def _ride_sell(self, info, tok_acct, self_crank=False):
+    def _ride_sell(self, info, tok_acct, self_crank=False, on_curve=False):
         """Sell the whole bag. self_crank: ONE Jito bundle [MigrateV2 tx, sell tx + tips] rebuilt each new slot (the
         sell can't go out alone before the pool exists: a failed landing of that signature would kill the bundle),
         until it lands or the pool shows up (a bot migrated meanwhile) or GRAD_RIDE_CRANK_MAX_S. Then the fan-out:
         newest sell resent every 50 ms to staked RPC + Sender, a fresh sell at 2x fee (cap 8x) each new slot, each
         fresh one also to Jito, until the balance reads 0 or GRAD_RIDE_SELL_MAX_S."""
         jr = self._jito_route()
-        out = {"self_crank": self_crank, "tries": [], "send_slot": self.slot_now()}
+        out = {"self_crank": self_crank, "on_curve": on_curve, "tries": [], "send_slot": self.slot_now()}
         pool = info["acc"]["pool"]
         mult, n = 1, 0
         if self_crank:
@@ -1503,7 +1510,7 @@ class Arm(gp.GradProbe):
                     if not qty:
                         break
                 micro = self.micro * mult
-                raw, sig = self._ride_sell_tx(info, qty, micro, jr, n)
+                raw, sig = self._ride_sell_tx(info, qty, micro, jr, n, on_curve=on_curve)
                 n += 1
                 cur = {"raw": raw, "sig": sig, "t": self.clock()}
                 out["tries"].append({"sig": sig, "qty": qty, "micro": micro, "slot": slot, "route": "fanout"})
@@ -1522,7 +1529,8 @@ class Arm(gp.GradProbe):
             self.sleep(0.05)
             hit = self._ride_landed(out["tries"])
             if hit:
-                out.update({"sell_sig": hit[0]["sig"], "sell_slot": hit[1].get("slot"), "sold_by": "fanout"})
+                out.update({"sell_sig": hit[0]["sig"], "sell_slot": hit[1].get("slot"),
+                            "sold_by": "curve_sell" if on_curve else "fanout"})
                 out.pop("_jito_t", None)
                 return out
         out.update({"sell_sig": None, "sell_slot": None})
@@ -1561,21 +1569,22 @@ class Arm(gp.GradProbe):
             rec["tokens"] = tokens
             if tokens:
                 t_land = self.clock()
-                try:
-                    rec["curve_after_buy"] = self.curve_seen(info["curve"])
-                except Exception as e:  # noqa: BLE001
-                    rec["curve_after_buy"] = {"error": repr(e)[:160]}
-                self.log("[garm] RIDE ARMED %s bag %s tokens landed slot %s, waiting up to %.0f s for a bot migration" % (
-                    (info.get("mint") or "")[:8], tokens, rec.get("landed_slot"), self.ride_wait_s))
-                seen = self._ride_wait(info, t_land, self.ride_wait_s)
-                if seen:
-                    rec["mig_seen"] = {k: seen.get(k) for k in ("by", "slot", "pos", "ms", "payer")}
-                    rec["mig_seen"]["s_after_land"] = round(seen["t"] - t_land, 3)
-                    rec["exit"] = "bot_migrated"
-                    rec["sell"] = self._ride_sell(info, tok_acct, self_crank=False)
+                cab = self._ride_curve_after(info, rec.get("landed_slot"))
+                rec["curve_after_buy"] = cab
+                if cab.get("complete") is False:
+                    # Jerome 12-17: our buy landed but did not complete the curve -> bail at once, sell back into it
+                    rec["exit"] = "curve_not_complete"
+                    self.log("[garm] RIDE %s curve NOT complete after our buy (%s tokens left): selling back on the curve" % (
+                        (info.get("mint") or "")[:8], cab.get("rt")))
+                    rec["sell"] = self._ride_sell(info, tok_acct, on_curve=True)
+                    if self._token_balance(tok_acct) and self._ride_curve_after(info, None).get("complete"):
+                        # someone completed the curve before our curve sell landed: holders frozen -> ride on
+                        rec["curve_completed_meanwhile"] = True
+                        rec["curve_sell"] = rec.pop("sell")
+                        rec.pop("exit", None)
+                        self._ride_hold_and_sell(info, rec, tok_acct, t_land)
                 else:
-                    rec["exit"] = "self_crank"
-                    rec["sell"] = self._ride_sell(info, tok_acct, self_crank=True)
+                    self._ride_hold_and_sell(info, rec, tok_acct, t_land)
                 if self._token_balance(tok_acct):
                     rec["bag_left"] = self._token_balance(tok_acct)
                     self.log("[garm] RIDE BAG LEFT %s: %s tokens unsold (sell by hand or rerun)" % (
@@ -1595,6 +1604,37 @@ class Arm(gp.GradProbe):
             self.write(rec)
         finally:
             self.busy.release()
+
+    def _ride_curve_after(self, info, landed_slot):
+        """The curve right after our buy landed, read from a node at or past our landing slot (re-read up to ~2 s:
+        a lagging node would show it not complete although our buy completed it)."""
+        out = {}
+        for _ in range(10):
+            try:
+                out = self.curve_seen(info["curve"])
+            except Exception as e:  # noqa: BLE001
+                out = {"error": repr(e)[:160]}
+            if out.get("complete") is not None and (not landed_slot or (out.get("slot") or 0) >= landed_slot):
+                return out
+            self.sleep(0.2)
+        out["stale"] = True
+        if out.get("complete") is False and landed_slot and (out.get("slot") or 0) < landed_slot:
+            out["complete"] = None          # unknown: don't bail on a lagging read, ride on
+        return out
+
+    def _ride_hold_and_sell(self, info, rec, tok_acct, t_land):
+        """Curve complete (holders frozen): wait for a bot's migration and sell at once, else crank + sell ourselves."""
+        self.log("[garm] RIDE ARMED %s bag %s tokens landed slot %s, waiting up to %.0f s for a bot migration" % (
+            (info.get("mint") or "")[:8], rec.get("tokens"), rec.get("landed_slot"), self.ride_wait_s))
+        seen = self._ride_wait(info, t_land, self.ride_wait_s)
+        if seen:
+            rec["mig_seen"] = {k: seen.get(k) for k in ("by", "slot", "pos", "ms", "payer")}
+            rec["mig_seen"]["s_after_land"] = round(seen["t"] - t_land, 3)
+            rec["exit"] = "bot_migrated"
+            rec["sell"] = self._ride_sell(info, tok_acct, self_crank=False)
+        else:
+            rec["exit"] = "self_crank"
+            rec["sell"] = self._ride_sell(info, tok_acct, self_crank=True)
 
     def _ride_after_trade(self, info, rec):
         """Where our sell sat vs the migration bundle (ride_states needs the confirmed txs: wait first)."""

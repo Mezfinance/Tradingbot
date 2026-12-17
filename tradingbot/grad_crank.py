@@ -240,6 +240,21 @@ def curve_buy_v2_ix(mint, user, creator, fee_recipient, buyback_recipient, amoun
     return Instruction(P(PUMP), data, [AccountMeta(P(a), n == "user", w) for n, a, w in accs])
 
 
+PUMP_SELL_V2 = bytes([93, 246, 130, 60, 231, 233, 64, 178])  # pump sell_v2: amount, min_sol_output (IDL 12-17)
+
+
+def curve_sell_v2_ix(mint, user, creator, fee_recipient, buyback_recipient, amount, min_sol_out=1, base_prog=TOKEN):
+    """12-17 Jerome ride bail: sell our bag back into a curve our buy did NOT complete. sell_v2 accounts = buy_v2's
+    minus global_volume_accumulator (26, IDL order and writability checked against idl/pump.json 12-17)."""
+    from solders.instruction import AccountMeta, Instruction
+    from solders.pubkey import Pubkey
+    P = Pubkey.from_string
+    accs = [x for x in curve_buy_v2_accounts(mint, user, creator, fee_recipient, buyback_recipient, base_prog)
+            if x[0] != "global_volume_accumulator"]
+    data = PUMP_SELL_V2 + int(amount).to_bytes(8, "little") + int(min_sol_out).to_bytes(8, "little")
+    return Instruction(P(PUMP), data, [AccountMeta(P(a), n == "user", w) for n, a, w in accs])
+
+
 def init_uva_ix(user):
     """pump init_user_volume_accumulator(payer=user, user): the curve buy needs our user_volume_accumulator to exist."""
     from solders.instruction import AccountMeta, Instruction

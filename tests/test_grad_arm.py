@@ -833,6 +833,38 @@ def test_ride_armed_self_cranks_after_wait(tmp_path, monkeypatch):
     assert t["sell"]["crank_sig"] and "sendTransaction" not in http.calls  # sell never sent alone before the pool
 
 
+def test_ride_armed_bails_on_curve_when_not_complete(tmp_path, monkeypatch):
+    """Jerome 12-17: our buy landed but the curve is still open -> sell the bag back on the curve at once (fan-out)."""
+    p, http, routes, mint, bal = _ride_armed(tmp_path, monkeypatch)
+    p.curve_seen = lambda curve: {"slot": 10, "exists": True, "complete": False, "rq": 80 * 10 ** 9, "rt": 5 * 10 ** 12}
+    p.pump_g["buyback_recipients"] = [str(Keypair().pubkey()) for _ in range(8)]   # box Global has 8
+    waited = []
+    p._ride_wait = lambda *a, **k: waited.append(1)
+    p.handle({"slot": 9, "curve": ga.curve_of(mint), "raw": _curve_raw(10 ** 11, 84 * 10 ** 9)}, None)
+    t = _rows(tmp_path, "garm_trade")[-1]
+    assert t["exit"] == "curve_not_complete" and t["curve_after_buy"]["complete"] is False, t.get("error")
+    assert "sell" in t, (t.get("error"), sorted(t))
+    assert t["sell"]["on_curve"] and t["sell"]["sold_by"] == "curve_sell" and not waited
+    assert "sendTransaction" in http.calls and "bag_left" not in t
+
+
+def test_ride_lagging_node_does_not_bail(tmp_path, monkeypatch):
+    """A node read older than our landing slot that shows the curve open is unknown, not a bail."""
+    p, http, routes, mint, bal = _ride_armed(tmp_path, monkeypatch)
+    p.curve_seen = lambda curve: {"slot": 9, "exists": True, "complete": False, "rt": 1}
+    curve = ga.curve_of(mint)
+    p.migs[curve] = {"t": 0.0, "slot": 11, "pos": 3, "payer": "B", "ms": 5, "by": "shred"}
+    p.handle({"slot": 9, "curve": curve, "raw": _curve_raw(10 ** 11, 84 * 10 ** 9)}, None)
+    t = _rows(tmp_path, "garm_trade")[-1]
+    assert t["curve_after_buy"]["complete"] is None and t["exit"] == "bot_migrated"
+
+
+def test_curve_sell_v2_ix_accounts():
+    k = [str(Keypair().pubkey()) for _ in range(5)]
+    ix = gc.curve_sell_v2_ix(k[0], k[1], k[2], k[3], k[4], 1000, 1)
+    assert len(ix.accounts) == 26 and bytes(ix.data)[:8] == bytes(gc.PUMP_SELL_V2)
+
+
 def test_decide_ride():
     c = gc.parse_curve(_curve_raw(10 ** 11, 84 * 10 ** 9))
     assert ga.decide(c, {}, ("ride",), 0.5, "C") == "ride"

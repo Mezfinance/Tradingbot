@@ -2,6 +2,10 @@
 
 Full dated status history of this repo, moved verbatim out of CLAUDE.md on 2026-11-28 to keep CLAUDE.md small. Newest entries first. Add detailed entries here; keep only a short summary in CLAUDE.md "Current state".
 
+## 2026-12-17 ~21:40 UTC: ride bails on an incomplete curve
+
+Jerome: "if our buy lands but doesn't complete the curve we should bail immediately". After the curve tx lands, `_ride_curve_after` re-reads the curve (up to ~2 s) from a node at or past our landing slot. Not complete -> exit `curve_not_complete`, the whole bag is sold back on the curve with pump `sell_v2` (`grad_crank.curve_sell_v2_ix`: discriminator 93,246,130,60,231,233,64,178, args amount + min_sol_output (1), 26 accounts = buy_v2's minus global_volume_accumulator, checked against pump-public-docs idl/pump.json; needs a Global buyback recipient), same fan-out as the migration sell (staked + Sender every 50 ms, fresh tx at 2x fee each slot, Jito once per second), `sold_by` 'curve_sell'. If someone completes the curve before our sell lands, the row keeps `curve_sell`, sets `curve_completed_meanwhile` and rides on (wait for a bot migration, else self-crank). A read older than our landing slot that shows the curve open counts as unknown (`complete` None) and rides on. Tests: bail path, lagging node, sell_v2 account count. grad_arm md5 b5b65982, grad_crank md5 a0bf6bec. sell_v2 on the curve is unverified on chain until the first bail.
+
 ## 2026-12-17 ~21:35 UTC: armed ride built
 
 - Jerome 21:29 'no need to measure, let's just arm it and go'; 21:30 wait before migrating ourselves = 'a few minutes' (GRAD_RIDE_WAIT_S 180: holders are frozen while the curve is complete and unmigrated); 21:31 self-migration = 'migrate and dump immediately'.
