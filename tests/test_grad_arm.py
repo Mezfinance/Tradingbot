@@ -904,3 +904,32 @@ def test_ride_never_fires_from_shred_buys(tmp_path, monkeypatch):
         p.handle(ev, t_q)
     assert len(_rows(tmp_path, "garm", wait=0.1)) == n0
     assert p.sn.get("ride_shred_skip") == 1
+
+
+def test_hold_after_prices_bag_into_later_reserves():
+    """12-17 Jerome: what would holding past our sell have paid (our sell undone, bag priced later)."""
+    pool, mint, me, W = "POOL", "MINT", "ME", ga.gc.WSOL
+
+    def tb(owner, m, amt):
+        return {"owner": owner, "mint": m, "uiTokenAmount": {"amount": str(amt)}}
+    b0, q0, tok = 200_000_000_000, 80_000_000_000, 2_000_000_000
+    paid = ga.cp.amount_out(tok, b0, q0, 25)
+    sell = {"slot": 100, "blockTime": 1000, "meta": {"err": None,
+            "preTokenBalances": [tb(pool, mint, b0), tb(pool, W, q0), tb(me, mint, tok)],
+            "postTokenBalances": [tb(pool, mint, b0 + tok), tb(pool, W, q0 - paid), tb(me, mint, 0)]}}
+    # 10 s later a buyer put 8 SOL in (base out ~)
+    later = {"slot": 125, "blockTime": 1010, "meta": {"err": None, "preTokenBalances": [],
+             "postTokenBalances": [tb(pool, mint, b0 + tok - 18_000_000_000), tb(pool, W, q0 - paid + 8_000_000_000)]}}
+    txs = {"S": sell, "L": later}
+    sigs = [{"signature": "L", "slot": 125, "blockTime": 1010}, {"signature": "S", "slot": 100, "blockTime": 1000}]
+
+    def rpc(m, prm):
+        if m == "getTransaction":
+            return txs[prm[0]]
+        if m == "getSignaturesForAddress":
+            return sigs
+    h = ga.hold_after(rpc, "S", mint, me, delays=(5, 15), account=None)
+    assert h["pool"] == pool and h["sold_tokens"] == tok and abs(h["fee_bps_implied"] - 25) <= 1
+    r5, r15 = h["hold"]
+    assert abs(r5["vs_sold_pct"]) < 0.1          # nothing traded yet: holding = our sell
+    assert r15["vs_sold_pct"] > 15 and r15["slot"] == 125 and r15["txs_since"] == 1
