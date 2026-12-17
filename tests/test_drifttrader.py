@@ -1680,9 +1680,35 @@ def test_bitget_recon_matches_and_applies(tmp_path, monkeypatch, capsys):
         monkeypatch.setenv(k, "x")
     tr.main(["bitget-recon", "--dir", str(d)])
     out = capsys.readouterr().out
-    assert "DRY RUN" in out and "diff +0.47" in out
+    assert "DRY RUN" in out and "diff +0.47" in out and "FUNDING +0.00" in out
     tr.main(["bitget-recon", "--dir", str(d), "--apply"])
     new = [json.loads(x) for x in (d / "trades.jsonl").read_text().splitlines()]
     assert new[0]["px"] == 2.23345 and new[1]["net"] == 17.463 and new[1]["recon"] and new[1]["was"]["net"] == 16.99
     lp, _ = tr.ledger(new, None)
     assert abs(lp["bitget"] - 17.463) < 1e-9
+
+
+def test_bitget_recon_shows_funding_charged(tmp_path, monkeypatch, capsys):
+    d = tmp_path / "live"
+    d.mkdir()
+    T = 1797000000
+    eid = "bitget|BABYUSDT|%d" % T
+    rows = [{"t": T + 1, "k": "enter", "id": eid, "v": "bitget", "sym": "BABYUSDT", "side": -1, "qty": 1000,
+             "px": 0.05, "usd": 50.0, "mode": "LIVE"},
+            {"t": T + 900, "k": "close", "id": eid, "v": "bitget", "sym": "BABYUSDT", "px": 0.0545, "net": -6.03,
+             "fade_pnl": -4.5, "fees": 1.53, "funding": 0.0, "usd": 50.0, "mode": "LIVE"}]
+    (d / "trades.jsonl").write_text("\n".join(json.dumps(r) for r in rows) + "\n")
+    hist = [{"symbol": "BABYUSDT", "openAvgPrice": "0.05", "closeAvgPrice": "0.05449", "pnl": "-4.49",
+             "netProfit": "-14.72", "openFee": "-0.75", "closeFee": "-0.78", "totalFunding": "-8.70",
+             "openTotalPos": "1000", "ctime": str((T + 1) * 1000 + 400), "utime": str((T + 901) * 1000)}]
+    monkeypatch.setattr(tr, "bitget_history", lambda ex, days=14: hist)
+    monkeypatch.setattr(tr, "force_ipv4", lambda: None)
+    for k in ("BITGET_DRIFT_KEY", "BITGET_DRIFT_SECRET", "BITGET_DRIFT_PASSPHRASE"):
+        monkeypatch.setenv(k, "x")
+    tr.main(["bitget-recon", "--dir", str(d)])
+    out = capsys.readouterr().out
+    assert "FUNDING -8.70" in out and "funding -8.70 (paid)" in out and "unexplained -0.00" in out
+    assert "+1.4" in out
+    tr.main(["bitget-recon", "--dir", str(d), "--apply"])
+    new = [json.loads(x) for x in (d / "trades.jsonl").read_text().splitlines()]
+    assert new[1]["funding"] == -8.70 and new[1]["net"] == -14.72 and new[1]["was"]["funding"] == 0.0
