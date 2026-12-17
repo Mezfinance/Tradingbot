@@ -654,3 +654,32 @@ def test_summary_prints_trigger_exceptions(tmp_path, capsys):
                              "error": "KeyError('pool')"}) + "\n")
     ga.summarize(str(f))
     assert "EXCEPTIONS (no sim): KeyError('pool') x1" in capsys.readouterr().out
+
+
+def test_dry_complete_sims_curve_on_funded_standin(tmp_path, monkeypatch, capsys):
+    """12-17: wallet 0.1 SOL, complete curve buy costs more -> the curve tx is simmed as a funded stand-in's
+    (sigVerify off, unsigned, never sent); the crank tx still sims as ours."""
+    p, http, routes, mint = _arm_split(tmp_path, monkeypatch)
+    base_post = http.post
+    sim_addrs = []
+
+    def post(url, payload, headers=None):
+        m = payload["method"]
+        if m == "getMultipleAccounts" and (payload["params"][1] or {}).get("dataSlice"):
+            http.calls.append(m)
+            return {"result": {"value": [{"owner": cp.SYSTEM, "lamports": 50 * 10 ** 9, "space": 0,
+                                          "executable": False} if a == WA else None for a in payload["params"][0]]}}
+        if m == "getBalance" and payload["params"][0] == p.b.me:
+            return {"result": {"value": 1_000_000}}          # 0.001 SOL wallet: short of the curve buy
+        if m == "simulateTransaction":
+            sim_addrs.append(payload["params"][1]["accounts"]["addresses"][0])
+        return base_post(url, payload, headers)
+    http.post = post
+    p.handle({"slot": 9, "curve": ga.curve_of(mint), "raw": _curve_raw(10 ** 11, 84 * 10 ** 9)}, None)
+    r = [x for x in _rows(tmp_path, "garm") if x["mode"] == "complete"][-1]
+    assert r["sim_payer"] == WA and r["sim_payer_sol"] == 50.0
+    assert r["sims"][0]["tx"] == "curve" and r["sims"][0]["standin"] and not r["sims"][1].get("standin")
+    assert sim_addrs[:2] == [WA, p.b.me]
+    assert not any(rt.sent or rt.bundles for rt in routes) and "sendTransaction" not in http.calls
+    ga.summarize(str(tmp_path / "a.jsonl"))
+    assert "funded STAND-IN payer" in capsys.readouterr().out

@@ -86,6 +86,9 @@ def parse_pump_global(raw: bytes) -> dict | None:
     if len(raw) >= 740:
         keys = [cp.b58encode(raw[483:515])] + [cp.b58encode(raw[516 + 32 * i:548 + 32 * i]) for i in range(7)]
         out["reserved_recipients"] = [k for k in keys if k != cp.NO_KEY]
+        # 12-17: the 7 normal fee_recipients (162..386), candidates for the dry run's funded stand-in payer
+        fr = [cp.b58encode(raw[162 + 32 * i:194 + 32 * i]) for i in range(7)]
+        out["fee_recipients"] = [k for k in fr if k != cp.NO_KEY]
     # 12-17 (pump IDL + docs FEE_RECIPIENTS.md): is_cashback_enabled (740), buyback_fee_recipients 8 (741..997),
     # buyback_basis_points u64 (997). The curve buy now pays a buyback fee: legacy `buy` without a buyback
     # recipient failed the box sim with 6062 BuybackFeeRecipientMissing, so the completing buy uses buy_v2.
@@ -430,14 +433,14 @@ def compile_tx(kp, ixs, blockhash, alts=()):
     return base64.b64encode(raw).decode(), str(tx.signatures[0]), len(raw)
 
 
-def unsigned_tx(payer, ixs, blockhash):
+def unsigned_tx(payer, ixs, blockhash, alts=()):
     """Tx with a default (empty) signature, for simulateTransaction with sigVerify off."""
     from solders.hash import Hash
     from solders.message import MessageV0
     from solders.pubkey import Pubkey
     from solders.signature import Signature
     from solders.transaction import VersionedTransaction
-    msg = MessageV0.try_compile(Pubkey.from_string(payer), ixs, [], Hash.from_string(blockhash))
+    msg = MessageV0.try_compile(Pubkey.from_string(payer), ixs, list(alts), Hash.from_string(blockhash))
     tx = VersionedTransaction.populate(msg, [Signature.default()])
     return base64.b64encode(bytes(tx)).decode()
 

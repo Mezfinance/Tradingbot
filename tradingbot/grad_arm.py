@@ -244,6 +244,8 @@ class Arm(gp.GradProbe):
               reserve_sol=0.01, cu_complete=600_000, cu_crank=450_000, alt=None, pump_g=None, amm_reserved=(),
               split=False, cu_buy=200_000, cu_curve=200_000, min_curve_sol=0.0):
         self.min_curve_sol = min_curve_sol
+        self.sim_standin = _env("GRAD_SIM_STANDIN", 1, int) == 1   # dry complete sims on a funded stand-in payer
+        self._sp_cache = None
         self.modes, self.complete_max_sol, self.complete_slip_bps = tuple(modes), complete_max_sol, complete_slip_bps
         self.hold_s, self.reserve_sol, self.cu_complete, self.cu_crank = hold_s, reserve_sol, cu_complete, cu_crank
         self.alt, self.pump_g, self.amm_reserved = alt, pump_g, list(amm_reserved or [])
@@ -620,8 +622,10 @@ class Arm(gp.GradProbe):
         rs = (self.pump_g or {}).get("buyback_recipients") or []
         return cp._pick(rs, info["curve"]) if rs else None
 
-    def build_bundle(self, mode, c, info, tip):
-        """12-17 bundle split: list of instruction lists (complete: curve, crank, buy; race: crank, buy)."""
+    def build_bundle(self, mode, c, info, tip, builder=None, init_uva=None):
+        """12-17 bundle split: list of instruction lists (complete: curve, crank, buy; race: crank, buy).
+        builder / init_uva: the dry run's stand-in payer (copy of the builder with another `me`)."""
+        b = builder or self.b
         lam = int(self.sol * 1e9)
         st = info["st"]
         exp = cp.expected_tokens(st, lam)
@@ -633,12 +637,12 @@ class Arm(gp.GradProbe):
             max_cost = cost["with_fee"] * (10_000 + self.complete_slip_bps) // 10_000
             complete = {"creator": info["creator"], "amount": c.get("req_token", c["real_token"]), "max_cost": max_cost,
                         "fee_recipient": info.get("fee_recipient") or self.pump_g["fee_recipient"],
-                        "init_uva": not self.pump_g.get("uva_exists", True), "cu": self.cu_curve,
-                        "buyback_recipient": self._buyback(info)}
+                        "init_uva": (not self.pump_g.get("uva_exists", True)) if init_uva is None else init_uva,
+                        "cu": self.cu_curve, "buyback_recipient": self._buyback(info)}
             meta.update(curve_max_cost=max_cost / 1e9, need_sol=(max_cost + lam) / 1e9)
             if not self.complete_pool_buy:     # Jerome 12-17: the budget completes the curve, no buy after
                 meta.update(exp_tokens=complete["amount"], min_out=None, need_sol=max_cost / 1e9, pool_buy=False)
-        txs = gc.bundle_ixs(self.b, info["acc"], st, lam, min_out, self.micro, self.cu_crank, self.cu_buy, tip=tip,
+        txs = gc.bundle_ixs(b, info["acc"], st, lam, min_out, self.micro, self.cu_crank, self.cu_buy, tip=tip,
                             complete=complete, pool_buy=self.complete_pool_buy or mode != "complete")
         return txs, meta
 
@@ -673,22 +677,31 @@ class Arm(gp.GradProbe):
         if not variants:
             return self._skip(rec, "no bundle route (GRAD_ROUTES needs jito) or a tx over %d bytes" % gc.TX_LIMIT)
         if not self.fire:
-            return self._dry_bundle(mode, info, rec, variants[0])
+            return self._dry_bundle(mode, info, rec, variants[0], c)
         why = self._armed_block(rec, meta["need_sol"] + fee_sol + self.reserve_sol)
         if why:
             return self._skip(rec, why)
         threading.Thread(target=self._trade, args=(mode, info, rec, variants), daemon=True).start()
 
     def _sim_txs(self, v, tok_ata, pre):
+        """v['sim_payer'] (dry complete, 12-17): the curve tx (first) is simmed as a funded stand-in's tx."""
         out = []
-        for name, raw in zip(v["tx_names"], v["raws"]):
+        for i, (name, raw) in enumerate(zip(v["tx_names"], v["raws"])):
+            if i == 0 and v.get("sim_payer"):
+                sp = v["sim_payer"]
+                sp_pre = (self.rpc("getBalance", [sp["addr"], {"commitment": "processed"}]) or {}).get("value")
+                sim = self.simulate(v["sim_raw"], sp["tok_ata"], me=sp["addr"]) or {}
+                sv = sim_view(sim.get("value") or {}, sp_pre)
+                sv.update(tx=name, slot=(sim.get("context") or {}).get("slot"), standin=True)
+                out.append(sv)
+                continue
             sim = self.simulate(raw, tok_ata) or {}
             sv = sim_view(sim.get("value") or {}, pre)
             sv.update(tx=name, slot=(sim.get("context") or {}).get("slot"))
             out.append(sv)
         return out
 
-    def _dry_bundle(self, mode, info, rec, v):
+    def _dry_bundle(self, mode, info, rec, v, c=None):
         """Each bundle tx simulated ALONE (no public bundle simulation): the first should pass now; the later ones
         need the earlier ones' state (pool exists only after the crank), so all are re-simmed at RESIM_WAITS: once a
         rival has migrated, the buy tx sim shows our real ixs + tokens vs expected (min_out calibration)."""
@@ -696,6 +709,8 @@ class Arm(gp.GradProbe):
         try:
             pre = self.balance()
             rec["sim_curve"] = self.curve_seen(info["curve"])
+            if mode == "complete" and getattr(self, "sim_standin", False) and pre < int(rec.get("need_sol", 0) * 1e9) + 10_000_000:
+                v = self._standin(mode, c, info, rec, v)
             rec["sims"] = self._sim_txs(v, tok_ata, pre)
             rec["sim"] = rec["sims"][0]
             rec["sim_route"] = v["route"]
@@ -714,6 +729,51 @@ class Arm(gp.GradProbe):
                 for x in rec.get("sims") or []), rec["pool_existed"]))
         threading.Thread(target=self._resim_bundle, args=(mode, info, rec, v, tok_ata), daemon=True).start()
         threading.Thread(target=self._after, args=(mode, info, rec), daemon=True).start()
+
+    def sim_payer(self, need_lam, exclude=()):
+        """12-17 (Jerome's wallet ~0.59 SOL, complete buys ~4.7 SOL: curve sims failed Custom 1 = insufficient funds):
+        a system-owned, data-less account holding >= need, from GRAD_SIM_PAYER (comma list) then pump's Global
+        accounts (withdraw authority, fee / reserved / buyback recipients). Read once a minute. Simulation only
+        (sigVerify off): nothing is signed or sent as that account. None if none is funded enough."""
+        now = time.time()
+        if getattr(self, "_sp_cache", None) is None or now - self._sp_cache[0] > 60:
+            g = self.pump_g or {}
+            cands = [x.strip() for x in os.environ.get("GRAD_SIM_PAYER", "").split(",") if x.strip()]
+            cands += [g.get("withdraw_authority"), g.get("fee_recipient")] + list(g.get("fee_recipients") or []) \
+                + list(g.get("reserved_recipients") or []) + list(g.get("buyback_recipients") or [])
+            cands = list(dict.fromkeys(a for a in cands if a))[:100]
+            r = self.rpc("getMultipleAccounts", [cands, {"encoding": "base64", "commitment": "processed",
+                                                         "dataSlice": {"offset": 0, "length": 0}}]) or {}
+            rich = []
+            for a, acc in zip(cands, r.get("value") or []):
+                if acc and acc.get("owner") == gc.SYSTEM and not acc.get("space", 0) and not acc.get("executable"):
+                    rich.append((a, int(acc.get("lamports") or 0)))
+            self._sp_cache = (now, rich)
+        ok = [(a, lam) for a, lam in self._sp_cache[1] if a not in exclude and lam >= need_lam]
+        return max(ok, key=lambda x: x[1]) if ok else None
+
+    def _standin(self, mode, c, info, rec, v):
+        """Dry complete with a wallet short of the curve buy: rebuild the curve tx (first bundle tx) with a funded
+        stand-in as user + payer, unsigned. Its sim gives the real SOL spent / tokens / errors of our ixs."""
+        import copy
+        need = int(rec.get("need_sol", 0) * 1e9) + 50_000_000
+        fee_r = info.get("fee_recipient") or self.pump_g["fee_recipient"]
+        sp = self.sim_payer(need, exclude={fee_r, self._buyback(info)})
+        if not sp:
+            rec["sim_payer"] = None
+            rec["sim_payer_why"] = "no funded stand-in (set GRAD_SIM_PAYER)"
+            return v
+        addr, lam = sp
+        b = copy.copy(self.b)
+        b.me = addr
+        b.nonce_pub = None
+        uva = cp.pda([b"user_volume_accumulator", cp.key(addr)], gc.PUMP)
+        txs, _ = self.build_bundle(mode, c, info, None, builder=b,
+                                   init_uva=self.account(uva, "processed") is None)
+        raw = gc.unsigned_tx(addr, txs[0], self.recent_bh, [self.alt] if self.alt else [])
+        rec["sim_payer"] = addr
+        rec["sim_payer_sol"] = round(lam / 1e9, 3)
+        return dict(v, sim_payer={"addr": addr, "tok_ata": cp.ata(addr, info["prog"], info["mint"])}, sim_raw=raw)
 
     def _resim_bundle(self, mode, info, rec, v, tok_ata):
         tries = []
@@ -834,10 +894,10 @@ class Arm(gp.GradProbe):
             return {"pool_age_slots": push_slot - min(slots), "pool_oldest_seen_slot": min(slots)}
         return None
 
-    def simulate(self, raw, tok_ata):
+    def simulate(self, raw, tok_ata, me=None):
         return self.rpc("simulateTransaction", [raw, {
             "encoding": "base64", "sigVerify": False, "replaceRecentBlockhash": True, "commitment": "processed",
-            "accounts": {"encoding": "base64", "addresses": [self.b.me, tok_ata]}}])
+            "accounts": {"encoding": "base64", "addresses": [me or self.b.me, tok_ata]}}])
 
     def curve_seen(self, curve):
         """The curve as the RPC node sees it right before the sim (slot, complete, real reserves)."""
@@ -1326,6 +1386,12 @@ def summarize(path, out=print):
             out("   sold into the pool's OPENING reserves (no buy behind us): n %d, median %+.2f%%, worst %+.2f%%" % (
                 len(on), statistics.median(on), min(on)))
         brs = [r for r in rs if r.get("bundle") and r.get("sims")]
+        sp = [r for r in brs if "sim_payer" in r]
+        if sp:
+            ok_sp = [r for r in sp if r.get("sim_payer")]
+            out("   curve tx simmed on a funded STAND-IN payer (wallet short, sigVerify off) in %d of %d%s" % (
+                len(ok_sp), len(sp), "" if len(ok_sp) == len(sp) else " (rest: %s)" % Counter(
+                    r.get("sim_payer_why") for r in sp if not r.get("sim_payer")).most_common(2)))
         if brs:
             per = {}
             for r in brs:
