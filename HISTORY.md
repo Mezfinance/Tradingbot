@@ -2,6 +2,11 @@
 
 Full dated status history of this repo, moved verbatim out of CLAUDE.md on 2026-11-28 to keep CLAUDE.md small. Newest entries first. Add detailed entries here; keep only a short summary in CLAUDE.md "Current state".
 
+## 2026-12-17 ~20:50 UTC: completion hold sweep read; completion only; gradcomplete --bundles (md5 559f591c)
+
+Jerome 20:20: race side most likely can't win (completer migrates in the next tx of the completing slot, own bundle) -> COMPLETION ONLY; race not armed, race fork stays dry (box switch GRAD_MODES=complete).
+Hold sweep (run on hx 287e0e0c705358, 199 real migrations, flows opening SOL = grbase exactly): VAULT-only pricing negative at every hold in every class except same-bundle (own/none -10..-21%, lookup err -16..-22%). VAULT + BOOST (pumpswap Pool.virtual_quote_reserves @245, which our executor already adds to the quote side; box race buy re-sims matched an 85-SOL expectation 0.97-0.99x): own/none n 8 ~0 at 0-4 s, +8..+11% median from ~30 s to 160 s, minutes 1-3 +2% mean; lookup err n 84 (5 SOL): ~-2% mean / ~0..+2% median to 160 s, +1 min +2.4% / +1.8%, +2 min +1.1% / +5.1%, +3 min +0.7% / +6.8%, +4/+5 min -4.7% / -7.7% mean. Same-bundle +300% is unreachable when we complete (bundlefix: completing buy inside that bundle in 95/98). Reading: the realistic completion trade is about breakeven, best between +1 and +3 min, +5 min worse. The 84 lookup errors were already resolved by bundlefix on the Mac (grbundles.jsonl, 0 errors): gradcomplete `--bundles` merges those ids so the own/none class gets its real n.
+
 ## 2026-12-17 ~20:40 UTC: race fork + completion hold sweep (grad_arm 3584b6f4, grad_fork b5d32731, gradcomplete dec16601, gradcheck 59f17065)
 
 Jerome 20:07 asked whether the fork test covers the race side ('I do plan to arm the race side too'). It didn't: only

@@ -79,6 +79,23 @@ def _err(v):
     return v is None or str(v).startswith("err")
 
 
+def merge_bundles(timing, bund):
+    """Overwrite grtiming's mig_bundle / big_bundle with bundlefix's retried lookups (same pool), unless bundlefix
+    still has an error there. Returns how many pools changed class input."""
+    n = 0
+    for pool, r in bund.items():
+        t = timing.get(pool)
+        if not t:
+            continue
+        ch = False
+        for k in ("mig_bundle", "big_bundle", "done_bundle"):
+            if k in r and not (isinstance(r[k], str) and r[k].startswith("err")) and t.get(k) != r[k]:
+                t[k] = r[k]
+                ch = True
+        n += ch
+    return n
+
+
 def bundle_kind(t):
     if not t:
         return "no timing row"
@@ -311,8 +328,13 @@ def main(argv=None):
     ap.add_argument("--hold-slots", default="1,2,3,5,10,25,50,75,150,225,300,400")
     ap.add_argument("--hold-min", default="1,2,3,4,5", help="minute holds read from grbase x<m> (gradcheck --base-min)")
     ap.add_argument("--sweep-only", action="store_true", help="print only the hold sweep")
+    ap.add_argument("--bundles", default="", help="bundlefix.py rows (grbundles.jsonl): retried Jito lookups replace"
+                    " the errored mig_bundle / big_bundle of grtiming (12-17: 84 lookup errors -> 0)")
     a = ap.parse_args(argv)
     base, timing = load(a.base), load(a.timing)
+    if a.bundles:
+        fixed_n = merge_bundles(timing, load(a.bundles))
+        print(f"bundles: {fixed_n} pools took their Jito bundle ids from {a.bundles}")
     holds = [int(x) for x in a.hold_slots.split(",") if x]
     fx = flow_exits(a.flows, set(base), holds) if a.flows else {}
     mins = [float(x) for x in a.hold_min.split(",") if x]
