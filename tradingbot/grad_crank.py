@@ -300,7 +300,7 @@ def crank_buy_ixs(builder, acc, st, lamports, min_out, micro, cu, tip=None):
     return ixs + buy[3:]  # drop buy's advance + its 2 budget ixs (ours come first)
 
 
-def bundle_ixs(builder, acc, st, lamports, min_out, micro, cu_crank, cu_buy, tip=None, complete=None):
+def bundle_ixs(builder, acc, st, lamports, min_out, micro, cu_crank, cu_buy, tip=None, complete=None, pool_buy=True):
     """12-17 Jito BUNDLE split (box sim: one tx hit MaxInstructionTraceLengthExceeded at the pool buy; MigrateV2's
     CPIs + our buy are over Solana's 64-entry instruction trace per tx). Jerome: race = 2 txs, complete = 3 txs in
     ONE Jito bundle, which is atomic and ordered, so it keeps all-or-nothing:
@@ -308,7 +308,9 @@ def bundle_ixs(builder, acc, st, lamports, min_out, micro, cu_crank, cu_buy, tip
       crank tx:  budget + MigrateV2
       buy tx:    budget + pool buy (WSOL ATA, token ATA, wrap, swap, unwrap) + Jito tip (last, so paid only with all)
     No nonce (bundle txs sign on a recent blockhash). complete = dict(creator, fee_recipient, amount, max_cost,
-    init_uva, cu). Returns a list of instruction lists in bundle order."""
+    init_uva, cu). Returns a list of instruction lists in bundle order.
+    12-17 Jerome ('instead of the 5 SOL after the migration, use it to complete the graduation'): complete with
+    pool_buy=False = [curve tx, crank tx + Jito tip]; our bag is the curve tokens."""
     out = []
     if complete:
         if complete.get("buyback_recipient"):
@@ -324,6 +326,10 @@ def bundle_ixs(builder, acc, st, lamports, min_out, micro, cu_crank, cu_buy, tip
             pre.append(init_uva_ix(builder.me))
         out.append(builder.budget(micro, complete.get("cu", 200_000)) + pre + [cb])
     out.append(builder.budget(micro, cu_crank) + [migrate_ix(acc)])
+    if complete and not pool_buy:
+        if tip:
+            out[-1].append(builder.tip_ix(tip[0], tip[1]))
+        return out
     saved = builder.nonce_pub
     builder.nonce_pub = builder.nonce_pub or builder.me  # buy_ixs always starts with an advance; strip it below
     try:

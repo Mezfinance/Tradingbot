@@ -324,6 +324,7 @@ def test_dry_bundle_race_and_complete(tmp_path, monkeypatch, capsys):
     assert [x["tx"] for x in r["sims"]] == ["crank", "buy"] and r["sim"]["tx"] == "crank"
     rs = _rows(tmp_path, "garm_resim")[-1]
     assert rs["bundle"] and len(rs["tries"]) == len(ga.RESIM_WAITS) and rs["buy_tokens"] == 123_456
+    p.complete_pool_buy = True                                  # GRAD_COMPLETE_POOL_BUY 1 (old 3-tx bundle)
     p.handle({"slot": 9, "curve": ga.curve_of(mint), "raw": _curve_raw(10 ** 11, 84 * 10 ** 9)}, None)
     r = [x for x in _rows(tmp_path, "garm") if x["mode"] == "complete"][-1]
     assert set(r["sizes"]) == {"jito:curve", "jito:crank", "jito:buy"} and max(r["sizes"].values()) <= gc.TX_LIMIT
@@ -524,7 +525,7 @@ def test_shred_complete_fires_when_buy_leaves_little(tmp_path, monkeypatch):
         p.handle(ev, t_q)
     r = _rows(tmp_path, "garm")[-1]
     assert r["trigger"] == "shred" and r["mode"] == "complete" and r["rem_sol_after"] <= 0.5
-    assert set(r["sizes"]) == {"jito:curve", "jito:crank", "jito:buy"}
+    assert set(r["sizes"]) == {"jito:curve", "jito:crank"}
     # 12-17: predictions never overwrite the WS state (chained failed/unlanded buys drove the box's 6002s)
     assert p.cstate[curve][0] == 9 and p.cstate[curve][1]["real_token"] == rt
     small = rt // 10
@@ -621,3 +622,15 @@ def test_false_shred_fire_releases_key(tmp_path, monkeypatch):
     with contextlib.redirect_stdout(buf):
         ga.summarize(str(tmp_path / "a.jsonl"))
     assert "false shred fires released" in buf.getvalue()
+
+
+def test_complete_without_pool_buy(tmp_path, monkeypatch):
+    """12-17 Jerome: the budget completes the curve; bundle = curve tx + crank tx (tip last), no pool buy."""
+    p, http, routes, mint = _arm_split(tmp_path, monkeypatch)
+    assert not p.complete_pool_buy
+    p.handle({"slot": 9, "curve": ga.curve_of(mint), "raw": _curve_raw(10 ** 11, 84 * 10 ** 9)}, None)
+    r = [x for x in _rows(tmp_path, "garm") if x["mode"] == "complete"][-1]
+    assert set(r["sizes"]) == {"jito:curve", "jito:crank"} and max(r["sizes"].values()) <= gc.TX_LIMIT
+    assert [x["tx"] for x in r["sims"]] == ["curve", "crank"] and r["pool_buy"] is False
+    assert r["exp_tokens"] == 10 ** 11 and abs(r["need_sol"] - r["curve_max_cost"]) < 1e-9
+    assert not any(rt.sent or rt.bundles for rt in routes)

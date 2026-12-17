@@ -97,7 +97,8 @@ RECENT_S = 30.0
 WATCH_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "grad-watched.txt")
 
 
-BUNDLE_TX_NAMES = {2: ("crank", "buy"), 3: ("curve", "crank", "buy")}  # 12-17 Jito bundle split (Jerome)
+BUNDLE_TX_NAMES = {2: ("crank", "buy"), 3: ("curve", "crank", "buy")}
+COMPLETE_ONLY_NAMES = ("curve", "crank")    # 12-17 complete without the pool buy (GRAD_COMPLETE_POOL_BUY 0)  # 12-17 Jito bundle split (Jerome)
 NO_NONCE_WAIT_S = 95.0  # 12-17: Jito-only complete tx signs on a recent blockhash; watch it until the hash expires
 
 
@@ -251,6 +252,7 @@ class Arm(gp.GradProbe):
         self.prep_q: queue.Queue = queue.Queue()
         self.prep_pending: set = set()
         self.prep_sol, self.touch_race_sol = PREP_SOL, TOUCH_RACE_SOL
+        self.complete_pool_buy = False     # 12-17 Jerome: complete mode spends the budget on the curve, no pool buy
         self.recent_cb: dict[str, tuple] = {}     # unwatched curve -> (t, last shred buy msg), RECENT_S
         self.touches: dict[str, list] = {}       # watched curve -> CPI touches seen (last 5)
         self._w_last = None
@@ -625,8 +627,10 @@ class Arm(gp.GradProbe):
                         "init_uva": not self.pump_g.get("uva_exists", True), "cu": self.cu_curve,
                         "buyback_recipient": self._buyback(info)}
             meta.update(curve_max_cost=max_cost / 1e9, need_sol=(max_cost + lam) / 1e9)
+            if not self.complete_pool_buy:     # Jerome 12-17: the budget completes the curve, no buy after
+                meta.update(exp_tokens=complete["amount"], min_out=None, need_sol=max_cost / 1e9, pool_buy=False)
         txs = gc.bundle_ixs(self.b, info["acc"], st, lam, min_out, self.micro, self.cu_crank, self.cu_buy, tip=tip,
-                            complete=complete)
+                            complete=complete, pool_buy=self.complete_pool_buy or mode != "complete")
         return txs, meta
 
     def _fire_bundle(self, mode, c, info, rec, t0):
@@ -638,7 +642,8 @@ class Arm(gp.GradProbe):
                 continue
             tip = r.tip(info["curve"] + r.name)
             txs, meta = self.build_bundle(mode, c, info, tip)
-            names = BUNDLE_TX_NAMES[len(txs)]
+            names = (COMPLETE_ONLY_NAMES if mode == "complete" and not self.complete_pool_buy
+                     else BUNDLE_TX_NAMES[len(txs)])
             raws, sigs = [], []
             for name, ixs in zip(names, txs):
                 raw, sig, size = gc.compile_tx(self.b.kp, ixs, self.recent_bh, alts)
@@ -650,7 +655,8 @@ class Arm(gp.GradProbe):
                                  "raw": raws[0], "sig": sigs[-1], "crank_sig": sigs[names.index("crank")],
                                  "tip_sol": (tip[1] / 1e9) if tip else 0.0, "route_obj": r, "no_nonce": True,
                                  "bundle": True})
-        cu = self.cu_crank + self.cu_buy + (self.cu_curve if mode == "complete" else 0)
+        cu = self.cu_crank + (self.cu_curve if mode == "complete" else 0) + (
+            0 if mode == "complete" and not self.complete_pool_buy else self.cu_buy)
         fee_sol = self.micro * cu / 1e15 + max([v["tip_sol"] for v in variants] or [0])
         rec.update(meta)
         rec.update({"sizes": sizes, "fee_sol": round(fee_sol, 6), "ms_signed": round(1000 * (self.clock() - t0), 1),
@@ -1030,19 +1036,21 @@ class Arm(gp.GradProbe):
         if alt is None and fire:
             raise RuntimeError("no lookup table (%s): the txs don't fit without it" % gc.ALT_FILE)
         p.setup(modes=[m.strip() for m in _env("GRAD_MODES", "complete,race").split(",") if m.strip()],
-                complete_max_sol=_env("GRAD_COMPLETE_MAX_SOL", 0.5, float),
+                complete_max_sol=_env("GRAD_COMPLETE_MAX_SOL", 5.0, float),   # 12-17 Jerome: 5 SOL completes
                 complete_slip_bps=_env("GRAD_COMPLETE_SLIP_BPS", 500, int), hold_s=_env("GRAD_HOLD_S", 300.0, float),
                 reserve_sol=_env("GRAD_RESERVE_SOL", 0.01, float), cu_complete=_env("GRAD_CU_COMPLETE", 600_000, int),
                 cu_crank=_env("GRAD_CU_CRANK", 450_000, int), alt=alt, pump_g=pump_g, amm_reserved=amm_reserved,
                 split=_env("GRAD_SPLIT", 1, int) == 1, cu_buy=_env("GRAD_CU_BUY", 200_000, int),
                 cu_curve=_env("GRAD_CU_CURVE", 200_000, int), min_curve_sol=_env("GRAD_MIN_CURVE_SOL", 60.0, float))
+        p.complete_pool_buy = _env("GRAD_COMPLETE_POOL_BUY", 0, int) == 1
         p.prep_sol = max(_env("GRAD_PREP_SOL", PREP_SOL, float), p.complete_max_sol + 0.5)   # prep before complete
         p.touch_race_sol = _env("GRAD_TOUCH_RACE_SOL", TOUCH_RACE_SOL, float)
         p.start()
-        log("[garm] %s | modes %s | complete at <= %.3f SOL left | lookup table %s (%d addresses) | pool migration "
+        log("[garm] %s | modes %s | complete at <= %.3f SOL left (%s) | lookup table %s (%d addresses) | pool migration "
             "fee %.4f SOL | hold %.0f s | min_out seed %.1f SOL, slip %d bps | skip curves < %.0f SOL" % (
                 "ARMED (REAL MONEY)" if p.fire else "DRY RUN (simulates, never sends)", ",".join(p.modes),
-                p.complete_max_sol, "ok" if alt else "NONE", n_alt, pump_g["pool_migration_fee"] / 1e9, p.hold_s,
+                p.complete_max_sol, "curve + crank, no pool buy" if not p.complete_pool_buy else "curve + crank + pool buy",
+                "ok" if alt else "NONE", n_alt, pump_g["pool_migration_fee"] / 1e9, p.hold_s,
                 p.seed_sol_lam / 1e9, p.slip_bps, p.min_curve_sol))
         log("[garm] mayhem reserved recipients: pump %d, amm %d | pump user_volume_accumulator %s" % (
             len(pump_g["reserved_recipients"]), len(amm_reserved),
