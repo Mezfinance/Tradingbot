@@ -91,6 +91,7 @@ SHRED_PORT_DEFAULT = 47311
 NEAR_BYTE29 = 24
 PREP_SOL = 3.0
 TOUCH_RACE_SOL = 2.0
+BIG_BUY_SOL = float(os.environ.get("GRAD_BIG_BUY_SOL", "5"))  # first buy this size in the migration slot = rode it
 FALSE_FIRE_SLOTS = int(os.environ.get("GRAD_FALSE_FIRE_SLOTS", "10"))   # WS push this many slots after a shred fire
                                                                        # with the curve still not complete = false fire
 RECENT_S = 30.0
@@ -188,6 +189,14 @@ def pool_first_txs(txs, pool, sigs=None):
             row["sig"] = sigs[i]
         if row["migration"]:
             row["curve_buy_in_tx"] = ("Instruction: Buy" in logs) or ("Instruction: BuyV2" in logs)
+            # 12-17 Jerome ('those pools won't actually migrate' in a dry run): the pool's reserves right after the
+            # migration tx = the opening state before any outside buy, to price our bag with no big buy behind it
+            ob = [int((b.get("uiTokenAmount") or {}).get("amount") or 0) for b in meta.get("postTokenBalances") or []
+                  if b.get("owner") == pool and b.get("mint") != gc.WSOL]
+            oq = [int((b.get("uiTokenAmount") or {}).get("amount") or 0) for b in meta.get("postTokenBalances") or []
+                  if b.get("owner") == pool and b.get("mint") == gc.WSOL]
+            if ob and oq:
+                row["open_base"], row["open_quote"] = max(ob), max(oq)
         out.append(row)
     return out
 
@@ -917,6 +926,14 @@ class Arm(gp.GradProbe):
         out["first_buy_slot"] = big["slot"] if big else None
         buys = [t["sol_in"] for t in first if not t["migration"] and not t["err"]]
         out["first_buy_after_sol"] = buys[0] if buys else None
+        # 12-17 dry bias: a big first buy in the migration's own slot (rides the completer's bundle, 98/121 in the
+        # study) would likely not happen if WE complete; flag it and price the bag on the opening reserves too
+        out["big_buy_rode"] = bool(big and mig and big["slot"] == mig["slot"] and (big["sol_in"] or 0) >= BIG_BUY_SOL)
+        if tokens and mig and mig.get("open_base") and mig.get("open_quote"):
+            ov = cp.amount_out(int(tokens), mig["open_base"], mig["open_quote"], st["fee_bps"]) / 1e9
+            out["open_value_sol"] = round(ov, 6)
+            if sol_spent:
+                out["open_net_pct"] = round(100 * (ov - sol_spent) / sol_spent, 2)
         return out
 
     # -- armed --------------------------------------------------------------------------------------------------
@@ -1293,6 +1310,15 @@ def summarize(path, out=print):
             out("   +hold dry net (OK sims): n %d, median %+.2f%%, mean %+.2f%%, win %.0f%%, SOL sum %+.4f" % (
                 len(nets), statistics.median(nets), statistics.mean(nets), 100 * sum(1 for x in nets if x > 0) / len(nets),
                 sum(a.get("net_sol") or 0 for a in aa)))
+            for lab, sel in (("big first buy rode the migration slot", True), ("no big buy in that slot", False)):
+                xs = [a["net_pct"] for a in aa if a.get("net_pct") is not None and bool(a.get("big_buy_rode")) == sel]
+                if xs:
+                    out("     %s (>= %.0f SOL): n %d, median %+.2f%%" % (lab, BIG_BUY_SOL, len(xs),
+                                                                       statistics.median(xs)))
+        on = [a["open_net_pct"] for a in aa if a.get("open_net_pct") is not None]
+        if on:
+            out("   sold into the pool's OPENING reserves (no buy behind us): n %d, median %+.2f%%, worst %+.2f%%" % (
+                len(on), statistics.median(on), min(on)))
         brs = [r for r in rs if r.get("bundle") and r.get("sims")]
         if brs:
             per = {}

@@ -634,3 +634,14 @@ def test_complete_without_pool_buy(tmp_path, monkeypatch):
     assert [x["tx"] for x in r["sims"]] == ["curve", "crank"] and r["pool_buy"] is False
     assert r["exp_tokens"] == 10 ** 11 and abs(r["need_sol"] - r["curve_max_cost"]) < 1e-9
     assert not any(rt.sent or rt.bundles for rt in routes)
+
+
+def test_open_reserves_and_big_buy_flag():
+    """12-17 Jerome: dry runs price the bag behind the rival's bundled big buy; record the opening reserves."""
+    pool = "POOLx"
+    txs = [{"slot": 5, "transaction": {"message": {"accountKeys": [{"pubkey": "mig"}, {"pubkey": gc.PUMP}]}},
+            "meta": {"logMessages": [], "preTokenBalances": [], "postTokenBalances": [
+                {"owner": pool, "mint": gc.WSOL, "uiTokenAmount": {"amount": str(67 * 10 ** 9)}},
+                {"owner": pool, "mint": "MINT", "uiTokenAmount": {"amount": str(2 * 10 ** 14)}}]}}]
+    f = ga.pool_first_txs(txs, pool)
+    assert f[0]["open_quote"] == 67 * 10 ** 9 and f[0]["open_base"] == 2 * 10 ** 14
