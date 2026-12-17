@@ -2,6 +2,10 @@
 
 Full dated status history of this repo, moved verbatim out of CLAUDE.md on 2026-11-28 to keep CLAUDE.md small. Newest entries first. Add detailed entries here; keep only a short summary in CLAUDE.md "Current state".
 
+## 2026-12-17 ~23:15 UTC: ride hold shown at start
+
+Jerome re-armed with GRAD_RIDE_HOLD_S=120 and read '[gprobe] ARMED ... sell at landed+3 slots' as the hold. That banner is GradProbe's (old snipe mode, sell_after_slots); ride reads only self.ride_hold_s (from_env_arm, GRAD_RIDE_HOLD_S) in `_ride_hold_and_sell`. New start line '[garm] RIDE: wait W s | HOLD H s after a bot's migration ...'. Self-migrate hold: built locally, Jerome said 'hold off', not pushed (kept in a local git stash). grad_arm md5 5cd407f6.
+
 ## 2026-12-17 ~23:10 UTC: hold-after v3 (frozen counts, sell breakdown, GT check, GRAD_RIDE_HOLD_S)
 
 Jerome's v2 rerun: EBYNbkWi +120 s +52.8% / +300 s +47.0%; 3pFhYK2m +60 s +13.3%, +120 s +155.4%, +300 s +273.7%; 'if these numbers are right we should be holding longer'. Coordinator asked: are the tx counts (218 at every delay, 235 from +60 s) capped, where did EBYN's 'sold 0.003385 vs pool paid 0.006221' go, second source for the prices, and an off-by-default hold option.

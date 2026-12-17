@@ -1986,6 +1986,10 @@ class Arm(gp.GradProbe):
                 p.complete_max_sol, "curve + crank, no pool buy" if not p.complete_pool_buy else "curve + crank + pool buy",
                 "ok" if alt else "NONE", n_alt, pump_g["pool_migration_fee"] / 1e9, p.hold_s,
                 p.seed_sol_lam / 1e9, p.slip_bps, p.min_curve_sol))
+        if "ride" in p.modes:      # 12-17 Jerome read the gprobe banner's 'landed+N slots' as the ride hold
+            log("[garm] RIDE: wait up to %.0f s for a bot migration | HOLD %.0f s after a bot's migration before the "
+                "sell (GRAD_RIDE_HOLD_S; self-crank sells at once) | dust floor %.3f SOL | (the [gprobe] 'sell at "
+                "landed+N slots' is not used by ride)" % (p.ride_wait_s, p.ride_hold_s, p.ride_min_sol))
         log("[garm] mayhem reserved recipients: pump %d, amm %d | pump user_volume_accumulator %s" % (
             len(pump_g["reserved_recipients"]), len(amm_reserved),
             "exists" if pump_g["uva_exists"] else "missing (complete txs init it)"))
