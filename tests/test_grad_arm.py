@@ -6,6 +6,7 @@ import pytest
 
 solders = pytest.importorskip("solders")
 from solders.keypair import Keypair  # noqa: E402
+from solders.pubkey import Pubkey  # noqa: E402
 
 from tradingbot import creation_probe as cp  # noqa: E402
 from tradingbot import grad_arm as ga  # noqa: E402
@@ -346,3 +347,35 @@ def test_armed_bundle_sends_one_bundle(tmp_path, monkeypatch):
     assert not any(r.sent for r in routes) and not any(r.bundles for r in routes if r.name != "jito")
     assert t["landed"] is None and "nonce_kill" not in t and t["no_nonce_waited"]
     assert len(t["variants"][0]["sigs"]) == 2
+
+
+def test_curve_buy_v2_and_buyback_parse():
+    """12-17 box: legacy curve buy failed 6062 BuybackFeeRecipientMissing -> buy_v2 (docs BUY.md, 27 accounts)."""
+    kp = Keypair()
+    me = str(kp.pubkey())
+    raw = bytearray(1104)
+    bb = [str(Keypair().pubkey()) for _ in range(8)]
+    for i, k in enumerate(bb):
+        raw[741 + 32 * i:773 + 32 * i] = bytes(Pubkey.from_string(k))
+    raw[997:1005] = (50).to_bytes(8, "little")
+    g = gc.parse_pump_global(bytes(raw))
+    assert g["buyback_recipients"] == bb and g["buyback_bps"] == 50
+    mint, creator, fr = (str(Keypair().pubkey()) for _ in range(3))
+    ix = gc.curve_buy_v2_ix(mint, me, creator, fr, bb[3], 10 ** 12, 10 ** 9, base_prog=cp.TOKEN)
+    names = [n for n, _a, _w in gc.curve_buy_v2_accounts(mint, me, creator, fr, bb[3])]
+    assert len(ix.accounts) == 27 and names[8] == "buyback_fee_recipient" and names[-1] == "program"
+    assert str(ix.accounts[8].pubkey) == bb[3] and ix.accounts[8].is_writable
+    assert str(ix.accounts[13].pubkey) == me and ix.accounts[13].is_signer
+    assert str(ix.accounts[2].pubkey) == gc.WSOL
+    d = bytes(ix.data)
+    assert d[:8] == gc.PUMP_BUY_V2 and len(d) == 25 and d[-1] == 1
+    glob = cp.parse_global(_glob_raw())
+    acc = gc.derive(mint, me, WA)
+    st = ga.gp.state_for(gc.event_for(acc), glob, creator, cp.TOKEN, 67.4e9, 2.069e14)
+    b = cp.Builder(kp, "11111111111111111111111111111113")
+    comp = gc.bundle_ixs(b, acc, st, 10 ** 7, 1, 10 ** 6, 450_000, 200_000, tip=(ga.gp.JITO_TIPS[0], 10 ** 6),
+                         complete={"creator": creator, "fee_recipient": fr, "amount": 10 ** 12, "max_cost": 10 ** 9,
+                                   "init_uva": False, "buyback_recipient": bb[0]})
+    assert bytes(comp[0][-1].data)[:8] == gc.PUMP_BUY_V2
+    alt = gc.lookup_table(cp.SYSTEM, gc.alt_static(glob, WA, me, list(ga.gp.JITO_TIPS)))
+    assert gc.compile_tx(kp, comp[0], cp.SYSTEM, [alt])[2] <= gc.TX_LIMIT

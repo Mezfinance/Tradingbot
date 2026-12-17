@@ -239,11 +239,18 @@ class Arm(gp.GradProbe):
             ixs = gc.complete_crank_buy_ixs(self.b, info["acc"], st, info["creator"],
                                             info.get("fee_recipient") or self.pump_g["fee_recipient"],
                                             c["real_token"], max_cost, lam, min_out, self.micro, self.cu_complete,
-                                            tip=tip, init_uva=not self.pump_g.get("uva_exists", True))
+                                            tip=tip, init_uva=not self.pump_g.get("uva_exists", True),
+                                            buyback_recipient=self._buyback(info))
             return ixs, {"exp_tokens": exp, "min_out": min_out, "curve_max_cost": max_cost / 1e9,
                          "need_sol": (max_cost + lam) / 1e9}
         ixs = gc.crank_buy_ixs(self.b, info["acc"], st, lam, min_out, self.micro, self.cu_crank, tip=tip)
         return ixs, {"exp_tokens": exp, "min_out": min_out, "need_sol": lam / 1e9}
+
+    def _buyback(self, info):
+        """12-17: pump curve buys pay a buyback fee (6062 BuybackFeeRecipientMissing on the legacy buy): one of the
+        8 Global.buyback_fee_recipients, picked per curve; None (legacy buy) if the Global has none."""
+        rs = (self.pump_g or {}).get("buyback_recipients") or []
+        return cp._pick(rs, info["curve"]) if rs else None
 
     def build_bundle(self, mode, c, info, tip):
         """12-17 bundle split: list of instruction lists (complete: curve, crank, buy; race: crank, buy)."""
@@ -258,7 +265,8 @@ class Arm(gp.GradProbe):
             max_cost = cost["with_fee"] * (10_000 + self.complete_slip_bps) // 10_000
             complete = {"creator": info["creator"], "amount": c["real_token"], "max_cost": max_cost,
                         "fee_recipient": info.get("fee_recipient") or self.pump_g["fee_recipient"],
-                        "init_uva": not self.pump_g.get("uva_exists", True), "cu": self.cu_curve}
+                        "init_uva": not self.pump_g.get("uva_exists", True), "cu": self.cu_curve,
+                        "buyback_recipient": self._buyback(info)}
             meta.update(curve_max_cost=max_cost / 1e9, need_sol=(max_cost + lam) / 1e9)
         txs = gc.bundle_ixs(self.b, info["acc"], st, lam, min_out, self.micro, self.cu_crank, self.cu_buy, tip=tip,
                             complete=complete)
@@ -658,6 +666,9 @@ class Arm(gp.GradProbe):
         log("[garm] mayhem reserved recipients: pump %d, amm %d | pump user_volume_accumulator %s" % (
             len(pump_g["reserved_recipients"]), len(amm_reserved),
             "exists" if pump_g["uva_exists"] else "missing (complete txs init it)"))
+        log("[garm] curve buy: %s (buyback recipients %d, buyback %s bps)" % (
+            "buy_v2" if pump_g.get("buyback_recipients") else "legacy buy (no buyback recipients in Global!)",
+            len(pump_g.get("buyback_recipients") or []), pump_g.get("buyback_bps")))
         return p
 
 

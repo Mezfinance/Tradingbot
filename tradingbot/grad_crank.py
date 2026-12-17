@@ -86,6 +86,14 @@ def parse_pump_global(raw: bytes) -> dict | None:
     if len(raw) >= 740:
         keys = [cp.b58encode(raw[483:515])] + [cp.b58encode(raw[516 + 32 * i:548 + 32 * i]) for i in range(7)]
         out["reserved_recipients"] = [k for k in keys if k != cp.NO_KEY]
+    # 12-17 (pump IDL + docs FEE_RECIPIENTS.md): is_cashback_enabled (740), buyback_fee_recipients 8 (741..997),
+    # buyback_basis_points u64 (997). The curve buy now pays a buyback fee: legacy `buy` without a buyback
+    # recipient failed the box sim with 6062 BuybackFeeRecipientMissing, so the completing buy uses buy_v2.
+    out["buyback_recipients"] = []
+    if len(raw) >= 1005:
+        keys = [cp.b58encode(raw[741 + 32 * i:773 + 32 * i]) for i in range(8)]
+        out["buyback_recipients"] = [k for k in keys if k != cp.NO_KEY]
+        out["buyback_bps"] = int.from_bytes(raw[997:1005], "little")
     return out
 
 
@@ -184,6 +192,51 @@ def curve_buy_ix(mint, user, creator, fee_recipient, amount, max_sol_cost, parti
                                        for n, a, w in curve_buy_accounts(mint, user, creator, fee_recipient, base_prog)])
 
 
+PUMP_BUY_V2 = bytes([184, 23, 238, 97, 103, 197, 211, 61])  # pump buy_v2: amount, max_sol_cost, partial_fill
+
+
+def curve_buy_v2_accounts(mint, user, creator, fee_recipient, buyback_recipient, base_prog=TOKEN,
+                          quote_mint=None, quote_prog=None) -> list:
+    """pump `buy_v2` accounts in IDL / docs/instructions/BUY.md order (name, address, writable). SOL-paired coins
+    pass wrapped SOL as quote mint (legacy token program)."""
+    k = cp.key
+    q = quote_mint or WSOL
+    qp = quote_prog or TOKEN
+    curve = cp.pda([b"bonding-curve", k(mint)], PUMP)
+    vault = cp.pda([b"creator-vault", k(creator)], PUMP)
+    uva = cp.pda([b"user_volume_accumulator", k(user)], PUMP)
+    return [("global", pump_global(), False), ("base_mint", mint, False), ("quote_mint", q, False),
+            ("base_token_program", base_prog, False), ("quote_token_program", qp, False),
+            ("associated_token_program", cp.ATA_PROGRAM, False),
+            ("fee_recipient", fee_recipient, True),
+            ("associated_quote_fee_recipient", cp.ata(fee_recipient, qp, q), True),
+            ("buyback_fee_recipient", buyback_recipient, True),
+            ("associated_quote_buyback_fee_recipient", cp.ata(buyback_recipient, qp, q), True),
+            ("bonding_curve", curve, True), ("associated_base_bonding_curve", cp.ata(curve, base_prog, mint), True),
+            ("associated_quote_bonding_curve", cp.ata(curve, qp, q), True),
+            ("user", user, True), ("associated_base_user", cp.ata(user, base_prog, mint), True),
+            ("associated_quote_user", cp.ata(user, qp, q), True),
+            ("creator_vault", vault, True), ("associated_creator_vault", cp.ata(vault, qp, q), True),
+            ("sharing_config", cp.pda([b"sharing-config", k(mint)], cp.FEE_PROGRAM), False),
+            ("global_volume_accumulator", cp.pda([b"global_volume_accumulator"], PUMP), False),
+            ("user_volume_accumulator", uva, True), ("associated_user_volume_accumulator", cp.ata(uva, qp, q), True),
+            ("fee_config", cp.pda([b"fee_config", k(PUMP)], cp.FEE_PROGRAM), False),
+            ("fee_program", cp.FEE_PROGRAM, False), ("system_program", SYSTEM, False),
+            ("event_authority", cp.pda([b"__event_authority"], PUMP), False), ("program", PUMP, False)]
+
+
+def curve_buy_v2_ix(mint, user, creator, fee_recipient, buyback_recipient, amount, max_sol_cost, partial_fill=True,
+                    base_prog=TOKEN):
+    """Completing curve buy via buy_v2 (amount, max_sol_cost, partial_fill OptionBool); needs a buyback recipient."""
+    from solders.instruction import AccountMeta, Instruction
+    from solders.pubkey import Pubkey
+    P = Pubkey.from_string
+    data = (PUMP_BUY_V2 + int(amount).to_bytes(8, "little") + int(max_sol_cost).to_bytes(8, "little")
+            + bytes([1 if partial_fill else 0]))
+    accs = curve_buy_v2_accounts(mint, user, creator, fee_recipient, buyback_recipient, base_prog)
+    return Instruction(P(PUMP), data, [AccountMeta(P(a), n == "user", w) for n, a, w in accs])
+
+
 def init_uva_ix(user):
     """pump init_user_volume_accumulator(payer=user, user): the curve buy needs our user_volume_accumulator to exist."""
     from solders.instruction import AccountMeta, Instruction
@@ -206,14 +259,18 @@ def complete_cost(curve: dict, fee_bps=125) -> dict:
 
 
 def complete_crank_buy_ixs(builder, acc, st, creator, fee_recipient, complete_amount, complete_max_sol,
-                           lamports, min_out, micro, cu, tip=None, init_uva=False):
+                           lamports, min_out, micro, cu, tip=None, init_uva=False, buyback_recipient=None):
     """ONE tx: [advance?] + budget + [tip] + completing curve buy + MigrateV2 + pool buy (Jerome 12-16: buy the
     last step of the curve, crank it and buy behind it atomically, so no one watching for completed curves
     can crank in between). Atomic everywhere, also on the non-Jito routes."""
     head_n = (1 if builder.nonce_pub else 0) + 2 + (1 if tip else 0)
     ixs = crank_buy_ixs(builder, acc, st, lamports, min_out, micro, cu, tip=tip)
-    cb = curve_buy_ix(acc["base_mint"], builder.me, creator, fee_recipient, complete_amount, complete_max_sol,
-                      base_prog=acc["base_token_program"])
+    if buyback_recipient:
+        cb = curve_buy_v2_ix(acc["base_mint"], builder.me, creator, fee_recipient, buyback_recipient,
+                             complete_amount, complete_max_sol, base_prog=acc["base_token_program"])
+    else:
+        cb = curve_buy_ix(acc["base_mint"], builder.me, creator, fee_recipient, complete_amount, complete_max_sol,
+                          base_prog=acc["base_token_program"])
     # 12-17 dry run: curve buy 3012 AccountNotInitialized = our token account (associated_user) did not exist yet:
     # the pool buy's ATA create came AFTER the curve buy. Create it (idempotent) first; the later create is a no-op.
     pre = [builder.create_ata_ix(cp.ata(builder.me, acc["base_token_program"], acc["base_mint"]), acc["base_mint"],
@@ -254,8 +311,13 @@ def bundle_ixs(builder, acc, st, lamports, min_out, micro, cu_crank, cu_buy, tip
     init_uva, cu). Returns a list of instruction lists in bundle order."""
     out = []
     if complete:
-        cb = curve_buy_ix(acc["base_mint"], builder.me, complete["creator"], complete["fee_recipient"],
-                          complete["amount"], complete["max_cost"], base_prog=acc["base_token_program"])
+        if complete.get("buyback_recipient"):
+            cb = curve_buy_v2_ix(acc["base_mint"], builder.me, complete["creator"], complete["fee_recipient"],
+                                 complete["buyback_recipient"], complete["amount"], complete["max_cost"],
+                                 base_prog=acc["base_token_program"])
+        else:
+            cb = curve_buy_ix(acc["base_mint"], builder.me, complete["creator"], complete["fee_recipient"],
+                              complete["amount"], complete["max_cost"], base_prog=acc["base_token_program"])
         pre = [builder.create_ata_ix(cp.ata(builder.me, acc["base_token_program"], acc["base_mint"]),
                                      acc["base_mint"], acc["base_token_program"])]
         if complete.get("init_uva"):
