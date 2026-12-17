@@ -243,6 +243,38 @@ def crank_buy_ixs(builder, acc, st, lamports, min_out, micro, cu, tip=None):
     return ixs + buy[3:]  # drop buy's advance + its 2 budget ixs (ours come first)
 
 
+def bundle_ixs(builder, acc, st, lamports, min_out, micro, cu_crank, cu_buy, tip=None, complete=None):
+    """12-17 Jito BUNDLE split (box sim: one tx hit MaxInstructionTraceLengthExceeded at the pool buy; MigrateV2's
+    CPIs + our buy are over Solana's 64-entry instruction trace per tx). Jerome: race = 2 txs, complete = 3 txs in
+    ONE Jito bundle, which is atomic and ordered, so it keeps all-or-nothing:
+      [complete only] curve tx: budget + our token ATA (idempotent) + [init_user_volume_accumulator] + curve buy
+      crank tx:  budget + MigrateV2
+      buy tx:    budget + pool buy (WSOL ATA, token ATA, wrap, swap, unwrap) + Jito tip (last, so paid only with all)
+    No nonce (bundle txs sign on a recent blockhash). complete = dict(creator, fee_recipient, amount, max_cost,
+    init_uva, cu). Returns a list of instruction lists in bundle order."""
+    out = []
+    if complete:
+        cb = curve_buy_ix(acc["base_mint"], builder.me, complete["creator"], complete["fee_recipient"],
+                          complete["amount"], complete["max_cost"], base_prog=acc["base_token_program"])
+        pre = [builder.create_ata_ix(cp.ata(builder.me, acc["base_token_program"], acc["base_mint"]),
+                                     acc["base_mint"], acc["base_token_program"])]
+        if complete.get("init_uva"):
+            pre.append(init_uva_ix(builder.me))
+        out.append(builder.budget(micro, complete.get("cu", 200_000)) + pre + [cb])
+    out.append(builder.budget(micro, cu_crank) + [migrate_ix(acc)])
+    saved = builder.nonce_pub
+    builder.nonce_pub = builder.nonce_pub or builder.me  # buy_ixs always starts with an advance; strip it below
+    try:
+        buy = builder.buy_ixs(st, lamports, min_out, micro)
+    finally:
+        builder.nonce_pub = saved
+    tx = builder.budget(micro, cu_buy) + buy[3:]
+    if tip:
+        tx.append(builder.tip_ix(tip[0], tip[1]))
+    out.append(tx)
+    return out
+
+
 def alt_static(glob: dict, withdraw_authority: str, me: str, tips=(), extra=()) -> list:
     """Accounts for the box's address lookup table: everything in the crank+buy tx that is not a mint/pool account
     and not an invoked program id (invoked programs must stay static keys). Same for every graduation."""

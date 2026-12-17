@@ -32,6 +32,9 @@ Env: GRAD_MODES complete,race | GRAD_COMPLETE_MAX_SOL 0.5 | GRAD_COMPLETE_SLIP_B
 GRAD_SLIP_BPS 2000 | GRAD_ARM_SEED_SOL 85 / GRAD_SEED_TOK 2.069e8 (min_out price, calibrate from the dry sims) |
 GRAD_PRIORITY_MICRO 2000000 | GRAD_CU_COMPLETE 600000 | GRAD_CU_CRANK 450000 | GRAD_HOLD_S 300 | GRAD_MAX_TRADES 3 |
 GRAD_MAX_LOSS_SOL 0.05 | GRAD_RESERVE_SOL 0.01 | GRAD_ROUTES jito,sender,staked | GRAD_TIP_JITO_SOL / _SENDER_SOL.
+GRAD_SPLIT 1 (12-17 default: ONE Jito bundle, race = crank tx + buy tx, complete = curve tx + crank tx + buy tx;
+one tx overflowed the 64-entry instruction trace; non-bundle routes skipped; 0 = old single tx) |
+GRAD_CU_BUY 200000 | GRAD_CU_CURVE 200000 (GRAD_CU_CRANK = the crank tx in bundle mode).
 """
 from __future__ import annotations
 
@@ -65,6 +68,7 @@ RESIM_WAITS = (0.4, 0.8, 2.0)    # seconds between diagnostic re-sims (cumulativ
 STALE_S = 2.0                  # a push that waited longer than this in the queue never fires
 
 
+BUNDLE_TX_NAMES = {2: ("crank", "buy"), 3: ("curve", "crank", "buy")}  # 12-17 Jito bundle split (Jerome)
 NO_NONCE_WAIT_S = 95.0  # 12-17: Jito-only complete tx signs on a recent blockhash; watch it until the hash expires
 
 
@@ -130,10 +134,13 @@ class Arm(gp.GradProbe):
     """GradProbe's wallet / nonce / routes / sell, driven by curve pushes instead of the shred stream."""
 
     def setup(self, modes=("complete", "race"), complete_max_sol=0.5, complete_slip_bps=500, hold_s=300.0,
-              reserve_sol=0.01, cu_complete=600_000, cu_crank=450_000, alt=None, pump_g=None, amm_reserved=()):
+              reserve_sol=0.01, cu_complete=600_000, cu_crank=450_000, alt=None, pump_g=None, amm_reserved=(),
+              split=False, cu_buy=200_000, cu_curve=200_000):
         self.modes, self.complete_max_sol, self.complete_slip_bps = tuple(modes), complete_max_sol, complete_slip_bps
         self.hold_s, self.reserve_sol, self.cu_complete, self.cu_crank = hold_s, reserve_sol, cu_complete, cu_crank
         self.alt, self.pump_g, self.amm_reserved = alt, pump_g, list(amm_reserved or [])
+        # 12-17: split = Jito bundle (race 2 txs, complete 3 txs); one tx overflowed the 64-entry instruction trace
+        self.split, self.cu_buy, self.cu_curve = bool(split), cu_buy, cu_curve
         self.curves: dict[str, dict] = {}
         self.fired: dict[tuple, float] = {}
         self.busy = threading.Lock()
@@ -232,7 +239,138 @@ class Arm(gp.GradProbe):
         ixs = gc.crank_buy_ixs(self.b, info["acc"], st, lam, min_out, self.micro, self.cu_crank, tip=tip)
         return ixs, {"exp_tokens": exp, "min_out": min_out, "need_sol": lam / 1e9}
 
+    def build_bundle(self, mode, c, info, tip):
+        """12-17 bundle split: list of instruction lists (complete: curve, crank, buy; race: crank, buy)."""
+        lam = int(self.sol * 1e9)
+        st = info["st"]
+        exp = cp.expected_tokens(st, lam)
+        min_out = max(1, exp * (10_000 - self.slip_bps) // 10_000)
+        meta = {"exp_tokens": exp, "min_out": min_out, "need_sol": lam / 1e9}
+        complete = None
+        if mode == "complete":
+            cost = gc.complete_cost(c, CURVE_FEE_BPS)
+            max_cost = cost["with_fee"] * (10_000 + self.complete_slip_bps) // 10_000
+            complete = {"creator": info["creator"], "amount": c["real_token"], "max_cost": max_cost,
+                        "fee_recipient": info.get("fee_recipient") or self.pump_g["fee_recipient"],
+                        "init_uva": not self.pump_g.get("uva_exists", True), "cu": self.cu_curve}
+            meta.update(curve_max_cost=max_cost / 1e9, need_sol=(max_cost + lam) / 1e9)
+        txs = gc.bundle_ixs(self.b, info["acc"], st, lam, min_out, self.micro, self.cu_crank, self.cu_buy, tip=tip,
+                            complete=complete)
+        return txs, meta
+
+    def _fire_bundle(self, mode, c, info, rec, t0):
+        """One Jito bundle (2 or 3 txs) on a recent blockhash; non-bundle routes can't keep it atomic: skipped."""
+        variants, sizes, meta = [], {}, {}
+        alts = [self.alt] if self.alt else []
+        for r in self.routes:
+            if r.mode != "bundle":
+                continue
+            tip = r.tip(info["curve"] + r.name)
+            txs, meta = self.build_bundle(mode, c, info, tip)
+            names = BUNDLE_TX_NAMES[len(txs)]
+            raws, sigs = [], []
+            for name, ixs in zip(names, txs):
+                raw, sig, size = gc.compile_tx(self.b.kp, ixs, self.recent_bh, alts)
+                raws.append(raw)
+                sigs.append(sig)
+                sizes["%s:%s" % (r.name, name)] = size
+            if all(sizes["%s:%s" % (r.name, n)] <= gc.TX_LIMIT for n in names):
+                variants.append({"route": r.name, "raws": raws, "sigs": sigs, "tx_names": list(names),
+                                 "raw": raws[0], "sig": sigs[-1], "crank_sig": sigs[names.index("crank")],
+                                 "tip_sol": (tip[1] / 1e9) if tip else 0.0, "route_obj": r, "no_nonce": True,
+                                 "bundle": True})
+        cu = self.cu_crank + self.cu_buy + (self.cu_curve if mode == "complete" else 0)
+        fee_sol = self.micro * cu / 1e15 + max([v["tip_sol"] for v in variants] or [0])
+        rec.update(meta)
+        rec.update({"sizes": sizes, "fee_sol": round(fee_sol, 6), "ms_signed": round(1000 * (self.clock() - t0), 1),
+                    "nonce": False, "bundle": True, "pool": info["acc"]["pool"]})
+        if not variants:
+            return self._skip(rec, "no bundle route (GRAD_ROUTES needs jito) or a tx over %d bytes" % gc.TX_LIMIT)
+        if not self.fire:
+            return self._dry_bundle(mode, info, rec, variants[0])
+        why = self._armed_block(rec, meta["need_sol"] + fee_sol + self.reserve_sol)
+        if why:
+            return self._skip(rec, why)
+        threading.Thread(target=self._trade, args=(mode, info, rec, variants), daemon=True).start()
+
+    def _sim_txs(self, v, tok_ata, pre):
+        out = []
+        for name, raw in zip(v["tx_names"], v["raws"]):
+            sim = self.simulate(raw, tok_ata) or {}
+            sv = sim_view(sim.get("value") or {}, pre)
+            sv.update(tx=name, slot=(sim.get("context") or {}).get("slot"))
+            out.append(sv)
+        return out
+
+    def _dry_bundle(self, mode, info, rec, v):
+        """Each bundle tx simulated ALONE (no public bundle simulation): the first should pass now; the later ones
+        need the earlier ones' state (pool exists only after the crank), so all are re-simmed at RESIM_WAITS: once a
+        rival has migrated, the buy tx sim shows our real ixs + tokens vs expected (min_out calibration)."""
+        tok_ata = cp.ata(self.b.me, info["prog"], info["mint"])
+        try:
+            pre = self.balance()
+            rec["sim_curve"] = self.curve_seen(info["curve"])
+            rec["sims"] = self._sim_txs(v, tok_ata, pre)
+            rec["sim"] = rec["sims"][0]
+            rec["sim_route"] = v["route"]
+            rec["wallet_sol"] = pre / 1e9
+        except Exception as e:     # noqa: BLE001
+            rec["sim"] = {"error": repr(e)[:200]}
+        try:
+            rec["pool_existed"] = self.account(info["acc"]["pool"], "processed") is not None
+        except Exception:          # noqa: BLE001
+            rec["pool_existed"] = None
+        rec["would_trade"] = True
+        self.write(rec)
+        self.log("[garm] DRY BUNDLE %s %s rem %.3f SOL: %s | pool existed %s" % (
+            mode, (info.get("mint") or "")[:8], rec["rem_sol"], " ".join(
+                "%s=%s" % (x.get("tx"), "noop" if x.get("crank_noop") else (x.get("err") or "OK"))
+                for x in rec.get("sims") or []), rec["pool_existed"]))
+        threading.Thread(target=self._resim_bundle, args=(mode, info, rec, v, tok_ata), daemon=True).start()
+        threading.Thread(target=self._after, args=(mode, info, rec), daemon=True).start()
+
+    def _resim_bundle(self, mode, info, rec, v, tok_ata):
+        tries = []
+        for wait in RESIM_WAITS:
+            self.sleep(wait)
+            try:
+                tries.append({"wait_s": wait, "curve": self.curve_seen(info["curve"]),
+                              "sims": [{k: x.get(k) for k in ("tx", "err", "units", "tokens", "crank_noop", "slot")}
+                                       | {"logs": (x.get("logs") or [])[-3:]} for x in self._sim_txs(v, tok_ata, None)]})
+            except Exception as e:  # noqa: BLE001
+                tries.append({"wait_s": wait, "error": repr(e)[:200]})
+        buy_ok = [x for t in tries for x in t.get("sims") or [] if x["tx"] == "buy" and not x.get("err")]
+        self.write({"kind": "garm_resim", "mode": mode, "curve": info["curve"], "mint": info.get("mint"),
+                    "push_slot": rec.get("slot"), "first": rec.get("sim_curve"), "bundle": True, "tries": tries,
+                    "exp_tokens": rec.get("exp_tokens"),
+                    "buy_tokens": buy_ok[0].get("tokens") if buy_ok else None})
+        self.log("[garm] RESIM BUNDLE %s push slot %s: %s" % ((info.get("mint") or "")[:8], rec.get("slot"), " | ".join(
+            "%.1fs %s" % (t["wait_s"], " ".join("%s=%s" % (x["tx"], "noop" if x.get("crank_noop") else
+                                                          (x.get("err") or "OK")) for x in t.get("sims") or []))
+            for t in tries)))
+
+    def _send_bundle(self, v, done):
+        r = v["route_obj"]
+        fn = getattr(r, "send_bundle", None)
+        if fn:
+            return fn(v["raws"], done)
+
+        def go():
+            t = time.time()
+            try:
+                res = r.http.post(r.url, {"jsonrpc": "2.0", "id": 1, "method": "sendBundle",
+                                          "params": [v["raws"], {"encoding": "base64"}]}, r.headers)
+                err = res.get("error")
+                out = {"route": r.name, "ms": round(1000 * (time.time() - t), 1), "bundle_id": res.get("result"),
+                       "error": err.get("message") if isinstance(err, dict) else err}
+            except Exception as e:  # noqa: BLE001
+                out = {"route": r.name, "ms": round(1000 * (time.time() - t), 1), "error": repr(e)[:160]}
+            done(out)
+        threading.Thread(target=go, daemon=True).start()
+
     def _fire(self, mode, c, info, rec, t0):
+        if self.split:
+            return self._fire_bundle(mode, c, info, rec, t0)
         bh = self.nonce_bh or self.recent_bh
         variants, sizes = [], {}
         meta = {}
@@ -388,7 +526,10 @@ class Arm(gp.GradProbe):
             return "halt file"
         if self.trades >= self.max_trades:
             return "max trades reached"
-        if self.nonce_bh is None:
+        if self.split:
+            if not self.recent_bh:
+                return "no recent blockhash"
+        elif self.nonce_bh is None:
             return "no nonce"
         if self.start_bal - (self._last_bal or 0) >= self.max_loss_sol * 1e9:
             return "max loss reached"
@@ -404,11 +545,15 @@ class Arm(gp.GradProbe):
             sent = []
             t_send = self.clock()
             for v in variants:
-                v["route_obj"].send(v["raw"], sent.append)
+                if v.get("bundle"):
+                    self._send_bundle(v, sent.append)
+                else:
+                    v["route_obj"].send(v["raw"], sent.append)
             self.trades += 1
             rec.update({"kind": "garm_trade", "bal_before": bal0,
                         "ms_signed_to_sent": round(1000 * (self.clock() - t_send), 1),
-                        "variants": [{k: v[k] for k in ("route", "sig", "tip_sol")} for v in variants]})
+                        "variants": [{k: v[k] for k in ("route", "sig", "tip_sol", "sigs") if k in v}
+                                     for v in variants]})
             landed = self._await_land(variants)
             if landed is None and any(v.get("no_nonce") for v in variants):
                 # a blockhash tx can still land until the hash expires (~60-90 s); the nonce kill below can't stop
@@ -424,12 +569,14 @@ class Arm(gp.GradProbe):
             tok_acct = cp.ata(self.b.me, prog, info["mint"])
             if landed is None:
                 rec["landed"] = None
-                rec["nonce_kill"] = cp.CreationProbe._kill_nonce(self)
+                if not all(v.get("no_nonce") for v in variants):
+                    rec["nonce_kill"] = cp.CreationProbe._kill_nonce(self)
             else:
                 rec.update({"landed_route": landed["route"], "landed_sig": landed["sig"],
                             "landed_slot": landed["slot"], "landed_err": landed["err"]})
                 if not landed["err"]:
-                    rec["crank"] = self._crank_result(landed["sig"])
+                    lv = next((v for v in variants if v["sig"] == landed["sig"]), {})
+                    rec["crank"] = self._crank_result(lv.get("crank_sig") or landed["sig"])
             if self._token_balance(tok_acct):
                 self.sleep(max(0.0, self.hold_s - (self.clock() - t_send)))
                 rec["sell"] = self._sell(info["st"], tok_acct, None)
@@ -493,7 +640,9 @@ class Arm(gp.GradProbe):
                 complete_max_sol=_env("GRAD_COMPLETE_MAX_SOL", 0.5, float),
                 complete_slip_bps=_env("GRAD_COMPLETE_SLIP_BPS", 500, int), hold_s=_env("GRAD_HOLD_S", 300.0, float),
                 reserve_sol=_env("GRAD_RESERVE_SOL", 0.01, float), cu_complete=_env("GRAD_CU_COMPLETE", 600_000, int),
-                cu_crank=_env("GRAD_CU_CRANK", 450_000, int), alt=alt, pump_g=pump_g, amm_reserved=amm_reserved)
+                cu_crank=_env("GRAD_CU_CRANK", 450_000, int), alt=alt, pump_g=pump_g, amm_reserved=amm_reserved,
+                split=_env("GRAD_SPLIT", 1, int) == 1, cu_buy=_env("GRAD_CU_BUY", 200_000, int),
+                cu_curve=_env("GRAD_CU_CURVE", 200_000, int))
         p.start()
         log("[garm] %s | modes %s | complete at <= %.3f SOL left | lookup table %s (%d addresses) | pool migration "
             "fee %.4f SOL | hold %.0f s | min_out seed %.1f SOL, slip %d bps" % (
@@ -607,7 +756,7 @@ def summarize(path, out=print):
                 b["<0" if x < 0 else str(x) if x <= 2 else "3+"] += 1
             out("   winning migration landed vs our push slot (n %d): %s | reachable (>= push+1) %d of %d" % (
                 len(lags), ", ".join("%s %d" % kv for kv in b.items()), sum(1 for x in lags if x >= 1), len(lags)))
-        sz = [max(r["sizes"].values()) for r in rs if r.get("sizes")]
+        sz = [max(r["sizes"].values()) for r in rs if r.get("sizes")]  # bundle: largest single tx
         out("   tx bytes max %s | units median %s max %s | rem SOL at trigger median %s | ms signed median %s" % (
             max(sz) if sz else None, med([s["units"] for s in ok]), max([s["units"] or 0 for s in ok] or [0]),
             med([r["rem_sol"] for r in rs]), med([r.get("ms_signed") for r in rs])))
@@ -622,11 +771,39 @@ def summarize(path, out=print):
             out("   +hold dry net (OK sims): n %d, median %+.2f%%, mean %+.2f%%, win %.0f%%, SOL sum %+.4f" % (
                 len(nets), statistics.median(nets), statistics.mean(nets), 100 * sum(1 for x in nets if x > 0) / len(nets),
                 sum(a.get("net_sol") or 0 for a in aa)))
+        brs = [r for r in rs if r.get("bundle") and r.get("sims")]
+        if brs:
+            per = {}
+            for r in brs:
+                for x in r["sims"]:
+                    d = per.setdefault(x.get("tx"), {})
+                    k = "noop" if x.get("crank_noop") else ("OK" if not x.get("err") else json.dumps(x["err"])[:40])
+                    d[k] = d.get(k, 0) + 1
+            out("   BUNDLE first sims (each tx alone): " + " | ".join(
+                "%s: %s" % (t, ", ".join("%s %d" % kv for kv in sorted(d.items(), key=lambda kv: -kv[1])))
+                for t, d in per.items()))
+            br = [x for x in resims if x.get("bundle") and x.get("mode") == mode]
+            if br:
+                later = {}
+                for x in br:
+                    for t in x.get("tries") or []:
+                        for y in t.get("sims") or []:
+                            d = later.setdefault(y.get("tx"), {})
+                            k = "noop" if y.get("crank_noop") else ("OK" if not y.get("err") else
+                                                                   json.dumps(y["err"])[:40])
+                            d[k] = d.get(k, 0) + 1
+                out("   BUNDLE re-sims (+%s s, n %d): " % ("/".join(str(w) for w in RESIM_WAITS), len(br)) + " | ".join(
+                    "%s: %s" % (t, ", ".join("%s %d" % kv for kv in sorted(d.items(), key=lambda kv: -kv[1])))
+                    for t, d in later.items()))
+                rt = [x["buy_tokens"] / x["exp_tokens"] for x in br if x.get("buy_tokens") and x.get("exp_tokens")]
+                out("   buy tx OK on a re-sim in %d of %d | tokens / expected median %s (behind the winner's buy)" % (
+                    sum(1 for x in br if x.get("buy_tokens")), len(br), med(rt)))
         fb = [a.get("first_buy_after_sol") for a in after.values() if a["mode"] == mode]
         fb = [x for x in fb if x is not None]
         if fb:
             out("   first buy after the migration: median %.2f SOL, >= 10 SOL in %d of %d pools" % (
                 statistics.median(fb), sum(1 for x in fb if x >= 10), len(fb)))
+    resims = [r for r in resims if not r.get("bundle")]
     if resims:
         out("\n== race 6006 (curve not complete) diagnostics: %d" % len(resims))
         for r in resims[-8:]:

@@ -138,6 +138,13 @@ Jerome: "does sniping the graduation work?" Nothing earlier priced it: hx rows s
 
 
 
+## 2026-12-17 ~03:20 UTC — graduation sniper: Jito bundle split (instruction trace limit)
+
+- 03:06 Jerome's migcheck (grad_crank b39d1eeb): all MATCH 4 of 4 incl. the boost extras (boost_vault_authority + its WSOL ATA): MigrateV2 6027 solved.
+- 03:11 first race sim after it: InstructionError [9] MaxInstructionTraceLengthExceeded (ix 9 = the pool swap): MigrateV2's CPIs + our buy exceed Solana's 64-entry instruction trace per tx. Jerome approved the split (03:12) and asked for 3 txs in one bundle for complete mode.
+- grad_crank md5 55113284 `bundle_ixs`; grad_arm md5 22e0a5b0 GRAD_SPLIT 1 (default): one Jito bundle per trigger on a recent blockhash: race = crank tx (budget + MigrateV2) + buy tx (budget + pool buy + tip); complete = curve tx (budget + token ATA + optional init_uva + curve buy) + crank + buy. Bundles are atomic and ordered; Sender / staked skipped (can't be atomic across txs); armed needs a recent blockhash, no nonce, no nonce kill, 95 s late-land watch. Dry: each tx simulated alone (no public bundle sim), all re-simmed at +0.4/1.2/3.2 s; once a rival migrates, the buy tx sim shows our real tokens vs expected (min_out calibration). Summary: 'BUNDLE first sims', 'BUNDLE re-sims', 'buy tx OK on a re-sim'.
+- Tests: grad tests 59 pass (3 new).
+
 ## 2026-12-17 ~02:40 UTC — graduation sniper: MigrateV2 6027 extras = pool boost vault (hypothesis), complete mode Jito no-nonce
 
 - migcheck (Jerome 02:10, grad_crank 73aa6ce7): 4 real migrate_v2 (3 mayhem, 1 normal), each 29 accounts = our 27 (MATCH) + 2 extras, extra 0 read-only, extra 1 writable, both per-mint and absent on chain; no label matched (incl. bonding-curve-v2 and pool-v2 guesses).

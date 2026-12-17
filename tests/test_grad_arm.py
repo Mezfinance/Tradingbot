@@ -263,3 +263,73 @@ def test_summary_migration_lag(tmp_path):
     ga.summarize(str(f), out.append)
     txt = "\n".join(out)
     assert "reachable (>= push+1) 3 of 4" in txt and "associated_user 4" in txt and "mayhem / -" in txt
+
+
+def _arm_split(tmp_path, monkeypatch, **kw):
+    p, http, routes, mint = _arm(tmp_path, monkeypatch, **kw)
+    p.split = True
+    for r in routes:
+        r.bundles = []
+        r.send_bundle = (lambda rr: (lambda raws, done: (rr.bundles.append(list(raws)), done({"route": rr.name}))))(r)
+    return p, http, routes, mint
+
+
+def test_bundle_ixs_split():
+    """12-17 box sim MaxInstructionTraceLengthExceeded: Jerome = race 2 txs, complete 3 txs in one Jito bundle."""
+    kp = Keypair()
+    me = str(kp.pubkey())
+    glob = cp.parse_global(_glob_raw())
+    mint = str(Keypair().pubkey())
+    acc = gc.derive(mint, me, WA)
+    st = ga.gp.state_for(gc.event_for(acc), glob, str(Keypair().pubkey()), cp.TOKEN, 67.4e9, 2.069e14)
+    b = cp.Builder(kp, "11111111111111111111111111111113")
+    tip = (ga.gp.JITO_TIPS[0], 10 ** 6)
+    race = gc.bundle_ixs(b, acc, st, 10 ** 7, 1, 10 ** 6, 450_000, 200_000, tip=tip)
+    assert len(race) == 2 and b.nonce_pub                       # builder nonce untouched
+    assert [bytes(ix.data)[:8] for ix in race[0][2:]] == [gc.MIGRATE_V2]
+    assert str(race[1][-1].program_id) == cp.SYSTEM and str(race[1][-1].accounts[1].pubkey) == tip[0]
+    assert not any(str(ix.program_id) == cp.SYSTEM and bytes(ix.data)[:4] == bytes([4, 0, 0, 0])
+                   for tx in race for ix in tx)                  # no nonce advance anywhere
+    assert any(str(ix.program_id) == gc.PUMP_AMM for ix in race[1])
+    comp = gc.bundle_ixs(b, acc, st, 10 ** 7, 1, 10 ** 6, 450_000, 200_000, tip=tip, complete={
+        "creator": str(Keypair().pubkey()), "fee_recipient": str(Keypair().pubkey()), "amount": 10 ** 12,
+        "max_cost": 10 ** 9, "init_uva": True})
+    assert len(comp) == 3 and bytes(comp[0][-1].data)[:8] == gc.PUMP_BUY
+    assert bytes(comp[0][-2].data)[:8] == gc.PUMP_INIT_UVA and str(comp[0][2].program_id) == cp.ATA_PROGRAM
+    assert comp[1][2:] == race[0][2:]
+    alt = gc.lookup_table(cp.SYSTEM, gc.alt_static(glob, WA, me, list(ga.gp.JITO_TIPS)))
+    for tx in comp:
+        assert gc.compile_tx(kp, tx, cp.SYSTEM, [alt])[2] <= gc.TX_LIMIT
+
+
+def test_dry_bundle_race_and_complete(tmp_path, monkeypatch, capsys):
+    p, http, routes, mint = _arm_split(tmp_path, monkeypatch)
+    p.handle({"slot": 9, "curve": http.new_curve(), "raw": _curve_raw(0, 85 * 10 ** 9, complete=True)}, None)
+    r = _rows(tmp_path, "garm")[-1]
+    assert r["mode"] == "race" and r["bundle"] and set(r["sizes"]) == {"jito:crank", "jito:buy"}
+    assert [x["tx"] for x in r["sims"]] == ["crank", "buy"] and r["sim"]["tx"] == "crank"
+    rs = _rows(tmp_path, "garm_resim")[-1]
+    assert rs["bundle"] and len(rs["tries"]) == len(ga.RESIM_WAITS) and rs["buy_tokens"] == 123_456
+    p.handle({"slot": 9, "curve": ga.curve_of(mint), "raw": _curve_raw(10 ** 11, 84 * 10 ** 9)}, None)
+    r = [x for x in _rows(tmp_path, "garm") if x["mode"] == "complete"][-1]
+    assert set(r["sizes"]) == {"jito:curve", "jito:crank", "jito:buy"} and max(r["sizes"].values()) <= gc.TX_LIMIT
+    assert [x["tx"] for x in r["sims"]] == ["curve", "crank", "buy"]
+    assert not any(rt.sent or rt.bundles for rt in routes) and "sendTransaction" not in http.calls
+    _rows(tmp_path, "garm_after")
+    ga.summarize(str(tmp_path / "a.jsonl"))
+    out = capsys.readouterr().out
+    assert "BUNDLE first sims" in out and "buy tx OK on a re-sim in 1 of 1" in out
+
+
+def test_armed_bundle_sends_one_bundle(tmp_path, monkeypatch):
+    p, http, routes, mint = _arm_split(tmp_path, monkeypatch, fire=True, confirm="1")
+    p.nonce_bh = None                                           # bundle mode needs no nonce
+    p._await_land = lambda variants, poll=0.05: None
+    p.land_wait_s = 0
+    p.handle({"slot": 9, "curve": http.new_curve(), "raw": _curve_raw(0, 85 * 10 ** 9, complete=True)}, None)
+    t = _rows(tmp_path, "garm_trade")[-1]
+    jito = next(r for r in routes if r.name == "jito")
+    assert len(jito.bundles) == 1 and len(jito.bundles[0]) == 2
+    assert not any(r.sent for r in routes) and not any(r.bundles for r in routes if r.name != "jito")
+    assert t["landed"] is None and "nonce_kill" not in t and t["no_nonce_waited"]
+    assert len(t["variants"][0]["sigs"]) == 2
