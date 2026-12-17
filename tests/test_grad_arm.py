@@ -530,3 +530,51 @@ def test_shred_complete_fires_when_buy_leaves_little(tmp_path, monkeypatch):
     assert p.cstate[curve][1]["real_token"] == rt - buy
     sol = ga.predict_after_buy(c, "sol", 10 ** 9)
     assert 0 < c["real_token"] - sol["real_token"] < c["real_token"]
+
+
+def test_cpi_touch_fires_race_and_ws_lag_explains_miss(tmp_path, monkeypatch, capsys):
+    """12-17 box: a race fired from WS with 0 shred buys seen. A router CPI tx on a watched curve fires race
+    speculatively (own key, WS race still fires); a miss row says whether the buy was top-level but unwatched."""
+    p, http, routes, mint = _arm_split(tmp_path, monkeypatch)
+    p.modes = ("race",)
+    curve = ga.curve_of(mint)
+    rt, rq = 10 ** 11, 84 * 10 ** 9
+    p.on_curve(9, curve, _curve_raw(rt, rq))
+    wf = tmp_path / "watched.txt"
+    p.write_watched(str(wf))
+    assert wf.read_text().split() == [curve]
+    _drain(p)
+    p.on_shred_msg(json.dumps({"k": "touch", "curve": curve, "s": 10, "n": 3, "ms": 90.0, "w": time.time(),
+                               "p": "PAY", "progs": ["ROUTER1"]}))
+    for t_q, ev in _drain(p):
+        p.handle(ev, t_q)
+    r = _rows(tmp_path, "garm")[-1]
+    assert r["trigger"] == "touch" and r["mode"] == "race" and r["touch_progs"] == ["ROUTER1"]
+    assert (curve, "race_touch") in p.fired and (curve, "race") not in p.fired
+    # a second touch does not refire
+    p.on_shred_msg(json.dumps({"k": "touch", "curve": curve, "s": 10, "n": 4, "progs": ["ROUTER1"]}))
+    for t_q, ev in _drain(p):
+        p.handle(ev, t_q)
+    assert len([x for x in _rows(tmp_path, "garm") if x["trigger"] == "touch"]) == 1
+    # far from completion: a touch only logs
+    c3 = http.new_curve()
+    p.on_curve(9, c3, _curve_raw(2 * 10 ** 13, 60 * 10 ** 9))
+    p.on_shred_msg(json.dumps({"k": "touch", "curve": c3, "s": 10, "progs": ["R"]}))
+    for t_q, ev in _drain(p):
+        p.handle(ev, t_q)
+    assert (c3, "race_touch") not in p.fired and len(p.touches[c3]) == 1
+    # unwatched curve: its top-level buy is kept, then it shows up complete on its first WS push = window miss
+    c2 = http.new_curve()
+    p.on_shred_msg(json.dumps({"k": "cb", "curve": c2, "kind": "sol", "a0": 9 * 10 ** 9, "a1": 1, "s": 20, "n": 5,
+                               "ms": 30.0, "user": "BIG"}))
+    p.on_curve(21, c2, _curve_raw(0, 85 * 10 ** 9, complete=True))
+    for t_q, ev in _drain(p):
+        p.handle(ev, t_q)
+    miss = [x for x in _rows(tmp_path, "garm_ws_lag") if x["curve"] == c2][-1]
+    assert not miss["shred_fired"] and miss["unwatched_cb"]["user"] == "BIG" and miss["first_push_slot"] == 21
+    assert miss["ws_slot"] == 21
+    _rows(tmp_path, "garm_after")
+    ga.summarize(str(tmp_path / "a.jsonl"))
+    out = capsys.readouterr().out
+    assert "race fired on CPI touches 1" in out and "first WS push already complete" in out
+    assert "curve unwatched 1" in out

@@ -76,6 +76,13 @@ SUMMARY_S = 60.0
 # curve buy seen in shreds is forwarded to grad_arm on 127.0.0.1:GRAD_SHRED_PORT (UDP, one sendto, no reply); the
 # proxy serves one subscriber, so grad_arm can't read shreds itself. 0 = off.
 SHRED_PORT = int(os.environ.get("GRAD_SHRED_PORT", "47311") or 0)
+# 12-17 (box: a race fired from WS with 0 shred buys seen on that curve = the completing buy came through a router's
+# CPI, invisible to a top-level decode): grad_arm writes the curves it watches (one per line) to this file; any tx
+# that lists one of them among its account keys WITHOUT a top-level pump instruction is forwarded as a 'touch'
+# (curve, slot, position, top-level programs). Reloaded at most once a second (mtime check). '' = off.
+WATCH_FILE = os.environ.get("GRAD_WATCH_FILE", os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                                                             "grad-watched.txt"))
+WATCH_RELOAD_S = 1.0
 # pump curve buys (pump IDL, idl/pump.json read 12-17): disc -> (bonding_curve idx, mint idx, user idx, kind)
 # kind 'tok' = arg0 token amount (+ arg1 max_sol_cost), 'sol' = arg0 spendable SOL in (+ arg1 min_tokens_out)
 CURVE_BUYS = {bytes.fromhex("66063d1201daebea"): (3, 2, 6, "tok"),     # buy
@@ -169,6 +176,8 @@ class GradWatch:
                 self._fwd.setblocking(False)
             except OSError:
                 self._fwd = None
+        self._watched: frozenset = frozenset()   # curves grad_arm watches (GRAD_WATCH_FILE), for CPI 'touch' forwards
+        self._w_mtime, self._w_chk = None, 0.0
         self.slot_first = {}
         self.slot_n = Counter()
         self.top_slot = -1
@@ -223,7 +232,12 @@ class GradWatch:
             self._on_new_slot(slot, now)
         self.slot_n[slot] += 1
         self.n["txs"] += 1
+        if self._fwd is not None and WATCH_FILE and now - self._w_chk >= WATCH_RELOAD_S:
+            self._reload_watched(now)
+        top_pump = False
         for program_id, accts, data in instructions:
+            if program_id == PUMP:
+                top_pump = True
             if program_id == PUMP and self._fwd is not None:
                 b = decode_curve_buy(accts, data, account_keys)
                 if b == "unreadable":
@@ -255,7 +269,39 @@ class GradWatch:
                     payer = fee_payer if fee_payer is not None else (account_keys[0] if account_keys else None)
                     ev["follow"].append([d, self.slot_n[slot], sw[1], sw[2], sw[3], sw[4], payer,
                                          round(1000 * (now - ev["seen_ts"]), 1)] + tx_fees(account_keys, instructions))
+        if self._watched and not top_pump and account_keys:
+            hit = self._watched.intersection(account_keys)
+            if hit:
+                self._touch(hit, slot, now, instructions,
+                            fee_payer if fee_payer is not None else account_keys[0])
         self._maybe_summary(now)
+
+    def _reload_watched(self, now):
+        self._w_chk = now
+        try:
+            mt = os.stat(WATCH_FILE).st_mtime
+        except OSError:
+            self._watched = frozenset()
+            return
+        if mt == self._w_mtime:
+            return
+        try:
+            with open(WATCH_FILE) as f:
+                self._watched = frozenset(x.strip() for x in f if x.strip())
+            self._w_mtime = mt
+        except OSError:
+            pass
+
+    def _touch(self, hit, slot, now, instructions, payer):
+        """A tx without a top-level pump instruction lists a watched curve: a router CPI into pump (buy or sell)."""
+        progs = []
+        for program_id, _a, _d in instructions:
+            if program_id not in progs:
+                progs.append(program_id)
+        for curve in hit:
+            self.n["touches"] += 1
+            self._send({"k": "touch", "curve": curve, "s": slot, "w": round(now, 4), "n": self.slot_n[slot],
+                        "ms": round(1000 * (now - self.slot_first[slot]), 1), "p": payer, "progs": progs[:5]})
 
     def _send(self, d):
         try:
@@ -320,11 +366,11 @@ class GradWatch:
             (", worst " + "/".join(str(v) for v in max(slow))) if slow else "", len(gcs), gmax[0], gmax[1])
         cls = " ".join("%s %d" % (k[4:], v) for k, v in sorted(self.n.items()) if k.startswith("cls_") and v)
         self.q.put(("log", "[grad] migrations %d (repeats %d, unreadable %d, closed %d) verify ok %d bad %d unknown %d "
-                    "[%s] | curve buys fwd %d (unreadable %d, send err %d, port %s) | %s" % (
+                    "[%s] | curve buys fwd %d (unreadable %d, send err %d, port %s) | CPI touches fwd %d (watching %d) | %s" % (
                         self.n["migrations"], self.n["migrate_repeats"], self.n["migrate_unreadable"],
                         self.n["closed"], self.n["verify_ok"], self.n["verify_bad"], self.n["verify_unknown"],
                         cls, self.n["curve_buys"], self.n["curve_buy_unreadable"], self.n["fwd_errors"],
-                        SHRED_PORT or "off", tim)))
+                        SHRED_PORT or "off", self.n["touches"], len(self._watched), tim)))
 
     # -- background thread: writes + layout/seed check --------------------------------------------------------
     def run_background(self, stop=None):

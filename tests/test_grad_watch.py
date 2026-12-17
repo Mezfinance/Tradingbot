@@ -234,3 +234,29 @@ def test_curve_buy_decode_and_forward(monkeypatch):
     w._on_tx(100, keys, [(gw.PUMP, accts, data)], "K13")
     assert sent and sent[0][0]["k"] == "cb" and sent[0][0]["curve"] == "K10" and sent[0][0]["s"] == 100
     assert w.n["curve_buys"] == 1
+
+
+def test_cpi_touch_forward(monkeypatch, tmp_path):
+    """12-17: a tx listing a watched curve without a top-level pump instruction (router CPI) is forwarded as 'touch'."""
+    from tradingbot import grad_watch as gw
+    wf = tmp_path / "w.txt"
+    wf.write_text("CURVE1\nCURVE2\n")
+    monkeypatch.setattr(gw, "WATCH_FILE", str(wf))
+    sent = []
+
+    class Sock:
+        def sendto(self, d, addr):
+            sent.append(json.loads(d))
+    w = gw.GradWatch(write=lambda r: None, log=lambda x: None)
+    w._fwd = Sock()
+    w._on_tx(100, ["PAYER", "ROUTER", "CURVE1", "X"], [("ROUTER", [0, 2, 3], b"\x01")], "PAYER")
+    assert w._watched == frozenset({"CURVE1", "CURVE2"})
+    assert sent == [{"k": "touch", "curve": "CURVE1", "s": 100, "w": sent[0]["w"], "n": 1, "ms": 0.0,
+                     "p": "PAYER", "progs": ["ROUTER"]}]
+    # top-level pump instruction in the tx: decoded path only, no touch
+    sent.clear()
+    w._on_tx(100, ["PAYER", gw.PUMP, "CURVE1"], [(gw.PUMP, [0, 2], b"\x00" * 8)], "PAYER")
+    assert sent == [] and w.n["touches"] == 1
+    # unwatched keys: nothing
+    w._on_tx(101, ["PAYER", "ROUTER", "OTHER"], [("ROUTER", [0, 2], b"")], "PAYER")
+    assert sent == []

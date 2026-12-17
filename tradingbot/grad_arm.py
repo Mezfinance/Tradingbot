@@ -46,6 +46,7 @@ from __future__ import annotations
 
 import base64
 import json
+from collections import Counter
 import os
 import queue
 import socket
@@ -79,6 +80,19 @@ OLD_POOL_SLOTS = 150           # race: pool with a tx this many slots before the
 # forwards every top-level pump curve buy + migration seen in shreds to 127.0.0.1:GRAD_SHRED_PORT (UDP). A buy that
 # covers a watched curve's remaining tokens fires the race bundle at once (curve completes in that tx). 0 = off.
 SHRED_PORT_DEFAULT = 47311
+# 12-17 (box: first race fired from WS with 0 shred buys seen on that curve):
+# - GRAD_NEAR_BYTE29 24 (~10.8 SOL from completion, was 4 = ~1.8): a final buy bigger than the window completed the
+#   curve before its first WS push, so the shred trigger never watched it. Prep-ahead only within GRAD_PREP_SOL 3.
+# - CPI touches: the watched curves go to GRAD_WATCH_FILE; grad_watch forwards any tx that lists one without a
+#   top-level pump instruction (router CPI, amount unknown). Race fires on such a touch when <= GRAD_TOUCH_RACE_SOL
+#   is left (a speculative bundle: if that tx did not complete the curve, the crank fails and the bundle never lands).
+# - every unwatched shred curve buy of the last RECENT_S is kept, so a WS-only race row says whether the completing
+#   buy was top-level but unwatched (window) or never seen (CPI / not in shreds).
+NEAR_BYTE29 = 24
+PREP_SOL = 3.0
+TOUCH_RACE_SOL = 2.0
+RECENT_S = 30.0
+WATCH_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "grad-watched.txt")
 
 
 BUNDLE_TX_NAMES = {2: ("crank", "buy"), 3: ("curve", "crank", "buy")}  # 12-17 Jito bundle split (Jerome)
@@ -234,6 +248,11 @@ class Arm(gp.GradProbe):
         self.sn = {"recv": 0, "cb": 0, "cb_watched": 0, "covers": 0, "mig": 0, "bad": 0}
         self.prep_q: queue.Queue = queue.Queue()
         self.prep_pending: set = set()
+        self.prep_sol, self.touch_race_sol = PREP_SOL, TOUCH_RACE_SOL
+        self.recent_cb: dict[str, tuple] = {}     # unwatched curve -> (t, last shred buy msg), RECENT_S
+        self.touches: dict[str, list] = {}       # watched curve -> CPI touches seen (last 5)
+        self._w_last = None
+        self.first_seen: dict[str, int] = {}
         return self
 
     # websocket thread: queue only (+ remember the curve's state for the shred trigger, queue a prep-ahead)
@@ -241,12 +260,13 @@ class Arm(gp.GradProbe):
         t = self.clock()
         c = gc.parse_curve(raw)
         if c:
+            self.first_seen.setdefault(curve, slot)
             old = self.cstate.get(curve)
             if old is None or slot >= old[0]:   # never let a lagging push undo a newer shred prediction
                 self.cstate[curve] = (slot, c, t, raw)
+            rem = gc.complete_cost(c, CURVE_FEE_BPS)["with_fee"] / 1e9 if not c["complete"] else 0.0
             if (not c["complete"] and curve not in self.curves and curve not in self.prep_pending
-                    and c["real_quote"] / 1e9 + gc.complete_cost(c, CURVE_FEE_BPS)["with_fee"] / 1e9
-                    >= self.min_curve_sol):
+                    and rem <= self.prep_sol and c["real_quote"] / 1e9 + rem >= self.min_curve_sol):
                 self.prep_pending.add(curve)
                 self.prep_q.put((curve, raw))
         self.q.put((t, {"slot": slot, "curve": curve, "raw": raw}))
@@ -279,8 +299,17 @@ class Arm(gp.GradProbe):
         if m.get("k") == "cb":
             self.sn["cb"] += 1
             if m.get("curve") not in self.cstate:
+                self.recent_cb[m.get("curve")] = (t, m)
+                if len(self.recent_cb) > 20_000:
+                    cut = t - RECENT_S
+                    self.recent_cb = {k: v for k, v in self.recent_cb.items() if v[0] >= cut}
                 return
             self.sn["cb_watched"] += 1
+        elif m.get("k") == "touch":
+            self.sn["touch"] = self.sn.get("touch", 0) + 1
+            if m.get("curve") not in self.cstate:
+                return
+            self.sn["touch_watched"] = self.sn.get("touch_watched", 0) + 1
         elif m.get("k") == "mig":
             self.sn["mig"] += 1
             try:
@@ -321,6 +350,8 @@ class Arm(gp.GradProbe):
         st = self.cstate.get(curve)
         if st is None:
             return
+        if m["k"] == "touch":
+            return self._on_touch(m, st, t0, t_q)
         self.shred_buys[curve] = self.shred_buys.get(curve, 0) + 1
         c = st[1]
         if c["complete"]:
@@ -348,21 +379,41 @@ class Arm(gp.GradProbe):
             return
         return self._shred_fire("race", c_pred, st, m, t0, t_q)
 
-    def _shred_fire(self, mode, c, st, m, t0, t_q):
-        """Fire `mode` from a shred buy. race: c = predicted completed curve (no pool_old check: the curve completes
-        in that very tx). complete: c = curve predicted after the buy (rest <= GRAD_COMPLETE_MAX_SOL)."""
+    def _on_touch(self, m, st, t0, t_q):
+        """A router CPI tx lists a watched curve (amount unknown): log it; fire race if little is left (speculative:
+        the crank fails and the bundle never lands unless that tx completed the curve). Own fired key 'race_touch',
+        so the WS race still fires as the fallback."""
         curve = m["curve"]
-        self.fired[(curve, mode)] = t0
-        self.shred_fired[curve] = {"t": t_q or t0, "shred_slot": m.get("s"), "mode": mode}
-        self.sn["fire_" + mode] = self.sn.get("fire_" + mode, 0) + 1
-        rec = {"kind": "garm", "mode": mode, "trigger": "shred", "curve": curve, "slot": m.get("s"),
+        lst = self.touches.setdefault(curve, [])
+        lst.append({"slot": m.get("s"), "pos": m.get("n"), "ms": m.get("ms"), "payer": m.get("p"),
+                    "progs": m.get("progs")})
+        del lst[:-5]
+        c = st[1]
+        if c["complete"] or "race" not in self.modes or (curve, "race_touch") in self.fired \
+                or (curve, "race") in self.fired:
+            return
+        rem = gc.complete_cost(c, CURVE_FEE_BPS)["with_fee"]
+        if rem / 1e9 > self.touch_race_sol or c["real_quote"] / 1e9 + rem / 1e9 < self.min_curve_sol:
+            return
+        c_pred = dict(c, complete=True, real_token=0, real_quote=c["real_quote"] + rem)
+        return self._shred_fire("race", c_pred, st, m, t0, t_q, trigger="touch", key="race_touch")
+
+    def _shred_fire(self, mode, c, st, m, t0, t_q, trigger="shred", key=None):
+        """Fire `mode` from a shred buy. race: c = predicted completed curve (no pool_old check: the curve completes
+        in that very tx). complete: c = curve predicted after the buy (rest <= GRAD_COMPLETE_MAX_SOL).
+        trigger 'touch' = a router CPI tx on the curve (amount unknown), fired key `key`."""
+        curve = m["curve"]
+        self.fired[(curve, key or mode)] = t0
+        self.shred_fired[curve] = {"t": t_q or t0, "shred_slot": m.get("s"), "mode": mode, "trigger": trigger}
+        self.sn["fire_" + (key or mode)] = self.sn.get("fire_" + (key or mode), 0) + 1
+        rec = {"kind": "garm", "mode": mode, "trigger": trigger, "curve": curve, "slot": m.get("s"),
                "t": round(t0, 3), "ms_queue": round(1000 * (t0 - (t_q or t0)), 1), "armed": self.fire,
                "rem_sol": round(gc.complete_cost(st[1], CURVE_FEE_BPS)["with_fee"] / 1e9, 6),
                "rem_sol_after": round(gc.complete_cost(c, CURVE_FEE_BPS)["with_fee"] / 1e9, 6) if mode == "complete"
                else 0.0, "rt": c["real_token"], "rq": c["real_quote"],
                "ws_slot": st[0], "ws_age_ms": round(1000 * (t0 - st[2]), 1), "shred_ms": m.get("ms"),
                "shred_pos": m.get("n"), "shred_buyer": m.get("user"), "shred_kind": m.get("kind"),
-               "shred_amount": m.get("a0"), "shred_max": m.get("a1"),
+               "shred_amount": m.get("a0"), "shred_max": m.get("a1"), "touch_progs": m.get("progs"),
                "ms_fwd": round(1000 * ((t_q or t0) - m["w"]), 1) if m.get("w") else None}
         try:
             if t_q is not None and t0 - t_q > STALE_S:
@@ -382,10 +433,35 @@ class Arm(gp.GradProbe):
             return
         self.lag_done.add(curve)
         sf = self.shred_fired.get(curve)
-        self.write({"kind": "garm_ws_lag", "curve": curve, "mint": (self.curves.get(curve) or {}).get("mint"),
-                    "ws_slot": ev["slot"], "shred_fired": bool(sf), "shred_slot": sf["shred_slot"] if sf else None,
-                    "ms_after_shred": round(1000 * ((t_q or self.clock()) - sf["t"]), 1) if sf else None,
-                    "shred_buys_seen": self.shred_buys.get(curve, 0)})
+        t = t_q or self.clock()
+        row = {"kind": "garm_ws_lag", "curve": curve, "mint": (self.curves.get(curve) or {}).get("mint"),
+               "ws_slot": ev["slot"], "shred_fired": bool(sf), "shred_slot": sf["shred_slot"] if sf else None,
+               "shred_trigger": sf.get("trigger") if sf else None,
+               "ms_after_shred": round(1000 * (t - sf["t"]), 1) if sf else None,
+               "shred_buys_seen": self.shred_buys.get(curve, 0), "touches": self.touches.get(curve, []),
+               "first_push_slot": self.first_seen.get(curve)}
+        rc = self.recent_cb.get(curve)
+        if rc and t - rc[0] <= RECENT_S:     # completing buy was top-level in shreds but the curve wasn't watched yet
+            m = rc[1]
+            row["unwatched_cb"] = {"slot": m.get("s"), "pos": m.get("n"), "ms": m.get("ms"), "kind": m.get("kind"),
+                                   "a0": m.get("a0"), "a1": m.get("a1"), "user": m.get("user"),
+                                   "ms_before_push": round(1000 * (t - rc[0]), 1)}
+        self.write(row)
+
+    def write_watched(self, path=None):
+        """Watched (not complete) curves for grad_watch's CPI touch forward; atomic, only when the set changed."""
+        path = path or WATCH_FILE
+        cut = self.clock() - 1800      # drop curves with no push or shred update for 30 min
+        for k in [k for k, v in list(self.cstate.items()) if v[2] < cut]:
+            self.cstate.pop(k, None)
+        w = sorted(k for k, v in list(self.cstate.items()) if not v[1]["complete"])
+        if w == self._w_last:
+            return
+        tmp = path + ".tmp"
+        with open(tmp, "w") as f:
+            f.write("\n".join(w) + ("\n" if w else ""))
+        os.replace(tmp, path)
+        self._w_last = w
 
     def _info(self, curve, raw, rec):
         """Prepped info for a curve (prep inline if needed); None after writing a skip row."""
@@ -934,6 +1010,8 @@ class Arm(gp.GradProbe):
                 cu_crank=_env("GRAD_CU_CRANK", 450_000, int), alt=alt, pump_g=pump_g, amm_reserved=amm_reserved,
                 split=_env("GRAD_SPLIT", 1, int) == 1, cu_buy=_env("GRAD_CU_BUY", 200_000, int),
                 cu_curve=_env("GRAD_CU_CURVE", 200_000, int), min_curve_sol=_env("GRAD_MIN_CURVE_SOL", 60.0, float))
+        p.prep_sol = _env("GRAD_PREP_SOL", PREP_SOL, float)
+        p.touch_race_sol = _env("GRAD_TOUCH_RACE_SOL", TOUCH_RACE_SOL, float)
         p.start()
         log("[garm] %s | modes %s | complete at <= %.3f SOL left | lookup table %s (%d addresses) | pool migration "
             "fee %.4f SOL | hold %.0f s | min_out seed %.1f SOL, slip %d bps | skip curves < %.0f SOL" % (
@@ -959,13 +1037,17 @@ def run(fire, out, log=print, stop=None):  # pragma: no cover - box I/O
     else:
         log("[garm] shred trigger OFF (GRAD_SHRED_PORT=0): WS pushes only")
     url = dip_feed.ws_url_from_env()
-    n, t_sum = 0, time.time()
+    nb = _env("GRAD_NEAR_BYTE29", NEAR_BYTE29, int)
+    wfile = os.environ.get("GRAD_WATCH_FILE", WATCH_FILE)
+    log("[garm] watch window: curves < ~%.1f SOL from completion (byte29 < %d) | prep-ahead <= %.1f SOL | CPI touch "
+        "race <= %.2f SOL left | watched list %s" % (nb * 0.45, nb, p.prep_sol, p.touch_race_sol, wfile or "OFF"))
+    n, t_sum, t_w = 0, time.time(), 0.0
     while not (stop and stop.is_set()):
         try:
             ws = dip_feed.ws_connect(url)
-            for f in gcv.subscribe_frames():
+            for f in gcv.subscribe_frames(nb):
                 ws.send(json.dumps(f))
-            log("[garm] subscribed (curves < ~1.8 SOL from completion)")
+            log("[garm] subscribed %d filters (curves < ~%.1f SOL from completion)" % (nb, nb * 0.45))
             while not (stop and stop.is_set()):
                 txt = ws.recv(5.0)
                 if txt is not None:
@@ -976,13 +1058,22 @@ def run(fire, out, log=print, stop=None):  # pragma: no cover - box I/O
                     if push:
                         n += 1
                         p.on_curve(*push)
+                if wfile and time.time() - t_w >= 0.5:
+                    t_w = time.time()
+                    try:
+                        p.write_watched(wfile)
+                    except OSError as e:
+                        log("[garm] watched list write failed: %r" % (e,))
                 if time.time() - t_sum >= 60:
                     log("[garm] %s pushes %d | curves %d | fired complete %d race %d (shred %d) | trades %d | "
-                        "queue %d | shred msgs %d curve buys %d watched %d covers %d migs %d bad %d" % (
+                        "queue %d | shred msgs %d curve buys %d watched %d covers %d migs %d bad %d | CPI touches %d watched %d "
+                        "| watching %d" % (
                             time.strftime("%H:%M:%S", time.gmtime()), n, len(p.curves),
-                            sum(1 for k in p.fired if k[1] == "complete"), sum(1 for k in p.fired if k[1] == "race"),
+                            sum(1 for k in p.fired if k[1] == "complete"),
+                            sum(1 for k in p.fired if k[1] in ("race", "race_touch")),
                             len(p.shred_fired), p.trades, p.q.qsize(), p.sn["recv"], p.sn["cb"], p.sn["cb_watched"],
-                            p.sn["covers"], p.sn["mig"], p.sn["bad"]))
+                            p.sn["covers"], p.sn["mig"], p.sn["bad"], p.sn.get("touch", 0),
+                            p.sn.get("touch_watched", 0), len(p._w_last or [])))
                     t_sum = time.time()
         except Exception as e:      # noqa: BLE001
             log("[garm] ws dropped: %r; reconnect in 3 s" % (e,))
@@ -1042,6 +1133,20 @@ def shred_summary(trig, lags, smigs, out, med):
             "(of those, shred buys seen 0: %d = completing buy not top-level / not forwarded)" % (
                 len(lags), len(hit), med([r.get("ms_after_shred") for r in hit]), len(lags) - len(hit),
                 sum(1 for r in lags if not r.get("shred_fired") and not r.get("shred_buys_seen"))))
+        miss = [r for r in lags if not r.get("shred_fired")]
+        if miss and any("first_push_slot" in r for r in miss):
+            out("   missed, why: first WS push already complete (curve jumped past the watch window) %d | completing "
+                "buy top-level in shreds but curve unwatched %d | CPI touches seen %d | nothing in shreds %d" % (
+                    sum(1 for r in miss if r.get("first_push_slot") is not None
+                        and r.get("first_push_slot") >= r.get("ws_slot", 0)),
+                    sum(1 for r in miss if r.get("unwatched_cb")), sum(1 for r in miss if r.get("touches")),
+                    sum(1 for r in miss if not (r.get("unwatched_cb") or r.get("touches") or r.get("shred_buys_seen")))))
+        tch = [r for r in trig if r.get("trigger") == "touch"]
+        if tch:
+            progs = Counter(p for r in tch for p in (r.get("touch_progs") or [])[:1])
+            out("   race fired on CPI touches %d (speculative), shred pos med %s, ms into slot med %s | top program: %s"
+                % (len(tch), med([r.get("shred_pos") for r in tch]), med([r.get("shred_ms") for r in tch]),
+                   ", ".join("%s %d" % (k[:8], v) for k, v in progs.most_common(4))))
     if smigs:
         f = [r for r in smigs if r.get("we_fired")]
         out("   migrations seen in shreds on watched curves %d: after our shred trigger %d, slots later med %s, "
