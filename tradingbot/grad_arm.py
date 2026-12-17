@@ -126,6 +126,9 @@ RIDE_BUNDLE_MAX = 4            # txs right behind the migration in the block cou
 # sell give it a few minutes') for a bot's migration, sell at once fanned out (staked + Sender + Jito); none ->
 # 'we migrate and dump immediately': ONE Jito bundle [crank tx, our sell tx + tip], resent each slot.
 RIDE_WAIT_S = 180.0
+# 12-17 Jerome ('if these numbers are right we should be holding longer'): seconds to hold the bag after a BOT's
+# migration before the sell fan-out (self-crank still dumps at once). 0 = off (default).
+RIDE_HOLD_S = 0.0
 RIDE_SELL_MAX_S = 20.0         # fan-out sell: resend 50 ms, fresh tx + Jito each new slot at 2x fee (cap 8x)
 RIDE_CRANK_MAX_S = 30.0        # self-crank bundle resent each slot for this long, then plain fan-out sells
 RIDE_JITO_GAP_S = 1.0          # Jito default rate limit ~1 req/s per IP
@@ -301,6 +304,68 @@ def _received_sol(tx, me):
     return lam + wsol(meta.get("postTokenBalances")) - wsol(meta.get("preTokenBalances"))
 
 
+def _sell_breakdown(tx, pool, me):
+    """12-17 Jerome 'where did half of it go?': what left the pool's quote side in our sell besides what reached us.
+    pool_fee = WSOL token increases on accounts owned by neither us nor the pool (protocol + creator fee recipients);
+    tips = lamport increases on the Jito / Sender tip accounts (paid by us, not out of the bag)."""
+    meta = (tx or {}).get("meta") or {}
+    keys = ((tx.get("transaction") or {}).get("message") or {}).get("accountKeys") or []
+    keys = [k.get("pubkey") if isinstance(k, dict) else k for k in keys]
+    keys += ((meta.get("loadedAddresses") or {}).get("writable") or []) + \
+        ((meta.get("loadedAddresses") or {}).get("readonly") or [])
+    pre, post = meta.get("preBalances") or [], meta.get("postBalances") or []
+    tipset = set(gp.JITO_TIPS) | set(cp.SENDER_TIPS)
+    tips = sum(max(0, post[i] - pre[i]) for i, k in enumerate(keys) if k in tipset and i < len(pre) and i < len(post))
+
+    def wsol(bals):
+        d = {}
+        for b in bals or []:
+            if b.get("mint") == gc.WSOL and b.get("owner") not in (me, pool):
+                d[b.get("accountIndex")] = int((b.get("uiTokenAmount") or {}).get("amount") or 0)
+        return d
+    w0, w1 = wsol(meta.get("preTokenBalances")), wsol(meta.get("postTokenBalances"))
+    fee = sum(max(0, v - w0.get(i, 0)) for i, v in w1.items())
+    return {"pool_fee": fee, "tips": tips, "tx_fee": meta.get("fee") or 0}
+
+
+def _pool_reads(rpc, pool, bt_hi, sell_slot, mint, n=25):
+    """Newest successful pool tx at or before bt_hi whose post balances show BOTH pool reserves (a tx that only
+    lists the pool, e.g. a router/arb that never touches the vaults, has none: skipped, was 'reserves unread')."""
+    res = rpc("getTransactionsForAddress", [pool, {
+        "transactionDetails": "full", "sortOrder": "desc", "limit": n, "encoding": "json",
+        "maxSupportedTransactionVersion": 1, "filters": {"blockTime": {"lte": int(bt_hi)}, "status": "succeeded"}}]) or {}
+    seen = 0
+    for x in res.get("data") or []:
+        if (x.get("meta") or {}).get("err"):
+            continue
+        seen += 1
+        if (x.get("slot") or 0) < sell_slot:
+            return x, None, seen
+        v = _tx_pool_view(x, pool, mint)
+        if v.get("b1") is not None and v.get("q1") is not None:
+            return x, v, seen
+    return None, None, seen
+
+
+def pool_tx_times(rpc, pool, bt_lo, bt_hi, max_pages=30):
+    """(blockTime, slot) of every successful pool tx in [bt_lo, bt_hi], paged with paginationToken (12-17 fix: one
+    call stopped early, so the hold-after counts froze at 218 / 235). Returns (times, pages, complete)."""
+    times, tok, pages = [], None, 0
+    while pages < max_pages:
+        q = {"transactionDetails": "signatures", "sortOrder": "asc", "limit": 1000,
+             "filters": {"blockTime": {"gte": int(bt_lo), "lte": int(bt_hi)}, "status": "succeeded"}}
+        if tok:
+            q["paginationToken"] = tok
+        res = rpc("getTransactionsForAddress", [pool, q]) or {}
+        pages += 1
+        data = res.get("data") or []
+        times += [(x.get("blockTime"), x.get("slot")) for x in data if not x.get("err")]
+        tok = res.get("paginationToken")
+        if not tok or not data:
+            return times, pages, True
+    return times, pages, False
+
+
 def hold_after(rpc, sell_sig, mint, me, delays=HOLD_AFTER_S, account=None):
     """12-17 Jerome: what would holding the bag past our sell have paid? Reads our landed sell tx (pool, tokens
     sold, pool reserves before it), then for each delay the pool's newest successful tx at or before sell time +
@@ -325,10 +390,16 @@ def hold_after(rpc, sell_sig, mint, me, delays=HOLD_AFTER_S, account=None):
     vq = gc_pool_virtual_quote(account(pool, "confirmed")) if account else None
     boost = vq or 0
     got = _received_sol(tx, me)
+    bd = _sell_breakdown(tx, pool, me)
+    gross = paid - bd["pool_fee"]          # what the bag itself fetched (tips are paid whether we hold or not)
     val0 = cp.amount_out(tok, v["b0"], v["q0"] + boost, 0)
     out = {"pool": pool, "sell_sig": sell_sig, "sell_slot": tx.get("slot"), "sell_bt": tx.get("blockTime"),
            "sold_tokens": tok, "pool_paid_sol": round(paid / 1e9, 6),
            "sold_sol": round((got if got and got > 0 else paid) / 1e9, 6), "boost_sol": round(boost / 1e9, 4),
+           "pool_fee_sol": round(bd["pool_fee"] / 1e9, 6), "tips_sol": round(bd["tips"] / 1e9, 6),
+           "bag_gross_sol": round(gross / 1e9, 6),
+           "unexplained_sol": round(((gross - bd["tips"]) - (got or 0)) / 1e9, 6) if got else None,
+           "spot_px_sell": round((v["q1"] + boost) / v["b1"] / 1e3, 12) if v["b1"] else None,
            "val0_sol": round(val0 / 1e9, 6), "hold": []}
     bt0 = tx.get("blockTime")
     if not bt0 or not val0:
@@ -337,11 +408,7 @@ def hold_after(rpc, sell_sig, mint, me, delays=HOLD_AFTER_S, account=None):
     # successful pool txs between the sell and the last delay (count only)
     times = None
     try:
-        res = rpc("getTransactionsForAddress", [pool, {
-            "transactionDetails": "signatures", "sortOrder": "asc", "limit": 1000,
-            "filters": {"blockTime": {"gte": int(bt0), "lte": int(bt0 + max(delays))}}}]) or {}
-        times = [(x.get("blockTime"), x.get("slot")) for x in res.get("data") or [] if not x.get("err")]
-        out["txs_capped"] = len(res.get("data") or []) >= 1000
+        times, out["count_pages"], out["count_complete"] = pool_tx_times(rpc, pool, bt0, bt0 + max(delays))
     except Exception as e:      # noqa: BLE001
         out["count_error"] = repr(e)[:120]
     for d in delays:
@@ -350,24 +417,18 @@ def hold_after(rpc, sell_sig, mint, me, delays=HOLD_AFTER_S, account=None):
         if times is not None:
             row["txs_since"] = sum(1 for bt, sl in times if bt is not None and bt <= t and (sl or 0) > out["sell_slot"])
         try:
-            res = rpc("getTransactionsForAddress", [pool, {
-                "transactionDetails": "full", "sortOrder": "desc", "limit": 10, "encoding": "json",
-                "maxSupportedTransactionVersion": 1, "filters": {"blockTime": {"lte": int(t)}}}]) or {}
+            last, r, row["scanned"] = _pool_reads(rpc, pool, t, out["sell_slot"], mint)
         except Exception as e:  # noqa: BLE001
             row["err"] = repr(e)[:120]
             out["hold"].append(row)
             continue
-        last = next((x for x in res.get("data") or [] if not (x.get("meta") or {}).get("err")), None)
         if last is None:
-            row["err"] = "no pool tx at or before"
+            row["err"] = "no pool tx with reserves at or before"
             out["hold"].append(row)
             continue
-        row["slot"] = last.get("slot")
-        r = _tx_pool_view(last, pool, mint)
-        if (last.get("slot") or 0) < out["sell_slot"]:
-            row["err"] = "newest tx is before our sell"
-        elif r.get("b1") is None or r.get("q1") is None:
-            row["err"] = "reserves unread"
+        row["slot"], row["bt"] = last.get("slot"), last.get("blockTime")
+        if r is None:
+            row["err"] = "newest reserve tx is before our sell"
         else:
             b, q = r["b1"] - tok, r["q1"] + paid
             if b <= 0:
@@ -376,7 +437,8 @@ def hold_after(rpc, sell_sig, mint, me, delays=HOLD_AFTER_S, account=None):
                 val = cp.amount_out(tok, b, q + boost, 0)
                 ratio = val / val0
                 row.update(quote_sol=round(r["q1"] / 1e9, 4), vs_sold_pct=round(100 * (ratio - 1), 2),
-                           gain_sol=round(out["sold_sol"] * (ratio - 1), 6))
+                           spot_px=round((r["q1"] + boost) / r["b1"] / 1e3, 12),
+                           gain_sol=round(gross / 1e9 * (ratio - 1), 6))
         out["hold"].append(row)
     return out
 
@@ -460,6 +522,7 @@ class Arm(gp.GradProbe):
         self.migs: dict[str, dict] = {}          # curve -> first migration seen in shreds (ride mode)
         self.ride_watch_s = RIDE_WATCH_S
         self.ride_wait_s, self.ride_sell_max_s, self.ride_crank_max_s = RIDE_WAIT_S, RIDE_SELL_MAX_S, RIDE_CRANK_MAX_S
+        self.ride_hold_s = RIDE_HOLD_S
         self.ride_min_sol = RIDE_MIN_SOL
         return self
 
@@ -1827,6 +1890,11 @@ class Arm(gp.GradProbe):
             rec["mig_seen"] = {k: seen.get(k) for k in ("by", "slot", "pos", "ms", "payer")}
             rec["mig_seen"]["s_after_land"] = round(seen["t"] - t_land, 3)
             rec["exit"] = "bot_migrated"
+            if self.ride_hold_s > 0:     # 12-17 Jerome option, default 0 (sell at once): hold after the migration
+                rec["hold_s"] = self.ride_hold_s
+                self.log("[garm] RIDE HOLD %s %.0f s after the migration before selling" % (
+                    (info.get("mint") or "")[:8], self.ride_hold_s))
+                self.sleep(self.ride_hold_s)
             rec["sell"] = self._ride_sell(info, tok_acct, self_crank=False)
         else:
             rec["exit"] = "self_crank"
@@ -1852,7 +1920,7 @@ class Arm(gp.GradProbe):
             self.sleep(max(HOLD_AFTER_S) + RIDE_SETTLE_S)
             h = hold_after(self.rpc, sig, info.get("mint"), self.b.me, account=self.account)
             h.update({"kind": "garm_ride_hold", "curve": info["curve"], "mint": info.get("mint"),
-                      "exit": rec.get("exit"), "true_net_sol": rec.get("true_net_sol"), "v": 2})
+                      "exit": rec.get("exit"), "true_net_sol": rec.get("true_net_sol"), "v": 3})
             for x in h.get("hold") or []:
                 if x.get("gain_sol") is not None and rec.get("true_net_sol") is not None:
                     x["net_if_held_sol"] = round(rec["true_net_sol"] + x["gain_sol"], 6)
@@ -1907,6 +1975,7 @@ class Arm(gp.GradProbe):
         p.touch_race_sol = _env("GRAD_TOUCH_RACE_SOL", TOUCH_RACE_SOL, float)
         p.ride_watch_s = _env("GRAD_RIDE_WATCH_S", RIDE_WATCH_S, float)
         p.ride_wait_s = _env("GRAD_RIDE_WAIT_S", RIDE_WAIT_S, float)
+        p.ride_hold_s = _env("GRAD_RIDE_HOLD_S", RIDE_HOLD_S, float)
         p.ride_min_sol = _env("GRAD_RIDE_MIN_SOL", RIDE_MIN_SOL, float)
         p.ride_sell_max_s = _env("GRAD_RIDE_SELL_MAX_S", RIDE_SELL_MAX_S, float)
         p.ride_crank_max_s = _env("GRAD_RIDE_CRANK_MAX_S", RIDE_CRANK_MAX_S, float)
@@ -1991,8 +2060,8 @@ def holdafter_cli(path, out=print, p=None, write=True):  # pragma: no cover - bo
             continue
         if r.get("kind") == "garm_trade" and r.get("ride"):
             trades.append(r)
-        elif r.get("kind") == "garm_ride_hold" and r.get("sell_sig") and r.get("v", 1) >= 2:
-            done.add(r["sell_sig"])     # v1 rows (12-17 paging bug) are redone
+        elif r.get("kind") == "garm_ride_hold" and r.get("sell_sig") and r.get("v", 1) >= 3:
+            done.add(r["sell_sig"])     # v1/v2 rows (12-17 paging / frozen-count bugs) are redone
     for r in trades:
         sell = r.get("sell") or {}
         sig = sell.get("sell_sig")
@@ -2000,13 +2069,17 @@ def holdafter_cli(path, out=print, p=None, write=True):  # pragma: no cover - bo
             continue
         h = hold_after(p.rpc, sig, r.get("mint"), p.b.me, account=p.account)
         h.update({"kind": "garm_ride_hold", "curve": r.get("curve"), "mint": r.get("mint"), "exit": r.get("exit"),
-                  "true_net_sol": r.get("true_net_sol"), "backfill": True, "v": 2})
+                  "true_net_sol": r.get("true_net_sol"), "backfill": True, "v": 3})
         for x in h.get("hold") or []:
             if x.get("gain_sol") is not None and r.get("true_net_sol") is not None:
                 x["net_if_held_sol"] = round(r["true_net_sol"] + x["gain_sol"], 6)
-        out("%s exit %s net %s sold %s SOL (pool paid %s, boost %s) | %s" % (
-            (r.get("mint") or "")[:8], r.get("exit"), r.get("true_net_sol"), h.get("sold_sol"),
-            h.get("pool_paid_sol"), h.get("boost_sol"), h.get("hold_error") or " | ".join(
+        h["v"] = 3
+        out("%s pool %s exit %s net %s | pool paid %s = pool fees %s + bag %s; we got %s (tips %s, unexplained %s);"
+            " boost %s; counted %s pages%s | %s" % (
+            (r.get("mint") or "")[:8], h.get("pool"), r.get("exit"), r.get("true_net_sol"), h.get("pool_paid_sol"),
+            h.get("pool_fee_sol"), h.get("bag_gross_sol"), h.get("sold_sol"), h.get("tips_sol"),
+            h.get("unexplained_sol"), h.get("boost_sol"), h.get("count_pages"),
+            "" if h.get("count_complete", True) else " (INCOMPLETE)", h.get("hold_error") or " | ".join(
                 "+%ss %s (net if held %s, %s txs)" % (int(x["d"]), "%+.1f%%" % x["vs_sold_pct"]
                                                      if x.get("vs_sold_pct") is not None else x.get("err"),
                                                      x.get("net_if_held_sol"), x.get("txs_since"))
@@ -2016,11 +2089,70 @@ def holdafter_cli(path, out=print, p=None, write=True):  # pragma: no cover - bo
                 f.write(json.dumps(h) + "\n")
 
 
+def gt_minutes(pool, bt_hi, http_get=None):
+    """GeckoTerminal 1-minute candles of the pool up to bt_hi (free API, base priced in the quote token): {ts: close}."""
+    import urllib.request
+    url = ("https://api.geckoterminal.com/api/v2/networks/solana/pools/%s/ohlcv/minute?aggregate=1&limit=60"
+           "&currency=token&token=base&before_timestamp=%d" % (pool, int(bt_hi)))
+    if http_get:
+        js = http_get(url)
+    else:
+        req = urllib.request.Request(url, headers={"Accept": "application/json", "User-Agent": "Mozilla/5.0"})
+        js = json.loads(urllib.request.urlopen(req, timeout=20).read())
+    lst = (((js or {}).get("data") or {}).get("attributes") or {}).get("ohlcv_list") or []
+    return {int(x[0]): float(x[4]) for x in lst}
+
+
+def gt_compare(h, closes):
+    """Our hold-after % per delay next to GeckoTerminal: close of the candle holding the sell -> close of the
+    candle holding sell + delay (minute candles: only delays >= 60 s mean much)."""
+    bt0 = h.get("sell_bt")
+    if not bt0 or not closes:
+        return []
+
+    def close_at(t):
+        ks = [k for k in closes if k <= t]
+        return closes[max(ks)] if ks else None
+    c0 = close_at(bt0)
+    rows = []
+    for x in h.get("hold") or []:
+        c = close_at(bt0 + x["d"])
+        rows.append({"d": x["d"], "ours_pct": x.get("vs_sold_pct"),
+                     "gt_pct": round(100 * (c / c0 - 1), 2) if c and c0 else None,
+                     "our_px": x.get("spot_px"), "gt_px": c})
+    return rows
+
+
+def gtcheck_cli(path, out=print):  # pragma: no cover - network
+    """12-17 coordinator: second source for the hold-after numbers. For each v3 garm_ride_hold row: GT minute
+    closes vs our per-delay %. Prices differ in level (GT = trade prices, ours = reserves incl. boost)."""
+    rows = {}
+    for line in open(path):
+        try:
+            r = json.loads(line)
+        except ValueError:
+            continue
+        if r.get("kind") == "garm_ride_hold" and r.get("v", 1) >= 3 and r.get("pool"):
+            rows[r.get("sell_sig")] = r
+    for h in rows.values():
+        try:
+            closes = gt_minutes(h["pool"], h["sell_bt"] + max(x["d"] for x in h["hold"]) + 60)
+        except Exception as e:      # noqa: BLE001
+            out("%s GT error %r" % ((h.get("mint") or "")[:8], e))
+            continue
+        out("%s pool %s sell px ours %s | GT candles %d | %s" % (
+            (h.get("mint") or "")[:8], h["pool"], h.get("spot_px_sell"), len(closes), " | ".join(
+                "+%ss ours %s GT %s" % (int(c["d"]), "%+.1f%%" % c["ours_pct"] if c["ours_pct"] is not None else "-",
+                                       "%+.1f%%" % c["gt_pct"] if c["gt_pct"] is not None else "-")
+                for c in gt_compare(h, closes))))
+        time.sleep(2.5)            # GT free tier ~30 calls/min
+
+
 def hold_summary(rows, out, med):
     """Summary block for garm_ride_hold rows."""
     last = {}
     for r in rows:                      # v1 rows (12-17 paging bug) dropped; newest row per sell
-        if r.get("v", 1) >= 2:
+        if r.get("v", 1) >= 3:
             last[r.get("sell_sig") or id(r)] = r
     rows = list(last.values())
     ok = [r for r in rows if r.get("hold")]
@@ -2486,6 +2618,9 @@ def main(argv=None):
     if a[0] == "slotpos":         # 12-17: slot position for rows logged before garm_after carried it
         path = a[1] if len(a) > 1 and not a[1].startswith("--") else os.path.join(HERE, "grad-arm.jsonl")
         slotpos_cli(path, int(opt("--n", "5")))
+        return 0
+    if a[0] == "gtcheck":         # 12-17: hold-after numbers vs GeckoTerminal minute candles
+        gtcheck_cli(a[1] if len(a) > 1 else os.path.join(HERE, "grad-arm.jsonl"))
         return 0
     if a[0] == "holdafter":       # 12-17: hold-after stats for ride trades sold before the live hook
         path = a[1] if len(a) > 1 and not a[1].startswith("--") else os.path.join(HERE, "grad-arm.jsonl")

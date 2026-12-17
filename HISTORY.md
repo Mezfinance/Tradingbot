@@ -2,6 +2,16 @@
 
 Full dated status history of this repo, moved verbatim out of CLAUDE.md on 2026-11-28 to keep CLAUDE.md small. Newest entries first. Add detailed entries here; keep only a short summary in CLAUDE.md "Current state".
 
+## 2026-12-17 ~23:10 UTC: hold-after v3 (frozen counts, sell breakdown, GT check, GRAD_RIDE_HOLD_S)
+
+Jerome's v2 rerun: EBYNbkWi +120 s +52.8% / +300 s +47.0%; 3pFhYK2m +60 s +13.3%, +120 s +155.4%, +300 s +273.7%; 'if these numbers are right we should be holding longer'. Coordinator asked: are the tx counts (218 at every delay, 235 from +60 s) capped, where did EBYN's 'sold 0.003385 vs pool paid 0.006221' go, second source for the prices, and an off-by-default hold option.
+- Counts: one getTransactionsForAddress signatures call; the rest needed paginationToken (docs: token null = no more). `pool_tx_times` pages (max 30). The per-delay price reads were separate calls, so the % numbers did not depend on the count bug.
+- Per-delay read now skips txs without both pool reserves (`_pool_reads`, limit 25, status succeeded).
+- `_sell_breakdown`: pool paid = WSOL to fee recipients (pool fees) + bag gross; tips = lamports to Jito/Sender tip accounts; unexplained = bag gross - tips - got. EBYN expected: Jito tip 0.002 + Sender 0.000005 on a 0.006 SOL bag. gain_sol now = bag gross x (ratio - 1) (tips paid either way).
+- `gtcheck [path]`: GeckoTerminal 1-minute closes (currency=token, token=base) per pool, % from the sell candle to sell + d next to ours.
+- `GRAD_RIDE_HOLD_S` (RIDE_HOLD_S 0): after a bot's migration, sleep that long before `_ride_sell`; row hold_s. Not switched on.
+- grad_arm md5 5d0a3f23; tests 98 grad pass.
+
 ## 2026-12-17 ~22:55 UTC: hold-after fetch fix
 
 Jerome's first `holdafter` (dc3b5978): EBYNbkWi -2.6% with 0 txs at +5..+120 s then +43% with 1,137 txs at +300 s; 3pFhYK2m -0.8% and 0 txs at every delay; fee 0 bps. Cause: hold_after paged getSignaturesForAddress newest-first (10 pages x 1000) and stopped before reaching our sell on busy pools (the pools had traded > 10k times since), so every delay without a fetched tx fell back to the sell's own reserves; the non-zero % at '0 txs' was the clamped fee (sell fees leave the pool vault with the quote, so the pool's outflow is above our cp-at-fee price) plus boost. Fix (grad_arm md5 695df6a6): per delay one getTransactionsForAddress call (full, desc, limit 10, blockTime <= sell time + d; newest successful pool tx; error if it is older than our sell), tx counts from one asc signatures call over the window (count_error if Helius refuses it), vs_sold_pct = bag priced (fee-free cp incl. boost, our sell undone) at d vs at the sell itself, gain_sol = SOL we received (wallet lamports + fee + WSOL change) x that ratio. Rows carry v 2; `holdafter` redoes v1 rows, summary ignores them. Cost ~70 credits per trade. blockTime is 1 s resolution.

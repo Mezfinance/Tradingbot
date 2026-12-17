@@ -938,3 +938,52 @@ def test_hold_after_prices_bag_into_later_reserves():
     r5, r15 = h["hold"]
     assert abs(r5["vs_sold_pct"]) < 0.01 and r5["txs_since"] == 0      # nothing traded yet: holding = our sell
     assert r15["vs_sold_pct"] > 15 and r15["slot"] == 125 and r15["txs_since"] == 1
+
+
+def test_hold_after_pages_counts_skips_reserveless_and_splits_sell():
+    """12-17 coordinator: frozen counts (one page), '+5s reserves unread', 'sold vs pool paid' gap."""
+    pool, mint, me, W = "POOL", "MINT", "ME", ga.gc.WSOL
+    tip = ga.gp.JITO_TIPS[0]
+
+    def tb(owner, m, amt, i=0):
+        return {"owner": owner, "mint": m, "accountIndex": i, "uiTokenAmount": {"amount": str(amt)}}
+    b0, q0, tok = 200_000_000_000, 80_000_000_000, 2_000_000_000
+    paid = ga.cp.amount_out(tok, b0, q0, 25)
+    fee_r = 1_000_000                                         # protocol/creator fee out of the pool vault
+    jt = 2_000_000
+    sell = {"slot": 100, "blockTime": 1000, "transaction": {"message": {"accountKeys": [me, pool, tip]}},
+            "meta": {"err": None, "fee": 5000, "preBalances": [1_000_000_000, 0, 0], "postBalances":
+                     [1_000_000_000 + paid - fee_r - jt - 5000, 0, jt],
+            "preTokenBalances": [tb(pool, mint, b0, 3), tb(pool, W, q0, 4), tb(me, mint, tok, 5), tb("FEE", W, 0, 6)],
+            "postTokenBalances": [tb(pool, mint, b0 + tok, 3), tb(pool, W, q0 - paid, 4), tb(me, mint, 0, 5),
+                                  tb("FEE", W, fee_r, 6)]}}
+    later = {"slot": 125, "blockTime": 1010, "meta": {"err": None, "preTokenBalances": [],
+             "postTokenBalances": [tb(pool, mint, b0 + tok - 18_000_000_000), tb(pool, W, q0 - paid + 8_000_000_000)]}}
+    noview = {"slot": 126, "blockTime": 1012, "meta": {"err": None, "preTokenBalances": [], "postTokenBalances": []}}
+    txs = [noview, later, sell]
+    sig_pages = [[{"slot": 100 + i, "blockTime": 1000 + i} for i in range(3)],
+                 [{"slot": 130 + i, "blockTime": 1013 + i} for i in range(4)]]
+
+    def rpc(m, prm):
+        if m == "getTransaction":
+            return sell
+        o = prm[1]
+        if o["transactionDetails"] == "signatures":
+            k = 1 if o.get("paginationToken") else 0
+            return {"data": sig_pages[k], "paginationToken": "130:0" if k == 0 else None}
+        return {"data": [x for x in txs if x["blockTime"] <= o["filters"]["blockTime"]["lte"]]}
+    h = ga.hold_after(rpc, "S", mint, me, delays=(15, 20), account=None)
+    assert h["count_pages"] == 2 and h["count_complete"]
+    r15, r20 = h["hold"]
+    assert r15["slot"] == 125 and r15["vs_sold_pct"] > 15        # skipped the reserve-less tx at 1012
+    assert r20["txs_since"] == 6                                  # both pages counted (slot > sell, bt <= 1020)
+    assert abs(h["pool_fee_sol"] * 1e9 - fee_r) < 2 and abs(h["tips_sol"] * 1e9 - jt) < 2
+    assert abs(h["unexplained_sol"]) < 1e-5
+    assert abs(r15["gain_sol"] - h["bag_gross_sol"] * r15["vs_sold_pct"] / 100) < 1e-5
+
+
+def test_gt_compare_minute_closes():
+    h = {"sell_bt": 1000, "hold": [{"d": 60, "vs_sold_pct": 10.0}, {"d": 120, "vs_sold_pct": 20.0}]}
+    closes = {960: 1.0, 1020: 1.05, 1080: 1.2}
+    c60, c120 = ga.gt_compare(h, closes)
+    assert c60["gt_pct"] == 5.0 and c120["gt_pct"] == 20.0
