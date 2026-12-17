@@ -23,7 +23,7 @@ def test_known_pdas():
     assert acc["amm_global_config"] == cp.GLOBAL_CONFIG
     assert acc["pump_amm_event_authority"] == cp.EVENT_AUTHORITY
     assert acc["bonding_curve"] == gp.curve_address(MINT)
-    assert len(gc.NAMES) == 27 and set(gc.NAMES) == set(acc)
+    assert len(gc.NAMES) == 27 and set(gc.NAMES + gc.EXTRA_NAMES) == set(acc)
 
 
 def test_migrate_ix_flags():
@@ -92,7 +92,8 @@ def test_signer_from_real_gradprobe():
     assert "p.kp" not in open(gc.__file__).read()
 
 
-def test_complete_crank_buy_one_tx_fits():
+def test_complete_crank_buy_one_tx_fits(monkeypatch):
+    monkeypatch.setattr(gc, "EXTRA_NAMES", [])  # without the 12-17 boost extras; with them see test below
     # Jerome 12-16: completing curve buy + MigrateV2 + pool buy in ONE tx
     kp = _kp()
     me = str(kp.pubkey())

@@ -58,7 +58,12 @@ NAMES = ["global", "withdraw_authority", "base_mint", "quote_mint", "bonding_cur
          "user_pool_token_account", "pool_base_token_account", "pool_quote_token_account", "base_token_program",
          "quote_token_program", "token_2022_program", "associated_token_program", "pump_amm_event_authority", "rent",
          "event_authority", "program"]
-WRITABLE = {"withdraw_authority", "bonding_curve", "associated_base_bonding_curve", "associated_quote_bonding_curve",
+# 12-17: every real migrate_v2 carries 2 remaining accounts (29 total; ours had 27 -> 6027 NotEnoughRemainingAccounts).
+# Best match in the pump_amm IDL: init_boost's boost_vault_authority (PDA ['boost_vault', pool], read-only) and
+# boost_vault (its quote ATA, writable) - migrate_v2 creating the pool's boost (Pool.virtual_quote_reserves).
+# Checked against real txs by `migcheck` (extras compared after the 27 named accounts).
+EXTRA_NAMES = ["boost_vault_authority", "boost_vault"]
+WRITABLE = {"boost_vault", "withdraw_authority", "bonding_curve", "associated_base_bonding_curve", "associated_quote_bonding_curve",
             "user", "pool", "pool_authority", "pool_authority_mint_account", "pool_authority_quote_account", "lp_mint",
             "user_pool_token_account", "pool_base_token_account", "pool_quote_token_account"}
 
@@ -129,7 +134,9 @@ def derive(mint, user, withdraw_authority, base_prog=TOKEN, quote_mint=WSOL, quo
         "pool_quote_token_account": cp.ata(pool, quote_prog, quote_mint),
         "base_token_program": base_prog, "quote_token_program": quote_prog, "token_2022_program": TOKEN_2022,
         "associated_token_program": ATA_PROGRAM, "pump_amm_event_authority": cp.pda([b"__event_authority"], PUMP_AMM),
-        "rent": RENT, "event_authority": cp.pda([b"__event_authority"], PUMP), "program": PUMP}
+        "rent": RENT, "event_authority": cp.pda([b"__event_authority"], PUMP), "program": PUMP,
+        "boost_vault_authority": cp.pda([b"boost_vault", k(pool)], PUMP_AMM),
+        "boost_vault": cp.ata(cp.pda([b"boost_vault", k(pool)], PUMP_AMM), quote_prog, quote_mint)}
 
 
 def migrate_ix(acc: dict):
@@ -137,7 +144,7 @@ def migrate_ix(acc: dict):
     from solders.pubkey import Pubkey
     P = Pubkey.from_string
     return Instruction(P(PUMP), MIGRATE_V2,
-                       [AccountMeta(P(acc[n]), n == "user", n in WRITABLE) for n in NAMES])
+                       [AccountMeta(P(acc[n]), n == "user", n in WRITABLE) for n in NAMES + EXTRA_NAMES])
 
 
 def event_for(acc: dict) -> dict:
@@ -362,7 +369,7 @@ def _b58decode(s: str) -> bytes:
 def compare(real: list, acc: dict) -> list:
     """Names whose derived address differs from the real tx (user excluded)."""
     bad = []
-    for i, n in enumerate(NAMES):
+    for i, n in enumerate(NAMES + EXTRA_NAMES):
         if n == "user" or i >= len(real):
             continue
         if real[i] != acc[n]:
@@ -560,7 +567,13 @@ def _alt_wanted(p):
     extra = [g["fee_recipient"]] + list(g.get("reserved_recipients") or [])
     for r in amm_res:
         extra += [r, cp.ata(r, TOKEN, WSOL)]
-    return alt_static(glob, g["withdraw_authority"], me, cp.SENDER_TIPS, extra=extra)
+    try:
+        import grad_probe as gp  # type: ignore
+    except ImportError:  # pragma: no cover - repo
+        from tradingbot import grad_probe as gp  # type: ignore
+    # 12-17: Jito tip accounts too: the Jito route carries the complete tx without a nonce (boost extras made the
+    # nonce version 1,242+ B), and a static tip account costs 32 bytes it doesn't have
+    return alt_static(glob, g["withdraw_authority"], me, list(cp.SENDER_TIPS) + list(gp.JITO_TIPS), extra=extra)
 
 
 def _real_wallet(p):
@@ -712,7 +725,7 @@ MAYHEM_PROGRAM = "MAyhSmzXzV1pTf7LsNkrNwkWKTo4ougAJ1PPg47MD4e"  # pump-rust-clie
 TOKEN_PROG = "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA"
 TOKEN22_PROG = "TokenzQdBNbLqP5VEhdkAS6EPFLC1PE9ZCwMwuVtYyN"
 ATA_PROG = "ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL"
-WIDE_SEEDS = [b"bonding-curve-v2", b"pool-v2", b"bonding-curve", b"pool-authority", b"sharing-config", b"mayhem-state",
+WIDE_SEEDS = [b"boost_vault", b"bonding-curve-v2", b"pool-v2", b"bonding-curve", b"pool-authority", b"sharing-config", b"mayhem-state",
               b"holder-rewards", b"global-params", b"sol-vault", b"creator-vault", b"creator_vault", b"metadata",
               b"user_volume_accumulator", b"global_volume_accumulator", b"fee_config", b"global", b"global_config",
               b"__event_authority", b"mint-authority", b"token-agent-payments", b"global-config", b"pool_lp_mint",
@@ -842,7 +855,7 @@ def cmd_migcheck(args):
             curve = parse_curve(p.account(acc["bonding_curve"], "confirmed")) or {}
             print(f"{sig[:12]} ({where}, err {bool((tx.get('meta') or {}).get('err'))}) mint {mint[:8]} accounts {len(real)} "
                   f"(named {len(NAMES)}) mayhem {curve.get('is_mayhem')} cashback {curve.get('is_cashback')}: "
-                  + ("first 27 MATCH" if not bad else "MISMATCH " + "; ".join(f"{a} real {r[:8]} ours {o[:8]}" for a, r, o in bad)))
+                  + ("all MATCH (27 named + boost extras)" if not bad else "MISMATCH " + "; ".join(f"{a} real {r[:8]} ours {o[:8]}" for a, r, o in bad)))
             extra = real[len(NAMES):]
             if extra:
                 labels = label_wide(real, curve.get("creator"))

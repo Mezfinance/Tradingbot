@@ -75,6 +75,7 @@ def _arm(tmp_path, monkeypatch, fire=False, confirm="0", sim_err=None, logs=None
     for name, tips, tip in (("jito", ga.gp.JITO_TIPS, 0.002), ("sender", cp.SENDER_TIPS, 0.001), ("staked", [], 0.0)):
         r = cp.Route.__new__(cp.Route)
         r.name, r.tips, r.tip_sol, r.sent = name, tips, tip, []
+        r.mode = "bundle" if name == "jito" else "rpc"
         r.send = (lambda rr: (lambda raw, done: rr.sent.append(raw)))(r)
         routes.append(r)
     kp = Keypair()
@@ -82,7 +83,8 @@ def _arm(tmp_path, monkeypatch, fire=False, confirm="0", sim_err=None, logs=None
                nonce_pub="11111111111111111111111111111113", sleep=lambda s: None, seed_sol=85.0)
     p.glob = cp.parse_global(_glob_raw())
     fr = str(Keypair().pubkey())
-    alt = gc.lookup_table(cp.SYSTEM, gc.alt_static(p.glob, WA, p.b.me, cp.SENDER_TIPS, extra=[fr]))
+    alt = gc.lookup_table(cp.SYSTEM, gc.alt_static(p.glob, WA, p.b.me, list(cp.SENDER_TIPS) + list(ga.gp.JITO_TIPS),
+                                                   extra=[fr]))
     p.setup(complete_max_sol=0.5, hold_s=0.0, alt=alt,
             pump_g={"withdraw_authority": WA, "fee_recipient": fr, "pool_migration_fee": 0})
     p.recent_bh = p.nonce_bh = str(Keypair().pubkey())
@@ -121,7 +123,10 @@ def test_dry_complete_simulates_sends_nothing(tmp_path, monkeypatch):
     p.handle({"slot": 9, "curve": curve, "raw": _curve_raw(10 ** 11, 84 * 10 ** 9)}, None)
     r = _rows(tmp_path, "garm")[-1]
     assert r["mode"] == "complete" and r["mint"] == mint and r["would_trade"]
-    assert set(r["sizes"]) == {"jito", "sender", "staked"} and max(r["sizes"].values()) <= gc.TX_LIMIT
+    # with the 2 boost extras the complete tx only fits without the nonce: jito rebuilds on a blockhash
+    assert set(r["sizes"]) == {"jito(no nonce)", "sender", "staked"}, r["sizes"]
+    assert r["sizes"]["jito(no nonce)"] <= gc.TX_LIMIT
+    assert r["sizes"]["sender"] > gc.TX_LIMIT and r["sizes"]["staked"] > gc.TX_LIMIT
     assert r["sim"]["units"] == 321_000 and r["sim"]["tokens"] == 123_456 and abs(r["sim"]["sol_spent"] - 0.06) < 1e-9
     assert r["need_sol"] > 0.05 and r["curve_max_cost"] > 0
     assert http.calls.count("simulateTransaction") == 1

@@ -138,6 +138,13 @@ Jerome: "does sniping the graduation work?" Nothing earlier priced it: hx rows s
 
 
 
+## 2026-12-17 ~02:40 UTC — graduation sniper: MigrateV2 6027 extras = pool boost vault (hypothesis), complete mode Jito no-nonce
+
+- migcheck (Jerome 02:10, grad_crank 73aa6ce7): 4 real migrate_v2 (3 mayhem, 1 normal), each 29 accounts = our 27 (MATCH) + 2 extras, extra 0 read-only, extra 1 writable, both per-mint and absent on chain; no label matched (incl. bonding-curve-v2 and pool-v2 guesses).
+- pump's public docs (pump-fun/pump-public-docs, pump_amm.json) have `init_boost` with boost_vault_authority = PDA ['boost_vault', pool] under pump_amm and boost_vault = ATA(authority, quote token program, quote mint); the Pool account has virtual quote reserves. Taken as the 2 extras (read-only authority, writable vault): grad_crank md5 b39d1eeb `EXTRA_NAMES`, derive + migrate_ix + compare include them. UNVERIFIED until `migcheck` prints 'all MATCH (27 named + boost extras)'. Pool virtual quote may also explain pools pricing as if ~85 SOL vs 67.4 in the vault (possible pool-buy 6040 cause, not checked).
+- Sizes with the extras: race 1,179 B nonce+tip (fits); complete 1,260 / 1,242 / 1,217 / 1,199 B (nonce+tip / nonce / tip / bare) -> grad_arm md5 8e2832f1 rebuilds the Jito route without the nonce on a recent blockhash ('jito(no nonce)'), sender/staked skipped as oversize, unlanded no-nonce trades wait 95 s more. Jito tip accounts added to the lookup table wanted list (needs alt-extend --send).
+- Tests: grad tests 53 pass; full suite 3 unrelated failures (missing modules / vault test also failing before this change).
+
 ## 2026-12-16 ~12:35 UTC: 100x / 10x filter study RESULT (hx.py, Helius outcomes): no filter, CLOSED
 
 Full Helius run (rep_g60_*, Jerome's Mac ~/hx): 5,601 graduations with a checkpoint price 60 min after graduation (10-14..12-12, 23,685 dust pools under $2k liquidity left out, 4 suspect >5,000x rows out). 100x close by fetch day 2 (0.04%, both 11-14), 100x high 12; every 100x rule picked on one half finds 0-1 hits in the other. 10x close 1.1-1.2%: a few rules keep ~2x lift in both halves (avg trade size m5, chg_m5 dip, buyer_growth_h1; sc_dev_mints faded to 1.3x), shuffled control 0.6x, but every trade row at $500 loses (buy every graduation -91% / -112% mean 7 d hold, medians ~-107%, win 1-3%; best rules -80..-99%). Means under -100% = the 2 x size/liq impact term is uncapped on thin pools; capping it at a total loss leaves every row around -80..-100%. Verdict: no early filter picks 100x or 10x graduations profitably; ~97-99% of graduations go to ~0 within a week.

@@ -65,6 +65,9 @@ RESIM_WAITS = (0.4, 0.8, 2.0)    # seconds between diagnostic re-sims (cumulativ
 STALE_S = 2.0                  # a push that waited longer than this in the queue never fires
 
 
+NO_NONCE_WAIT_S = 95.0  # 12-17: Jito-only complete tx signs on a recent blockhash; watch it until the hash expires
+
+
 def curve_of(mint):
     """pump bonding-curve PDA of a mint."""
     return cp.pda([b"bonding-curve", cp.key(mint)], gc.PUMP)
@@ -237,10 +240,22 @@ class Arm(gp.GradProbe):
             tip = r.tip(info["curve"] + r.name)
             ixs, meta = self.build(mode, c, info, tip)
             raw, sig, size = gc.compile_tx(self.b.kp, ixs, bh, [self.alt] if self.alt else [])
-            sizes[r.name] = size
+            no_nonce = False
+            if size > gc.TX_LIMIT and r.mode == "bundle" and self.b.nonce_pub and self.recent_bh:
+                # 12-17: MigrateV2 needs 2 more accounts (boost vault), so complete+crank+buy is 1,242+ B with the
+                # nonce advance. The Jito route drops the nonce and signs on a recent blockhash; the nonce routes
+                # stay over the limit and are skipped, so only this one version exists (no double landing).
+                saved, self.b.nonce_pub = self.b.nonce_pub, None
+                try:
+                    ixs, meta = self.build(mode, c, info, tip)
+                finally:
+                    self.b.nonce_pub = saved
+                raw, sig, size = gc.compile_tx(self.b.kp, ixs, self.recent_bh, [self.alt] if self.alt else [])
+                no_nonce = True
+            sizes[r.name + ("(no nonce)" if no_nonce else "")] = size
             if size <= gc.TX_LIMIT:
                 variants.append({"route": r.name, "raw": raw, "sig": sig, "tip_sol": (tip[1] / 1e9) if tip else 0.0,
-                                 "route_obj": r})
+                                 "route_obj": r, "no_nonce": no_nonce})
         cu = self.cu_complete if mode == "complete" else self.cu_crank
         fee_sol = self.micro * cu / 1e15 + max([v["tip_sol"] for v in variants] or [0])
         rec.update(meta)
@@ -395,6 +410,15 @@ class Arm(gp.GradProbe):
                         "ms_signed_to_sent": round(1000 * (self.clock() - t_send), 1),
                         "variants": [{k: v[k] for k in ("route", "sig", "tip_sol")} for v in variants]})
             landed = self._await_land(variants)
+            if landed is None and any(v.get("no_nonce") for v in variants):
+                # a blockhash tx can still land until the hash expires (~60-90 s); the nonce kill below can't stop
+                # it, so keep watching until then and trade it normally if it lands late
+                saved, self.land_wait_s = self.land_wait_s, NO_NONCE_WAIT_S
+                try:
+                    landed = self._await_land(variants, poll=0.5)
+                finally:
+                    self.land_wait_s = saved
+                rec["no_nonce_waited"] = True
             rec["send_results"] = list(sent)
             prog = info["prog"]
             tok_acct = cp.ata(self.b.me, prog, info["mint"])
