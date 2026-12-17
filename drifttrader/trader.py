@@ -2953,7 +2953,9 @@ def cmd_bitget_recon(a):
     history: entry/exit price, closing profit, fees, net. Read-only unless --apply: then (book stopped or not; the file
     is rewritten via temp + replace, rows appended since are kept, backup trades.jsonl.bak-recon-<t>) each matched
     enter row gets px = openAvgPrice and its close row px = closeAvgPrice, fade_pnl = Bitget pnl, fees = open + close
-    fee, net = netProfit, ret_pct, recon true, old values under 'was'. Restart the book after --apply so live_pnl and the
+    fee, net = netProfit, funding = Bitget totalFunding (negative = paid), ret_pct, recon true, old values under 'was'.
+    12-17: also prints Bitget fees, FUNDING, the residual netProfit - (pnl + fees + funding), the position open time
+    minus the settlement T, and Bitget size / book qty; '*' rows are listed with the reason. Restart the book after --apply so live_pnl and the
     day P&L are rebuilt from the corrected rows."""
     force_ipv4()
     e = os.environ
@@ -2976,8 +2978,10 @@ def cmd_bitget_recon(a):
     m = recon_rows(rows, hist)
     tb = tv = 0.0
     print(f"{'closed UTC':<12}{'symbol':<12}{'book in':>12}{'bitget in':>12}{'book out':>12}{'bitget out':>12}"
-          f"{'book move':>10}{'bg move':>10}{'book net':>10}{'bg net':>10}")
-    fixes = []
+          f"{'book move':>10}{'bg move':>10}{'book net':>10}{'bg net':>10}{'bg fees':>9}{'bg fund':>9}{'resid':>8}"
+          f"{'open+s':>8}{'size':>7}")
+    fixes, flag = [], []
+    tf = tfee = tres = 0.0
     for en, c, h in m:
         t = time.strftime("%m-%d %H:%M", time.gmtime(c.get("t", 0)))
         if not h:
@@ -2985,13 +2989,42 @@ def cmd_bitget_recon(a):
             continue
         bnet, hnet = _f(c.get("net")), _f(h.get("netProfit"))
         tb, tv = tb + bnet, tv + hnet
+        fee = _f(h.get("openFee")) + _f(h.get("closeFee"))       # Bitget: fees negative
+        fund = _f(h.get("totalFunding"))                          # Bitget: negative = we paid
+        resid = hnet - (_f(h.get("pnl")) + fee + fund)            # what pnl + fees + funding do not explain
+        tf, tfee, tres = tf + fund, tfee + fee, tres + resid
+        try:
+            T = int(str(c["id"]).split("|")[2].split("#")[0])
+            late = f"{_f(h.get('ctime')) / 1000 - T:>+8.1f}" if h.get("ctime") else f"{'':>8}"
+        except (IndexError, ValueError):
+            late = f"{'':>8}"
+        q = _f(en.get("qty"))
+        hq = _f(h.get("openTotalPos"))
+        size = hq / q if q and hq else 0.0
+        mark = abs(fund) >= 0.05 or abs(resid) >= 0.05 or (size and abs(size - 1) > 0.02)
         print(f"{t:<12}{c['sym']:<12}{_f(en.get('px')):>12.6g}{_f(h.get('openAvgPrice')):>12.6g}{_f(c.get('px')):>12.6g}"
               f"{_f(h.get('closeAvgPrice')):>12.6g}{_f(c.get('fade_pnl') if c.get('fade_pnl') is not None else c.get('run_pnl')):>+10.2f}"
-              f"{_f(h.get('pnl')):>+10.2f}{bnet:>+10.2f}{hnet:>+10.2f}")
+              f"{_f(h.get('pnl')):>+10.2f}{bnet:>+10.2f}{hnet:>+10.2f}{fee:>+9.2f}{fund:>+9.2f}{resid:>+8.2f}{late}"
+              f"{size:>7.2f}{' *' if mark else ''}")
+        if mark:
+            flag.append((t, c["sym"], fund, resid, size))
         if c.get("recon"):
             continue
         fixes.append((en, c, h))
     print(f"total book net {tb:+.2f}  bitget net {tv:+.2f}  diff {tv - tb:+.2f}  ({len(m)} trades, {len(fixes)} to fix)")
+    print(f"bitget fees {tfee:+.2f}  bitget FUNDING {tf:+.2f}  unexplained {tres:+.2f}  "
+          f"(open+s = Bitget position open time minus the settlement T; size = Bitget open size / book qty)")
+    if flag:
+        print(f"* {len(flag)} trades with Bitget funding, an unexplained net or a size mismatch:")
+        for t, sym, fund, resid, size in flag:
+            why = []
+            if abs(fund) >= 0.05:
+                why.append(f"funding {fund:+.2f} ({'paid' if fund < 0 else 'received'})")
+            if abs(resid) >= 0.05:
+                why.append(f"unexplained {resid:+.2f}")
+            if size and abs(size - 1) > 0.02:
+                why.append(f"Bitget size {size:.2f}x the book's (merged / partial row?)")
+            print(f"  {t} {sym}: " + ", ".join(why))
     if not a.apply or not fixes:
         if fixes:
             print("DRY RUN (add --apply to write the Bitget numbers into the book)")
@@ -3002,8 +3035,9 @@ def cmd_bitget_recon(a):
         fees = abs(_f(h.get("openFee"))) + abs(_f(h.get("closeFee")))
         net = _f(h.get("netProfit"))
         c2 = dict(c, px=_f(h.get("closeAvgPrice")), fade_pnl=_f(h.get("pnl")), fees=fees, net=net,
+                  funding=_f(h.get("totalFunding")),
                   ret_pct=net / c["usd"] * 100 if c.get("usd") else c.get("ret_pct"), recon=True,
-                  was={k: c.get(k) for k in ("px", "fade_pnl", "fees", "net", "ret_pct")})
+                  was={k: c.get(k) for k in ("px", "fade_pnl", "fees", "net", "ret_pct", "funding")})
         lines[idx[id(en)]] = json.dumps(en2, separators=(",", ":"))
         lines[idx[id(c)]] = json.dumps(c2, separators=(",", ":"))
     bak = f"{p}.bak-recon-{int(time.time())}"

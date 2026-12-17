@@ -2,6 +2,10 @@
 
 Full dated status history of this repo, moved verbatim out of CLAUDE.md on 2026-11-28 to keep CLAUDE.md small. Newest entries first. Add detailed entries here; keep only a short summary in CLAUDE.md "Current state".
 
+## 2026-12-17 ~20:30 UTC: bitget-recon shows Bitget funding (trader md5 1cf4ca53)
+
+Jerome's recon dry run (69 trades): book net -478.23, Bitget netProfit -492.44 (diff -14.22). Moves are mostly a little better on Bitget; the gap sits in ~9 trades where Bitget's net is far below pnl - fees (BABY 12-11 16:15 -4.49 move / -14.72 net, NATGAS, BARD same batch, CFG and MIRA 12-15 08:15, EVAA and IOTX 12-11 12:15), all on multi-coin settlements. Suspect: Bitget's netProfit includes totalFunding, and shorts opened at T+1 s were charged the settlement when Bitget processed it after our entry (negative funding = shorts pay). recon now prints Bitget fees, FUNDING, residual netProfit - (pnl + fees + funding), position open time - T, Bitget size / book qty, and lists '*' rows with the reason; --apply also writes funding. Hold --apply until the rerun shows the cause.
+
 ## 2026-12-17 ~20:20 UTC: live Bitget fills booked at the exact fill VWAP + bitget-recon
 
 Jerome: live Bitget trades don't match Bitget. EGLD 12-17 16:15: Bitget closing profit +18.99 / net +17.46 vs book fade +18.51 / net +16.99; NOT 08:15: -7.99 / -9.54 vs -8.68 / -10.24. Fees match, so the price legs differ (~0.5-0.7 USD/trade, always against the book). The book read each fill from /order/detail priceAvg, which Bitget rounds to the contract's price places (EGLD diff ~0.0008/coin ~ one tick round trip); market orders that walk several levels have a fractional VWAP. trader.py md5 8697b366: `fills_vwap` reads /order/fills and books sum(quoteVolume)/sum(baseVolume) and the summed fill fees (priceAvg kept as px_avg). `bitget-recon` prints every live Bitget trade vs Bitget's position history and with --apply writes Bitget's numbers into the ledger (restart to rebuild live_pnl). Unverified live: the fills endpoint's field names (fallback = priceAvg, so no trade breaks).
