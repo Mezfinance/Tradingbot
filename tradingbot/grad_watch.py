@@ -33,6 +33,7 @@ import gc
 import json
 import os
 import queue
+import socket
 import statistics
 import sys
 import threading
@@ -71,6 +72,18 @@ TIP_ACCOUNTS = frozenset([
 FOLLOW_SLOTS = 5               # follow the queue through C+5 (hold 4 sells at the end of C+3 / front of C+4)
 VERIFY_DELAY_S = 20.0
 SUMMARY_S = 60.0
+# 12-17 shred-fed graduation trigger (Jerome: 'that was what we were supposed to be building'): every top-level pump
+# curve buy seen in shreds is forwarded to grad_arm on 127.0.0.1:GRAD_SHRED_PORT (UDP, one sendto, no reply); the
+# proxy serves one subscriber, so grad_arm can't read shreds itself. 0 = off.
+SHRED_PORT = int(os.environ.get("GRAD_SHRED_PORT", "47311") or 0)
+# pump curve buys (pump IDL, idl/pump.json read 12-17): disc -> (bonding_curve idx, mint idx, user idx, kind)
+# kind 'tok' = arg0 token amount (+ arg1 max_sol_cost), 'sol' = arg0 spendable SOL in (+ arg1 min_tokens_out)
+CURVE_BUYS = {bytes.fromhex("66063d1201daebea"): (3, 2, 6, "tok"),     # buy
+              bytes.fromhex("b817ee6167c5d33d"): (10, 1, 13, "tok"),   # buy_v2
+              bytes.fromhex("07051dc4f5176550"): (5, 1, 8, "tok"),     # buy_v3
+              bytes.fromhex("38fc74089edfcd5f"): (3, 2, 6, "sol"),     # buy_exact_sol_in
+              bytes.fromhex("c2ab1c46684d5b2f"): (10, 1, 13, "sol"),   # buy_exact_quote_in_v2
+              bytes.fromhex("e1f7501ed5b38488"): (5, 1, 8, "sol")}     # buy_exact_quote_in_v3
 
 
 def decode_migrate(program_id, accts, data, account_keys):
@@ -88,6 +101,21 @@ def decode_migrate(program_id, accts, data, account_keys):
                 "base_vault": k(lay["bvault"]), "quote_vault": k(lay["qvault"])}
     except (IndexError, TypeError, KeyError):
         return "unreadable"            # accounts behind a lookup table we can't resolve
+
+
+def decode_curve_buy(accts, data, account_keys):
+    """Top-level pump curve buy -> {curve, mint, user, kind, a0, a1}, 'unreadable', or None."""
+    if data is None or len(data) < 24:
+        return None
+    lay = CURVE_BUYS.get(bytes(data[:8]))
+    if lay is None:
+        return None
+    try:
+        k = lambda i: account_keys[accts[i]]  # noqa: E731
+        return {"curve": k(lay[0]), "mint": k(lay[1]), "user": k(lay[2]), "kind": lay[3],
+                "a0": int.from_bytes(bytes(data[8:16]), "little"), "a1": int.from_bytes(bytes(data[16:24]), "little")}
+    except (IndexError, TypeError, KeyError):
+        return "unreadable"
 
 
 def tx_fees(account_keys, instructions):
@@ -134,6 +162,13 @@ class GradWatch:
     def __init__(self, write, fetch_tx=None, clock=time.time, log=print, on_migrate=None):
         self.write, self.fetch_tx, self.clock, self.log = write, fetch_tx, clock, log
         self.on_migrate = on_migrate   # armed-mode hook (step 2): called on the stream thread with the event
+        self._fwd = None
+        if SHRED_PORT:
+            try:
+                self._fwd = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+                self._fwd.setblocking(False)
+            except OSError:
+                self._fwd = None
         self.slot_first = {}
         self.slot_n = Counter()
         self.top_slot = -1
@@ -189,6 +224,16 @@ class GradWatch:
         self.slot_n[slot] += 1
         self.n["txs"] += 1
         for program_id, accts, data in instructions:
+            if program_id == PUMP and self._fwd is not None:
+                b = decode_curve_buy(accts, data, account_keys)
+                if b == "unreadable":
+                    self.n["curve_buy_unreadable"] += 1
+                elif b is not None:
+                    self.n["curve_buys"] += 1
+                    b.update(k="cb", s=slot, w=round(now, 4), n=self.slot_n[slot],
+                             ms=round(1000 * (now - self.slot_first[slot]), 1))
+                    self._send(b)
+                    continue
             if program_id == PUMP:
                 m = decode_migrate(program_id, accts, data, account_keys)
                 if m is None:
@@ -212,6 +257,12 @@ class GradWatch:
                                          round(1000 * (now - ev["seen_ts"]), 1)] + tx_fees(account_keys, instructions))
         self._maybe_summary(now)
 
+    def _send(self, d):
+        try:
+            self._fwd.sendto(json.dumps(d, separators=(",", ":")).encode(), ("127.0.0.1", SHRED_PORT))
+        except OSError:
+            self.n["fwd_errors"] += 1
+
     def _migration(self, m, slot, now, payer, fees=None):
         ev0 = self.open.get(m["pool"])
         if ev0 is not None:            # another migrate attempt on a pool we already follow (bots retry; most fail)
@@ -224,6 +275,9 @@ class GradWatch:
                   ms_into_slot=round(1000 * (now - self.slot_first[slot]), 1), ms_left_in_slot=None,
                   payer=payer, follow=[], attempts=[[0, self.slot_n[slot], payer, 0.0]])
         self.open[m["pool"]] = ev
+        if self._fwd is not None:
+            self._send({"k": "mig", "s": slot, "w": round(now, 4), "n": ev["pos_in_slot"], "ms": ev["ms_into_slot"],
+                        "pool": m["pool"], "mint": m["mint"], "p": payer})
         if self.on_migrate is not None:
             try:
                 self.on_migrate(dict(ev))
@@ -266,9 +320,11 @@ class GradWatch:
             (", worst " + "/".join(str(v) for v in max(slow))) if slow else "", len(gcs), gmax[0], gmax[1])
         cls = " ".join("%s %d" % (k[4:], v) for k, v in sorted(self.n.items()) if k.startswith("cls_") and v)
         self.q.put(("log", "[grad] migrations %d (repeats %d, unreadable %d, closed %d) verify ok %d bad %d unknown %d "
-                    "[%s] | %s" % (self.n["migrations"], self.n["migrate_repeats"], self.n["migrate_unreadable"],
-                                   self.n["closed"], self.n["verify_ok"], self.n["verify_bad"], self.n["verify_unknown"],
-                                   cls, tim)))
+                    "[%s] | curve buys fwd %d (unreadable %d, send err %d, port %s) | %s" % (
+                        self.n["migrations"], self.n["migrate_repeats"], self.n["migrate_unreadable"],
+                        self.n["closed"], self.n["verify_ok"], self.n["verify_bad"], self.n["verify_unknown"],
+                        cls, self.n["curve_buys"], self.n["curve_buy_unreadable"], self.n["fwd_errors"],
+                        SHRED_PORT or "off", tim)))
 
     # -- background thread: writes + layout/seed check --------------------------------------------------------
     def run_background(self, stop=None):

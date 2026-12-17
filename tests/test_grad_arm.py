@@ -429,3 +429,76 @@ def test_slot_position_same_slot_gap():
     sigs.pop(3)                                                     # completion one slot earlier
     r = ga.slot_position(rpc, "curve", "mig", 100)
     assert r["complete_slot"] == 99 and r["complete_idx"] == 1 and "idx_gap" not in r
+
+
+def _drain(p):
+    out = []
+    while not p.q.empty():
+        out.append(p.q.get_nowait())
+    return out
+
+
+def test_shred_trigger_fires_race_on_completing_buy(tmp_path, monkeypatch, capsys):
+    """12-17 Jerome: fire from the shred stream when the completing curve buy shows, not from the WS push."""
+    import threading
+    p, http, routes, mint = _arm_split(tmp_path, monkeypatch)
+    curve = ga.curve_of(mint)
+    rt, rq = 10 ** 11, 84 * 10 ** 9
+    p.on_curve(9, curve, _curve_raw(rt, rq))
+    assert curve in p.cstate and curve in p.prep_pending
+    stop = threading.Event()
+    threading.Thread(target=p.prep_worker, args=(stop,), daemon=True).start()
+    t_end = time.time() + 2
+    while curve not in p.curves and time.time() < t_end:
+        time.sleep(0.01)
+    stop.set()
+    assert "st" in p.curves[curve]                              # prepped ahead, before any shred buy
+    _drain(p)
+    # unwatched curve and a buy too small to complete: nothing fires
+    p.on_shred_msg(json.dumps({"k": "cb", "curve": str(Keypair().pubkey()), "kind": "tok", "a0": rt, "a1": 10 ** 12}))
+    assert p.q.empty() and p.sn["cb"] == 1 and p.sn["cb_watched"] == 0
+    p.on_shred_msg(json.dumps({"k": "cb", "curve": curve, "kind": "tok", "a0": rt // 2, "a1": 10 ** 12, "s": 10}))
+    for t_q, ev in _drain(p):
+        p.handle(ev, t_q)
+    assert not [r for r in _rows(tmp_path, "garm", wait=0.1)]
+    # the completing buy (token amount >= remaining, max cost enough)
+    p.on_shred_msg(json.dumps({"k": "cb", "curve": curve, "kind": "tok", "a0": rt, "a1": 10 ** 12, "s": 10, "n": 7,
+                               "ms": 150.0, "w": time.time(), "user": "U"}))
+    for t_q, ev in _drain(p):
+        p.handle(ev, t_q)
+    r = _rows(tmp_path, "garm")[-1]
+    assert r["trigger"] == "shred" and r["mode"] == "race" and r["shred_pos"] == 7 and r["slot"] == 10
+    assert set(r["sizes"]) == {"jito:crank", "jito:buy"} and "ms_prep" not in r and "pool_age_slots" not in r
+    assert not any(rt_.bundles for rt_ in routes)               # dry
+    # WS push showing complete later: lag row, no second race
+    p.on_curve(11, curve, _curve_raw(0, rq + 3 * 10 ** 9, complete=True))
+    for t_q, ev in _drain(p):
+        p.handle(ev, t_q)
+    lag = _rows(tmp_path, "garm_ws_lag")[-1]
+    assert lag["shred_fired"] and lag["shred_slot"] == 10 and lag["shred_buys_seen"] == 2
+    assert len([x for x in _rows(tmp_path, "garm") if x["mode"] == "race"]) == 1
+    # migration seen in shreds afterwards
+    p.on_shred_msg(json.dumps({"k": "mig", "mint": mint, "pool": "P", "s": 11, "n": 2, "ms": 40.0, "p": "X"}))
+    for t_q, ev in _drain(p):
+        p.handle(ev, t_q)
+    m = _rows(tmp_path, "garm_shred_mig")[-1]
+    assert m["we_fired"] and m["slots_after_our_trigger"] == 1
+    # another curve completes on WS with no shred buy seen = a miss
+    c2 = http.new_curve()
+    p.on_curve(12, c2, _curve_raw(0, 85 * 10 ** 9, complete=True))
+    for t_q, ev in _drain(p):
+        p.handle(ev, t_q)
+    miss = [x for x in _rows(tmp_path, "garm_ws_lag") if x["curve"] == c2][-1]
+    assert not miss["shred_fired"] and miss["shred_buys_seen"] == 0
+    assert [x for x in _rows(tmp_path, "garm") if x["curve"] == c2][-1]["trigger"] == "ws"
+    _rows(tmp_path, "garm_after")
+    ga.summarize(str(tmp_path / "a.jsonl"))
+    out = capsys.readouterr().out
+    assert "race fired from shreds 1, from WS 1" in out and "shred fired first 1" in out and "missed 1" in out
+
+
+def test_shred_sol_buy_covers():
+    """buy_exact_sol_in style: spendable SOL must cover the remaining cost incl. the fee estimate."""
+    c = gc.parse_curve(_curve_raw(10 ** 11, 84 * 10 ** 9))
+    cost = gc.complete_cost(c, ga.CURVE_FEE_BPS)
+    assert cost["with_fee"] > cost["lamports"] > 0

@@ -212,3 +212,25 @@ def test_slow_hook_and_gc_in_summary_line():
     w._maybe_summary(10**6)
     line = w.q.get_nowait()[1]
     assert "slow>5ms 1 (gc inside 1, worst 30599/True/29.8/4)" in line and "max 29.8 ms gen 2" in line
+
+
+def test_curve_buy_decode_and_forward(monkeypatch):
+    """12-17 shred trigger: top-level pump curve buys are forwarded to grad_arm over UDP."""
+    from tradingbot import grad_watch as gw
+    keys = ["K%d" % i for i in range(30)]
+    data = bytes.fromhex("b817ee6167c5d33d") + (5).to_bytes(8, "little") + (7).to_bytes(8, "little") + b"\x01"
+    accts = list(range(27))
+    b = gw.decode_curve_buy(accts, data, keys)
+    assert b == {"curve": "K10", "mint": "K1", "user": "K13", "kind": "tok", "a0": 5, "a1": 7}
+    assert gw.decode_curve_buy(accts[:5], data, keys) == "unreadable"
+    assert gw.decode_curve_buy(accts, b"\x00" * 24, keys) is None
+    sent = []
+
+    class Sock:
+        def sendto(self, d, addr):
+            sent.append((json.loads(d), addr))
+    w = gw.GradWatch(write=lambda r: None, log=lambda x: None)
+    w._fwd = Sock()
+    w._on_tx(100, keys, [(gw.PUMP, accts, data)], "K13")
+    assert sent and sent[0][0]["k"] == "cb" and sent[0][0]["curve"] == "K10" and sent[0][0]["s"] == 100
+    assert w.n["curve_buys"] == 1

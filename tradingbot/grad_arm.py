@@ -29,6 +29,11 @@ dry net, the pool's first txs with SOL in), kind 'garm_trade' per armed trade.
     python grad_arm.py run [--fire] [--out grad-arm.jsonl]      dry unless --fire AND CONFIRM=1
     python grad_arm.py summary [grad-arm.jsonl]
     python grad_arm.py slotpos [grad-arm.jsonl] [--n 5]          where in the slot the winning migration landed
+Shred trigger (12-17, GRAD_SHRED_PORT 47311, 0 = off): the dip runner (--grad 1) forwards top-level pump curve
+buys + migrations over UDP; a buy covering a watched curve's remaining tokens fires the race bundle straight away
+(row trigger 'shred', shred_slot / shred_pos / shred_ms / ms_fwd), the WS race trigger stays as the fallback (trigger
+'ws'). Rows 'garm_ws_lag' (first WS push showing complete: ms after our shred trigger, or shred_fired false =
+missed, e.g. a CPI-routed buy) and 'garm_shred_mig' (migration seen in shreds vs our trigger).
 Env: GRAD_MODES complete,race | GRAD_COMPLETE_MAX_SOL 0.5 | GRAD_COMPLETE_SLIP_BPS 500 | GRAD_SOL 0.05 |
 GRAD_SLIP_BPS 2000 | GRAD_MIN_CURVE_SOL 60 (skip near-empty curves) | GRAD_ARM_SEED_SOL 85 / GRAD_SEED_TOK 2.069e8 (min_out price, calibrate from the dry sims) |
 GRAD_PRIORITY_MICRO 2000000 | GRAD_CU_COMPLETE 600000 | GRAD_CU_CRANK 450000 | GRAD_HOLD_S 300 | GRAD_MAX_TRADES 3 |
@@ -42,6 +47,8 @@ from __future__ import annotations
 import base64
 import json
 import os
+import queue
+import socket
 import statistics
 import sys
 import threading
@@ -68,6 +75,10 @@ NOT_COMPLETE = '"Custom": 6006'   # pump BondingCurveNotComplete in a simulateTr
 RESIM_WAITS = (0.4, 0.8, 2.0)    # seconds between diagnostic re-sims (cumulative 0.4 / 1.2 / 3.2 s)
 STALE_S = 2.0                  # a push that waited longer than this in the queue never fires
 OLD_POOL_SLOTS = 150           # race: pool with a tx this many slots before the push = migrated long ago, skip
+# 12-17 shred trigger (Jerome: 'that was what we were supposed to be building'): the dip runner's grad_watch hook
+# forwards every top-level pump curve buy + migration seen in shreds to 127.0.0.1:GRAD_SHRED_PORT (UDP). A buy that
+# covers a watched curve's remaining tokens fires the race bundle at once (curve completes in that tx). 0 = off.
+SHRED_PORT_DEFAULT = 47311
 
 
 BUNDLE_TX_NAMES = {2: ("crank", "buy"), 3: ("curve", "crank", "buy")}  # 12-17 Jito bundle split (Jerome)
@@ -196,11 +207,166 @@ class Arm(gp.GradProbe):
         self.curves: dict[str, dict] = {}
         self.fired: dict[tuple, float] = {}
         self.busy = threading.Lock()
+        # 12-17 shred trigger state: last WS view per curve, shred-fired curves, WS-lag rows written, counters
+        self.cstate: dict[str, tuple] = {}
+        self.shred_fired: dict[str, dict] = {}
+        self.shred_buys: dict[str, int] = {}
+        self.lag_done: set = set()
+        self.sn = {"recv": 0, "cb": 0, "cb_watched": 0, "covers": 0, "mig": 0, "bad": 0}
+        self.prep_q: queue.Queue = queue.Queue()
+        self.prep_pending: set = set()
         return self
 
-    # websocket thread: queue only
+    # websocket thread: queue only (+ remember the curve's state for the shred trigger, queue a prep-ahead)
     def on_curve(self, slot, curve, raw):
-        self.q.put((self.clock(), {"slot": slot, "curve": curve, "raw": raw}))
+        t = self.clock()
+        c = gc.parse_curve(raw)
+        if c:
+            self.cstate[curve] = (slot, c, t, raw)
+            if (not c["complete"] and curve not in self.curves and curve not in self.prep_pending
+                    and c["real_quote"] / 1e9 + gc.complete_cost(c, CURVE_FEE_BPS)["with_fee"] / 1e9
+                    >= self.min_curve_sol):
+                self.prep_pending.add(curve)
+                self.prep_q.put((curve, raw))
+        self.q.put((t, {"slot": slot, "curve": curve, "raw": raw}))
+
+    # -- shred trigger ------------------------------------------------------------------------------------------
+    def prep_worker(self, stop=None):
+        """Prep curves on their first WS push (mint, MigrateV2 accounts, pool state) so a shred trigger signs at once."""
+        while stop is None or not stop.is_set():
+            try:
+                curve, raw = self.prep_q.get(timeout=0.5)
+            except queue.Empty:
+                continue
+            try:
+                if curve not in self.curves:
+                    self._prep(curve, raw)
+            except Exception as e:   # noqa: BLE001
+                self.log("[garm] prep-ahead %s failed: %r" % (curve[:8], e))
+            finally:
+                self.prep_pending.discard(curve)
+
+    def on_shred_msg(self, data, t=None):
+        """UDP thread: parse one forwarded message, queue it only if it concerns a watched curve."""
+        t = self.clock() if t is None else t
+        self.sn["recv"] += 1
+        try:
+            m = json.loads(data)
+        except (ValueError, TypeError):
+            self.sn["bad"] += 1
+            return
+        if m.get("k") == "cb":
+            self.sn["cb"] += 1
+            if m.get("curve") not in self.cstate:
+                return
+            self.sn["cb_watched"] += 1
+        elif m.get("k") == "mig":
+            self.sn["mig"] += 1
+            try:
+                m["curve"] = curve_of(m["mint"])
+            except Exception:    # noqa: BLE001
+                return
+            if m["curve"] not in self.cstate:
+                return
+        else:
+            return
+        self.q.put((t, {"shred": m}))
+
+    def shred_listener(self, port, stop=None):  # pragma: no cover - socket I/O
+        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        s.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4 << 20)
+        s.bind(("127.0.0.1", port))
+        s.settimeout(0.5)
+        self.log("[garm] shred trigger listening on 127.0.0.1:%d (needs the dip runner with --grad 1 and the "
+                 "curve-buy forward)" % port)
+        while stop is None or not stop.is_set():
+            try:
+                data, _ = s.recvfrom(65536)
+            except socket.timeout:
+                continue
+            self.on_shred_msg(data)
+
+    def _on_shred(self, m, t_q):
+        t0 = self.clock()
+        curve = m["curve"]
+        if m["k"] == "mig":
+            sf = self.shred_fired.get(curve)
+            self.write({"kind": "garm_shred_mig", "curve": curve, "mint": m.get("mint"), "pool": m.get("pool"),
+                        "slot": m.get("s"), "pos": m.get("n"), "ms": m.get("ms"), "payer": m.get("p"),
+                        "t": round(t_q or t0, 3), "we_fired": bool(sf),
+                        "slots_after_our_trigger": (m.get("s") - sf["shred_slot"]) if sf and m.get("s") else None,
+                        "ms_after_our_trigger": round(1000 * ((t_q or t0) - sf["t"]), 1) if sf else None})
+            return
+        st = self.cstate.get(curve)
+        if st is None:
+            return
+        self.shred_buys[curve] = self.shred_buys.get(curve, 0) + 1
+        c = st[1]
+        if c["complete"]:
+            return
+        cost = gc.complete_cost(c, CURVE_FEE_BPS)
+        if m["kind"] == "tok":
+            covers = m["a0"] >= c["real_token"] and m["a1"] >= cost["lamports"]
+        else:
+            covers = m["a0"] >= cost["with_fee"]
+        if not covers:
+            return
+        self.sn["covers"] += 1
+        c_pred = dict(c, complete=True, real_token=0, real_quote=c["real_quote"] + cost["lamports"])
+        if decide(c_pred, self.fired, self.modes, self.complete_max_sol, curve, self.min_curve_sol) != "race":
+            return
+        self.fired[(curve, "race")] = t0
+        self.shred_fired[curve] = {"t": t_q or t0, "shred_slot": m.get("s")}
+        rec = {"kind": "garm", "mode": "race", "trigger": "shred", "curve": curve, "slot": m.get("s"),
+               "t": round(t0, 3), "ms_queue": round(1000 * (t0 - (t_q or t0)), 1), "armed": self.fire,
+               "rem_sol": round(cost["with_fee"] / 1e9, 6), "rt": c["real_token"], "rq": c["real_quote"],
+               "ws_slot": st[0], "ws_age_ms": round(1000 * (t0 - st[2]), 1), "shred_ms": m.get("ms"),
+               "shred_pos": m.get("n"), "shred_buyer": m.get("user"), "shred_kind": m.get("kind"),
+               "shred_amount": m.get("a0"), "shred_max": m.get("a1"),
+               "ms_fwd": round(1000 * ((t_q or t0) - m["w"]), 1) if m.get("w") else None}
+        try:
+            if t_q is not None and t0 - t_q > STALE_S:
+                return self._skip(rec, "stale shred (%.1f s in queue)" % (t0 - t_q))
+            info = self._info(curve, None, rec)
+            if info is None:
+                return
+            # no pool_old check: the curve completes in this very tx, so the pool can't exist yet
+            self._fire("race", c_pred, info, rec, t0)
+        except Exception as e:     # noqa: BLE001
+            rec["error"] = repr(e)[:300]
+            self.write(rec)
+
+    def _ws_lag(self, ev, c, t_q):
+        """First WS push showing a curve complete: how long after our shred trigger (or: no shred trigger)."""
+        curve = ev["curve"]
+        if curve in self.lag_done or c["real_quote"] < self.min_curve_sol * 1e9:
+            return
+        self.lag_done.add(curve)
+        sf = self.shred_fired.get(curve)
+        self.write({"kind": "garm_ws_lag", "curve": curve, "mint": (self.curves.get(curve) or {}).get("mint"),
+                    "ws_slot": ev["slot"], "shred_fired": bool(sf), "shred_slot": sf["shred_slot"] if sf else None,
+                    "ms_after_shred": round(1000 * ((t_q or self.clock()) - sf["t"]), 1) if sf else None,
+                    "shred_buys_seen": self.shred_buys.get(curve, 0)})
+
+    def _info(self, curve, raw, rec):
+        """Prepped info for a curve (prep inline if needed); None after writing a skip row."""
+        info = self.curves.get(curve)
+        if info is None or "st" not in info:
+            if raw is None:
+                raw = (self.cstate.get(curve) or (None, None, None, b""))[3]
+            t_p = self.clock()
+            info = self._prep(curve, raw)
+            rec["ms_prep"] = round(1000 * (self.clock() - t_p), 1)
+        rec["mint"] = info.get("mint")
+        rec["mayhem"], rec["cashback"] = info.get("mayhem"), info.get("cashback")
+        if "st" not in info:
+            if not info.get("mint"):
+                rec["mints_seen"] = info.get("mints_seen")
+                self._skip(rec, "no mint maps to this curve")
+            else:
+                self._skip(rec, "not tradable (mint %s, quote %s)" % (info.get("mint"), info.get("quote_mint")))
+            return None
+        return info
 
     def _prep(self, curve, raw):
         """mint + token program (curve's token account), creator, MigrateV2 accounts and pool swap state."""
@@ -241,10 +407,14 @@ class Arm(gp.GradProbe):
         return info
 
     def handle(self, ev, t_q=None):
+        if "shred" in ev:
+            return self._on_shred(ev["shred"], t_q)
         t0 = self.clock()
         c = gc.parse_curve(ev["raw"])
         if not c:
             return
+        if c["complete"]:
+            self._ws_lag(ev, c, t_q)
         mode = decide(c, self.fired, self.modes, self.complete_max_sol, ev["curve"], self.min_curve_sol)
         if mode is None:
             return
@@ -256,18 +426,10 @@ class Arm(gp.GradProbe):
         try:
             if t_q is not None and t0 - t_q > STALE_S:
                 return self._skip(rec, "stale push (%.1f s in queue)" % (t0 - t_q))
-            info = self.curves.get(ev["curve"])
-            if info is None or "st" not in info:
-                t_p = self.clock()
-                info = self._prep(ev["curve"], ev["raw"])
-                rec["ms_prep"] = round(1000 * (self.clock() - t_p), 1)
-            rec["mint"] = info.get("mint")
-            rec["mayhem"], rec["cashback"] = info.get("mayhem"), info.get("cashback")
-            if "st" not in info:
-                if not info.get("mint"):
-                    rec["mints_seen"] = info.get("mints_seen")
-                    return self._skip(rec, "no mint maps to this curve")
-                return self._skip(rec, "not tradable (mint %s, quote %s)" % (info.get("mint"), info.get("quote_mint")))
+            rec["trigger"] = "ws"
+            info = self._info(ev["curve"], ev["raw"], rec)
+            if info is None:
+                return
             if mode == "race":
                 t_o = self.clock()
                 old = self.pool_old(info["acc"]["pool"], ev["slot"])
@@ -750,6 +912,12 @@ class Arm(gp.GradProbe):
 def run(fire, out, log=print, stop=None):  # pragma: no cover - box I/O
     import dip_feed  # type: ignore
     p = Arm.from_env_arm(fire=fire, out=out, log=log)
+    threading.Thread(target=p.prep_worker, daemon=True, name="garm-prep").start()
+    port = _env("GRAD_SHRED_PORT", SHRED_PORT_DEFAULT, int)
+    if port:
+        threading.Thread(target=p.shred_listener, args=(port,), daemon=True, name="garm-shred").start()
+    else:
+        log("[garm] shred trigger OFF (GRAD_SHRED_PORT=0): WS pushes only")
     url = dip_feed.ws_url_from_env()
     n, t_sum = 0, time.time()
     while not (stop and stop.is_set()):
@@ -769,10 +937,12 @@ def run(fire, out, log=print, stop=None):  # pragma: no cover - box I/O
                         n += 1
                         p.on_curve(*push)
                 if time.time() - t_sum >= 60:
-                    log("[garm] %s pushes %d | curves %d | fired complete %d race %d | trades %d | queue %d" % (
-                        time.strftime("%H:%M:%S", time.gmtime()), n, len(p.curves),
-                        sum(1 for k in p.fired if k[1] == "complete"), sum(1 for k in p.fired if k[1] == "race"),
-                        p.trades, p.q.qsize()))
+                    log("[garm] %s pushes %d | curves %d | fired complete %d race %d (shred %d) | trades %d | "
+                        "queue %d | shred msgs %d curve buys %d watched %d covers %d migs %d bad %d" % (
+                            time.strftime("%H:%M:%S", time.gmtime()), n, len(p.curves),
+                            sum(1 for k in p.fired if k[1] == "complete"), sum(1 for k in p.fired if k[1] == "race"),
+                            len(p.shred_fired), p.trades, p.q.qsize(), p.sn["recv"], p.sn["cb"], p.sn["cb_watched"],
+                            p.sn["covers"], p.sn["mig"], p.sn["bad"]))
                     t_sum = time.time()
         except Exception as e:      # noqa: BLE001
             log("[garm] ws dropped: %r; reconnect in 3 s" % (e,))
@@ -812,14 +982,41 @@ def slotpos_cli(path, n=5, out=print, p=None):  # pragma: no cover - box I/O
         out("%s %s mig %s | %s" % (r["mode"], (r.get("mint") or "")[:8], (sig or "")[:12], json.dumps(res)))
 
 
+def shred_summary(trig, lags, smigs, out, med):
+    """12-17 shred trigger: how many race triggers came from shreds vs WS, how early, and what it missed."""
+    sh = [r for r in trig if r.get("trigger") == "shred"]
+    ws = [r for r in trig if r.get("mode") == "race" and r.get("trigger") == "ws"]
+    if not (sh or lags or smigs):
+        return
+    out("shred trigger: race fired from shreds %d, from WS %d | shred pos in slot med %s, ms into slot med %s, "
+        "forward ms med %s, signed ms med %s" % (
+            len(sh), len(ws), med([r.get("shred_pos") for r in sh]), med([r.get("shred_ms") for r in sh]),
+            med([r.get("ms_fwd") for r in sh]), med([r.get("ms_signed") for r in sh])))
+    if lags:
+        hit = [r for r in lags if r.get("shred_fired")]
+        out("   curves seen complete on WS %d: shred fired first %d (WS push %s ms later, med), missed %d "
+            "(of those, shred buys seen 0: %d = completing buy not top-level / not forwarded)" % (
+                len(lags), len(hit), med([r.get("ms_after_shred") for r in hit]), len(lags) - len(hit),
+                sum(1 for r in lags if not r.get("shred_fired") and not r.get("shred_buys_seen"))))
+    if smigs:
+        f = [r for r in smigs if r.get("we_fired")]
+        out("   migrations seen in shreds on watched curves %d: after our shred trigger %d, slots later med %s, "
+            "ms later med %s" % (len(smigs), len(f), med([r.get("slots_after_our_trigger") for r in f]),
+                                 med([r.get("ms_after_our_trigger") for r in f])))
+
+
 def summarize(path, out=print):
-    trig, after, resims = [], {}, []
+    trig, after, resims, lags, smigs = [], {}, [], [], []
     for line in open(path):
         try:
             r = json.loads(line)
         except ValueError:
             continue
-        if r.get("kind") in ("garm", "garm_trade"):
+        if r.get("kind") == "garm_ws_lag":
+            lags.append(r)
+        elif r.get("kind") == "garm_shred_mig":
+            smigs.append(r)
+        elif r.get("kind") in ("garm", "garm_trade"):
             trig.append(r)
         elif r.get("kind") == "garm_resim":
             resims.append(r)
@@ -834,6 +1031,7 @@ def summarize(path, out=print):
         return round(statistics.median(xs), 4) if xs else None
     span = (trig[-1]["t"] - trig[0]["t"]) / 3600 if len(trig) > 1 else 0
     out("triggers %d over %.1f h" % (len(trig), span))
+    shred_summary(trig, lags, smigs, out, med)
     for mode in ("complete", "race"):
         rs = [r for r in trig if r["mode"] == mode]
         if not rs:
