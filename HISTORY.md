@@ -2,6 +2,10 @@
 
 Full dated status history of this repo, moved verbatim out of CLAUDE.md on 2026-11-28 to keep CLAUDE.md small. Newest entries first. Add detailed entries here; keep only a short summary in CLAUDE.md "Current state".
 
+## 2026-12-17 ~22:35 UTC: ride buys on WS state only
+
+Jerome: "we don't need shred fires since we don't need to complete in a race; we need shred fires for the sell". The 6002s (CkdN3n2m) came from shred fires priced on a predicted buy that hadn't landed first. grad_arm md5 26e9715c: `_on_shred` returns without firing when decide() gives ride (counter sn ride_shred_skip); the WS trigger still fires ride; shred migration messages still feed `_ride_wait` (sell). Test test_ride_never_fires_from_shred_buys.
+
 ## 2026-12-17 ~22:30 UTC: first armed ride trades; no-bag landings uncounted, dust floor
 
 Jerome's first 3 armed ride trades (1 SOL cap, max 3): EBYNbkWi landed (fanout, slot 482770780), bag 15,149,027,935 raw (~15k tokens = dust completion), bot migrated, sold fanout, net -0.0047 SOL (fees on a tiny bag). CkdN3n2m landed slot 482771023 with InstructionError [4, Custom 6002] TooMuchSolRequired, tokens 0, net -0.00047: rem_sol at the WS state 4.23 vs need_sol 0.246 = a shred fire predicted on a buy that had not landed ahead of ours (the cap = post-buy cost + 5%, so it fails instead of overpaying, by design). FsDxQFus same shape (-0.0005, row unread). The 3-trade cap was used up by 2 failed landings. grad_arm md5 c35a45d3: a ride landing with no bag gives the trade slot back (row trade_counted false; the loss cap still sees the SOL); GRAD_RIDE_MIN_SOL (default 0.05) skips ride fires whose completion costs less (dust).

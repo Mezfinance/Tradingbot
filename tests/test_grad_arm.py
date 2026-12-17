@@ -887,3 +887,20 @@ def test_ride_dust_floor_and_no_bag_not_counted(tmp_path, monkeypatch):
     r = [x for x in _rows(tmp_path, "garm") if x.get("mode") == "ride"][-1]
     assert "dust" in (r.get("skip") or r.get("why") or json.dumps(r))
     assert p.trades == 0
+
+
+def test_ride_never_fires_from_shred_buys(tmp_path, monkeypatch):
+    """12-17 Jerome: ride buys fire on the WS curve state only (shred fires on predicted buys gave 6002)."""
+    p, http, routes, mint = _arm_split(tmp_path, monkeypatch)
+    p.modes = ("ride",)
+    curve = ga.curve_of(mint)
+    rt, rq = 5 * 10 ** 12, 80 * 10 ** 9
+    p.on_curve(9, curve, _curve_raw(rt, rq))
+    _drain(p)
+    n0 = len(_rows(tmp_path, "garm", wait=0.1))
+    p.on_shred_msg(json.dumps({"k": "cb", "curve": curve, "kind": "tok", "a0": rt - rt // 100, "a1": 10 ** 12,
+                               "s": 10, "n": 3, "ms": 90.0, "w": time.time()}))
+    for t_q, ev in _drain(p):
+        p.handle(ev, t_q)
+    assert len(_rows(tmp_path, "garm", wait=0.1)) == n0
+    assert p.sn.get("ride_shred_skip") == 1

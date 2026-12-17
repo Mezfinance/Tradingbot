@@ -464,6 +464,11 @@ class Arm(gp.GradProbe):
             mode = decide(c_new, self.fired, self.modes, self.complete_max_sol, curve, self.min_curve_sol)
             if mode not in ("complete", "ride"):
                 return
+            if mode == "ride":
+                # Jerome 12-17: ride doesn't race to complete, so its buy fires on the WS curve state only (shred
+                # fires on a predicted buy gave 6002 when that buy hadn't landed first); shreds still drive the sell
+                self.sn["ride_shred_skip"] = self.sn.get("ride_shred_skip", 0) + 1
+                return
             return self._shred_fire(mode, c_new, st, m, t0, t_q)
         self.sn["covers"] += 1
         c_pred = dict(c, complete=True, real_token=0, real_quote=c["real_quote"] + cost["lamports"])
