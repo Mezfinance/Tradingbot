@@ -2,6 +2,11 @@
 
 Full dated status history of this repo, moved verbatim out of CLAUDE.md on 2026-11-28 to keep CLAUDE.md small. Newest entries first. Add detailed entries here; keep only a short summary in CLAUDE.md "Current state".
 
+## 2026-12-17 ~09:15 UTC: gradcomplete result + bundlefix.py (md5 abd0ab4e)
+
+gradcomplete (Jerome's Mac, 199 pools from grbase, boost pricing; opening floor -3.5% at 5 SOL matches boost): 5 SOL completion buy at +5 min +144.2% mean / +28.2% median / 68% win vs E0 (pool buy after the migration) +123.5% / +15.9%. Split by first-buy bundle: SAME bundle as migration n 98 +303% / +175% (94% win); own bundle / none n 8 -7.2% / +2.7%; bundle lookup error n 84 -7.7% / -6.4%; no first buy n 9 -36.9% / -17.3%. +20 min all -48.7% median (same-bundle +145%), +60 min -95% median. Sold at opening reserves -3.5% / -4.1%. Dumps vs opening: +20 min 85/199 <= -50%, +60 min median -99%, pool SOL < 5% of opening in 129/198. Universe: of 5,255 pump-mint pumpswap pools, 2,000 (38%) real migrations, 2,468 (47%) seed SOL outside 50-100 (607 < 0.1, 973 0.1-1, 259 1-10, 595 >= 100), 662 no creation tx, 97 odd seed tokens: answers Jerome's 'tiny liquidity graduated' list (most are not real migrations; DexScreener list composition itself unverified).
+Reading: the whole edge is the bundled big buy. If the completing curve buy sits inside that same bundle, our completion makes the rival's curve buy fail and Jito drops the bundle, so the big buy never lands behind us and the bag is worth ~ the opening floor (-3.5%). If the completion is a separate tx, the rival's [MigrateV2 + buy] bundle can still land after our crank (MigrateV2 on a migrated curve = no-op success). `research/creationbuy/bundlefix.py` (free, bundles.jito.wtf) looks up done_sig's bundle, retries the 84 errored lookups, and splits classes by where the completion sits + who paid it.
+
 ## 2026-12-17 ~09:05 UTC: gradcomplete.py Python 3.9 fix (md5 d4856f5b)
 
 Jerome's Mac python3 (< 3.12) failed with SyntaxError at line 110: an f-string expression with nested quotes spanning lines only parses on 3.12+. Title built before the print; every research/creationbuy script compiles on 3.11, ast check at feature_version 3.9 passes, synthetic smoke run unchanged.
