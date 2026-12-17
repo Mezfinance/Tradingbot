@@ -2,6 +2,10 @@
 
 Full dated status history of this repo, moved verbatim out of CLAUDE.md on 2026-11-28 to keep CLAUDE.md small. Newest entries first. Add detailed entries here; keep only a short summary in CLAUDE.md "Current state".
 
+## 2026-12-17 ~07:20 UTC: full shred-trigger read + false-fire release (grad_arm md5 2c17d1ab)
+
+Box summary (Jerome 07:04): complete 5 triggers (1 shred, 4 WS), 4 simmed, 2 OK, 6002 x1, 6005 x1; rem SOL at trigger median 0.0008 (dust remainders); both slot positions = completing tx #230/237 and #151/491 with the migration the very next tx and the migration tx itself buying the curve (the completer does buy+migrate in one bundle = our complete mode), our WS push in that same slot (lag 0), reachable 0 of 2; re-sims buy 6040 x6 (behind the winner, min_out above the post-big-buy price), crank no-op x6. Race 4 shred / 6 WS. Curves seen complete 9: shred fired first 3 but the WS completion came a median 70 s (326 slots) later = false fires on buys that never landed; missed 6 (window jump 2, top-level completing buy on an unwatched curve 4, CPI touches 4; overlapping). Jerome: complete mode is the bundle we already built; completing buys are bigger than the window. Fix: false shred fires release their fired key (GRAD_FALSE_FIRE_SLOTS 10), prep window >= GRAD_COMPLETE_MAX_SOL + 0.5. Open: GRAD_COMPLETE_MAX_SOL 0.5 means we only ever complete dust; completing from further out needs that much SOL per trigger (Jerome's call).
+
 ## 2026-12-17 ~07:05 UTC: first CPI-touch summary (grad_arm md5 348504a5)
 
 Box 30 min after the runner + grad_arm restarts: missed, why = first WS push already complete 2 (final buy jumped past the ~10.8 SOL window) | completing buy top-level in shreds but curve unwatched 3 | CPI touches seen 2 | nothing in shreds 0; race fired on CPI touches 1 (top program shown as Tokenkeg = the first top-level program, i.e. a token instruction, not the router); migrations on watched curves 40, 3 after our shred trigger (median 326 slots / 70 s later). Fix: the summary now names the first non-infra top-level program (skips ComputeBudget / Token / Token-2022 / ATA / System / Memo). Display only; no restart needed.

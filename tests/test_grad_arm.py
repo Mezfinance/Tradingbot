@@ -585,3 +585,39 @@ def test_cpi_touch_fires_race_and_ws_lag_explains_miss(tmp_path, monkeypatch, ca
     out = capsys.readouterr().out
     assert "race fired on CPI touches 1" in out and "first WS push already complete" in out
     assert "curve unwatched 1" in out
+
+
+def test_false_shred_fire_releases_key(tmp_path, monkeypatch):
+    """12-17 box: a shred race fired ~70 s before the real completion (the buy never landed) blocked the real one.
+    A WS push >= FALSE_FIRE_SLOTS later still showing the curve not complete releases the key."""
+    p, http, routes, mint = _arm_split(tmp_path, monkeypatch)
+    p.modes = ("race",)
+    curve = ga.curve_of(mint)
+    rt, rq = 10 ** 11, 84 * 10 ** 9
+    p.on_curve(9, curve, _curve_raw(rt, rq))
+    for t_q, ev in _drain(p):
+        p.handle(ev, t_q)
+    msg = {"k": "cb", "curve": curve, "kind": "tok", "a0": rt, "a1": 10 ** 12, "s": 10, "n": 7, "ms": 150.0}
+    p.on_shred_msg(json.dumps(msg))
+    for t_q, ev in _drain(p):
+        p.handle(ev, t_q)
+    assert (curve, "race") in p.fired
+    p.on_curve(12, curve, _curve_raw(rt, rq))                  # too soon: kept
+    for t_q, ev in _drain(p):
+        p.handle(ev, t_q)
+    assert (curve, "race") in p.fired and not _rows(tmp_path, "garm_false_fire", wait=0.1)
+    p.on_curve(10 + ga.FALSE_FIRE_SLOTS, curve, _curve_raw(rt, rq))
+    for t_q, ev in _drain(p):
+        p.handle(ev, t_q)
+    ff = _rows(tmp_path, "garm_false_fire")[-1]
+    assert ff["key"] == "race" and ff["shred_slot"] == 10 and (curve, "race") not in p.fired
+    assert p.sn["false_fire"] == 1
+    p.on_shred_msg(json.dumps(dict(msg, s=400)))               # the real completing buy fires again
+    for t_q, ev in _drain(p):
+        p.handle(ev, t_q)
+    assert len([r for r in _rows(tmp_path, "garm") if r.get("trigger") == "shred"]) == 2
+    import io, contextlib
+    buf = io.StringIO()
+    with contextlib.redirect_stdout(buf):
+        ga.summarize(str(tmp_path / "a.jsonl"))
+    assert "false shred fires released" in buf.getvalue()

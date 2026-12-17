@@ -91,6 +91,8 @@ SHRED_PORT_DEFAULT = 47311
 NEAR_BYTE29 = 24
 PREP_SOL = 3.0
 TOUCH_RACE_SOL = 2.0
+FALSE_FIRE_SLOTS = int(os.environ.get("GRAD_FALSE_FIRE_SLOTS", "10"))   # WS push this many slots after a shred fire
+                                                                       # with the curve still not complete = false fire
 RECENT_S = 30.0
 WATCH_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "grad-watched.txt")
 
@@ -407,7 +409,8 @@ class Arm(gp.GradProbe):
         trigger 'touch' = a router CPI tx on the curve (amount unknown), fired key `key`."""
         curve = m["curve"]
         self.fired[(curve, key or mode)] = t0
-        self.shred_fired[curve] = {"t": t_q or t0, "shred_slot": m.get("s"), "mode": mode, "trigger": trigger}
+        self.shred_fired[curve] = {"t": t_q or t0, "shred_slot": m.get("s"), "mode": mode, "trigger": trigger,
+                                   "key": key or mode}
         self.sn["fire_" + (key or mode)] = self.sn.get("fire_" + (key or mode), 0) + 1
         rec = {"kind": "garm", "mode": mode, "trigger": trigger, "curve": curve, "slot": m.get("s"),
                "t": round(t0, 3), "ms_queue": round(1000 * (t0 - (t_q or t0)), 1), "armed": self.fire,
@@ -428,6 +431,24 @@ class Arm(gp.GradProbe):
         except Exception as e:     # noqa: BLE001
             rec["error"] = repr(e)[:300]
             self.write(rec)
+
+    def _release_false_fire(self, ev, c):
+        """12-17 box: 3 shred fires came ~70 s (326 slots) before the real completion: the buy they fired on never
+        landed (shreds carry failed / unlanded txs) and the used fired key then blocked the real completion. A WS push
+        >= FALSE_FIRE_SLOTS after a shred fire that still shows the curve NOT complete = that fire was false: release
+        its key so the curve can fire again (armed: only when no trade is in flight)."""
+        curve = ev["curve"]
+        sf = self.shred_fired.get(curve)
+        if not sf or sf.get("released") or not sf.get("shred_slot") or ev["slot"] < sf["shred_slot"] + FALSE_FIRE_SLOTS:
+            return
+        if self.fire and self.busy.locked():
+            return
+        sf["released"] = ev["slot"]
+        self.fired.pop((curve, sf.get("key") or sf["mode"]), None)
+        self.sn["false_fire"] = self.sn.get("false_fire", 0) + 1
+        self.write({"kind": "garm_false_fire", "curve": curve, "mode": sf["mode"], "trigger": sf.get("trigger"),
+                    "key": sf.get("key"), "shred_slot": sf["shred_slot"], "ws_slot": ev["slot"],
+                    "rem_sol": round(gc.complete_cost(c, CURVE_FEE_BPS)["with_fee"] / 1e9, 6)})
 
     def _ws_lag(self, ev, c, t_q):
         """First WS push showing a curve complete: how long after our shred trigger (or: no shred trigger)."""
@@ -533,6 +554,8 @@ class Arm(gp.GradProbe):
             return
         if c["complete"]:
             self._ws_lag(ev, c, t_q)
+        else:
+            self._release_false_fire(ev, c)
         mode = decide(c, self.fired, self.modes, self.complete_max_sol, ev["curve"], self.min_curve_sol)
         if mode is None:
             return
@@ -1013,7 +1036,7 @@ class Arm(gp.GradProbe):
                 cu_crank=_env("GRAD_CU_CRANK", 450_000, int), alt=alt, pump_g=pump_g, amm_reserved=amm_reserved,
                 split=_env("GRAD_SPLIT", 1, int) == 1, cu_buy=_env("GRAD_CU_BUY", 200_000, int),
                 cu_curve=_env("GRAD_CU_CURVE", 200_000, int), min_curve_sol=_env("GRAD_MIN_CURVE_SOL", 60.0, float))
-        p.prep_sol = _env("GRAD_PREP_SOL", PREP_SOL, float)
+        p.prep_sol = max(_env("GRAD_PREP_SOL", PREP_SOL, float), p.complete_max_sol + 0.5)   # prep before complete
         p.touch_race_sol = _env("GRAD_TOUCH_RACE_SOL", TOUCH_RACE_SOL, float)
         p.start()
         log("[garm] %s | modes %s | complete at <= %.3f SOL left | lookup table %s (%d addresses) | pool migration "
@@ -1160,7 +1183,7 @@ def shred_summary(trig, lags, smigs, out, med):
 
 
 def summarize(path, out=print):
-    trig, after, resims, lags, smigs = [], {}, [], [], []
+    trig, after, resims, lags, smigs, ffs = [], {}, [], [], [], []
     for line in open(path):
         try:
             r = json.loads(line)
@@ -1170,6 +1193,8 @@ def summarize(path, out=print):
             lags.append(r)
         elif r.get("kind") == "garm_shred_mig":
             smigs.append(r)
+        elif r.get("kind") == "garm_false_fire":
+            ffs.append(r)
         elif r.get("kind") in ("garm", "garm_trade"):
             trig.append(r)
         elif r.get("kind") == "garm_resim":
@@ -1186,6 +1211,10 @@ def summarize(path, out=print):
     span = (trig[-1]["t"] - trig[0]["t"]) / 3600 if len(trig) > 1 else 0
     out("triggers %d over %.1f h" % (len(trig), span))
     shred_summary(trig, lags, smigs, out, med)
+    if ffs:
+        out("   false shred fires released (curve still not complete %d+ slots later): %d | %s" % (
+            FALSE_FIRE_SLOTS, len(ffs), ", ".join("%s %d" % kv for kv in Counter(
+                "%s/%s" % (r.get("mode"), r.get("trigger")) for r in ffs).most_common())))
     for mode in ("complete", "race"):
         rs = [r for r in trig if r["mode"] == mode]
         if not rs:
