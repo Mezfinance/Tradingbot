@@ -131,8 +131,8 @@ RIDE_WAIT_S = 180.0
 RIDE_HOLD_S = 0.0
 # 12-18 Jerome (TP grid: floor TP +20% / 120 s best, median +2.5%; [all] top median): during the hold after a BOT's
 # migration, sell the moment the bag's value (sold into vault + boost reserves at the pool fee) reaches our buy cost
-# x (1 + TP); else sell at GRAD_RIDE_HOLD_S. 0 = off. Pool vaults + pool account read every RIDE_TP_POLL_S.
-RIDE_TP_PCT = 0.0
+# x (1 + TP); else sell at GRAD_RIDE_HOLD_S. Default 20 (only active when GRAD_RIDE_HOLD_S > 0); 0 = off. Pool vaults + pool account read every RIDE_TP_POLL_S.
+RIDE_TP_PCT = 20.0
 RIDE_TP_POLL_S = 0.15
 RIDE_SELL_MAX_S = 20.0         # fan-out sell: resend 50 ms, fresh tx + Jito each new slot at 2x fee (cap 8x)
 RIDE_CRANK_MAX_S = 30.0        # self-crank bundle resent each slot for this long, then plain fan-out sells
