@@ -209,3 +209,12 @@ def test_gradmarks_prices_the_bag_at_marks_and_feed_shows_them(tmp_path, monkeyp
     m = f["stats"]["all"]["marks"]
     assert m[0]["s"] == 0 and m[0]["n"] == 1 and m[0]["net_sol"] == 0.5 and m[0]["net_sold_sol"] == 0.5
     assert "marks" not in {x["curve"]: x for x in f["trades"]}["C2"]           # curve sells get no marks
+
+
+def test_net_pct_uses_real_cost():
+    from tradingbot import boxgrad
+    v = boxgrad._trade_view({"kind": "garm_trade", "curve_max_cost": 0.764, "cost_lam": 114092615,
+                             "true_net_sol": -0.028, "tokens": 5}, None, None)
+    assert v["cost_sol"] == 0.114092615 and v["net_pct"] == round(100 * -0.028 / 0.114092615, 2)
+    v = boxgrad._trade_view({"kind": "garm_trade", "curve_max_cost": 0.5, "true_net_sol": 0.05, "tokens": 5}, None, None)
+    assert v["cost_sol"] is None and v["net_pct"] == 10.0

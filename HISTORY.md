@@ -2,6 +2,10 @@
 
 Full dated status history of this repo, moved verbatim out of CLAUDE.md on 2026-11-28 to keep CLAUDE.md small. Newest entries first. Add detailed entries here; keep only a short summary in CLAUDE.md "Current state".
 
+## 2026-12-18 ~10:00 UTC: ride run verdict (3 trades) + Grad tab Net % on real cost
+
+Jerome's box rows for 7kcMPwgw / 8a9Uc9Qb / ArnSD35v (GRAD_RIDE_HOLD_S 60, SL 20%): mechanics as built. (1) 'After mig 278' = 278 REAL slots from the migration to our sell; chain slots ran ~0.218 s (6,792 slots between the 7kc and 8a9 sells over 1,482 s of wall clock, from grad_arm's pseudo slot_now = time/0.4), so 278 slots = ~60.5 s = the hold. Both backstop sells landed on the first try (387 / 388 pool reads in the hold). The 4.49e9 send_slot / tries slot values are that pseudo clock, not chain slots. (2) 8a9Uc9Qb SL was real: -20.4% at +11.1 s (pool quote 59.18 SOL + boost 17.40), sold 2 slots later; the buy cost only 0.114 SOL (cap 0.764: the curve remainder shrank before our buy), so the real loss is -24.5%, the tab's -3.7% was net / max cap. 7kcMPwgw worst -17.0% at 44.7 s (SL not hit), sold at 60 s -16.8%; ArnSD35v best +23.8% at 60.07 s, sold +22.0%. Run -0.089 SOL. Fix: boxgrad `_trade_view` cost_sol (cost_lam) and Net % vs real cost (max cap only when cost is missing); tab column 'Cost SOL' (max on hover, '*' = cap shown), After mig note on slot time. Needs a supermeme deploy.
+
 ## 2026-12-18 ~06:40 UTC: Grad sniper live card, junk curves hidden
 
 - Jerome's first `gradlive.py once` on the box (11 watched curves, no read errors): five curves read real 0 SOL with top 1 at 105-129% and 1-3 holders, and KimchiBull read 40,987 SOL left / 727k 'SOL' real / $190M mcap. Real curves (VQX 80.8 SOL, 98.7%, 174 holders) were sane.

@@ -123,15 +123,19 @@ def _trade_view(r: dict, after: dict | None, hold: dict | None, marks: dict | No
     bag = bool(tokens) if "tokens" in r else bool(r.get("landed_sig"))
     buy = r.get("curve_max_cost")
     net = r.get("true_net_sol")
+    # 12-18: Net % against what the buy really cost (wallet SOL out minus token-account rent, the base the ride
+    # stop loss uses); the max-cost cap can be far above it (8a9Uc9Qb: cap 0.764, cost 0.114 SOL)
+    cost = r.get("cost_lam") / 1e9 if isinstance(r.get("cost_lam"), (int, float)) and r.get("cost_lam") > 0 else None
+    base = cost or buy
     v = {"ts": _ts(r), "mint": r.get("mint"), "curve": r.get("curve"), "pool": r.get("pool"), "mode": r.get("mode"),
          "ride": bool(r.get("ride")), "trigger": r.get("trigger"), "exit": r.get("exit"), "buy_sol": buy,
-         "tokens": tokens, "bag": bag, "counted": bag and r.get("trade_counted", True) is not False,
+         "cost_sol": cost, "tokens": tokens, "bag": bag, "counted": bag and r.get("trade_counted", True) is not False,
          "landed_route": r.get("landed_route"), "landed_slot": r.get("landed_slot"),
          "landed_err": r.get("landed_err"), "no_land": r.get("landed", 1) is None,
          "mig_by": mig.get("by"), "mig_s": mig.get("s_after_land"), "hold_s": r.get("hold_s"),
          "sold_by": sell.get("sold_by"), "sell_slot": sell.get("sell_slot"), "sell_sig": sell.get("sell_sig"),
          "bag_left": r.get("bag_left"), "error": r.get("error"), "net_sol": net,
-         "net_pct": round(100 * net / buy, 2) if net is not None and buy else None,
+         "net_pct": round(100 * net / base, 2) if net is not None and base else None,
          "crank_won": (r.get("crank") or {}).get("won")}
     if after:
         v.update(sell_after_mig_slots=after.get("sell_after_mig_slots"), big_buy_sol=after.get("big_buy_sol"),
