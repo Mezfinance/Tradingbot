@@ -125,6 +125,19 @@ def line(name, rs, S):
 SLOT_S = 0.4                          # seconds per slot, for labels only
 
 
+def _open(path):
+    import gzip
+    return gzip.open(path, "rt") if path.endswith(".gz") else open(path)
+
+
+def flow_rows(rec):
+    """The successful rows of one fetch_grad record, slot order (the same filter as flow_exits)."""
+    rows = [x for x in (rec.get("txs") or []) if x and len(x) > 6 and x[1] is not None
+            and not (len(x) > 8 and x[8]) and x[5] and x[6] is not None]
+    rows.sort(key=lambda x: (x[1], x[0]))
+    return rows
+
+
 def flow_exits(paths, pools, holds):
     """FREE: per pool in `pools`, the pool's vault reserves (SOL, tokens) after the last successful tx at or before
     the end of slot C + h for each h in `holds` (C = the migration's slot = the pool's first successful row), from the
@@ -135,7 +148,7 @@ def flow_exits(paths, pools, holds):
     for path in paths:
         if not path or not os.path.exists(path):
             continue
-        with open(path) as fh:
+        with _open(path) as fh:
             for line_ in fh:
                 if '"pool"' not in line_:
                     continue
@@ -146,12 +159,9 @@ def flow_exits(paths, pools, holds):
                 pool = r.get("pool")
                 if pool not in pools or pool in out:
                     continue
-                rec = r.get("rec") or {}
-                rows = [x for x in (rec.get("txs") or []) if x and len(x) > 6 and x[1] is not None
-                        and not (len(x) > 8 and x[8]) and x[5] and x[6] is not None]
+                rows = flow_rows(r.get("rec") or {})
                 if not rows:
                     continue
-                rows.sort(key=lambda x: (x[1], x[0]))
                 C = rows[0][1]
                 last = rows[-1][1]
                 span = max(float(x[0] or 0) for x in rows)
@@ -220,6 +230,159 @@ def hold_sweep(base, timing, fx, S=5.0, fee_bps=125.0, fixed=0.01, tip=0.01, tok
         print(f"  {name:24s} " + "  ".join(f"{c:>27s}" for c in cells))
     print("  'same-bundle' = the big first buy rode the migration's own Jito bundle: when WE complete, that bundle "
           "fails, so those rows are optimistic; 'own/none' is the closest to what follows our completion.")
+
+
+# ------------------------------------------------------------------------------ TP / fixed-hold grid (12-18)
+GRID_FIXED = (12, 25, 38, 50, 75, 112, 150, 225, 300)      # slots: ~5/10/15/20/30/45/60/90/120 s
+GRID_TP = (0.10, 0.20, 0.30, 0.50, 1.00)
+GRID_BACKSTOP = (75, 150, 300)                             # slots: ~30/60/120 s
+
+
+def flow_paths(paths, pools=None, seed_lo=50.0, seed_hi=100.0, tok_lo=1.9e8, tok_hi=2.2e8, max_sol_x=5.0):
+    """{pool: {"C", "e0", "span_s", "t0", "path": [(d_slot, X SOL, Y tokens), ...]}} from the flows files, rows as
+    flow_exits reads them. pools=None = every real migration in the files (opening vault seed_lo..seed_hi SOL and
+    tok_lo..tok_hi tokens, no row over max_sol_x x the opening SOL = gradsnipe's 'suspect' rule)."""
+    out, skip = {}, {"not migration": 0, "suspect": 0}
+    for path in paths:
+        if not path or not os.path.exists(path):
+            continue
+        with _open(path) as fh:
+            for line_ in fh:
+                if '"pool"' not in line_:
+                    continue
+                try:
+                    r = json.loads(line_)
+                except ValueError:
+                    continue
+                pool = r.get("pool")
+                if pool in out or (pools is not None and pool not in pools):
+                    continue
+                rows = flow_rows(r.get("rec") or {})
+                if not rows:
+                    continue
+                X0, Y0 = rows[0][6], rows[0][5]
+                if pools is None:
+                    if not (seed_lo <= X0 <= seed_hi and tok_lo <= Y0 <= tok_hi):
+                        skip["not migration"] += 1
+                        continue
+                    if any(x[6] > max_sol_x * X0 for x in rows):
+                        skip["suspect"] += 1
+                        continue
+                C = rows[0][1]
+                out[pool] = {"C": C, "e0": (X0, Y0), "span_s": max(float(x[0] or 0) for x in rows),
+                             "t0": (r.get("rec") or {}).get("create_ts") or r.get("create_ts") or 0,
+                             "path": [(x[1] - C, x[6], x[5]) for x in rows]}
+    flow_paths.skip = skip
+    return out
+
+
+def _state_at(path, d):
+    """(X, Y) after the last successful tx at or before the end of slot C + d (flow_exits' rule)."""
+    res = None
+    for dd, X, Y in path:
+        if dd > d:
+            break
+        res = (X, Y)
+    return res
+
+
+def grid_trade(fp, tc, S, V, hold, tp=None, delay=1, fixed=0.01, tip=0.01):
+    """Net return of one rule on one pool, or None past the fetched window. Fixed hold: sold into the reserves at
+    the end of C + hold (same state flow_exits / hold_sweep use). TP: the first tx (in slot <= hold) after which the
+    bag's net return >= tp triggers; the sale fills at the end of the trigger slot + delay; else sold at C + hold."""
+    lim = max(fp["span_s"], 170.0)
+    if hold * SLOT_S > lim:
+        return None
+    exit_d = hold
+    if tp is not None:
+        for dd, X, Y in fp["path"]:
+            if dd > hold:
+                break
+            v = sell(tc, (X, Y), V)
+            if v is not None and (v - fixed - tip) / S - 1 >= tp:
+                exit_d = dd + delay
+                break
+        if exit_d * SLOT_S > lim:
+            return None
+    x = _state_at(fp["path"], exit_d)
+    if not x:
+        return None
+    v = sell(tc, x, V)
+    return None if v is None else (v - fixed - tip) / S - 1
+
+
+def _gline(name, rs, S):
+    if len(rs) < 3:
+        return f"    {name:30s} n {len(rs):4d}"
+    h = len(rs) // 2
+    return (f"    {name:30s} n {len(rs):4d}  mean {100 * statistics.mean(rs):+7.1f}%  median "
+            f"{100 * statistics.median(rs):+7.1f}%  win {100 * sum(x > 0 for x in rs) / len(rs):3.0f}%  "
+            f"SOL/tr {S * statistics.mean(rs):+6.3f}  halves {100 * statistics.mean(rs[:h]):+6.1f} / "
+            f"{100 * statistics.mean(rs[h:]):+6.1f}")
+
+
+def tp_grid(base, timing, fx, fps, S=1.0, fee_bps=125.0, fixed=0.01, tip=0.01, tok_lo=1.9e8, tok_hi=2.2e8,
+            boost_mode=True, delay=1, all_fps=None):
+    """Jerome 12-18 (93Kw: +50..80% at +12..20 s, sold -64% at 120 s): take profit vs strict fixed holds, on the
+    SAME pools, reserves, bag and pricing as hold_sweep, split by how the big first buy arrived."""
+    rows = [b for b in base.values() if b.get("e0") and b["e0"][0] > 1 and tok_lo <= (b["e0"][1] or 0) <= tok_hi
+            and b["pool"] in fps]
+    rows.sort(key=lambda b: b.get("t0") or 0)
+    tc = curve_tokens(S, fee_bps)
+    tag = "VAULT + BOOST" if boost_mode else "VAULT only"
+    print(f"\n\n######## TP / FIXED-HOLD GRID, {S:g} SOL completion buy ({tc / 1e6:.2f}M tokens), {tag}, "
+          f"fixed {fixed} + tip {tip} SOL, TP fills at end of trigger slot + {delay}")
+    print(f"  {len(rows)} grbase real migrations with flows rows")
+    # agreement with hold_sweep (same pools, same state, same sell): must be identical
+    agree, bad, nchk = [], 0, 0
+    for b in rows:
+        V = max(0.0, REAL_END - b["e0"][0]) if boost_mode else 0.0
+        for h in GRID_FIXED:
+            x = (fx.get(b["pool"]) or {}).get("h", {}).get(h)
+            g = grid_trade(fps[b["pool"]], tc, S, V, h, fixed=fixed, tip=tip)
+            if x is None and g is None:
+                continue
+            nchk += 1
+            v = sell(tc, x, V) if x else None
+            hs = None if v is None else (v - fixed - tip) / S - 1
+            if hs is None or g is None or abs(hs - g) > 1e-12:
+                bad += 1
+    print(f"  CHECK vs hold_sweep (same pool x hold cells): {nchk} compared, {bad} differ"
+          + ("  -> AGREE" if nchk and not bad else "  -> MISMATCH (hold_sweep needs --hold-slots incl. "
+             + ",".join(map(str, GRID_FIXED)) + ")" if bad else ""))
+    groups = {"all": [], "same-bundle": [], "own/none": [], "no buy": [], "lookup err": []}
+    short = {"big buy SAME bundle as migration": "same-bundle", "big buy own bundle / none": "own/none",
+             "no first buy": "no buy", "bundle lookup error": "lookup err"}
+    for b in rows:
+        groups["all"].append(b)
+        k = short.get(bundle_kind(timing.get(b["pool"])))
+        if k:
+            groups[k].append(b)
+    groups["REALISTIC own/none+lookup err+no buy"] = groups["own/none"] + groups["lookup err"] + groups["no buy"]
+    groups["REALISTIC own/none+lookup err+no buy"].sort(key=lambda b: b.get("t0") or 0)
+    rules = [(f"fixed {h * SLOT_S:5.0f} s", h, None) for h in GRID_FIXED]
+    rules += [(f"TP +{100 * t:3.0f}% backstop {bs * SLOT_S:3.0f} s", bs, t) for bs in GRID_BACKSTOP for t in GRID_TP]
+
+    def block(label, items):
+        print(f"\n  [{label}] ({len(items)} pools)")
+        for name, h, t in rules:
+            rs = []
+            for fp, V in items:
+                r = grid_trade(fp, tc, S, V, h, tp=t, delay=delay, fixed=fixed, tip=tip)
+                if r is not None:
+                    rs.append(r)
+            print(_gline(name, rs, S))
+
+    for g in ("REALISTIC own/none+lookup err+no buy", "own/none", "lookup err", "no buy", "same-bundle", "all"):
+        items = [(fps[b["pool"]], max(0.0, REAL_END - b["e0"][0]) if boost_mode else 0.0) for b in groups[g]]
+        block(g, items)
+    if all_fps:
+        items = sorted(all_fps.values(), key=lambda f: f["t0"])
+        items = [(f, max(0.0, REAL_END - f["e0"][0]) if boost_mode else 0.0) for f in items]
+        block(f"EVERY real migration in the flows file, NO bundle split (what tpstudy --grad2 read; skipped "
+              f"{flow_paths.skip})", items)
+    print("  'same-bundle' = the rival's big first buy rode the migration's own Jito bundle; when WE complete that "
+          "bundle fails (bundlefix 95/98), so those rows can't happen to us. REALISTIC is the line to read.")
 
 
 def report(base, timing, sizes=(1.0, 2.5, 5.0), fee_bps=125.0, fixed=0.01, tip=0.01, tok_lo=1.9e8, tok_hi=2.2e8,
@@ -332,12 +495,26 @@ def main(argv=None):
     ap.add_argument("--sweep-only", action="store_true", help="print only the hold sweep")
     ap.add_argument("--bundles", default="", help="bundlefix.py rows (grbundles.jsonl): retried Jito lookups replace"
                     " the errored mig_bundle / big_bundle of grtiming (12-17: 84 lookup errors -> 0)")
+    ap.add_argument("--tp-grid", action="store_true", help="12-18: TP vs fixed holds on the flows rows (needs --flows)"
+                    ", bag sizes --sizes, VAULT + BOOST; prints the hold_sweep agreement check first")
+    ap.add_argument("--grid-all", action="store_true", help="with --tp-grid: also every real migration in the flows "
+                    "file with no bundle split (what tpstudy --grad2 read)")
+    ap.add_argument("--delay", type=int, default=1, help="TP fill slot = trigger slot + this")
     a = ap.parse_args(argv)
     base, timing = load(a.base), load(a.timing)
     if a.bundles:
         fixed_n = merge_bundles(timing, load(a.bundles))
         print(f"bundles: {fixed_n} pools took their Jito bundle ids from {a.bundles}")
     holds = [int(x) for x in a.hold_slots.split(",") if x]
+    if a.tp_grid:
+        if not a.flows:
+            raise SystemExit("--tp-grid needs --flows")
+        fx = flow_exits(a.flows, set(base), sorted(set(holds) | set(GRID_FIXED)))
+        fps = flow_paths(a.flows, set(base))
+        allf = flow_paths(a.flows, None) if a.grid_all else None
+        for S in [float(x) for x in a.sizes.split(",")]:
+            tp_grid(base, timing, fx, fps, S, a.curve_fee_bps, a.fixed_sol, a.tip_sol, delay=a.delay, all_fps=allf)
+        return
     fx = flow_exits(a.flows, set(base), holds) if a.flows else {}
     mins = [float(x) for x in a.hold_min.split(",") if x]
     for S in [float(x) for x in a.sizes.split(",")]:
