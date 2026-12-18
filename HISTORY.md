@@ -2,6 +2,15 @@
 
 Full dated status history of this repo, moved verbatim out of CLAUDE.md on 2026-11-28 to keep CLAUDE.md small. Newest entries first. Add detailed entries here; keep only a short summary in CLAUDE.md "Current state".
 
+## 2026-12-18 ~23:10 UTC: Grad sniper tab Close button
+
+Jerome 22:48 UTC: "you need to give me a close button on the dashboard" (after the H7Y2KbTN bag was left unsold). Supermeme on Fly can't reach the box, so the button queues a request and a box worker sells.
+
+- Page: open-trade card header 'Close: sell now' -> prompt, type CLOSE -> POST `/api/boxgrad/close` {mint, confirm} (dashboard sign-in). `boxgrad.close_request` refuses without CLOSE, a bad mint, a live snapshot older than 30 s, a mint not in the snapshot's open bags, or a mint with a close already pending/running. Store `/data/boxgrad/close.json` (last 40, atomic); pending requests expire after 120 s. Card table 'Close requests' (asked, token, state, SOL out, tx link, message); the button shows 'Closing… (state)' meanwhile.
+- Box: `deploy/box-patches/gradclose.py` (md5 762af43f, stdlib, one copy via flock) polls `/api/boxgrad/close/pending` every 1 s with the box token (~/.dipship_token), writes the request id to grad-closes.jsonl BEFORE selling (never sells twice after a crash), refuses requests > 120 s old or mints the sniper wallet holds none of, posts 'running', runs `grad_arm.py sellbag MINT --apply` (sniper thread, e74d26c, grad_arm md5 a0a88ac8) with CONFIRM=1 and the running grad_arm.py's env (key path, RPC; never printed), timeout 120 s, and posts done/failed with sig / sol_out / where parsed from sellbag's last JSON line. A dry run or no JSON counts as failed. `check` prints config + one poll and sells nothing.
+- Caveat (sniper thread): closing a mint whose ride trade is still holding leaves the sniper's own hold sell with no bag; that is the point of the button, but the ride row then records the hold sell as balance 0.
+- Tests `tests/test_gradclose.py` (queue checks, expiry, routes need sign-in / box token, worker checks + result parsing); boxgrad / gradlive / dashboard tests pass (67).
+
 ## 2026-12-18 ~22:55 UTC: grad sniper unsold bag fix + sellbag CLI
 
 - 120 s run read: SL fired correctly on all SL rows; CzjfqbWQ SL read -21.2% at +64 s, sell landed next slot 1 try, net -87% (one-slot crash; sell min_out 1). ridepool.py sent to confirm the seller.

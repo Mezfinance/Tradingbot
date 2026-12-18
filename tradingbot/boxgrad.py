@@ -103,12 +103,131 @@ def live_ingest(tok: str | None, body: bytes, now: float | None = None) -> tuple
     return 200, {"ok": True}
 
 
-def live() -> tuple[int, dict | None]:
-    """(version, snapshot + rx time) of the newest live snapshot."""
+def live(d: str | None = None) -> tuple[int, dict | None]:
+    """(version, snapshot + rx time) of the newest live snapshot; with the data dir, + the last close requests."""
     with _live_lock:
         if _LIVE["data"] is None:
             return _LIVE["ver"], None
-        return _LIVE["ver"], {**_LIVE["data"], "rx": _LIVE["rx"]}
+        out = {**_LIVE["data"], "rx": _LIVE["rx"]}
+        ver = _LIVE["ver"]
+    if d:
+        out["closes"] = closes(d)
+    return ver, out
+
+
+# -- 12-18 Close button (Jerome: "you need to give me a close button on the dashboard") ---------------------------------
+# The dashboard can't reach the box, so a close is a REQUEST: the signed-in page queues it here (typed confirm CLOSE,
+# mint must be an open trade in the box's live snapshot), box gradclose.py polls /api/boxgrad/close/pending with the
+# box token, runs the sniper's own `grad_arm.py sellbag MINT` once per request and posts the result back.
+CLOSE_FILE = "close.json"
+CLOSE_TTL_S = 120.0          # a request the box hasn't picked up in 2 min expires (never sells late)
+CLOSE_KEEP = 40
+LIVE_FRESH_S = 30.0
+_close_lock = threading.Lock()
+B58 = set("123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz")
+
+
+def _box_ok(tok: str | None) -> tuple[int, dict] | None:
+    want = token()
+    if not want:
+        return 404, {"error": "box ingest off (no TB_BOXDIP_TOKEN)"}
+    if not tok or not hmac.compare_digest(tok.encode(), want.encode()):
+        return 401, {"error": "bad token"}
+    return None
+
+
+def _close_rows(d: str) -> list[dict]:
+    try:
+        with open(os.path.join(d, CLOSE_FILE)) as f:
+            rows = json.load(f)
+        return rows if isinstance(rows, list) else []
+    except (OSError, ValueError):
+        return []
+
+
+def _close_save(d: str, rows: list[dict]) -> None:
+    os.makedirs(d, exist_ok=True)
+    p = os.path.join(d, CLOSE_FILE)
+    with open(p + ".tmp", "w") as f:
+        json.dump(rows[-CLOSE_KEEP:], f)
+    os.replace(p + ".tmp", p)
+
+
+def _close_expire(rows: list[dict], now: float) -> None:
+    for r in rows:
+        if r.get("state") == "pending" and now - r.get("t", now) > CLOSE_TTL_S:
+            r.update(state="expired", t_done=now, msg="the box did not pick it up within %.0f s" % CLOSE_TTL_S)
+
+
+def close_request(d: str, mint, confirm, now: float | None = None) -> dict:
+    """Page -> queue one close (sell the whole bag of `mint` at market from the sniper wallet)."""
+    now = time.time() if now is None else now
+    if confirm != "CLOSE":
+        raise ValueError("type CLOSE to confirm")
+    if not isinstance(mint, str) or not 32 <= len(mint) <= 44 or not set(mint) <= B58:
+        raise ValueError("bad mint")
+    _, snap = live()
+    if not snap or now - (snap.get("rx") or 0) > LIVE_FRESH_S:
+        raise ValueError("the box's live snapshot is stale (gradlive.py down?): can't confirm the bag is open")
+    if mint not in {o.get("mint") for o in snap.get("open") or []}:
+        raise ValueError("no open bag for this mint in the sniper wallet right now")
+    with _close_lock:
+        rows = _close_rows(d)
+        _close_expire(rows, now)
+        for r in rows:
+            if r.get("mint") == mint and r.get("state") in ("pending", "running"):
+                raise ValueError("a close for this mint is already %s" % r["state"])
+        rid = "%d-%s" % (int(now * 1000), mint[:8])
+        rows.append({"id": rid, "mint": mint, "t": now, "state": "pending"})
+        _close_save(d, rows)
+    return {"ok": True, "id": rid, "msg": "close queued: the box sells within a few seconds"}
+
+
+def close_pending(d: str, tok: str | None, now: float | None = None) -> tuple[int, dict]:
+    """Box (gradclose.py) -> pending requests younger than CLOSE_TTL_S."""
+    bad = _box_ok(tok)
+    if bad:
+        return bad
+    now = time.time() if now is None else now
+    with _close_lock:
+        rows = _close_rows(d)
+        _close_expire(rows, now)
+        if rows:
+            _close_save(d, rows)
+    return 200, {"pending": [{"id": r["id"], "mint": r["mint"], "t": r["t"]} for r in rows
+                             if r.get("state") == "pending"], "now": now}
+
+
+def close_result(d: str, tok: str | None, body: bytes, now: float | None = None) -> tuple[int, dict]:
+    """Box -> state of one request: running / done / failed / refused, with the sell's output."""
+    bad = _box_ok(tok)
+    if bad:
+        return bad
+    try:
+        res = json.loads(body or b"{}")
+    except ValueError:
+        return 400, {"error": "bad json"}
+    if not isinstance(res, dict) or res.get("state") not in ("running", "done", "failed", "refused"):
+        return 400, {"error": "bad result"}
+    now = time.time() if now is None else now
+    with _close_lock:
+        rows = _close_rows(d)
+        for r in rows:
+            if r.get("id") == res.get("id"):
+                r.update(state=res["state"], t_done=now if res["state"] != "running" else None,
+                         **{k: (str(res[k])[:4000] if k in ("out", "msg") else res[k])
+                            for k in ("out", "msg", "sig", "sol_out", "where", "rc") if k in res})
+                _close_save(d, rows)
+                return 200, {"ok": True}
+    return 404, {"error": "no such request"}
+
+
+def closes(d: str, now: float | None = None) -> list[dict]:
+    now = time.time() if now is None else now
+    with _close_lock:
+        rows = _close_rows(d)
+    _close_expire(rows, now)
+    return rows[-10:][::-1]
 
 
 def _ts(r: dict) -> float | None:
