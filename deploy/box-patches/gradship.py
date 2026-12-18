@@ -34,7 +34,7 @@ CHUNK = 256 * 1024
 POLL_S = 5.0
 LOG_TAIL = 256 * 1024
 WALLET_S = 60.0
-FILES = {"rows": "grad-ride.jsonl", "log": "grad-ride.log"}
+FILES = {"rows": "grad-ride.jsonl", "log": "grad-ride.log", "marks": "grad-marks.jsonl"}  # marks: gradmarks.py (12-18)
 SECRET_WORDS = ("KEY", "SECRET", "TOKEN", "URL", "RPC", "PASS", "AUTH")
 
 
