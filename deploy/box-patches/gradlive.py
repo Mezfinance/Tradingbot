@@ -31,8 +31,9 @@ with KEY / SECRET / TOKEN / URL / RPC / PASS skipped). One copy (flock /tmp/grad
 the env (HELIUS_API_KEY, else HELIUS_MAIN_KEY; the key never printed). Calls per method are counted and printed every
 minute so the credit use can be checked.
 
-    cd /root/ls/prev2 && set -a; . ~/.shredenv; set +a; nohup ~/sv/bin/python -u gradlive.py run --wallet ADDR > gradlive.log 2>&1 & echo started
-    ~/sv/bin/python -u gradlive.py once --wallet ADDR      # one snapshot printed (no POST), exits
+    cd /root/ls/prev2 && set -a; . ~/.shredenv; set +a; nohup ~/sv/bin/python -u gradlive.py run > gradlive.log 2>&1 & echo started
+    ~/sv/bin/python -u gradlive.py once [--wallet ADDR]    # one snapshot printed (no POST), exits
+(--wallet defaults to the running gradship.py's --wallet)
 """
 import collections
 import fcntl
@@ -262,6 +263,19 @@ def sniper_proc():
         if "grad_arm.py" in c and " run" in c and "gradship" not in c and "gradlive" not in c:
             pid = p.split("/")[2]
             return {"pid": int(pid), "fire": "--fire" in c, "env": safe_env(pid)}
+    return None
+
+
+def shipper_wallet():
+    """The --wallet of the running gradship.py (same sniper wallet), so no address has to be typed."""
+    for p in glob.glob("/proc/[0-9]*/cmdline"):
+        try:
+            with open(p, "rb") as fh:
+                c = fh.read().decode("utf-8", "replace").split("\0")
+        except OSError:
+            continue
+        if any("gradship.py" in x for x in c) and "--wallet" in c and c.index("--wallet") + 1 < len(c):
+            return c[c.index("--wallet") + 1]
     return None
 
 
@@ -646,7 +660,7 @@ def main(argv=None):  # pragma: no cover - box I/O
         return 1
     opt = lambda k, d=None: a[a.index(k) + 1] if k in a else d  # noqa: E731
     d = opt("--dir", HERE)
-    wallet = opt("--wallet", os.environ.get("GRADSHIP_WALLET"))
+    wallet = opt("--wallet", os.environ.get("GRADSHIP_WALLET")) or shipper_wallet()
     url = opt("--url", os.environ.get("GRADLIVE_URL", "https://supermeme.fly.dev/api/boxgrad/live"))
     envk = "HELIUS_API_KEY" if os.environ.get("HELIUS_API_KEY") else "HELIUS_MAIN_KEY"
     k = os.environ.get(envk)
