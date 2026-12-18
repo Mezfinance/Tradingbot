@@ -987,3 +987,41 @@ def test_gt_compare_minute_closes():
     closes = {960: 1.0, 1020: 1.05, 1080: 1.2}
     c60, c120 = ga.gt_compare(h, closes)
     assert c60["gt_pct"] == 5.0 and c120["gt_pct"] == 20.0
+
+
+def test_tp_value():
+    val, pct = ga.tp_value(1000, 10_000, 1_000_000, 0, 0, 100_000)
+    assert val == ga.cp.amount_out(1000, 10_000, 1_000_000, 0) and round(pct, 1) == round(100 * (val - 1e5) / 1e5, 1)
+    assert ga.tp_value(0, 1, 1, 0, 0, 1) == (None, None)
+
+
+def test_ride_tp_hit_sells_early(tmp_path, monkeypatch):
+    """12-18 Jerome: TP +20% during the 120 s hold after a bot's migration -> sell the moment the bag reaches it."""
+    p, http, routes, mint, bal = _ride_armed(tmp_path, monkeypatch)
+    p.ride_hold_s, p.ride_tp_pct, p.ride_tp_poll_s = 120.0, 20.0, 0.0
+    p._ride_cost = lambda bal0, acct: 1_000_000_000
+    reads = {"n": 0}
+
+    def rd(info):
+        reads["n"] += 1
+        q = 10 ** 9 if reads["n"] < 3 else 10 ** 12    # bag 7M of 17M tokens: ~0.4 SOL, then ~400 SOL (cost 1 SOL)
+        return {"slot": 20 + reads["n"], "base": 10 ** 7, "quote": q, "vq": 0}
+    p._ride_tp_read = rd
+    curve = ga.curve_of(mint)
+    p.migs[curve] = {"t": 0.0, "slot": 11, "pos": 3, "payer": "B", "ms": 5, "by": "shred"}
+    p.handle({"slot": 9, "curve": curve, "raw": _curve_raw(10 ** 11, 84 * 10 ** 9)}, None)
+    t = _rows(tmp_path, "garm_trade")[-1]
+    assert t["exit"] == "tp" and t["tp"]["hit"] and t["tp"]["reads"] == 3 and t["tp"]["hit_slot"] == 23
+    assert t["sell"]["sold_by"] == "fanout"
+
+
+def test_ride_tp_not_hit_backstop(tmp_path, monkeypatch):
+    p, http, routes, mint, bal = _ride_armed(tmp_path, monkeypatch)
+    p.ride_hold_s, p.ride_tp_pct, p.ride_tp_poll_s = 0.0001, 20.0, 0.0
+    p._ride_cost = lambda bal0, acct: 10 ** 15
+    p._ride_tp_read = lambda info: {"slot": 30, "base": 10 ** 14, "quote": 60 * 10 ** 9, "vq": 0}
+    curve = ga.curve_of(mint)
+    p.migs[curve] = {"t": 0.0, "slot": 11, "pos": 3, "payer": "B", "ms": 5, "by": "shred"}
+    p.handle({"slot": 9, "curve": curve, "raw": _curve_raw(10 ** 11, 84 * 10 ** 9)}, None)
+    t = _rows(tmp_path, "garm_trade")[-1]
+    assert t["exit"] == "hold_backstop" and not t["tp"]["hit"] and t["tp"]["reads"] >= 1
