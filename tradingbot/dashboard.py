@@ -33,6 +33,7 @@ log = logging.getLogger(__name__)
 
 POLL_S = 2.0  # new fills are looked for this often
 SUMMARY_S = 300  # the tables are rebuilt this often
+STREAM_TICK_S = 1.0  # 12-18 the page stream looks for news this often (the Grad sniper live card is ~1 s)
 BOXDIP_POLL_S = 3  # box dip files checked this often (rebuilt only when they changed)
 BOXDIP_REFRESH_S = 30
 CHILD_TIMEOUT_S = 240
@@ -1305,6 +1306,10 @@ class Dashboard:
         if self.boxgrad is not None:
             send("boxgrad", self.boxgrad)
             boxgrad_ver = self.boxgrad_ver
+        from tradingbot import boxgrad as _bg
+        gradlive_ver, _gl = _bg.live()
+        if _gl is not None:
+            send("gradlive", _gl)
         market_ver = 0
         if self.market is not None:
             send("market", self.market)
@@ -1361,6 +1366,11 @@ class Dashboard:
                 send("boxgrad", self.boxgrad)
                 boxgrad_ver = self.boxgrad_ver
                 sent = True
+            _v, _gl = _bg.live()
+            if _v != gradlive_ver and _gl is not None:
+                send("gradlive", _gl)       # 12-18 box gradlive.py snapshot, ~1 s
+                gradlive_ver = _v
+                sent = True
             if self.market_ver != market_ver and self.market is not None:
                 send("market", self.market)
                 market_ver = self.market_ver
@@ -1378,7 +1388,7 @@ class Dashboard:
             elif time.time() - quiet > KEEPALIVE_S:
                 write(b": keep-alive\n\n")
                 quiet = time.time()
-            stop.wait(POLL_S)
+            stop.wait(min(POLL_S, STREAM_TICK_S))
 
 
 POS_COLS = ("id", "strategy", "symbol", "token", "cost_usd", "realized_usd", "qty", "entry_price", "opened_at",
@@ -1675,6 +1685,11 @@ h1{margin:0;font-size:30px;line-height:1.05;font-weight:800;letter-spacing:-.02e
 .card .sub{margin:0 0 16px;color:var(--ink-2);font-size:14px}
 .eyebrow{color:var(--ink-2);margin:0 0 6px}
 .scroll{overflow-x:auto}
+.gl-h{margin:22px 0 6px;font-size:16px}.gl-sticky td:first-child,.gl-sticky th:first-child{position:sticky;left:0;background:var(--surface);z-index:1}
+.gl-bar{display:inline-block;width:56px;height:6px;background:var(--sunken);border:1px solid var(--rule-soft);vertical-align:middle;margin-right:4px}.gl-bar i{display:block;height:100%;background:var(--pos)}
+.gl-open{border:2px solid var(--rule);padding:14px;margin:0 0 14px}.gl-open .big{font-size:28px;font-weight:800;line-height:1.1}
+.gl-kv{display:grid;grid-template-columns:repeat(auto-fill,minmax(130px,1fr));gap:8px 14px;margin:10px 0;font-size:13px}.gl-kv b{display:block;font-size:15px}
+.gl-lk a{margin-right:6px;font-size:12px}.gl-spark{vertical-align:middle}
 .exp{border:0;background:none;cursor:pointer;font:inherit;color:var(--ink);opacity:.5;padding:0 5px 0 0}
 .exp:hover{opacity:1}
 .pdetail td{padding:4px 10px 10px;border-top:0}
@@ -1801,6 +1816,10 @@ th.l,td.l{text-align:left}.stat .v.nm{font-size:26px;letter-spacing:-.02em}.tag.
 <div><p class="label eyebrow"><a class="lk" href="#/">MZFq</a> · program · Hetzner box graduation ride sniper · real money only when armed</p><h1>Grad sniper</h1>
 <p class="lead">Trades from the box's graduation sniper (grad_arm.py ride mode), shipped here by <span class="mono">gradship.py</span> every few seconds. Ride = our buy completes a pump.fun curve, then we sell when a bot migrates it (or migrate it ourselves). Net = the sniper wallet's real SOL change over the trade. Times are UTC.</p></div>
 <div id="bg-note"></div>
+<section class="card" id="bg-live"><p class="label eyebrow">Live · every second from the box</p><h2>Open trades, curves, completions</h2><p class="sub" id="bg-lsub">Waiting for the box's gradlive.py.</p>
+<div id="bg-open"></div>
+<h3 class="gl-h">Curves the sniper is watching</h3><p class="sub">Sorted by SOL left to complete (constant product + 1.25% fee est). Txns and volume come from reserve changes between 1 s reads, so trades inside the same second count as one. Holders / top 1 / top 10 / dev = % of supply without the curve's own account (top holders every 30 s, holder count every 2 min). Sniper = what grad_arm did with the curve in the last 24 h.</p><div class="scroll gl-sticky"><table id="bg-curves"></table></div>
+<h3 class="gl-h">Recent completions</h3><p class="sub">Watched curves seen completing, then the pump AMM pool appearing (= migrated; lag measured by 1 s reads). Newest first.</p><div class="scroll"><table id="bg-comps"></table></div></section>
 <div class="stats" id="bg-stats"></div>
 <section class="card"><p class="label eyebrow">Trades</p><h2>Trades</h2><p class="sub" id="bg-tsub">Newest first. Buy = the most our curve buy could cost (max SOL incl. slippage); Net % is of that. Mig = seconds from our buy landing to the bot's migration; After mig = slots from the migration to our sell landing. Hold-after = what the bag would have been worth that long after our sell vs what we sold it for (estimate, others' trades taken as they were).</p><div class="scroll"><table id="bg-trades"></table></div></section>
 <section class="card"><p class="label eyebrow">Migration to our sell</p><h2>P&amp;L if we had sold earlier</h2><p class="sub">Per trade: net SOL (and % of SOL put in) had we sold the whole bag at each mark after the bot's migration, priced into the pool's reserves then (boost included, pool fee at our real sell's rate, buy cost and tips as they were). Last column = our real sell. Summary = every trade sold at that mark. From box gradmarks.py.</p><div class="scroll"><table id="bg-msum"></table></div><div class="scroll"><table id="bg-marks"></table></div></section>
@@ -2250,7 +2269,29 @@ $("ipo-closed").innerHTML=c.length?'<tr><th class="l">Ticker</th><th class="l">E
 c.map(r=>`<tr><td class="l book">${esc(r.t)}${r.pre_start?" *":""}</td><td class="l mono">${r.entry_date}</td><td>${fmt(r.entry_px,2)}</td><td class="l mono">${r.exit_date}</td><td>${fmt(r.exit_px,2)}</td><td>${fmt(r.notional,0)}</td><td>${ipoP(r.net_b0)}</td><td>${ipoP(r.net_b5)}</td><td>${ipoP(r.net_real)}</td><td>${r.fee_avg==null?"-":fmt(r.fee_avg,2,"%")}</td><td>${ipoP(r.qqq_ret)}</td><td>${ipoP(r.hedged_b5)}</td><td>${ipoP(r.hedged_real)}</td><td class="${cls(r.pnl_b5_usd)}">${sgn(r.pnl_b5_usd,0,"")}</td><td class="${cls(r.pnl_hedged_b5_usd)}">${sgn(r.pnl_hedged_b5_usd,0,"")}</td></tr>`).join(""):'<tr><td class="muted">No closed shorts yet.</td></tr>';
 $("ipo-log").innerHTML=(I.log||[]).length?I.log.slice().reverse().map(l=>`<tr><td class="l mono">${esc(l)}</td></tr>`).join(""):'<tr><td class="muted">No syncs yet.</td></tr>'}
 /* 12-17 Hetzner box graduation ride sniper (boxgrad.feed) */
-function renderBoxgrad(){const B=S.boxgrad,ids=["bg-stats","bg-trades","bg-msum","bg-marks","bg-hold","bg-days","bg-skips","bg-events","bg-log"];
+/* 12-18 live card: box gradlive.py snapshot (~1 s): open trades, watched curves, completions */
+function spk(v,w,h){v=(v||[]).filter(x=>x!=null);if(v.length<2)return"";const lo=Math.min(...v),hi=Math.max(...v),r=hi-lo||1;
+const pts=v.map((y,i)=>(i*w/(v.length-1)).toFixed(1)+","+(h-1-(y-lo)*(h-2)/r).toFixed(1)).join(" ");
+return`<svg class="gl-spark" width="${w}" height="${h}" viewBox="0 0 ${w} ${h}" aria-hidden="true"><polyline fill="none" style="stroke:var(--${v[v.length-1]>=v[0]?"pos":"neg"});stroke-width:1.5" points="${pts}"/></svg>`}
+function glLinks(m){return m?`<span class="gl-lk"><a href="https://pump.fun/coin/${esc(m)}" target="_blank" rel="noopener">pump</a><a href="https://dexscreener.com/solana/${esc(m)}" target="_blank" rel="noopener">dex</a><a href="https://solscan.io/token/${esc(m)}" target="_blank" rel="noopener">scan</a></span>`:""}
+function glTok(r){return`<b>${esc(r.symbol||"?")}</b> <span class="muted">${esc((r.name||"").slice(0,18))}</span><br><span class="mono muted">${esc((r.mint||r.curve||"").slice(0,8))}</span> ${glLinks(r.mint)}`}
+function glSniper(c){const b=((S.boxgrad||{}).by_curve||{})[c];if(!b)return'<span class="muted">-</span>';
+return(b.fired.length?`<b>${esc(b.fired.join("+"))}</b>`:"")+(b.trade_net_sol!=null?` <span class="${cls(b.trade_net_sol)}">${sgn(b.trade_net_sol,4,"")}</span>`:"")+(b.skip?` <span class="muted" title="${esc(b.skip)}">skip: ${esc(b.skip.slice(0,28))}</span>`:"")}
+function renderGradLive(){const L=S.gradlive;if(!$("bg-live"))return;
+if(!L){$("bg-lsub").textContent="Waiting for the box's gradlive.py (start it on the box: it sends this card a snapshot every second).";["bg-open","bg-curves","bg-comps"].forEach(i=>$(i).innerHTML="");return}
+const age=Math.max(0,Date.now()/1000-(L.rx||0)),cf=L.cfg||{},sn=L.sniper;
+$("bg-lsub").innerHTML=`${age>10?`<span class="neg">updated ${agoStr(Math.round(age))} ago: gradlive.py may be down</span>`:`updated ${fmt(age,0)} s ago`} · sniper ${sn?(sn.fire?"<b>ARMED</b>":"dry"):'<span class="neg">not running</span>'} · fires at ≤ ${fmt(cf.complete_max_sol,2)} SOL left · prepped ≤ ${fmt(cf.prep_sol,1)} · skips curves under ${fmt(cf.min_curve_sol,0)} SOL at completion · SOL ${L.sol_usd?"$"+fmt(L.sol_usd,2):"-"}${Object.keys(L.hidden||{}).length?` · <span class="muted" title="${esc(Object.entries(L.hidden).map(([k,v])=>v+" "+k).join(", "))}">${Object.values(L.hidden).reduce((a,b)=>a+b,0)} watched curve(s) hidden (the sniper skips them)</span>`:""}${(L.errors||[]).length?` · <span class="muted" title="${esc(L.errors.join(" | "))}">${L.errors.length} read error(s)</span>`:""}`;
+const O=L.open||[];$("bg-open").innerHTML=O.length?O.map(o=>{const ph={curve:"on the curve (not complete)",frozen:"curve complete, waiting for the migration (frozen)",pool:"migrated: pool live"}[o.phase]||o.phase;
+return`<div class="gl-open"><p class="label eyebrow">Open trade · ${esc(ph)}</p><div>${glTok(o)}</div>
+<div style="display:flex;gap:18px;align-items:center;flex-wrap:wrap;margin-top:8px"><div class="big ${cls(o.pnl_sol)}">${o.pnl_sol==null?"-":sgn(o.pnl_sol,4," SOL")}</div><div class="big ${cls(o.pnl_pct)}" style="font-size:22px">${o.pnl_pct==null?"":sgn(o.pnl_pct,1)}</div>${spk(o.spark,220,44)}</div>
+<div class="gl-kv"><div>Cost<b>${o.cost_sol==null?"reading…":fmt(o.cost_sol,4)}</b></div><div>Value now<b>${o.value_sol==null?"-":fmt(o.value_sol,4)}</b></div><div>Tokens<b>${fmt(o.tokens/1e6,0)}</b></div><div>Since our buy<b>${o.since_buy_s==null?"-":fmt(o.since_buy_s,0)+" s"}</b></div><div>Since pool seen<b>${o.since_pool_s==null?"-":fmt(o.since_pool_s,0)+" s"}</b></div><div>Pool SOL<b>${o.pool_quote_sol==null?"-":fmt(o.pool_quote_sol,2)}${o.boost_sol?` <span class="muted">+${fmt(o.boost_sol,1)} boost</span>`:""}</b></div><div>Pool fee<b>${fmt(o.pool_fee_bps/100,2,"%")}</b><span class="muted">${esc(o.pool_fee_src||"")}</span></div></div>
+${(o.trades||[]).length?`<div class="scroll"><table><tr><th class="l">Pool trades (UTC)</th><th class="l">Side</th><th>SOL</th></tr>${o.trades.slice(0,10).map(x=>`<tr><td class="l mono">${when(x.t)}</td><td class="l ${x.side==="buy"?"pos":"neg"}">${x.side}</td><td>${fmt(x.sol,3)}</td></tr>`).join("")}</table></div>`:""}
+${(o.log||[]).length?`<pre style="white-space:pre-wrap;word-break:break-word;background:var(--sunken);padding:8px;font:500 11px/1.4 var(--mono);margin:8px 0 0">${esc(o.log.join("\n"))}</pre>`:""}
+<p class="muted" style="font-size:12px;margin:6px 0 0">Value = bag sold now: on the curve at its reserves (1.25% fee est), frozen = last curve price, pool = into the pool's reserves + boost at the pool fee shown. Cost = SOL the wallet paid in the tx that opened the token account (rent left out).</p></div>`}).join(""):'<p class="muted">No open trade.</p>';
+const C=L.curves||[],w=x=>x?`<span class="pos">${x.buys}</span>/<span class="neg">${x.sells}</span>`:"-",vol=x=>x?`<span class="pos">${fmt(x.buy_sol,2)}</span>/<span class="neg">${fmt(x.sell_sol,2)}</span>`:"-",pc=x=>x&&x.chg_pct!=null?`<span class="${cls(x.chg_pct)}">${sgn(x.chg_pct,1)}</span>`:"-";
+$("bg-curves").innerHTML=C.length?'<tr><th class="l">Token</th><th class="l">Status</th><th>SOL left</th><th class="l">Progress</th><th>Real SOL</th><th>At done</th><th>MCap</th><th>1m</th><th>5m</th><th>Txns 1m</th><th>Vol 1m</th><th>Txns 5m</th><th>Vol 5m</th><th>Last trade</th><th>Holders</th><th>Top 1</th><th>Top 10</th><th>Dev</th><th class="l">Flags</th><th class="l">Sniper</th><th class="l">Real SOL 10 min</th></tr>'+C.map(r=>`<tr><td class="l">${glTok(r)}</td><td class="l${/fire/.test(r.status)?" pos":/skip/.test(r.status)?" muted":""}">${esc(r.status)}</td><td><b>${fmt(r.sol_left,3)}</b></td><td class="l"><span class="gl-bar"><i style="width:${Math.min(100,Math.max(0,r.progress_pct))}%"></i></span>${fmt(r.progress_pct,1)}%</td><td>${fmt(r.real_sol,2)}</td><td>${fmt(r.sol_at_completion,1)}</td><td>${r.mcap_usd!=null?"$"+fmt(r.mcap_usd/1000,1)+"k":fmt(r.mcap_sol,0)+" SOL"}</td><td>${pc(r.m1)}</td><td>${pc(r.m5)}</td><td>${w(r.m1)}</td><td>${vol(r.m1)}</td><td>${w(r.m5)}</td><td>${vol(r.m5)}</td><td>${r.last_trade_s==null?"-":fmt(r.last_trade_s,0)+" s"}</td><td>${r.holders??"-"}</td><td>${r.top1_pct==null?"-":fmt(r.top1_pct,1,"%")}</td><td>${r.top10_pct==null?"-":fmt(r.top10_pct,1,"%")}</td><td>${r.dev_pct==null?"-":fmt(r.dev_pct,1,"%")}</td><td class="l">${esc((r.flags||[]).join(" "))||"-"}</td><td class="l">${glSniper(r.curve)}</td><td class="l">${spk(r.spark,110,24)}</td></tr>`).join(""):'<tr><td class="muted">No curves in the sniper\'s watch window right now.</td></tr>';
+const P=L.completions||[];$("bg-comps").innerHTML=P.length?'<tr><th class="l">Completed (UTC)</th><th class="l">Token</th><th>Real SOL</th><th class="l">Pool</th><th class="l">Sniper</th></tr>'+P.map(r=>`<tr><td class="l mono">${r.t_complete?when(r.t_complete):"-"}</td><td class="l mono">${esc(r.symbol||"")} ${esc((r.mint||r.curve||"").slice(0,8))} ${glLinks(r.mint)}</td><td>${r.real_sol==null?"-":fmt(r.real_sol,1)}</td><td class="l">${r.t_pool?`after ${fmt(r.lag_s,0)} s`:r.t_gave_up?'<span class="neg">no pool in 15 min</span>':'<span class="muted">waiting…</span>'}</td><td class="l">${glSniper(r.curve)}</td></tr>`).join(""):'<tr><td class="muted">No completions seen yet.</td></tr>'}
+function renderBoxgrad(){renderGradLive();const B=S.boxgrad,ids=["bg-stats","bg-trades","bg-msum","bg-marks","bg-hold","bg-days","bg-skips","bg-events","bg-log"];
 if(!B){$("bg-note").innerHTML='<p class="note">Waiting for the first sniper update.</p>';ids.forEach(i=>$(i).innerHTML="");return}
 const age=B.age_s==null?null:B.age_s+Math.max(0,Date.now()/1000-(S.boxgradAt||Date.now()/1000)),st=B.status||{},procs=st.procs||[];
 $("bg-note").innerHTML=!B.enabled?'<p class="note">Box ingest is off: set the TB_BOXDIP_TOKEN secret on the Supermeme app.</p>':B.last_seen==null?'<p class="note">Nothing received from the box yet: start gradship.py on the box.</p>':age>60?`<p class="note">Last heard from the box ${agoStr(Math.round(age))} ago (${when(B.last_seen)} UTC): the shipper may be down; the sniper itself may still be running.</p>`:"";
@@ -2725,7 +2766,7 @@ S.shortsEnabled=!!d.shorts_enabled;S.driftEnabled=!!d.drift_enabled;S.ipoEnabled
 es.addEventListener("shorts",e=>{S.shorts=JSON.parse(e.data);schedule()});
 es.addEventListener("drift",e=>{S.drift=JSON.parse(e.data);schedule()});
 es.addEventListener("ipo",e=>{S.ipo=JSON.parse(e.data);schedule()});
-es.addEventListener("boxdip",e=>{S.boxdip=JSON.parse(e.data);S.boxdipAt=Date.now()/1000;schedule()});es.addEventListener("boxgrad",e=>{S.boxgrad=JSON.parse(e.data);S.boxgradAt=Date.now()/1000;schedule()});
+es.addEventListener("boxdip",e=>{S.boxdip=JSON.parse(e.data);S.boxdipAt=Date.now()/1000;schedule()});es.addEventListener("boxgrad",e=>{S.boxgrad=JSON.parse(e.data);S.boxgradAt=Date.now()/1000;schedule()});es.addEventListener("gradlive",e=>{S.gradlive=JSON.parse(e.data);if(R.v==="boxgrad")renderGradLive()});
 es.addEventListener("market",e=>{S.market=JSON.parse(e.data);schedule()});
 es.addEventListener("wallets",e=>{S.wallets=JSON.parse(e.data);schedule()});
 es.addEventListener("pools",e=>{S.pools=JSON.parse(e.data);S.poolsAt=Date.now()/1000;schedule()});

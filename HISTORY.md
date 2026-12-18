@@ -2,9 +2,24 @@
 
 Full dated status history of this repo, moved verbatim out of CLAUDE.md on 2026-11-28 to keep CLAUDE.md small. Newest entries first. Add detailed entries here; keep only a short summary in CLAUDE.md "Current state".
 
+## 2026-12-18 ~06:40 UTC: Grad sniper live card, junk curves hidden
+
+- Jerome's first `gradlive.py once` on the box (11 watched curves, no read errors): five curves read real 0 SOL with top 1 at 105-129% and 1-3 holders, and KimchiBull read 40,987 SOL left / 727k 'SOL' real / $190M mcap. Real curves (VQX 80.8 SOL, 98.7%, 174 holders) were sane.
+- gradlive.py md5 99d27491: `curve_junk` leaves out watched curves the sniper skips anyway (SOL at completion < GRAD_MIN_CURVE_SOL, same rule as grad_arm), curves whose quote mint isn't WSOL and curves over 200 SOL at completion (non-standard reserves / decimals). They get no mint, metadata or holder reads (saves credits); the snapshot carries `hidden` {reason: count} and the card header shows the count with reasons on hover. Top holder % now divides by the mint account's real supply (read once per mint) and never shows over 100.
+- 1m / 5m txns, change and 'last trade' come from reserve changes between 1 s reads, so `once` (two reads 1.2 s apart) prints 0 / None by design; they fill in run mode. `once` now says so.
+- tests/test_gradlive.py: junk filter, top-holder cap, mint supply, hidden count in a tick.
+
 ## 2026-12-18 ~06:25 UTC: gradmiss.py = why the ride sniper didn't fire on each migration
 
 Jerome 06:20 UTC: 'there are 45 migrations that have gotten through now, we're missing a lot' (the minute line's `migs` counts every unique migrate message on the shred feed, network-wide, incl. failed / repeat / non-standard ones). `deploy/box-patches/gradmiss.py` (md5 7a06a10c, read-only, box, beside grad_arm.py) reads grad-events.jsonl (migration + verify rows) and grad-ride.jsonl since `--since HH:MM` (UTC today or epoch) and classes each migration: unverified / fail-repeat (verify cls) / small seed (< 1, 1-50, > 100 SOL) / REAL (seed 50-100). For each REAL one (RPC from env RPC): the migration tx's logs (pump curve Buy emitted while pump is on top of the program stack = buy + migrate in the SAME tx, unreachable), else `grad_arm.slot_position` -> the completing tx and its curve SOL in (curve lamports + curve-owned WSOL) = final buy size, slot gap to the migration; our side from the ride rows (complete push garm_ws_lag, seen open first_push_slot < ws_slot, garm_shred_mig, any garm / garm_trade fire). Verdicts: FIRED / same tx / jump > `--window` 1.0 SOL / MISS (final buy <= window and we didn't fire) / unknown; summary = class + verdict counts + final-buy size distribution. Checkpoints one row per real migration to gradmiss.jsonl (rerun skips; chain errors retried). `--no-chain` = class counts only. Results pending.
+
+## 2026-12-18 ~06:30 UTC: Grad sniper tab, live card (watched curves, open trades, completions)
+
+Jerome (05:45): "add a curves, watching and live section to the dashboard a la dexscreener where we can see all of the relevant information to us as well as live stats on open trades"; answers: one section, only the curves the sniper tracks, all columns (incl. holders, top holder %, creator), refresh like dexscreener, no candles, recent completions yes, phone first.
+
+- Box `deploy/box-patches/gradlive.py` (md5 ded3fcf3, read-only, own process): every 1 s one snapshot POSTed to supermeme `/api/boxgrad/live` (Dip book token). Curves from grad-watched.txt read in one getMultipleAccounts per tick; trades and volume counted from reserve changes between reads (approximate: same-second trades merge). Top holders every 30 s, holder count every 2 min (getProgramAccounts on the mint: Helius credit cost unverified, the per-minute log line counts every call). Open trade = pump token bag in the sniper wallet; cost from the tx that opened the token account; value on curve / frozen / pool with the boost and the median pool fee of our past sells. Completions checkpointed to grad-completions.jsonl.
+- Supermeme: `boxgrad.live_ingest` / `live()` (memory only), SSE `gradlive`, stream tick 1 s, card at the top of #/grad; `feed()` `by_curve` joins what the sniper did per curve.
+- Not yet run against the box: holder count / getAsset / getProgramAccounts on Helius unverified; mint lookup copies grad_arm._prep's PDA check. Checked: tests/test_gradlive.py (fake RPC through completion, migration, pool trade, sell, restart), Playwright 390 px (no JS errors, width 390) and 1300 px.
 
 ## 2026-12-18 ~05:15 UTC: ride STOP LOSS replaces the TP (60 s hold, SL 20%, no TP)
 
