@@ -2,6 +2,13 @@
 
 Full dated status history of this repo, moved verbatim out of CLAUDE.md on 2026-11-28 to keep CLAUDE.md small. Newest entries first. Add detailed entries here; keep only a short summary in CLAUDE.md "Current state".
 
+## 2026-12-18 ~06:40 UTC: Grad sniper live card, junk curves hidden
+
+- Jerome's first `gradlive.py once` on the box (11 watched curves, no read errors): five curves read real 0 SOL with top 1 at 105-129% and 1-3 holders, and KimchiBull read 40,987 SOL left / 727k 'SOL' real / $190M mcap. Real curves (VQX 80.8 SOL, 98.7%, 174 holders) were sane.
+- gradlive.py md5 99d27491: `curve_junk` leaves out watched curves the sniper skips anyway (SOL at completion < GRAD_MIN_CURVE_SOL, same rule as grad_arm), curves whose quote mint isn't WSOL and curves over 200 SOL at completion (non-standard reserves / decimals). They get no mint, metadata or holder reads (saves credits); the snapshot carries `hidden` {reason: count} and the card header shows the count with reasons on hover. Top holder % now divides by the mint account's real supply (read once per mint) and never shows over 100.
+- 1m / 5m txns, change and 'last trade' come from reserve changes between 1 s reads, so `once` (two reads 1.2 s apart) prints 0 / None by design; they fill in run mode. `once` now says so.
+- tests/test_gradlive.py: junk filter, top-holder cap, mint supply, hidden count in a tick.
+
 ## 2026-12-18 ~06:30 UTC: Grad sniper tab, live card (watched curves, open trades, completions)
 
 Jerome (05:45): "add a curves, watching and live section to the dashboard a la dexscreener where we can see all of the relevant information to us as well as live stats on open trades"; answers: one section, only the curves the sniper tracks, all columns (incl. holders, top holder %, creator), refresh like dexscreener, no candles, recent completions yes, phone first.

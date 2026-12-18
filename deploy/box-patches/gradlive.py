@@ -71,6 +71,7 @@ SPARK_EVERY_S = 5.0
 SPARK_N = 120                 # 10 minutes of real SOL per curve
 HIST_S = 330.0                # reserve history kept per curve (5 min windows)
 MAX_CURVES = 60
+MAX_SANE_SOL = 200.0          # a standard curve completes at ~85 SOL; far above = non-standard quote / decimals
 CURVE_FEE_BPS = 125           # estimate (protocol + creator), as grad_arm.CURVE_FEE_BPS
 POOL_FEE_BPS_DEFAULT = 125    # estimate when grad-marks.jsonl has no real sells yet
 INIT_REAL_TOKEN = 793_100_000_000_000     # standard pump curve: 793.1M tokens (6 decimals) sold on the curve
@@ -147,13 +148,33 @@ class Hist:
                 "chg_pct": round(chg, 2) if chg is not None else None}
 
 
+def curve_junk(c, cfg):
+    """Why the card leaves a watched curve out (None = show it). Same SOL-at-completion skip as grad_arm
+    (GRAD_MIN_CURVE_SOL), plus curves that can't be a normal SOL curve (Jerome's first run 12-18: real 0 SOL
+    curves with top holder > 100%, and KimchiBull at 727k 'SOL' / $190M mcap)."""
+    q = c.get("quote_mint")
+    if q and q != gc.WSOL:
+        return "quote not SOL"
+    at_done = (c["real_quote"] + gc.complete_cost(c, CURVE_FEE_BPS)["lamports"]) / 1e9
+    if at_done > MAX_SANE_SOL:
+        return "non-standard reserves"
+    if at_done < cfg["min_curve_sol"]:
+        return "< %.0f SOL at completion" % cfg["min_curve_sol"]
+    return None
+
+
+def mint_supply(raw):
+    """SPL mint account supply (u64 at 36), None if not a mint."""
+    return int.from_bytes(raw[36:44], "little") if raw and len(raw) >= 82 else None
+
+
 def curve_view(curve, c, h, t, cfg, sol_usd=None, meta=None, holders=None):
     """One row of the curves table."""
     left = complete_sol(c)
     real = c["real_quote"] / 1e9
     lam = gc.complete_cost(c, CURVE_FEE_BPS)["lamports"] / 1e9
     px = price_sol(c)
-    supply = (c.get("total_supply") or 10 ** 15) / 1e6
+    supply = ((meta or {}).get("supply") or c.get("total_supply") or 10 ** 15) / 1e6
     mcap = px * supply if px else None
     at_done = real + lam
     w1, w5 = h.window(t, 60), h.window(t, 300)
@@ -191,7 +212,7 @@ def top_holders(largest, supply_raw, exclude, dev_acct):
     dev = sum(a for (k, a) in rows if k == dev_acct)
     rows = [a for (k, a) in rows if k not in exclude and a > 0]
     rows.sort(reverse=True)
-    s = supply_raw or 10 ** 15
+    s = max(supply_raw or 10 ** 15, sum(rows[:20]) + dev, 1)   # never over 100%
     return {"top1_pct": round(100 * rows[0] / s, 2) if rows else 0.0,
             "top10_pct": round(100 * sum(rows[:10]) / s, 2), "dev_pct": round(100 * dev / s, 2)}
 
@@ -417,7 +438,9 @@ class Live:
         if t - h.get("top_ts", 0) >= TOP_S:
             h["top_ts"] = t                              # set first: a failing read waits TOP_S too
             res = self.rpc("getTokenLargestAccounts", [m["mint"], {"commitment": "confirmed"}]) or {}
-            h.update(top_holders(res.get("value"), c.get("total_supply"), {m.get("curve_acct")}, m.get("creator_acct")))
+            if not m.get("supply"):
+                m["supply"] = mint_supply(accounts(self.rpc, [m["mint"]]).get(m["mint"]))
+            h.update(top_holders(res.get("value"), m.get("supply") or c.get("total_supply"), {m.get("curve_acct")}, m.get("creator_acct")))
         if t - h.get("holders_ts", 0) >= HOLDERS_S:
             h["holders_ts"] = t
             filt = [{"memcmp": {"offset": 0, "bytes": m["mint"]}}]
@@ -523,10 +546,17 @@ class Live:
             m = self.meta.get(c) or {}
             pools += [m.get("pool"), m.get("pool_base"), m.get("pool_quote")]
         raw = accounts(self.rpc, keys + pools)
-        rows = []
+        rows, hidden = [], collections.Counter()
+        watched = set(self.watched())
         for curve in list(self.seen):
             cst = parse_curve(raw.get(curve))
             if not cst:
+                continue
+            why = curve_junk(cst, cfg)
+            if why and curve not in bag_curves:
+                if curve in watched:
+                    hidden[why] += 1
+                self.state[curve] = cst              # no mint / holder / metadata reads for these
                 continue
             prev = self.state.get(curve)
             self.state[curve] = cst
@@ -546,7 +576,7 @@ class Live:
                 hold = self._holders(curve, cst, m, t)
             except Exception as e:  # noqa: BLE001
                 self.errors.append("holders %s: %r" % (curve[:8], e))
-            if not cst["complete"] and curve in set(self.watched()):
+            if not cst["complete"] and curve in watched:
                 rows.append(curve_view(curve, cst, h, t, cfg, self.sol_usd, m, hold))
         # completed curves: the pool appearing = migrated
         for curve in list(self.comps_pending()):
@@ -567,7 +597,7 @@ class Live:
         calls = dict(self.rpc.calls)
         return {"v": 1, "box_ts": t, "tick_s": TICK_S, "sol_usd": self.sol_usd, "cfg": cfg,
                 "sniper": {"pid": ps["pid"], "fire": ps["fire"]} if ps else None, "wallet": self.wallet,
-                "curves": rows, "open": opens, "completions": comps, "pool_fee": self.pool_fee[1],
+                "curves": rows, "hidden": dict(hidden), "open": opens, "completions": comps, "pool_fee": self.pool_fee[1],
                 "calls_total": dict(self.rpc.total), "calls": calls, "errors": list(self.errors)}
 
     def comps_pending(self):
@@ -673,8 +703,10 @@ def main(argv=None):  # pragma: no cover - box I/O
         live.tick()
         time.sleep(1.2)
         s = live.tick()
-        print("rpc key from %s | sniper %s | curves %d | open %d | completions %d | SOL/USD %s | pool fee %s" % (
-            envk, s["sniper"], len(s["curves"]), len(s["open"]), len(s["completions"]), s["sol_usd"], s["pool_fee"]))
+        print("rpc key from %s | sniper %s | curves %d | hidden %s | open %d | completions %d | SOL/USD %s | pool fee %s" % (
+            envk, s["sniper"], len(s["curves"]), s["hidden"] or 0, len(s["open"]), len(s["completions"]),
+            s["sol_usd"], s["pool_fee"]))
+        print("  (1m / 5m txns, change and 'last' need reads over time: they stay 0 / None here and fill in run mode)")
         for r in s["curves"][:15]:
             print("  %-10s %-8s left %7.3f SOL real %6.2f prog %5.1f%% mcap $%s 1m b%d/s%d 5m b%d/s%d last %ss "
                   "top1 %s%% top10 %s%% dev %s%% holders %s | %s" % (

@@ -164,3 +164,34 @@ def test_live_ingest_and_by_curve(tmp_path, monkeypatch):
     assert boxgrad.ingest(d, "tok", body, now=1000.0)[0] == 200
     f = boxgrad.feed(d, now=1100.0)
     assert f["by_curve"]["C1"]["fired"] == ["ride"] and f["by_curve"]["C2"]["skip"].startswith("curve too small")
+
+
+def test_gradlive_hides_junk_curves_and_caps_top_holder(tmp_path, monkeypatch):
+    """12-18 Jerome's first box run: 0 SOL curves with top 1 > 100% and a 727k 'SOL' curve showed in the table."""
+    gl = _load()
+    cfg = gl.sniper_cfg({})
+    ok = gl.parse_curve(curve_raw(300 * 10 ** 12, 100 * 10 ** 9, 2 * 10 ** 12, 80 * 10 ** 9))
+    assert gl.curve_junk(ok, cfg) is None
+    empty = gl.parse_curve(curve_raw(1073 * 10 ** 12, 30 * 10 ** 9, 500 * 10 ** 12, 0))
+    assert gl.curve_junk(empty, cfg).startswith("< 60")
+    huge = gl.parse_curve(curve_raw(300 * 10 ** 12, 800_000 * 10 ** 9, 2 * 10 ** 12, 727_242 * 10 ** 9))
+    assert gl.curve_junk(huge, cfg) == "non-standard reserves"
+    # top 1 never over 100%, even when the supply passed in is too small
+    th = gl.top_holders([{"address": "a", "amount": "130"}, {"address": "b", "amount": "10"}], 100, set(), None)
+    assert th["top1_pct"] <= 100 and th["top10_pct"] <= 100
+    assert gl.mint_supply(bytes(36) + (777).to_bytes(8, "little") + bytes(38)) == 777
+    # in a tick: the junk curve is counted under hidden and gets no mint / holder reads
+    curve = cp.pda([b"bonding-curve", cp.key(MINT)], gc.PUMP)
+    junk = "Junk111111111111111111111111111111111111111"
+    (tmp_path / "grad-watched.txt").write_text(curve + "\n" + junk + "\n")
+    monkeypatch.setattr(gl, "sniper_proc", lambda: None)
+    rpc = FakeRpc(gl, curve)
+    rpc.acc[curve] = curve_raw(300 * 10 ** 12, 100 * 10 ** 9, 2 * 10 ** 12, 80 * 10 ** 9)
+    rpc.acc[junk] = curve_raw(1073 * 10 ** 12, 30 * 10 ** 9, 500 * 10 ** 12, 0)
+    rpc.acc[MINT] = bytes(36) + (10 ** 15 // 2).to_bytes(8, "little") + bytes(38)   # real mint supply 500M
+    live = gl.Live(rpc, str(tmp_path), wallet=WALLET, now=lambda: 1000.0)
+    monkeypatch.setattr(live, "_usd", lambda t: None)
+    s = live.tick()
+    assert [r["curve"] for r in s["curves"]] == [curve]
+    assert s["hidden"] == {"< 60 SOL at completion": 1}
+    assert s["curves"][0]["top1_pct"] == 10.0          # 50M of the mint's real 500M supply (curve field says 1B)
