@@ -234,7 +234,7 @@ def hold_sweep(base, timing, fx, S=5.0, fee_bps=125.0, fixed=0.01, tip=0.01, tok
 
 # ------------------------------------------------------------------------------ TP / fixed-hold grid (12-18)
 GRID_FIXED = (12, 25, 38, 50, 75, 112, 150, 225, 300)      # slots: ~5/10/15/20/30/45/60/90/120 s
-GRID_TP = (0.10, 0.20, 0.30, 0.50, 1.00)
+GRID_TP = (0.10, 0.15, 0.20, 0.30, 0.40, 0.50, 0.75, 1.00)
 GRID_BACKSTOP = (75, 150, 300)                             # slots: ~30/60/120 s
 
 
@@ -271,9 +271,147 @@ def flow_paths(paths, pools=None, seed_lo=50.0, seed_hi=100.0, tok_lo=1.9e8, tok
                 C = rows[0][1]
                 out[pool] = {"C": C, "e0": (X0, Y0), "span_s": max(float(x[0] or 0) for x in rows),
                              "t0": (r.get("rec") or {}).get("create_ts") or r.get("create_ts") or 0,
-                             "path": [(x[1] - C, x[6], x[5]) for x in rows]}
+                             "path": [(x[1] - C, x[6], x[5]) for x in rows],
+                             "deltas": [(x[4] or 0.0, x[3] or 0.0) for x in rows]}
     flow_paths.skip = skip
     return out
+
+
+BIG_SOL = 5.0
+REPLAY_FEE = 0.0125
+
+
+def big_row(fp, big_sol=BIG_SOL):
+    """Index of the big first buy right behind the migration: first row after the migration tx, in slot C or C+1,
+    putting >= big_sol SOL into the pool."""
+    for i in range(1, len(fp["path"])):
+        if fp["path"][i][0] > 1:
+            return None
+        if fp["deltas"][i][0] >= big_sol:
+            return i
+    return None
+
+
+def replay_path(fp, V, big_i=None, big_to=None):
+    """Rebuild a pool's path from its trades instead of its saved reserves (12-18, Jerome: 'you assumed no big buys
+    come'): from the opening reserves, every later buy keeps its SOL in and gets tokens from constant product on
+    (vault + boost); every sell keeps its tokens in and gets SOL out; the big buy at big_i is dropped (big_to 0) or
+    resized to big_to SOL. big_i None = replay unchanged (drift check vs the real path). Others' trades are taken as
+    they were: nobody reacts to the missing / smaller buy (an assumption)."""
+    d0, X, Y = fp["path"][0]
+    out = [(d0, X, Y)]
+    for i in range(1, len(fp["path"])):
+        d = fp["path"][i][0]
+        dq, dy = fp["deltas"][i]
+        if big_i is not None and i == big_i:
+            if not big_to:
+                out.append((d, X, Y))
+                continue
+            dq, dy = big_to, -1.0
+        k = (X + V) * Y
+        if dq > 0 and dy < 0:                       # buy: SOL in, tokens out
+            X = X + dq
+            Y = k / (X + V - dq * REPLAY_FEE)
+        elif dq < 0 and dy > 0:                     # sell: tokens in, SOL out
+            Y = Y + dy
+            X = max(0.0, k / (Y - dy * REPLAY_FEE) - V)
+        elif dq or dy:                              # same-sign change (LP add / remove): scale both sides
+            X, Y = max(0.0, X + dq), max(1.0, Y + dy)
+        out.append((d, X, Y))
+    return out
+
+
+def scenarios(base, timing, fps, S=1.0, fee_bps=125.0, fixed=0.01, tip=0.01, tok_lo=1.9e8, tok_hi=2.2e8,
+              delay=1, caps=(10.0,), big_sol=BIG_SOL):
+    """Jerome 12-18 ('now you've overcooked it assuming that no big buys come'): in ride a bot still migrates
+    after our completion and a big buyer can resend its buy. Floor / middle / ceiling at the same rules:
+    FLOOR = REALISTIC pools (own/none + lookup err + no buy) as they traded; then the SAME-BUNDLE pools as they
+    traded (CEILING), with their big buy moved to the slot after the migration (SHIFT +1), resized to each cap
+    (CAP x, replayed), and dropped (NONE, replayed). Replays are checked against the real path first (drift)."""
+    rows = [b for b in base.values() if b.get("e0") and b["e0"][0] > 1 and tok_lo <= (b["e0"][1] or 0) <= tok_hi
+            and b["pool"] in fps]
+    rows.sort(key=lambda b: b.get("t0") or 0)
+    tc = curve_tokens(S, fee_bps)
+    V_of = lambda b: max(0.0, REAL_END - b["e0"][0])
+    real = {"big buy own bundle / none", "no first buy", "bundle lookup error"}
+    floor = [b for b in rows if bundle_kind(timing.get(b["pool"])) in real]
+    same = [b for b in rows if bundle_kind(timing.get(b["pool"])) == "big buy SAME bundle as migration"]
+    found = [(b, big_row(fps[b["pool"]], big_sol)) for b in same]
+    miss = sum(1 for _, i in found if i is None)
+    found = [(b, i) for b, i in found if i is not None]
+    print(f"\n\n######## FLOOR / MIDDLE / CEILING, {S:g} SOL completion buy, VAULT + BOOST")
+    print(f"  floor pools {len(floor)} (REALISTIC); same-bundle pools {len(same)}, big buy row found in "
+          f"{len(found)} (>= {big_sol:g} SOL in slot C / C+1 after the migration; not found {miss})")
+    if found:
+        sz = sorted(fps[b["pool"]]["deltas"][i][0] for b, i in found)
+        print(f"  their big buy SOL: median {statistics.median(sz):.1f}, p25 {sz[len(sz) // 4]:.1f}, "
+              f"p75 {sz[3 * len(sz) // 4]:.1f}, max {sz[-1]:.1f}")
+    # drift: unchanged replay vs the real path, bag value at fixed holds
+    dr = []
+    for b, _i in found:
+        fp = fps[b["pool"]]
+        rp = dict(fp, path=replay_path(fp, V_of(b)))
+        for h in GRID_FIXED:
+            a = grid_trade(fp, tc, S, V_of(b), h, fixed=fixed, tip=tip)
+            c = grid_trade(rp, tc, S, V_of(b), h, fixed=fixed, tip=tip)
+            if a is not None and c is not None:
+                dr.append(abs(a - c))
+    if dr:
+        dr.sort()
+        print(f"  REPLAY CHECK (unchanged replay vs real path, same pools x holds): median |diff| "
+              f"{100 * statistics.median(dr):.2f} pts, p90 {100 * dr[int(0.9 * len(dr))]:.2f} pts, n {len(dr)}"
+              f"  (small = the replay is trustworthy for the NONE / CAP rows)")
+    cols = [("FLOOR realistic", [(fps[b["pool"]], V_of(b)) for b in floor])]
+    shifted = []
+    for b, i in found:
+        fp = fps[b["pool"]]
+        p = [(1 if (j >= i and d == 0) else d, X, Y) for j, (d, X, Y) in enumerate(fp["path"])]
+        shifted.append((dict(fp, path=p), V_of(b)))
+    cols.append(("NONE (buy dropped)", [(dict(fps[b["pool"]], path=replay_path(fps[b["pool"]], V_of(b), i, 0)),
+                                         V_of(b)) for b, i in found]))
+    for c in caps:
+        cols.append((f"CAP {c:g} SOL", [(dict(fps[b["pool"]], path=replay_path(
+            fps[b["pool"]], V_of(b), i, min(c, fps[b["pool"]]["deltas"][i][0]))), V_of(b)) for b, i in found]))
+    cols.append(("SHIFT +1 slot", shifted))
+    cols.append(("CEILING as is", [(fps[b["pool"]], V_of(b)) for b, _i in found]))
+    rules = [(f"fixed {h * SLOT_S:4.0f} s", h, None) for h in GRID_FIXED]
+    rules += [(f"TP+{100 * t:3.0f}% bs {bs * SLOT_S:3.0f}s", bs, t) for bs in GRID_BACKSTOP for t in GRID_TP]
+    print("  cell = median / mean % (win %), n per column in the header; same TP fill rule as the grid")
+    print(f"  {'rule':22s} " + " ".join(f"{name + ' n' + str(len(items)):>25s}" for name, items in cols))
+    for name, h, t in rules:
+        cells = []
+        for _cn, items in cols:
+            rs = [r for r in (grid_trade(fp, tc, S, V, h, tp=t, delay=delay, fixed=fixed, tip=tip)
+                              for fp, V in items) if r is not None]
+            if len(rs) < 3:
+                cells.append(f"{'n ' + str(len(rs)):>25s}")
+                continue
+            cells.append(f"{100 * statistics.median(rs):+7.1f} /{100 * statistics.mean(rs):+7.1f} "
+                         f"({100 * sum(x > 0 for x in rs) / len(rs):3.0f}%)".rjust(25))
+        print(f"  {name:22s} " + " ".join(cells))
+    # 12-18 Jerome: 'where should the TP sit to give the maximum risk v return' -> rank every rule per column
+    print("\n  BEST RULES per column, ranked by risk v return = mean / stdev of the trade return "
+          "(p10 = worst-10% trade, the risk side); in-sample, so read the top few, not the single winner")
+    for cn, items in cols:
+        ranked = []
+        for name, h, t in rules:
+            rs = [r for r in (grid_trade(fp, tc, S, V, h, tp=t, delay=delay, fixed=fixed, tip=tip)
+                              for fp, V in items) if r is not None]
+            if len(rs) < 5:
+                continue
+            sd = statistics.pstdev(rs) or 1e-9
+            srt = sorted(rs)
+            ranked.append((statistics.mean(rs) / sd, name, statistics.mean(rs), statistics.median(rs),
+                           srt[len(srt) // 10], len(rs)))
+        ranked.sort(reverse=True)
+        print(f"   [{cn}]")
+        for sc, name, mn, md, p10, n in ranked[:5]:
+            print(f"     {name:22s} mean/sd {sc:+6.2f}  mean {100 * mn:+7.1f}%  median {100 * md:+7.1f}%  "
+                  f"p10 {100 * p10:+7.1f}%  SOL/tr {S * mn:+6.3f}  n {n}")
+    print("  SHIFT +1 = the big buy lands one slot after the migration instead of in its bundle; our sale always "
+          "comes after the migration, so it differs from CEILING only for sales in slot C / C+1. NONE / CAP rows "
+          "assume the other traders do what they did. The truth for ride sits between NONE and CEILING; live rides "
+          "tell which way (box grad-ride.jsonl).")
 
 
 def _state_at(path, d):
@@ -500,6 +638,7 @@ def main(argv=None):
     ap.add_argument("--grid-all", action="store_true", help="with --tp-grid: also every real migration in the flows "
                     "file with no bundle split (what tpstudy --grad2 read)")
     ap.add_argument("--delay", type=int, default=1, help="TP fill slot = trigger slot + this")
+    ap.add_argument("--caps", default="10", help="with --tp-grid: big-buy sizes (SOL) for the CAP replay columns")
     a = ap.parse_args(argv)
     base, timing = load(a.base), load(a.timing)
     if a.bundles:
@@ -514,6 +653,8 @@ def main(argv=None):
         allf = flow_paths(a.flows, None) if a.grid_all else None
         for S in [float(x) for x in a.sizes.split(",")]:
             tp_grid(base, timing, fx, fps, S, a.curve_fee_bps, a.fixed_sol, a.tip_sol, delay=a.delay, all_fps=allf)
+            scenarios(base, timing, fps, S, a.curve_fee_bps, a.fixed_sol, a.tip_sol, delay=a.delay,
+                      caps=[float(x) for x in a.caps.split(",") if x])
         return
     fx = flow_exits(a.flows, set(base), holds) if a.flows else {}
     mins = [float(x) for x in a.hold_min.split(",") if x]
