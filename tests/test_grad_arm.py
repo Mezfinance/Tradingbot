@@ -998,7 +998,7 @@ def test_tp_value():
 def test_ride_tp_hit_sells_early(tmp_path, monkeypatch):
     """12-18 Jerome: TP +20% during the 120 s hold after a bot's migration -> sell the moment the bag reaches it."""
     p, http, routes, mint, bal = _ride_armed(tmp_path, monkeypatch)
-    p.ride_hold_s, p.ride_tp_pct, p.ride_tp_poll_s = 120.0, 20.0, 0.0
+    p.ride_hold_s, p.ride_tp_pct, p.ride_tp_poll_s, p.ride_sl_pct = 120.0, 20.0, 0.0, 0.0
     p._ride_cost = lambda bal0, acct: 1_000_000_000
     reads = {"n": 0}
 
@@ -1017,7 +1017,7 @@ def test_ride_tp_hit_sells_early(tmp_path, monkeypatch):
 
 def test_ride_tp_not_hit_backstop(tmp_path, monkeypatch):
     p, http, routes, mint, bal = _ride_armed(tmp_path, monkeypatch)
-    p.ride_hold_s, p.ride_tp_pct, p.ride_tp_poll_s = 0.0001, 20.0, 0.0
+    p.ride_hold_s, p.ride_tp_pct, p.ride_tp_poll_s, p.ride_sl_pct = 0.0001, 20.0, 0.0, 0.0
     p._ride_cost = lambda bal0, acct: 10 ** 15
     p._ride_tp_read = lambda info: {"slot": 30, "base": 10 ** 14, "quote": 60 * 10 ** 9, "vq": 0}
     curve = ga.curve_of(mint)
@@ -1025,3 +1025,36 @@ def test_ride_tp_not_hit_backstop(tmp_path, monkeypatch):
     p.handle({"slot": 9, "curve": curve, "raw": _curve_raw(10 ** 11, 84 * 10 ** 9)}, None)
     t = _rows(tmp_path, "garm_trade")[-1]
     assert t["exit"] == "hold_backstop" and not t["tp"]["hit"] and t["tp"]["reads"] >= 1
+
+
+def test_ride_sl_hit_sells_early(tmp_path, monkeypatch):
+    """12-18 Jerome: no TP, 60 s hold, 20% SL -> sell the moment the bag is down 20% vs buy cost."""
+    p, http, routes, mint, bal = _ride_armed(tmp_path, monkeypatch)
+    assert ga.RIDE_TP_PCT == 0 and ga.RIDE_SL_PCT == 20
+    p.ride_hold_s, p.ride_tp_pct, p.ride_sl_pct, p.ride_tp_poll_s = 60.0, 0.0, 20.0, 0.0
+    p._ride_cost = lambda bal0, acct: 1_000_000_000
+    reads = {"n": 0}
+
+    def rd(info):
+        reads["n"] += 1   # bag ~7M into 10M base: quote 2.6e9 -> ~+5% (no exit), then 1.5e9 -> ~-40% (SL)
+        q = 26 * 10 ** 8 if reads["n"] < 4 else 15 * 10 ** 8
+        return {"slot": 40 + reads["n"], "base": 10 ** 7, "quote": q, "vq": 0}
+    p._ride_tp_read = rd
+    curve = ga.curve_of(mint)
+    p.migs[curve] = {"t": 0.0, "slot": 11, "pos": 3, "payer": "B", "ms": 5, "by": "shred"}
+    p.handle({"slot": 9, "curve": curve, "raw": _curve_raw(10 ** 11, 84 * 10 ** 9)}, None)
+    t = _rows(tmp_path, "garm_trade")[-1]
+    assert t["exit"] == "sl" and t["tp"]["which"] == "sl" and t["tp"]["reads"] == 4 and t["tp"]["hit_slot"] == 44
+    assert t["tp"]["hit_pct"] <= -20 and t["sell"]["sold_by"] == "fanout"
+
+
+def test_ride_sl_not_hit_sells_at_hold_end(tmp_path, monkeypatch):
+    p, http, routes, mint, bal = _ride_armed(tmp_path, monkeypatch)
+    p.ride_hold_s, p.ride_tp_pct, p.ride_sl_pct, p.ride_tp_poll_s = 0.0001, 0.0, 20.0, 0.0
+    p._ride_cost = lambda bal0, acct: 10 ** 9
+    p._ride_tp_read = lambda info: {"slot": 30, "base": 10 ** 7, "quote": 10 ** 12, "vq": 0}   # bag way up, no TP
+    curve = ga.curve_of(mint)
+    p.migs[curve] = {"t": 0.0, "slot": 11, "pos": 3, "payer": "B", "ms": 5, "by": "shred"}
+    p.handle({"slot": 9, "curve": curve, "raw": _curve_raw(10 ** 11, 84 * 10 ** 9)}, None)
+    t = _rows(tmp_path, "garm_trade")[-1]
+    assert t["exit"] == "hold_backstop" and not t["tp"]["hit"] and t["tp"]["best_pct"] > 20

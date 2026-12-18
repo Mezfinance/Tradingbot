@@ -131,8 +131,12 @@ RIDE_WAIT_S = 180.0
 RIDE_HOLD_S = 0.0
 # 12-18 Jerome (TP grid: floor TP +20% / 120 s best, median +2.5%; [all] top median): during the hold after a BOT's
 # migration, sell the moment the bag's value (sold into vault + boost reserves at the pool fee) reaches our buy cost
-# x (1 + TP); else sell at GRAD_RIDE_HOLD_S. Default 20 (only active when GRAD_RIDE_HOLD_S > 0); 0 = off. Pool vaults + pool account read every RIDE_TP_POLL_S.
-RIDE_TP_PCT = 20.0
+# x (1 + TP); else sell at GRAD_RIDE_HOLD_S. 0 = off. Pool vaults + pool account read every RIDE_TP_POLL_S.
+# 12-18 05:10 Jerome: 'not into the 20% take profit', 'target 1 minute hold with a 20% SL', 'no TP' -> TP default 0,
+# STOP LOSS default 20: during the hold, sell the moment the bag's value <= buy cost x (1 - SL). Both only act with
+# GRAD_RIDE_HOLD_S > 0 (Jerome's run: GRAD_RIDE_HOLD_S=60).
+RIDE_TP_PCT = 0.0
+RIDE_SL_PCT = 20.0
 RIDE_TP_POLL_S = 0.15
 RIDE_SELL_MAX_S = 20.0         # fan-out sell: resend 50 ms, fresh tx + Jito each new slot at 2x fee (cap 8x)
 RIDE_CRANK_MAX_S = 30.0        # self-crank bundle resent each slot for this long, then plain fan-out sells
@@ -538,6 +542,7 @@ class Arm(gp.GradProbe):
         self.ride_wait_s, self.ride_sell_max_s, self.ride_crank_max_s = RIDE_WAIT_S, RIDE_SELL_MAX_S, RIDE_CRANK_MAX_S
         self.ride_hold_s = RIDE_HOLD_S
         self.ride_tp_pct, self.ride_tp_poll_s = RIDE_TP_PCT, RIDE_TP_POLL_S
+        self.ride_sl_pct = RIDE_SL_PCT
         self.ride_min_sol = RIDE_MIN_SOL
         return self
 
@@ -1925,12 +1930,13 @@ class Arm(gp.GradProbe):
                 "quote": token_amount(raw[1]), "vq": gc_pool_virtual_quote(raw[2]) or 0}
 
     def _ride_tp_watch(self, info, rec, tokens, cost_lam, limit_s):
-        """12-18 Jerome TP: poll the pool until the bag is worth cost x (1 + TP) or limit_s passes.
-        Returns the TP row (hit True/False, best / last %, reads, s_to_hit)."""
-        t0, tp = self.clock(), self.ride_tp_pct
+        """12-18 Jerome TP / SL: poll the pool until the bag is worth >= cost x (1 + TP) (TP > 0) or
+        <= cost x (1 - SL) (SL > 0), or limit_s passes. Returns the row (hit True/False, which 'tp'/'sl',
+        best / worst / last %, reads, s_to_hit)."""
+        t0, tp, sl = self.clock(), self.ride_tp_pct, self.ride_sl_pct
         fee = info["st"]["fee_bps"]
-        out = {"tp_pct": tp, "cost_sol": round(cost_lam / 1e9, 6), "hit": False, "reads": 0, "errors": 0,
-               "best_pct": None, "last_pct": None}
+        out = {"tp_pct": tp, "sl_pct": sl, "cost_sol": round(cost_lam / 1e9, 6), "hit": False, "reads": 0,
+               "errors": 0, "best_pct": None, "worst_pct": None, "last_pct": None}
         while True:
             el = self.clock() - t0
             try:
@@ -1941,8 +1947,11 @@ class Arm(gp.GradProbe):
                     out["last_pct"] = round(pct, 2)
                     if out["best_pct"] is None or pct > out["best_pct"]:
                         out.update(best_pct=round(pct, 2), best_s=round(el, 2))
-                    if pct >= tp:
-                        out.update(hit=True, s_to_hit=round(el, 3), hit_slot=st["slot"], hit_val_sol=round(val / 1e9, 6),
+                    if out["worst_pct"] is None or pct < out["worst_pct"]:
+                        out.update(worst_pct=round(pct, 2), worst_s=round(el, 2))
+                    which = "tp" if tp > 0 and pct >= tp else ("sl" if sl > 0 and pct <= -sl else None)
+                    if which:
+                        out.update(hit=True, which=which, s_to_hit=round(el, 3), hit_slot=st["slot"], hit_val_sol=round(val / 1e9, 6),
                                    hit_pct=round(pct, 2), hit_quote_sol=round(st["quote"] / 1e9, 4),
                                    hit_boost_sol=round(st["vq"] / 1e9, 4))
                         return out
@@ -1965,21 +1974,25 @@ class Arm(gp.GradProbe):
             if self.ride_hold_s > 0:     # 12-17 Jerome option, default 0 (sell at once): hold after the migration
                 rec["hold_s"] = self.ride_hold_s
                 m8 = (info.get("mint") or "")[:8]
-                if self.ride_tp_pct > 0 and rec.get("cost_lam"):
-                    self.log("[garm] RIDE HOLD %s up to %.0f s after the migration, TP +%.0f%% vs cost %.4f SOL" % (
-                        m8, self.ride_hold_s, self.ride_tp_pct, rec["cost_lam"] / 1e9))
+                watch = self.ride_tp_pct > 0 or self.ride_sl_pct > 0
+                if watch and rec.get("cost_lam"):
+                    self.log("[garm] RIDE HOLD %s up to %.0f s after the migration, TP %s / SL %s vs cost %.4f SOL" % (
+                        m8, self.ride_hold_s, ("+%.0f%%" % self.ride_tp_pct) if self.ride_tp_pct > 0 else "off",
+                        ("-%.0f%%" % self.ride_sl_pct) if self.ride_sl_pct > 0 else "off", rec["cost_lam"] / 1e9))
                     tpr = self._ride_tp_watch(info, rec, rec.get("tokens"), rec["cost_lam"], self.ride_hold_s)
                     rec["tp"] = tpr
                     if tpr["hit"]:
-                        rec["exit"] = "tp"
-                        self.log("[garm] RIDE TP HIT %s %+.1f%% at +%.1f s (slot %s, value %.4f SOL): selling" % (
-                            m8, tpr["hit_pct"], tpr["s_to_hit"], tpr.get("hit_slot"), tpr["hit_val_sol"]))
+                        rec["exit"] = tpr["which"]
+                        self.log("[garm] RIDE %s HIT %s %+.1f%% at +%.1f s (slot %s, value %.4f SOL): selling" % (
+                            tpr["which"].upper(), m8, tpr["hit_pct"], tpr["s_to_hit"], tpr.get("hit_slot"),
+                            tpr["hit_val_sol"]))
                     else:
                         rec["exit"] = "hold_backstop"
-                        self.log("[garm] RIDE TP not hit %s (best %s%% at %s s, last %s%%, %d reads): backstop sell" % (
-                            m8, tpr.get("best_pct"), tpr.get("best_s"), tpr.get("last_pct"), tpr["reads"]))
+                        self.log("[garm] RIDE HOLD END %s (best %s%% at %s s, worst %s%% at %s s, last %s%%, %d reads):"
+                                 " selling" % (m8, tpr.get("best_pct"), tpr.get("best_s"), tpr.get("worst_pct"),
+                                               tpr.get("worst_s"), tpr.get("last_pct"), tpr["reads"]))
                 else:
-                    if self.ride_tp_pct > 0:
+                    if watch:
                         rec["tp"] = {"skipped": "buy cost unreadable"}
                     self.log("[garm] RIDE HOLD %s %.0f s after the migration before selling" % (m8, self.ride_hold_s))
                     self.sleep(self.ride_hold_s)
@@ -2066,6 +2079,7 @@ class Arm(gp.GradProbe):
         p.ride_hold_s = _env("GRAD_RIDE_HOLD_S", RIDE_HOLD_S, float)
         p.ride_tp_pct = _env("GRAD_RIDE_TP_PCT", RIDE_TP_PCT, float)
         p.ride_tp_poll_s = _env("GRAD_RIDE_TP_POLL_S", RIDE_TP_POLL_S, float)
+        p.ride_sl_pct = _env("GRAD_RIDE_SL_PCT", RIDE_SL_PCT, float)
         p.ride_min_sol = _env("GRAD_RIDE_MIN_SOL", RIDE_MIN_SOL, float)
         p.ride_sell_max_s = _env("GRAD_RIDE_SELL_MAX_S", RIDE_SELL_MAX_S, float)
         p.ride_crank_max_s = _env("GRAD_RIDE_CRANK_MAX_S", RIDE_CRANK_MAX_S, float)
@@ -2078,11 +2092,12 @@ class Arm(gp.GradProbe):
                 p.seed_sol_lam / 1e9, p.slip_bps, p.min_curve_sol))
         if "ride" in p.modes:      # 12-17 Jerome read the gprobe banner's 'landed+N slots' as the ride hold
             log("[garm] RIDE: wait up to %.0f s for a bot migration | HOLD %.0f s after a bot's migration before the "
-                "sell (GRAD_RIDE_HOLD_S; self-crank sells at once) | TP %s | dust floor %.3f SOL | (the [gprobe] "
-                "'sell at landed+N slots' is not used by ride)" % (
+                "sell (GRAD_RIDE_HOLD_S; self-crank sells at once) | TP %s | STOP LOSS %s | pool read every %.2f s | dust "
+                "floor %.3f SOL | (the [gprobe] 'sell at landed+N slots' is not used by ride)" % (
                     p.ride_wait_s, p.ride_hold_s,
-                    ("+%.0f%% vs buy cost, pool read every %.2f s" % (p.ride_tp_pct, p.ride_tp_poll_s))
-                    if p.ride_tp_pct > 0 and p.ride_hold_s > 0 else "off", p.ride_min_sol))
+                    ("+%.0f%% vs buy cost" % p.ride_tp_pct) if p.ride_tp_pct > 0 and p.ride_hold_s > 0 else "off",
+                    ("-%.0f%% vs buy cost" % p.ride_sl_pct) if p.ride_sl_pct > 0 and p.ride_hold_s > 0 else "off",
+                    p.ride_tp_poll_s, p.ride_min_sol))
         log("[garm] mayhem reserved recipients: pump %d, amm %d | pump user_volume_accumulator %s" % (
             len(pump_g["reserved_recipients"]), len(amm_reserved),
             "exists" if pump_g["uva_exists"] else "missing (complete txs init it)"))

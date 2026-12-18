@@ -2,6 +2,10 @@
 
 Full dated status history of this repo, moved verbatim out of CLAUDE.md on 2026-11-28 to keep CLAUDE.md small. Newest entries first. Add detailed entries here; keep only a short summary in CLAUDE.md "Current state".
 
+## 2026-12-18 ~18:15 UTC: ride STOP LOSS replaces the TP (60 s hold, SL 20%, no TP)
+
+Jerome (12-18 05:10 Melbourne): "not into the 20% take profit. Let's redo the completion runner and target 1 minute hold with a 20%SL" / "no TP". `tradingbot/grad_arm.py` md5 cd61bb07: `RIDE_TP_PCT` default 0 (off), new `RIDE_SL_PCT` 20 (env `GRAD_RIDE_SL_PCT`). During the `GRAD_RIDE_HOLD_S` hold after a BOT's migration the same pool watch (vaults + boost, pool fee, every 0.15 s) sells through the full fan-out the moment the bag's value <= buy cost x (1 - SL) (exit 'sl', log 'RIDE SL HIT'), else at the end of the hold (exit 'hold_backstop', log 'RIDE HOLD END' with best / worst / last %). TP still available with GRAD_RIDE_TP_PCT > 0. Row `tp` adds sl_pct, which, worst_pct / worst_s. Self-migrate still dumps at once. Run settings: GRAD_RIDE_HOLD_S=60 GRAD_RIDE_TP_PCT=0 GRAD_RIDE_SL_PCT=20. Tests: SL hit sells early, SL not hit sells at hold end. Only Jerome arms.
+
 ## 2026-12-18 ~02:50 UTC: Grad sniper tab, P&L at marks from the migration to our sell
 
 Jerome (02:31 UTC): "I want to see the profit or loss we would have made at intervals from migration to our sell". (A first reading, a hold-seconds column, was dropped: "not that".)
