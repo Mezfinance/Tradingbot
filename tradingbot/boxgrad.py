@@ -22,9 +22,9 @@ import time
 
 from tradingbot import boxdip
 
-NAMES = ("rows", "log")
+NAMES = ("rows", "log", "marks")   # marks = grad-marks.jsonl from box gradmarks.py (12-18)
 MAX_BODY = boxdip.MAX_BODY
-TRADE_KINDS = ("garm_trade", "garm_ride_after", "garm_ride_hold")
+TRADE_KINDS = ("garm_trade", "garm_ride_after", "garm_ride_hold", "garm_ride_marks")
 EVENT_KEYS = ("kind", "mode", "trigger", "curve", "mint", "t", "slot", "skip", "armed", "rem_sol", "curve_max_cost",
               "need_sol", "fee_sol", "error", "shred_fired", "ms_after")
 EVENTS_KEEP = 4_000_000
@@ -81,7 +81,7 @@ def _ts(r: dict) -> float | None:
     return float(t) if isinstance(t, (int, float)) and t > 1e9 else r.get("_rx")
 
 
-def _trade_view(r: dict, after: dict | None, hold: dict | None) -> dict:
+def _trade_view(r: dict, after: dict | None, hold: dict | None, marks: dict | None = None) -> dict:
     sell = r.get("sell") or {}
     mig = r.get("mig_seen") or {}
     tokens = r.get("tokens")
@@ -105,6 +105,13 @@ def _trade_view(r: dict, after: dict | None, hold: dict | None) -> dict:
         v["hold_after"] = [{"d": x.get("d"), "pct": x.get("vs_sold_pct"), "net_if_held_sol": x.get("net_if_held_sol"),
                             "txs": x.get("txs_since"), "err": x.get("err")} for x in hold.get("hold") or []]
         v["hold_error"] = hold.get("hold_error") or hold.get("error")
+    if marks:
+        # 12-18 Jerome: P&L had we sold at intervals from the migration to our sell (box gradmarks.py)
+        v["marks"] = [{"s": x.get("s"), "net_sol": x.get("net_sol"), "pct": x.get("pct"), "err": x.get("err")}
+                      for x in marks.get("marks") or []]
+        v["marks_sell"] = marks.get("sell")
+        v["marks_error"] = marks.get("error")
+        v["mig_to_sell_s"] = marks.get("hold_s")
     return v
 
 
@@ -138,6 +145,22 @@ def _stats(ts: list[dict]) -> dict:
             if x.get("net_if_held_sol") is not None:
                 b["held"] += x["net_if_held_sol"]
                 b["sold"] += t["net_sol"]
+    # 12-18 migration -> sell marks: what selling every trade at +s after the migration would have made in sum
+    mk: dict = {}
+    for t in bag:
+        for x in t.get("marks") or []:
+            if x.get("net_sol") is None:
+                continue
+            b = mk.setdefault(x["s"], {"nets": [], "pcts": [], "sold": 0.0})
+            b["nets"].append(x["net_sol"])
+            if x.get("pct") is not None:
+                b["pcts"].append(x["pct"])
+            b["sold"] += t["net_sol"]
+    out["marks"] = [{"s": s, "n": len(b["nets"]), "net_sol": round(sum(b["nets"]), 6),
+                     "net_sold_sol": round(b["sold"], 6),
+                     "mean_pct": statistics.fmean(b["pcts"]) if b["pcts"] else None,
+                     "median_pct": statistics.median(b["pcts"]) if b["pcts"] else None,
+                     "win_pct": 100 * sum(n > 0 for n in b["nets"]) / len(b["nets"])} for s, b in sorted(mk.items())]
     out["hold_after"] = [{"d": d, "n": len(b["pcts"]), "mean_pct": statistics.fmean(b["pcts"]),
                           "median_pct": statistics.median(b["pcts"]), "up_pct": 100 * sum(p > 0 for p in b["pcts"])
                           / len(b["pcts"]), "net_if_held_sol": round(b["held"], 6), "net_sold_sol": round(b["sold"], 6)}
@@ -151,7 +174,7 @@ def feed(d: str, now: float | None = None, n_events: int = 150, log_lines: int =
     now = time.time() if now is None else now
     m = boxdip._meta(d)
     rows = boxdip._rows(os.path.join(d, "trades.jsonl"))
-    afters, holds, trades = {}, {}, []
+    afters, holds, marks, trades = {}, {}, {}, []
     for r in rows:
         k = r.get("kind")
         if k == "garm_ride_after" and r.get("sell_sig"):
@@ -160,6 +183,8 @@ def feed(d: str, now: float | None = None, n_events: int = 150, log_lines: int =
             afters.setdefault("curve:" + r["curve"], r)
         elif k == "garm_ride_hold" and r.get("sell_sig") and r.get("v", 1) >= 3:
             holds[r["sell_sig"]] = r                     # newest v3 row wins (v1/v2 had paging bugs)
+        elif k == "garm_ride_marks" and r.get("sell_sig"):
+            marks[r["sell_sig"]] = r                     # newest row wins
         elif k == "garm_trade":
             trades.append(r)
     seen, out = set(), []
@@ -170,7 +195,7 @@ def feed(d: str, now: float | None = None, n_events: int = 150, log_lines: int =
         seen.add(key)
         sig = (r.get("sell") or {}).get("sell_sig")
         out.append(_trade_view(r, afters.get(sig) if sig else afters.get("curve:" + (r.get("curve") or "")),
-                               holds.get(sig) if sig else None))
+                               holds.get(sig) if sig else None, marks.get(sig) if sig else None))
     out.sort(key=lambda t: t["ts"] or 0)
     days: dict = {}
     for t in out:

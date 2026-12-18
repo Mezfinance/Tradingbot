@@ -139,3 +139,73 @@ def test_shipper_reads_only_safe_settings(tmp_path, monkeypatch):
 def test_page_has_the_grad_tab():
     assert 'id="v-boxgrad"' in dash.PAGE and "renderBoxgrad" in dash.PAGE and 'addEventListener("boxgrad"' in dash.PAGE
     assert 'href="#/grad"' in dash.PAGE
+
+
+def _load_marks():
+    spec = importlib.util.spec_from_file_location("gradmarks", os.path.join(ROOT, "deploy/box-patches/gradmarks.py"))
+    m = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(m)
+    return m
+
+
+def _pool_tx(slot, bt, b0, q0, b1, q1, me=None, got=0):
+    from tradingbot.grad_arm import gc
+    def bal(b, q):
+        return [{"accountIndex": 1, "owner": "POOL", "mint": "MINT", "uiTokenAmount": {"amount": str(b)}},
+                {"accountIndex": 2, "owner": "POOL", "mint": gc.WSOL, "uiTokenAmount": {"amount": str(q)}}]
+    keys = [me or "X"]
+    return {"slot": slot, "blockTime": bt, "transaction": {"signatures": ["s%d" % slot], "message": {"accountKeys": keys}},
+            "meta": {"err": None, "fee": 0, "preBalances": [0], "postBalances": [got],
+                     "preTokenBalances": bal(b0, q0), "postTokenBalances": bal(b1, q1)}}
+
+
+def test_gradmarks_prices_the_bag_at_marks_and_feed_shows_them(tmp_path, monkeypatch):
+    import tradingbot.grad_arm as ga
+    gm = _load_marks()
+    E = 10 ** 9
+    val0 = ga.cp.amount_out(100, 1000, 100 * E, 0)                     # bag value in our sell
+    sell = _pool_tx(200, 1000, 1000, 100 * E, 1100, 100 * E - val0, me="ME", got=val0)
+    marks = {990: _pool_tx(150, 990, 1000, 100 * E, 1000, 100 * E), 995: _pool_tx(170, 995, 1000, 100 * E, 1000, 200 * E)}
+    calls = []
+
+    def rpc(method, params):
+        calls.append(method)
+        if method == "getTransaction":
+            return sell
+        if method == "getBlockTime":
+            assert params == [150]
+            return 990
+        lte = params[1]["filters"]["blockTime"]["lte"]
+        return {"data": [sell] + [marks[k] for k in sorted(marks, reverse=True) if k <= lte]}  # sell is skipped
+    d = str(tmp_path)
+    trade = {"kind": "garm_trade", "ride": True, "curve": "C1", "mint": "MINT", "t": T0, "curve_max_cost": 9.0,
+             "tokens": 100, "exit": "bot_migrated", "mig_seen": {"slot": 151},
+             "sell": {"sell_sig": "S1", "sell_slot": 200}, "true_net_sol": 0.5, "variants": [{"sig": "B1"}]}
+    after = {"kind": "garm_ride_after", "curve": "C1", "sell_sig": "S1", "mig_slot": 150}
+    curve_sell = dict(trade, curve="C2", sell={"sell_sig": "S2", "on_curve": True})
+    with open(os.path.join(d, "grad-ride.jsonl"), "w") as fh:
+        for r in (trade, after, curve_sell):
+            fh.write(json.dumps(r) + "\n")
+    out = []
+    assert gm.pass_once(d, rpc, "ME", None, ga, log=out.append) == 1          # the curve-sold trade is skipped
+    row = json.loads(open(os.path.join(d, "grad-marks.jsonl")).read())
+    assert row["hold_s"] == 10 and row["mig_slot"] == 150 and [x["s"] for x in row["marks"]] == [0, 5]
+    assert row["marks"][0]["net_sol"] == 0.5                                  # same reserves as our sell
+    gain = val0 / E * (ga.cp.amount_out(100, 1000, 200 * E, 0) / val0 - 1)
+    assert abs(row["marks"][1]["net_sol"] - (0.5 + gain)) < 1e-6
+    assert abs(row["cost_sol"] - (val0 / E - 0.5)) < 1e-6 and row["sell"]["net_sol"] == 0.5
+    assert gm.pass_once(d, rpc, "ME", None, ga, log=out.append) == 0          # done once, never again
+    # shipped as 'marks' and joined to the trade on the dashboard
+    monkeypatch.setenv("TB_BOXDIP_TOKEN", "t0k")
+    sd = str(tmp_path / "srv")
+    os.makedirs(sd)
+    for name, fn in (("rows", "grad-ride.jsonl"), ("marks", "grad-marks.jsonl")):
+        data = open(os.path.join(d, fn)).read()
+        assert boxgrad.ingest(sd, "t0k", json.dumps({"name": name, "ident": "1-" + name, "start": 0,
+                                                       "data": data}).encode(), now=T0 + 5)[0] == 200
+    f = boxgrad.feed(sd, now=T0 + 10)
+    t = {x["curve"]: x for x in f["trades"]}["C1"]
+    assert [x["s"] for x in t["marks"]] == [0, 5] and t["marks_sell"]["s"] == 10 and t["mig_to_sell_s"] == 10
+    m = f["stats"]["all"]["marks"]
+    assert m[0]["s"] == 0 and m[0]["n"] == 1 and m[0]["net_sol"] == 0.5 and m[0]["net_sold_sol"] == 0.5
+    assert "marks" not in {x["curve"]: x for x in f["trades"]}["C2"]           # curve sells get no marks
