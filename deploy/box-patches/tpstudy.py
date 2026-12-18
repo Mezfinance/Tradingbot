@@ -222,7 +222,7 @@ def grad2_records(path, boost_end=85.0, boost_on=True, sol_lo=50.0, sol_hi=100.0
     (rec complete) ; otherwise the data stop at the last row (exits past it are left out). Streams the file."""
     import gzip
     op = gzip.open if path.endswith(".gz") else open
-    stats_ = {"lines": 0, "no_rows": 0, "not_migration": 0, "kept": 0, "truncated": 0}
+    stats_ = {"lines": 0, "no_rows": 0, "not_migration": 0, "suspect": 0, "kept": 0, "truncated": 0}
     with op(path, "rt") as fh:
         for line in fh:
             if '"pool"' not in line:
@@ -244,7 +244,12 @@ def grad2_records(path, boost_end=85.0, boost_on=True, sol_lo=50.0, sol_hi=100.0
                 stats_["not_migration"] += 1
                 continue
             C = rows[0][1]
+            if any(x[6] > 5.0 * X0 for x in rows):          # gradsnipe 'suspect': a row over 5x seed SOL
+                stats_["suspect"] += 1
+                continue
             boost = max(0.0, boost_end - X0) * 1e9 if boost_on else 0.0
+            endc = [x for x in rows if x[1] == C][-1]
+            slotc_in = endc[6] - X0                         # SOL that entered the pool in the migration slot
             ser, cur = [], None
             for x in rows:
                 d = x[1] - C
@@ -265,13 +270,18 @@ def grad2_records(path, boost_end=85.0, boost_on=True, sol_lo=50.0, sol_hi=100.0
             yield {"pool": r.get("pool"), "mint": r.get("token_mint"), "mig_slot": C,
                    "bt0": rec.get("create_ts") or r.get("create_ts") or 0, "boost": boost,
                    "complete": done, "span_s": float(rows[-1][0] or 0), "src": "flows-grad2",
+                   "mig_bq": [Y0 * 1e6, X0 * 1e9], "slotc_in_sol": slotc_in,
                    "series": [z[:8] for z in ser]}
     grad2_records.stats = stats_
 
 
 # ---------------------------------------------------------------------------------------------- report (free)
 def cp_out(tokens, b, q, boost, fee_bps):
-    return (q + boost) * tokens / (b + tokens) * (1 - fee_bps / 1e4) / 1e9
+    """SOL out for selling `tokens` into (b raw tokens, q lamports) priced with the boost; never more than the vault
+    holds (an empty token side would otherwise price a bag at thousands of SOL)."""
+    if not b or b <= 0 or q is None or q <= 0:
+        return 0.0
+    return min(q, (q + boost) * tokens / (b + tokens)) * (1 - fee_bps / 1e4) / 1e9
 
 
 class Pool:
@@ -326,16 +336,23 @@ def stats(rows, sol):
     half = len(rows) // 2
     h1 = [r[1] for r in rows[:half]] or [0]
     h2 = [r[1] for r in rows[half:]] or [0]
+    srt = sorted(pct)
+    k = len(srt) // 20
+    trim = srt[k:len(srt) - k] if len(srt) > 2 * k else srt
+    ex1 = srt[:len(srt) - max(1, len(srt) // 100)] if len(srt) > 1 else srt
     return {"n": len(pct), "mean": statistics.mean(pct), "med": statistics.median(pct),
+            "tmean": statistics.mean(trim), "ex1": statistics.mean(ex1),
             "win": 100.0 * sum(1 for x in pct if x > 0) / len(pct), "h1": statistics.mean(h1), "h2": statistics.mean(h2),
-            "sol": statistics.mean(r[2] for r in rows), "p10": sorted(pct)[len(pct) // 10]}
+            "sol": statistics.mean(r[2] for r in rows), "p10": sorted(pct)[len(pct) // 10], "cost": sol}
 
 
 def fmt(name, s):
     if not s:
         return "  %-34s  n 0" % name
-    return "  %-34s n %4d  mean %+7.1f%%  med %+7.1f%%  win %5.1f%%  half1 %+7.1f%%  half2 %+7.1f%%  p10 %+7.1f%%  " \
-           "SOL/trade %+.4f" % (name, s["n"], s["mean"], s["med"], s["win"], s["h1"], s["h2"], s["p10"], s["sol"])
+    return "  %-30s n %4d  med %+7.1f%%  trim5 %+7.1f%%  ex-top1%% %+7.1f%%  mean %+8.1f%%  win %5.1f%%  " \
+           "half1 %+7.1f%%  half2 %+7.1f%%  p10 %+7.1f%%  SOL/tr(trim) %+.4f" % (
+               name, s["n"], s["med"], s["tmean"], s["ex1"], s["mean"], s["win"], s["h1"], s["h2"], s["p10"],
+               s["tmean"] / 100.0 * s.get("cost", 1.0))
 
 
 def cmd_report(a):
@@ -344,8 +361,8 @@ def cmd_report(a):
         errs = []
         st = grad2_records.stats
         print("flows-grad2 (no RPC): %d records, %d real migrations kept (vault 50-100 SOL, 1.9-2.2e8 tokens), "
-              "%d not a migration, %d no rows; %d stop before the fetch window end (exits past their last row left "
-              "out)" % (st["lines"], st["kept"], st["not_migration"], st["no_rows"], st["truncated"]))
+              "%d not a migration, %d suspect (a row over 5x seed SOL, gradsnipe rule) left out, %d no rows; %d stop before the fetch window end (exits past their last row left "
+              "out)" % (st["lines"], st["kept"], st["not_migration"], st["suspect"], st["no_rows"], st["truncated"]))
         spans = sorted(r["span_s"] for r in recs)
         if spans:
             print("coverage after the migration: median last row +%.0f s, share reaching +120 s %.0f%%, +60 s %.0f%%" % (
@@ -370,38 +387,63 @@ def cmd_report(a):
           "round trip; TP/SL fill = end of trigger slot + %d; holds in seconds = slots x %.1f" % (
               a.sol, tokens / 1e6, tokens, a.fee_bps, a.tip, a.delay, SLOT_S))
 
-    def run(**kw):
-        rows = []
-        for i, p in enumerate(sample):
-            r = sim(p, tokens, cost, a.fee_bps, a.tip, a.delay, **kw)
-            if r is not None:
-                rows.append((i, r[0], r[1]))
-        return stats(rows, a.sol)
-    print("\nAT THE MIGRATION (bag value before any later trade):")
-    print(fmt("sell in migration slot +%d" % a.delay, run(hold_s=0)))
-    print("\nFIXED HOLD after the migration (no TP):")
-    for h in FIXED[1:]:
-        print(fmt("hold %3d s" % h, run(hold_s=h)))
-    print("\nTP with a backstop (TP not hit -> sell at the backstop):")
-    cells = []
-    for bs in BACKSTOPS:
-        for tp in TPS:
-            s = run(hold_s=bs, tp=tp)
-            cells.append(("TP +%d%% backstop %d s" % (tp, bs), s))
-            print(fmt("TP +%3d%% backstop %3d s" % (tp, bs), s))
-    print("\nTP + stop-loss + backstop:")
-    for bs in BACKSTOPS[1:]:
-        for tp in (20, 30, 50):
-            for sl in SLS:
-                s = run(hold_s=bs, tp=tp, sl=sl)
-                cells.append(("TP +%d%% SL -%d%% backstop %d s" % (tp, sl, bs), s))
-                print(fmt("TP +%d%% SL -%d%% backstop %d s" % (tp, sl, bs), s))
-    ok = [(n, s) for n, s in cells if s and s["h1"] > 0 and s["h2"] > 0]
-    print("\nTP cells positive in BOTH halves, best mean first (in-sample pick: confirm on new pools before trusting):")
-    for n, s in sorted(ok, key=lambda x: -x[1]["mean"])[:10]:
-        print(fmt(n, s))
-    if not ok:
-        print("  none")
+    # sanity gate: the bag priced on the reserves right after the migration tx itself (no later trade) must read the
+    # curve's last price minus fees, ~-2..-3% with the boost. Far off = a units / boost / vault read problem.
+    mig = [(cp_out(tokens, *p.rec["mig_bq"], p.boost, a.fee_bps) - a.tip) / cost * 100 - 100
+           for p in sample if p.rec.get("mig_bq")]
+    if mig:
+        m = statistics.median(mig)
+        print("\nSANITY: bag sold into the reserves right after the migration tx (before ANY other trade): median "
+              "%+.1f%% (expected ~-2..-4%%: curve fee + pool fee + tip; boost guess %s)" % (
+                  m, "off" if a.no_boost else "on"))
+        if not -10.0 <= m <= 5.0:
+            print("  WARNING: outside -10..+5%: units / boost / vault read wrong, do NOT read the tables below")
+
+    def table(pools, label):
+        def run(**kw):
+            rows = []
+            for i, p in enumerate(pools):
+                r = sim(p, tokens, cost, a.fee_bps, a.tip, a.delay, **kw)
+                if r is not None:
+                    rows.append((i, r[0], r[1]))
+            return stats(rows, a.sol)
+        print("\n================ %s: %d pools ================" % (label, len(pools)))
+        print("END OF THE MIGRATION SLOT (+%d slot fill; includes buys that landed in the migration slot):" % a.delay)
+        print(fmt("sell at migration slot +%d" % a.delay, run(hold_s=0)))
+        print("FIXED HOLD after the migration (no TP):")
+        for h in FIXED[1:]:
+            print(fmt("hold %3d s" % h, run(hold_s=h)))
+        print("TP with a backstop (TP not hit -> sell at the backstop):")
+        cells = []
+        for bs in BACKSTOPS:
+            for tp in TPS:
+                st_ = run(hold_s=bs, tp=tp)
+                cells.append(("TP +%d%% backstop %d s" % (tp, bs), st_))
+                print(fmt("TP +%3d%% backstop %3d s" % (tp, bs), st_))
+        print("TP + stop-loss + backstop:")
+        for bs in BACKSTOPS[1:]:
+            for tp in (20, 30, 50):
+                for sl in SLS:
+                    st_ = run(hold_s=bs, tp=tp, sl=sl)
+                    cells.append(("TP +%d%% SL -%d%% bs %d s" % (tp, sl, bs), st_))
+                    print(fmt("TP +%d%% SL -%d%% bs %d s" % (tp, sl, bs), st_))
+        ok = [(n, x) for n, x in cells if x and x["h1"] > 0 and x["h2"] > 0 and x["med"] > 0]
+        print("cells with positive half1 AND half2 mean AND positive median, best trimmed mean first (in-sample pick):")
+        for n, x in sorted(ok, key=lambda z: -z[1]["tmean"])[:8]:
+            print(fmt(n, x))
+        if not ok:
+            print("  none")
+
+    big = a.big_sol
+    has_c = [p for p in sample if p.rec.get("slotc_in_sol") is not None]
+    if has_c:
+        nob = [p for p in has_c if p.rec["slotc_in_sol"] < big]
+        yb = [p for p in has_c if p.rec["slotc_in_sol"] >= big]
+        print("\nsplit by SOL that entered the pool in the migration slot after the migration tx (>= %.0f SOL = a big "
+              "first buy rode the migration; live 93Kw had none): none %d, big %d" % (big, len(nob), len(yb)))
+        table(nob, "NO big buy in the migration slot (like live 93Kw)")
+        table(yb, "BIG buy in the migration slot")
+    table(sample, "ALL pools")
 
     lives = [r for r in recs if r.get("live_trade") and r.get("live")]
     print("\nLIVE RIDE TRADES (model check: our tokens priced at the reserves just before our own sell vs what we got):")
@@ -445,6 +487,7 @@ def main():
     r.add_argument("--delay", type=int, default=1)
     r.add_argument("--grad2", default=None, help="flows-grad2.jsonl[.gz] (fetch_grad --migrations-only): no RPC, "
                                                 "replaces the tp-flows file")
+    r.add_argument("--big-sol", type=float, default=5.0, help="SOL into the pool in the migration slot = big buy")
     r.add_argument("--no-boost", action="store_true", help="with --grad2: price without the boost guess")
     a = ap.parse_args()
     (cmd_fetch if a.cmd == "fetch" else cmd_report)(a)
