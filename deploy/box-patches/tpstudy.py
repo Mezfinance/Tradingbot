@@ -12,7 +12,9 @@ stops it early). No GeckoTerminal / watch.db survivor set.
          lamports), pool boost (virtual quote) read once. One line per pool appended to --out; a rerun skips pools
          already saved (resumes). --ride adds our live ride trades' pools (flag live) + our sell tx (received SOL,
          reserves before it) for the model check.
-  report [tp-flows.jsonl] [--sol 1] [--fee-bps 125] [--tip 0.005] [--delay 1]
+  report [tp-flows.jsonl] [--sol 1] [--fee-bps 125] [--tip 0.005] [--delay 1] [--grad2 flows-grad2.jsonl[.gz]]
+         --grad2 = NO FETCH: the 12-16 2,000-migration file (per-tx vault reserves, first ~180 s per pool) built
+         into the same per-slot series (boost guessed 85 - opening vault SOL, --no-boost = 0). Runs anywhere.
          bag = tokens for the LAST --sol SOL of a standard pump curve (115 SOL / 279.9M tokens at completion,
          curve fee 125 bps); entry cost = --sol; every exit sold into the pool constant product with boost, minus
          --fee-bps pool fee, minus --tip SOL per round trip (buy Sender tip + sell Jito/Sender tips + tx fees).
@@ -211,6 +213,62 @@ def cmd_fetch(a):
     print("done, credits used this run ~%d -> %s" % (credits[0], a.out))
 
 
+def grad2_records(path, boost_end=85.0, boost_on=True, sol_lo=50.0, sol_hi=100.0, tok_lo=1.9e8, tok_hi=2.2e8):
+    """FREE, no RPC: turn fetch_grad --migrations-only records (flows-grad2.jsonl[.gz], rows [sec after the pool's
+    first tx, slot, payer, tok change, SOL change, tokens after, SOL after, ...]) into tp-flows series records.
+    First successful row = the migration (pool create). Kept only if its vault holds sol_lo..sol_hi SOL and
+    tok_lo..tok_hi tokens (real migration). Boost (virtual quote) is not in these files: taken as boost_end - opening
+    vault SOL (gradcomplete's rule, unverified) or 0 with boost_on False. complete = the fetch reached the window end
+    (rec complete) ; otherwise the data stop at the last row (exits past it are left out). Streams the file."""
+    import gzip
+    op = gzip.open if path.endswith(".gz") else open
+    stats_ = {"lines": 0, "no_rows": 0, "not_migration": 0, "kept": 0, "truncated": 0}
+    with op(path, "rt") as fh:
+        for line in fh:
+            if '"pool"' not in line:
+                continue
+            try:
+                r = json.loads(line)
+            except ValueError:
+                continue
+            stats_["lines"] += 1
+            rec = r.get("rec") or {}
+            rows = [x for x in (rec.get("txs") or []) if x and len(x) > 6 and x[1] is not None
+                    and not (len(x) > 8 and x[8]) and x[5] and x[6] is not None]
+            if not rows:
+                stats_["no_rows"] += 1
+                continue
+            rows.sort(key=lambda x: (x[1], x[0]))
+            X0, Y0 = rows[0][6], rows[0][5]
+            if not (sol_lo <= X0 <= sol_hi and tok_lo <= Y0 <= tok_hi):
+                stats_["not_migration"] += 1
+                continue
+            C = rows[0][1]
+            boost = max(0.0, boost_end - X0) * 1e9 if boost_on else 0.0
+            ser, cur = [], None
+            for x in rows:
+                d = x[1] - C
+                b, q = x[5] * 1e6, x[6] * 1e9
+                px = (q + boost) / b if b > 0 else 0
+                if cur is None or cur[0] != d:
+                    cur = [d, b, q, b, q, b, q, 0, px, px]
+                    ser.append(cur)
+                cur[1], cur[2] = b, q
+                cur[7] += 1
+                if px > cur[8]:
+                    cur[3], cur[4], cur[8] = b, q, px
+                if px < cur[9]:
+                    cur[5], cur[6], cur[9] = b, q, px
+            done = bool(rec.get("complete"))
+            stats_["kept"] += 1
+            stats_["truncated"] += 0 if done else 1
+            yield {"pool": r.get("pool"), "mint": r.get("token_mint"), "mig_slot": C,
+                   "bt0": rec.get("create_ts") or r.get("create_ts") or 0, "boost": boost,
+                   "complete": done, "span_s": float(rows[-1][0] or 0), "src": "flows-grad2",
+                   "series": [z[:8] for z in ser]}
+    grad2_records.stats = stats_
+
+
 # ---------------------------------------------------------------------------------------------- report (free)
 def cp_out(tokens, b, q, boost, fee_bps):
     return (q + boost) * tokens / (b + tokens) * (1 - fee_bps / 1e4) / 1e9
@@ -281,8 +339,23 @@ def fmt(name, s):
 
 
 def cmd_report(a):
-    recs = [r for r in load_jsonl(a.flows) if r.get("series")]
-    errs = [r for r in load_jsonl(a.flows) if r.get("error")]
+    if a.grad2:
+        recs = list(grad2_records(a.grad2, boost_on=not a.no_boost))
+        errs = []
+        st = grad2_records.stats
+        print("flows-grad2 (no RPC): %d records, %d real migrations kept (vault 50-100 SOL, 1.9-2.2e8 tokens), "
+              "%d not a migration, %d no rows; %d stop before the fetch window end (exits past their last row left "
+              "out)" % (st["lines"], st["kept"], st["not_migration"], st["no_rows"], st["truncated"]))
+        spans = sorted(r["span_s"] for r in recs)
+        if spans:
+            print("coverage after the migration: median last row +%.0f s, share reaching +120 s %.0f%%, +60 s %.0f%%" % (
+                statistics.median(spans), 100.0 * sum(1 for x in spans if x >= 120) / len(spans),
+                100.0 * sum(1 for x in spans if x >= 60) / len(spans)))
+        print("boost = %s" % ("0 (--no-boost)" if a.no_boost else "85.0 - opening vault SOL (gradcomplete rule, "
+                                                              "unverified; live 93Kw read 17.58 SOL on chain)"))
+    else:
+        recs = [r for r in load_jsonl(a.flows) if r.get("series")]
+        errs = [r for r in load_jsonl(a.flows) if r.get("error")]
     sample = sorted([Pool(r) for r in recs if not r.get("live_trade")], key=lambda p: p.rec["bt0"])
     tokens = curve_tokens_raw(a.sol)
     cost = a.sol
@@ -370,6 +443,9 @@ def main():
     r.add_argument("--fee-bps", type=float, default=125)
     r.add_argument("--tip", type=float, default=0.005)
     r.add_argument("--delay", type=int, default=1)
+    r.add_argument("--grad2", default=None, help="flows-grad2.jsonl[.gz] (fetch_grad --migrations-only): no RPC, "
+                                                "replaces the tp-flows file")
+    r.add_argument("--no-boost", action="store_true", help="with --grad2: price without the boost guess")
     a = ap.parse_args()
     (cmd_fetch if a.cmd == "fetch" else cmd_report)(a)
 

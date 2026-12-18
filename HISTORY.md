@@ -2,6 +2,10 @@
 
 Full dated status history of this repo, moved verbatim out of CLAUDE.md on 2026-11-28 to keep CLAUDE.md small. Newest entries first. Add detailed entries here; keep only a short summary in CLAUDE.md "Current state".
 
+## 2026-12-18 ~02:30 UTC: tpstudy on the existing flows-grad2 data (no fetch)
+
+Jerome: 'why do we need a fetch, we have a tonne of data for this already?' Right: flows-grad2.jsonl (12-16, fetch_grad --migrations-only on hx 287e0e0c705358 /tmp/hx, ~1,700 real migrations) holds every successful pool tx for ~180 s after each migration with the vault reserves after it, which covers the 120 s backstop. `tpstudy.py report --grad2 FILE[.gz]` (md5 f7fc0246) turns each record into the same per-slot series (end / best / worst price state per slot, slots relative to the migration slot = the pool's first successful tx), keeps vault 50-100 SOL and 1.9-2.2e8 tokens, sorts by create_ts for halves and runs the unchanged grid. Boost is not in those files: 85 - opening vault SOL (gradcomplete rule, unverified; 93Kw read 17.58 on chain), `--no-boost` prints the pessimistic version. Pools whose fetch stopped before the window end (page cap on busy pools) are counted, and exits past their last row are left out. Caveat: the pool list came from watch.db (graduations kept 100%, but via the watcher's GT feed), so the box fetch on grad-events.jsonl stays the cleaner sample if the two disagree. Synthetic-file test OK.
+
 ## 2026-12-18 ~01:55 UTC: ride TP / fixed-hold study (tpstudy.py)
 
 Jerome's ridepool v2 read of 93KwZ3ew (11,597 pool txs, complete): bag (cost ~0.73 SOL) worth 0.68 at the migration, 0.83 at +10 s, 1.13 at +15 s, peak 1.31 at +13 s, 1.08 at +30 s, 0.93 at +60 s, 0.68 at +100 s, then five wallets sold ~17 SOL at +102..104 s -> 0.23; our 120 s sell got 0.26 (-0.44 net). So TP +20% (hit +7 s) or +50% (hit +12 s) or a strict 30 s hold would have won on this coin. ride_after empty = pool_states looks for the pump program in the static keys only (ride_error 'migration tx not found among the pool's first txs'), unfixed.
