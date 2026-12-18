@@ -138,6 +138,7 @@ RIDE_HOLD_S = 0.0
 RIDE_TP_PCT = 0.0
 RIDE_SL_PCT = 20.0
 RIDE_TP_POLL_S = 0.15
+RIDE_BAG_WAIT_S = 6.0      # 12-18 H7Y2: our buy landed but the first balance read said 0 (node behind) -> bag never sold
 RIDE_SELL_MAX_S = 20.0         # fan-out sell: resend 50 ms, fresh tx + Jito each new slot at 2x fee (cap 8x)
 RIDE_CRANK_MAX_S = 30.0        # self-crank bundle resent each slot for this long, then plain fan-out sells
 RIDE_JITO_GAP_S = 1.0          # Jito default rate limit ~1 req/s per IP
@@ -543,6 +544,7 @@ class Arm(gp.GradProbe):
         self.ride_hold_s = RIDE_HOLD_S
         self.ride_tp_pct, self.ride_tp_poll_s = RIDE_TP_PCT, RIDE_TP_POLL_S
         self.ride_sl_pct = RIDE_SL_PCT
+        self.ride_bag_wait_s = RIDE_BAG_WAIT_S
         self.ride_min_sol = RIDE_MIN_SOL
         return self
 
@@ -1810,6 +1812,29 @@ class Arm(gp.GradProbe):
         out.pop("_jito_t", None)
         return out
 
+    def _ride_bag_landed(self, tok_acct, landed, rec):
+        """12-18 Jerome's H7Y2KbTN: the buy landed (status seen) but ONE balance read right after said 0 (the RPC node
+        that answered was behind, or the read errored and _token_balance returns 0), so the trade was booked as 'no
+        bag' and never sold (-0.137 SOL). A landed buy with no error now polls the balance for up to
+        GRAD_RIDE_BAG_WAIT_S before deciding there is no bag."""
+        tokens = self._token_balance(tok_acct)
+        if tokens or landed is None or landed.get("err"):
+            return tokens
+        t0, n = self.clock(), 1
+        while not tokens and self.clock() - t0 < self.ride_bag_wait_s:
+            self.sleep(0.15)
+            tokens = self._token_balance(tok_acct)
+            n += 1
+        rec["bag_reads"] = n
+        rec["bag_wait_s"] = round(self.clock() - t0, 3)
+        if not tokens:
+            self.log("[garm] RIDE %s buy landed (no error) but the bag still reads 0 after %.1f s, %d reads" % (
+                (rec.get("mint") or "")[:8], self.ride_bag_wait_s, n))
+        elif n > 1:
+            self.log("[garm] RIDE %s bag showed after %d balance reads (%.2f s)" % (
+                (rec.get("mint") or "")[:8], n, rec["bag_wait_s"]))
+        return tokens
+
     def _trade_ride(self, mode, info, rec, variants):
         """12-17 Jerome armed ride: our curve tx (completing buy + Jito tip) as a Jito bundle; once it lands holders
         are frozen; sell the moment a bot migrates; no migration within GRAD_RIDE_WAIT_S -> crank + sell bundle."""
@@ -1839,7 +1864,7 @@ class Arm(gp.GradProbe):
                             "landed_slot": landed["slot"], "landed_err": landed["err"]})
             else:
                 rec["landed"] = None
-            tokens = self._token_balance(tok_acct)
+            tokens = self._ride_bag_landed(tok_acct, landed, rec)
             rec["tokens"] = tokens
             if not tokens:
                 # 12-17 Jerome's live run: ride trades that land with no bag (e.g. 6002: the shred buy we predicted
@@ -2080,6 +2105,7 @@ class Arm(gp.GradProbe):
         p.ride_tp_pct = _env("GRAD_RIDE_TP_PCT", RIDE_TP_PCT, float)
         p.ride_tp_poll_s = _env("GRAD_RIDE_TP_POLL_S", RIDE_TP_POLL_S, float)
         p.ride_sl_pct = _env("GRAD_RIDE_SL_PCT", RIDE_SL_PCT, float)
+        p.ride_bag_wait_s = _env("GRAD_RIDE_BAG_WAIT_S", RIDE_BAG_WAIT_S, float)
         p.ride_min_sol = _env("GRAD_RIDE_MIN_SOL", RIDE_MIN_SOL, float)
         p.ride_sell_max_s = _env("GRAD_RIDE_SELL_MAX_S", RIDE_SELL_MAX_S, float)
         p.ride_crank_max_s = _env("GRAD_RIDE_CRANK_MAX_S", RIDE_CRANK_MAX_S, float)
@@ -2716,6 +2742,66 @@ def summarize(path, out=print):
             sum(1 for r in trades if (r.get("crank") or {}).get("won")), sum(r.get("true_net_sol") or 0 for r in trades)))
 
 
+def sellbag_cli(mint, apply=False, log=print):  # pragma: no cover - box I/O
+    """12-18 Jerome (H7Y2KbTN bag left unsold): sell the sniper wallet's WHOLE balance of MINT now through the ride
+    sell path (pool sell if the curve is complete, else pump sell_v2 back on the curve; min_out 1 = any price;
+    fan-out staked + Sender (+ Jito on the pool sell), resent until it lands or GRAD_RIDE_SELL_MAX_S).
+    Dry unless --apply AND CONFIRM=1. Last stdout line is JSON {ok, sig, sol_out, where, ...}. Safe beside a
+    running grad_arm (own process, same wallet; reads the balance fresh)."""
+    def done(**kw):
+        print(json.dumps(kw, default=str), flush=True)
+        return 0 if kw.get("ok") else 2
+    fire = bool(apply) and os.environ.get("CONFIRM") == "1"
+    p = Arm.from_env_arm(fire=fire, out=os.path.join(HERE, "grad-sellbag.jsonl"), log=log)
+    curve = curve_of(mint)
+    raw = p.account(curve, "confirmed")
+    c = gc.parse_curve(raw) if raw else None
+    if not c:
+        return done(ok=False, error="bonding curve unreadable for this mint", mint=mint)
+    mi = (p.rpc("getAccountInfo", [mint, {"encoding": "base64", "commitment": "confirmed"}]) or {}).get("value") or {}
+    prog = mi.get("owner")
+    if prog not in (gc.TOKEN, gc.TOKEN_2022):
+        return done(ok=False, error="mint account unreadable / not a token mint", mint=mint)
+    info = {"curve": curve, "mint": mint, "prog": prog, "creator": c.get("creator"),
+            "quote_mint": c.get("quote_mint", gc.WSOL), "mayhem": c.get("is_mayhem"), "cashback": c.get("is_cashback")}
+    info["acc"] = gc.derive(mint, p.b.me, p.pump_g["withdraw_authority"], base_prog=prog)
+    glob = p.refresh_global()
+    info["fee_recipient"] = p.pump_g["fee_recipient"]
+    if info.get("mayhem"):
+        if p.amm_reserved:
+            glob = dict(glob, protocol_recipients=list(p.amm_reserved))
+        if p.pump_g.get("reserved_recipients"):
+            info["fee_recipient"] = cp._pick(p.pump_g["reserved_recipients"], curve)
+    info["st"] = gp.state_for(gc.event_for(info["acc"]), glob, info["creator"], prog, p.seed_sol_lam, p.seed_tok_raw)
+    tok_acct = cp.ata(p.b.me, prog, mint)
+    qty = p._token_balance(tok_acct)
+    pool_live = p.account(info["acc"]["pool"], "confirmed") is not None
+    on_curve = not c.get("complete")
+    where = "curve" if on_curve else "pool"
+    log("[sellbag] %s wallet %s tokens %s | curve complete %s | pool exists %s | sell on %s | %s" % (
+        mint, p.b.me, qty, c.get("complete"), pool_live, where, "LIVE" if fire else "DRY (needs --apply + CONFIRM=1)"))
+    if not qty:
+        return done(ok=False, error="no balance of this mint in the sniper wallet", mint=mint, where=where)
+    if not on_curve and not pool_live:
+        return done(ok=False, error="curve complete but pool not created yet (not migrated): nothing to sell into",
+                    mint=mint, tokens=qty)
+    if not fire:
+        return done(ok=True, dry=True, mint=mint, tokens=qty, where=where)
+    bal0 = p.balance()
+    sell = p._ride_sell(info, tok_acct, self_crank=False, on_curve=on_curve)
+    p.sleep(1.0)
+    left = p._token_balance(tok_acct)
+    out = (p.balance() - bal0) / 1e9
+    rec = {"kind": "garm_sellbag", "mint": mint, "where": where, "tokens": qty, "sell": sell, "left": left,
+           "sol_out": out, "t": time.time()}
+    try:
+        p.write(rec)
+    except Exception:  # noqa: BLE001
+        pass
+    return done(ok=bool(sell.get("sell_sig")) and not left, sig=sell.get("sell_sig"), sol_out=round(out, 6),
+                where=where, tokens=qty, left=left, tries=len(sell.get("tries") or []), sold_by=sell.get("sold_by"))
+
+
 def main(argv=None):
     a = list(sys.argv[1:] if argv is None else argv)
     if not a:
@@ -2738,6 +2824,11 @@ def main(argv=None):
         path = a[1] if len(a) > 1 and not a[1].startswith("--") else os.path.join(HERE, "grad-arm.jsonl")
         holdafter_cli(path, write="--no-write" not in a)
         return 0
+    if a[0] == "sellbag":         # 12-18: sell a stuck bag now (dry unless --apply + CONFIRM=1)
+        if len(a) < 2:
+            print("usage: grad_arm.py sellbag MINT [--apply]")
+            return 1
+        return sellbag_cli(a[1], apply="--apply" in a)
     if a[0] == "summary":
         path = a[1] if len(a) > 1 and not a[1].startswith("--") else os.path.join(HERE, "grad-arm.jsonl")
         summarize(path)

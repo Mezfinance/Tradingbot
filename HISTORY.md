@@ -2,6 +2,13 @@
 
 Full dated status history of this repo, moved verbatim out of CLAUDE.md on 2026-11-28 to keep CLAUDE.md small. Newest entries first. Add detailed entries here; keep only a short summary in CLAUDE.md "Current state".
 
+## 2026-12-18 ~22:55 UTC: grad sniper unsold bag fix + sellbag CLI
+
+- 120 s run read: SL fired correctly on all SL rows; CzjfqbWQ SL read -21.2% at +64 s, sell landed next slot 1 try, net -87% (one-slot crash; sell min_out 1). ridepool.py sent to confirm the seller.
+- Re-arm crash: OSError 98 on the shred port + 'watched list write failed' = two grad_arm copies (old one held UDP 47311, both renamed grad-watched.txt.tmp). Fix = kill all, arm once.
+- H7Y2KbTN (VECTORX): buy landed, the single token balance read right after returned 0 (node behind or read error -> 0), trade booked as no bag, exit None, never sold; -0.137 SOL spent and the bag sat open. grad_arm md5 a0a88ac8: `_ride_bag_landed` polls the balance up to GRAD_RIDE_BAG_WAIT_S 6 s when the buy landed with no error; test test_ride_bag_read_lag_still_sells.
+- `grad_arm.py sellbag MINT [--apply]` (needs CONFIRM=1): sells the whole balance via `_ride_sell` (pool if curve complete, curve sell_v2 if not), JSON last line {ok, sig, sol_out, where, tokens, left, tries}, row garm_sellbag in grad-sellbag.jsonl; for the dashboard Close button (gradclose.py, other thread).
+
 ## 2026-12-18 ~10:00 UTC: ride run verdict (3 trades) + Grad tab Net % on real cost
 
 Jerome's box rows for 7kcMPwgw / 8a9Uc9Qb / ArnSD35v (GRAD_RIDE_HOLD_S 60, SL 20%): mechanics as built. (1) 'After mig 278' = 278 REAL slots from the migration to our sell; chain slots ran ~0.218 s (6,792 slots between the 7kc and 8a9 sells over 1,482 s of wall clock, from grad_arm's pseudo slot_now = time/0.4), so 278 slots = ~60.5 s = the hold. Both backstop sells landed on the first try (387 / 388 pool reads in the hold). The 4.49e9 send_slot / tries slot values are that pseudo clock, not chain slots. (2) 8a9Uc9Qb SL was real: -20.4% at +11.1 s (pool quote 59.18 SOL + boost 17.40), sold 2 slots later; the buy cost only 0.114 SOL (cap 0.764: the curve remainder shrank before our buy), so the real loss is -24.5%, the tab's -3.7% was net / max cap. 7kcMPwgw worst -17.0% at 44.7 s (SL not hit), sold at 60 s -16.8%; ArnSD35v best +23.8% at 60.07 s, sold +22.0%. Run -0.089 SOL. Fix: boxgrad `_trade_view` cost_sol (cost_lam) and Net % vs real cost (max cap only when cost is missing); tab column 'Cost SOL' (max on hover, '*' = cap shown), After mig note on slot time. Needs a supermeme deploy.

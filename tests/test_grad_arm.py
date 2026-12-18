@@ -805,7 +805,26 @@ def _ride_armed(tmp_path, monkeypatch, sell_ok_after=1):
         return [None] * len(sigs)
     p._statuses = statuses
     p._ride_after_trade = lambda info, rec: None
+    p.ride_bag_wait_s = 0.5
     return p, http, routes, mint, bal
+
+
+def test_ride_bag_read_lag_still_sells(tmp_path, monkeypatch):
+    """12-18 H7Y2KbTN: buy landed, the first balance reads said 0 (node behind) -> must wait for the bag and sell it,
+    not book 'no bag' and leave it unsold."""
+    p, http, routes, mint, bal = _ride_armed(tmp_path, monkeypatch)
+    reads = {"n": 0}
+
+    def tb(acct):
+        reads["n"] += 1
+        return 0 if reads["n"] <= 2 else bal["tok"]
+    p._token_balance = tb
+    curve = ga.curve_of(mint)
+    p.migs[curve] = {"t": 0.0, "slot": 11, "pos": 3, "payer": "B", "ms": 5, "by": "shred"}
+    p.handle({"slot": 9, "curve": curve, "raw": _curve_raw(10 ** 11, 84 * 10 ** 9)}, None)
+    t = _rows(tmp_path, "garm_trade")[-1]
+    assert t["tokens"] == 7_000_000 and t["bag_reads"] == 3, t.get("error")
+    assert t["exit"] == "bot_migrated" and t["sell"]["sold_by"] == "fanout"
 
 
 def test_ride_armed_sells_after_bot_migration(tmp_path, monkeypatch):
