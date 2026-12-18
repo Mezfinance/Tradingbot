@@ -15,9 +15,11 @@ Never trades, never reaches the box.
 """
 from __future__ import annotations
 
+import hmac
 import json
 import os
 import statistics
+import threading
 import time
 
 from tradingbot import boxdip
@@ -28,6 +30,9 @@ TRADE_KINDS = ("garm_trade", "garm_ride_after", "garm_ride_hold", "garm_ride_mar
 EVENT_KEYS = ("kind", "mode", "trigger", "curve", "mint", "t", "slot", "skip", "armed", "rem_sol", "curve_max_cost",
               "need_sol", "fee_sol", "error", "shred_fired", "ms_after")
 EVENTS_KEEP = 4_000_000
+LIVE_MAX_BODY = 2_000_000
+_live_lock = threading.Lock()
+_LIVE: dict = {"ver": 0, "data": None, "rx": None}   # 12-18 newest box gradlive.py snapshot (memory only, ~1 s)
 
 
 def token() -> str:
@@ -74,6 +79,36 @@ def _append(d: str, name: str, raw: bytes, ident: str, now: float) -> None:
 
 def ingest(d: str, tok: str | None, body: bytes, now: float | None = None) -> tuple[int, dict]:
     return boxdip.ingest(d, tok, body, now=now, names=NAMES, append=_append)
+
+
+def live_ingest(tok: str | None, body: bytes, now: float | None = None) -> tuple[int, dict]:
+    """12-18 POST /api/boxgrad/live: one gradlive.py snapshot (curves the sniper watches, open trades, completions)
+    every ~1 s. Kept in memory only (it is replaced a second later); the dashboard pushes it as SSE 'gradlive'."""
+    want = token()
+    if not want:
+        return 404, {"error": "box ingest off (no TB_BOXDIP_TOKEN)"}
+    if not tok or not hmac.compare_digest(tok.encode(), want.encode()):
+        return 401, {"error": "bad token"}
+    if len(body) > LIVE_MAX_BODY:
+        return 413, {"error": "too large"}
+    try:
+        snap = json.loads(body or b"{}")
+    except ValueError:
+        return 400, {"error": "bad json"}
+    if not isinstance(snap, dict) or not isinstance(snap.get("curves", []), list):
+        return 400, {"error": "bad snapshot"}
+    now = time.time() if now is None else now
+    with _live_lock:
+        _LIVE.update(ver=_LIVE["ver"] + 1, data=snap, rx=now)
+    return 200, {"ok": True}
+
+
+def live() -> tuple[int, dict | None]:
+    """(version, snapshot + rx time) of the newest live snapshot."""
+    with _live_lock:
+        if _LIVE["data"] is None:
+            return _LIVE["ver"], None
+        return _LIVE["ver"], {**_LIVE["data"], "rx": _LIVE["rx"]}
 
 
 def _ts(r: dict) -> float | None:
@@ -209,6 +244,22 @@ def feed(d: str, now: float | None = None, n_events: int = 150, log_lines: int =
         if e.get("skip"):
             s = str(e["skip"]).split(" (")[0][:60]
             skips[s] = skips.get(s, 0) + 1
+    # 12-18 live section: what the sniper did per curve in the last 24 h (joined with the live curves / completions)
+    by_curve: dict = {}
+    for e in t24:
+        c = e.get("curve")
+        if not c:
+            continue
+        b = by_curve.setdefault(c, {"fired": [], "skip": None, "ts": None})
+        if e.get("skip"):
+            b["skip"] = str(e["skip"])[:80]
+        elif e.get("mode") and e["mode"] not in b["fired"]:
+            b["fired"].append(e["mode"])
+        b["ts"] = _ts(e)
+    for t in out:
+        if t.get("curve") and (t["ts"] or 0) >= now - 86400:
+            b = by_curve.setdefault(t["curve"], {"fired": [], "skip": None, "ts": t["ts"]})
+            b.update(trade_net_sol=t["net_sol"], trade_net_pct=t["net_pct"], trade_exit=t["exit"], bag=t["bag"])
     log = []
     try:
         with open(os.path.join(d, "log.txt"), "rb") as fh:
@@ -226,4 +277,4 @@ def feed(d: str, now: float | None = None, n_events: int = 150, log_lines: int =
             "triggers_24h": len(t24), "skips_24h": sorted(skips.items(), key=lambda kv: -kv[1])[:10],
             "events": [{k: e.get(k) for k in ("kind", "mode", "trigger", "mint", "curve", "skip", "rem_sol",
                                                "curve_max_cost", "error")} | {"ts": _ts(e)} for e in ev[-n_events:]],
-            "log": log}
+            "by_curve": by_curve, "log": log}

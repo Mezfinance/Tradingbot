@@ -1,0 +1,166 @@
+"""12-18 Grad sniper live card: box gradlive.py (watched curves, open trade, completions) + supermeme live ingest."""
+import base64
+import importlib.util
+import json
+import os
+
+import pytest
+
+from tradingbot import boxgrad
+from tradingbot import creation_probe as cp
+from tradingbot import grad_crank as gc
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+MINT = "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v"
+WALLET = "9LEnwHy1111111111111111111111111111111111111"[:44]
+CREATOR = cp.b58encode(bytes([7]) * 32)
+
+
+def _load():
+    pytest.importorskip("solders")
+    spec = importlib.util.spec_from_file_location(
+        "gradlive", os.path.join(HERE, "..", "deploy", "box-patches", "gradlive.py"))
+    m = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(m)
+    return m
+
+
+def curve_raw(vt, vq, rt, rq, complete=False):
+    u = lambda x: int(x).to_bytes(8, "little")  # noqa: E731
+    return (bytes(8) + u(vt) + u(vq) + u(rt) + u(rq) + u(10 ** 15) + bytes([1 if complete else 0])
+            + cp.key(CREATOR) + bytes([0, 0]) + bytes(32))
+
+
+def spl(amount):
+    return bytes(64) + int(amount).to_bytes(8, "little") + bytes(93)
+
+
+def pool_raw(boost):
+    return bytes(245) + int(boost).to_bytes(16, "little", signed=True) + bytes(40)
+
+
+class FakeRpc:
+    def __init__(self, gl, curve):
+        self.gl, self.curve = gl, curve
+        self.acc = {}
+        self.bag = 0
+        self.calls = {}
+        self.total = {}
+        self.acc_curve = "CurveAta1111111111111111111111111111111111"
+        self.bag_acct = cp.ata(WALLET, gc.TOKEN, MINT)
+
+    def __call__(self, method, params):
+        self.total[method] = self.total.get(method, 0) + 1
+        if method == "getMultipleAccounts":
+            return {"value": [{"data": [base64.b64encode(self.acc[k]).decode(), "base64"]} if self.acc.get(k) is not None
+                              else None for k in params[0]]}
+        if method == "getTokenAccountsByOwner":
+            owner, prog = params[0], params[1]["programId"]
+            if prog != gc.TOKEN:
+                return {"value": []}
+            if owner == self.curve:
+                return {"value": [{"pubkey": self.acc_curve, "account": {"data": {"parsed": {"info": {
+                    "mint": MINT, "tokenAmount": {"amount": "5"}}}}}}]}
+            if owner == WALLET and self.bag:
+                return {"value": [{"pubkey": self.bag_acct, "account": {"data": {"parsed": {"info": {
+                    "mint": MINT, "tokenAmount": {"amount": str(self.bag)}}}}}}]}
+            return {"value": []}
+        if method == "getAsset":
+            return {"content": {"metadata": {"name": "Test Coin", "symbol": "TST"}}}
+        if method == "getTokenLargestAccounts":
+            return {"value": [{"address": self.acc_curve, "amount": str(200 * 10 ** 12)},
+                              {"address": cp.ata(CREATOR, gc.TOKEN, MINT), "amount": str(30 * 10 ** 12)},
+                              {"address": "Other1111111111111111111111111111111111111", "amount": str(50 * 10 ** 12)}]}
+        if method == "getProgramAccounts":
+            return [{"pubkey": p, "account": {"data": [base64.b64encode(int(a).to_bytes(8, "little")).decode(),
+                                                        "base64"]}}
+                    for p, a in (("a", 5), ("b", 0), ("c", 9), (self.acc_curve, 7))]
+        if method == "getSignaturesForAddress":
+            return [{"signature": "S2", "blockTime": 1002}, {"signature": "BUY", "blockTime": 1001}]
+        if method == "getTransaction":
+            assert params[0] == "BUY"
+            return {"blockTime": 1001, "transaction": {"message": {"accountKeys": [WALLET, self.bag_acct]}},
+                    "meta": {"preBalances": [5_000_000_000, 0],
+                             "postBalances": [5_000_000_000 - 1_000_000_000 - 2_039_280, 2_039_280]}}
+        raise AssertionError(method)
+
+
+def test_gradlive_curves_open_trade_completion(tmp_path, monkeypatch):
+    gl = _load()
+    curve = cp.pda([b"bonding-curve", cp.key(MINT)], gc.PUMP)
+    acc = gc.derive(MINT, curve, None, base_prog=gc.TOKEN)
+    (tmp_path / "grad-watched.txt").write_text(curve + "\n")
+    (tmp_path / "grad-ride.log").write_text("[garm] RIDE ARMED %s bag 1 tokens\nother line\n" % MINT[:8])
+    (tmp_path / "grad-marks.jsonl").write_text(json.dumps({"pool_fee_pct": 0.9}) + "\n")
+    monkeypatch.setattr(gl, "sniper_proc", lambda: {"pid": 1, "fire": True,
+                                                    "env": {"GRAD_COMPLETE_MAX_SOL": "1", "GRAD_MODES": "ride"}})
+    clock = [1000.0]
+    rpc = FakeRpc(gl, curve)
+    live = gl.Live(rpc, str(tmp_path), wallet=WALLET, now=lambda: clock[0])
+    monkeypatch.setattr(live, "_usd", lambda t: setattr(live, "sol_usd", 100.0))
+    vt, vq = 300_000_000_000_000, 100_000_000_000
+    rt = 2 * 10 ** 12                                  # ~0.7 SOL from completion: in fire range (GRAD_COMPLETE_MAX_SOL 1)
+    rpc.acc[curve] = curve_raw(vt, vq, rt, 80_000_000_000)
+    s = live.tick()
+    assert len(s["curves"]) == 1 and s["open"] == []
+    r = s["curves"][0]
+    assert r["mint"] == MINT and r["symbol"] == "TST" and r["status"] == "in fire range" and 0.5 < r["sol_left"] < 1
+    assert r["top1_pct"] == 5.0 and r["dev_pct"] == 3.0 and r["holders"] == 2   # curve account and 0 balances left out
+    assert r["mcap_usd"] == round(vq / 1e9 / (vt / 1e6) * 1e9 * 100)
+    # a buy between reads
+    clock[0] = 1001.0
+    rpc.acc[curve] = curve_raw(vt - 10 ** 12, vq + 2 * 10 ** 9, rt - 10 ** 12, 82_000_000_000)
+    s = live.tick()
+    m1 = s["curves"][0]["m1"]
+    assert m1["buys"] == 1 and m1["buy_sol"] == 2.0 and m1["chg_pct"] is None   # no read a minute back yet
+    # our bag + the curve completes (frozen)
+    clock[0] = 1002.0
+    rpc.bag = 3 * 10 ** 12
+    rpc.acc[curve] = curve_raw(vt - 2 * 10 ** 12, vq + 4 * 10 ** 9, 0, 85_000_000_000, complete=True)
+    s = live.tick()
+    assert s["curves"] == []                       # complete curves leave the table
+    assert s["completions"][0]["curve"] == curve and s["completions"][0]["mint"] == MINT
+    o = s["open"][0]
+    assert o["phase"] == "frozen" and o["cost_sol"] == 1.0 and o["since_buy_s"] == 1
+    assert any("RIDE ARMED" in x for x in o["log"])
+    # the pool appears: migrated, valued in the pool at the marks fee
+    clock[0] = 1004.0
+    rpc.acc[acc["pool"]] = pool_raw(20 * 10 ** 9)
+    rpc.acc[acc["pool_base_token_account"]] = spl(200 * 10 ** 12)
+    rpc.acc[acc["pool_quote_token_account"]] = spl(60 * 10 ** 9)
+    s = live.tick()
+    c = s["completions"][0]
+    assert c["t_pool"] == 1004.0 and c["lag_s"] == 2.0
+    o = s["open"][0]
+    want = cp.amount_out(3 * 10 ** 12, 200 * 10 ** 12, 80 * 10 ** 9, 90)
+    assert o["phase"] == "pool" and o["value_sol"] == round(want / 1e9, 6) and o["pool_fee_bps"] == 90
+    assert abs(o["pnl_sol"] - (want - 10 ** 9) / 1e9) < 1e-6 and o["boost_sol"] == 20.0
+    # a pool trade shows, then the bag is sold
+    clock[0] = 1005.0
+    rpc.acc[acc["pool_quote_token_account"]] = spl(61 * 10 ** 9)
+    s = live.tick()
+    assert s["open"][0]["trades"][0]["side"] == "buy" and s["open"][0]["trades"][0]["sol"] == 1.0
+    rpc.bag = 0
+    clock[0] = 1006.0
+    assert live.tick()["open"] == []
+    # a restart keeps the completion (checkpoint file)
+    live2 = gl.Live(rpc, str(tmp_path), wallet=WALLET, now=lambda: clock[0])
+    assert live2.comps[curve]["t_pool"] == 1004.0
+
+
+def test_live_ingest_and_by_curve(tmp_path, monkeypatch):
+    monkeypatch.setenv("TB_BOXDIP_TOKEN", "tok")
+    assert boxgrad.live_ingest("bad", b"{}")[0] == 401
+    assert boxgrad.live_ingest("tok", b"not json")[0] == 400
+    v0, _ = boxgrad.live()
+    code, _ = boxgrad.live_ingest("tok", json.dumps({"curves": [{"curve": "C"}], "open": []}).encode(), now=50.0)
+    v1, snap = boxgrad.live()
+    assert code == 200 and v1 == v0 + 1 and snap["curves"][0]["curve"] == "C" and snap["rx"] == 50.0
+    d = str(tmp_path)
+    rows = [{"kind": "garm", "mode": "ride", "curve": "C1", "t": 1000.0},
+            {"kind": "garm", "mode": "ride", "curve": "C2", "t": 1000.0, "skip": "curve too small (40 SOL)"}]
+    body = json.dumps({"name": "rows", "ident": "1-abc", "start": 0,
+                       "data": "\n".join(json.dumps(r) for r in rows) + "\n"}).encode()
+    assert boxgrad.ingest(d, "tok", body, now=1000.0)[0] == 200
+    f = boxgrad.feed(d, now=1100.0)
+    assert f["by_curve"]["C1"]["fired"] == ["ride"] and f["by_curve"]["C2"]["skip"].startswith("curve too small")

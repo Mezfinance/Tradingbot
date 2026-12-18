@@ -2,6 +2,14 @@
 
 Full dated status history of this repo, moved verbatim out of CLAUDE.md on 2026-11-28 to keep CLAUDE.md small. Newest entries first. Add detailed entries here; keep only a short summary in CLAUDE.md "Current state".
 
+## 2026-12-18 ~06:30 UTC: Grad sniper tab, live card (watched curves, open trades, completions)
+
+Jerome (05:45): "add a curves, watching and live section to the dashboard a la dexscreener where we can see all of the relevant information to us as well as live stats on open trades"; answers: one section, only the curves the sniper tracks, all columns (incl. holders, top holder %, creator), refresh like dexscreener, no candles, recent completions yes, phone first.
+
+- Box `deploy/box-patches/gradlive.py` (md5 3815b656, read-only, own process): every 1 s one snapshot POSTed to supermeme `/api/boxgrad/live` (Dip book token). Curves from grad-watched.txt read in one getMultipleAccounts per tick; trades and volume counted from reserve changes between reads (approximate: same-second trades merge). Top holders every 30 s, holder count every 2 min (getProgramAccounts on the mint: Helius credit cost unverified, the per-minute log line counts every call). Open trade = pump token bag in the sniper wallet; cost from the tx that opened the token account; value on curve / frozen / pool with the boost and the median pool fee of our past sells. Completions checkpointed to grad-completions.jsonl.
+- Supermeme: `boxgrad.live_ingest` / `live()` (memory only), SSE `gradlive`, stream tick 1 s, card at the top of #/grad; `feed()` `by_curve` joins what the sniper did per curve.
+- Not yet run against the box: holder count / getAsset / getProgramAccounts on Helius unverified; mint lookup copies grad_arm._prep's PDA check. Checked: tests/test_gradlive.py (fake RPC through completion, migration, pool trade, sell, restart), Playwright 390 px (no JS errors, width 390) and 1300 px.
+
 ## 2026-12-18 ~02:50 UTC: Grad sniper tab, P&L at marks from the migration to our sell
 
 Jerome (02:31 UTC): "I want to see the profit or loss we would have made at intervals from migration to our sell". (A first reading, a hold-seconds column, was dropped: "not that".)
