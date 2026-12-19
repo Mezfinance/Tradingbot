@@ -72,8 +72,14 @@ def main():
     left = (vq * rt / (vt - rt) / 1e9 * (1 + FEE)) if vt > rt else 0.0
     at_done = rq / 1e9 + left
     b29 = raw[29]
+    tsup = u(40)
+    px = (vq / 1e9) / (vt / 1e6) if vt else 0.0
+    print("raw: len %d | virtual_token %d | virtual_quote %d | real_token %d | real_quote %d | total_supply %d | bytes29-31 %s | mayhem %s cashback %s"
+          % (len(raw), vt, vq, rt, rq, tsup, list(raw[29:32]), raw[81] if len(raw) > 81 else None, raw[82] if len(raw) > 82 else None))
+    print("price %.3e SOL/token | mcap %.1f SOL (total supply %.0fM) | SOL needed by constant product %.3f (no fee) | virtual minus real tokens %.2fM"
+          % (px, px * tsup / 1e6, tsup / 1e12, (vq * rt / (vt - rt) / 1e9) if vt > rt else -1, (vt - rt) / 1e12))
     print("complete %s | real SOL in %.2f | tokens left %.2fM | SOL to complete ~%.2f | SOL at completion ~%.1f | quote %s"
-          % (complete, rq / 1e9, rt / 1e6, left, at_done, "SOL" if quote == WSOL else quote))
+          % (complete, rq / 1e9, rt / 1e12, left, at_done, "SOL" if quote == WSOL else quote))
     print("watch window: byte29 %d vs < %d (~10.8 SOL from completion) -> %s"
           % (b29, NEAR_BYTE29, "INSIDE" if b29 < NEAR_BYTE29 else "OUTSIDE (too far from completion)"))
     why = []

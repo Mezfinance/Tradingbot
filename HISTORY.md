@@ -2,6 +2,11 @@
 
 Full dated status history of this repo, moved verbatim out of CLAUDE.md on 2026-11-28 to keep CLAUDE.md small. Newest entries first. Add detailed entries here; keep only a short summary in CLAUDE.md "Current state".
 
+## 2026-12-19 ~13:15 UTC: Grotlings skipped as '> 200 SOL at completion' (suspected misread)
+
+Jerome: Grotlings (3jzwnKwR...pump, ~1,200 txs, SOL pool, 99.1%, $22k mcap at SOL $56.28 = ~390 SOL mcap, which is a standard curve near completion) was not picked up by the sweep (Rattle was); gradwhy said > 200 SOL at completion. A standard curve ends at ~85 SOL, so our at-completion estimate (real_quote + constant-product remainder) is likely a misread for this curve; cause unconfirmed (sandbox can't reach Solana RPC).
+- gradwhy md5 9e601934: prints the raw curve fields (len, virtual/real token + quote, total_supply, bytes 29-31, mayhem/cashback), price, mcap in SOL, constant-product remainder without fee, virtual minus real tokens; token counts now shown in millions correctly (raw / 1e12, was / 1e6). Fix to the estimate (gradwhy + grad_arm seed_curve) after Jerome pastes the raw line.
+
 ## 2026-12-19 ~09:00 UTC: grad_arm sweeps idle curves in the window
 
 Jerome approved the sweep ('that's the way, as there may be one that's about to tip over the edge on load'). His gradsweep run (0dfadebb) died at byte29 0: Helius 'Too many accounts requested (10000001 pubkeys), use getProgramAccountsV2'. Cause: byte29 0 = real_token < 2^40 also matches every COMPLETED curve (real_token 0), millions of accounts. Fix in both: filter complete == 0 (byte 48) and page with getProgramAccountsV2 (limit 10,000, paginationKey; page cap 50 per filter).
