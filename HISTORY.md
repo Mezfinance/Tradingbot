@@ -2,6 +2,14 @@
 
 Full dated status history of this repo, moved verbatim out of CLAUDE.md on 2026-11-28 to keep CLAUDE.md small. Newest entries first. Add detailed entries here; keep only a short summary in CLAUDE.md "Current state".
 
+## 2026-12-19 ~22:50 UTC: SL on the first reads (AspeYeNt / 3is7YNTe) + SL delay cell
+
+- Jerome: AspeYeNt (22:29 UTC, cost 0.135 SOL) sold -32.9% (exit sl, one read at -23.2%, vault 57.7 SOL = ~10 SOL already sold out of the 67.4 seed), then the pool ran +14.5% at +15 s and +43.7% at +60 s; 3is7YNTe the same shape at -17.9%.
+- Study check: `gradfilter.exit_rule` walks ride_path = opening reserves + the pool's first ~100 txs + marks and checks SL from the first read, so the backtest stops on the same first-read dump; the study fills at the tripping read, live sells after it (slgap measures that).
+- `exits --sl-delays D1,D2,.. --delay-at HOLD/TRAIL` (gradfilter md5 a47cbb48): SL x delay table (SL checked only on reads >= D s after the migration, trail unchanged), halves, sl exit counts, how early plain SL 15 trips. Results pending (Jerome runs it on the box).
+- grad_arm md5 a1f1fe12: garm_ride_after on a trade where ride_states found no migration tx: study_class 'unknown' (was defaulted to 'no_big') and rival_fails left uncounted (it counted every failed curve tx after our landing: 100 = the signatures page limit).
+- AspeYeNt tp.lag_slots -23307: shred_slot_hi ~23k slots behind the read, so the shred forward into grad_arm looked stale; migration was seen by pool_poll (+1.04 s). Check sent.
+
 ## 2026-12-19 ~13:35 UTC: grad sniper sweep read + start-only default
 - Jerome's gradsweep 59ab05b0 run: scan COMPLETE, 3,502 pages, 210 s, 1,717 open curves (real_token < 2^48 raw), 54 in the byte29 < 24 window; 4 with <= 1.5 SOL left (3 with ~0 real SOL), 50 with > 8 left and 9,955..~993k 'real SOL'. Coordinator: looks like junk.
 - Cause: gradsweep's 41-byte slice had no quote mint and no 60 / 200 SOL-at-completion check, so it listed non-SOL-quote curves (real_quote in another token's units) and tiny / non-standard curves. grad_arm's `seed_curve` skips all of these (first sweep log: 'skipped quote not SOL 1'). gradsweep md5 f089b3a3: slice 8..115, quote mint compared with WSOL, prints 'grad_arm skips' by class + 'TRADEABLE (SOL quote, 60..200 SOL at completion)'; tables over tradeable rows only. Mock: SOL / USDC-quote / tiny curve -> 1 tradeable.

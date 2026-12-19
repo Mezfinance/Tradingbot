@@ -1068,16 +1068,18 @@ def ride_path(p: dict, S: float, fee_bps: float, tok: float | None = None):
     return [(t - p["mig_bt"], min(q, (1 - fee) * (q + boost) * tok / (b + tok))) for t, q, b in seq]
 
 
-def exit_rule(path, S: float, fixed: float, hold: int, sl: float, tp: float, trail: float):
+def exit_rule(path, S: float, fixed: float, hold: int, sl: float, tp: float, trail: float, sl_delay: float = 0.0):
     """Walk the reads up to the hold: SL (value <= cost x (1 - sl)), TP (>= cost x (1 + tp)), trailing (<= peak x
     (1 - trail), armed once the bag is above cost) fill AT the read that trips them; else the last read <= hold.
+    sl_delay (12-19, Jerome after AspeYeNt / 3is7YNTe stopped out on the first reads, then pumped): the SL is only
+    checked on reads at t >= sl_delay s after the migration (trail / TP unchanged).
     Returns (net SOL, exit kind)."""
     peak, last = None, None
     for t, v in path:
         if t > hold:
             break
         last = v
-        if sl and v <= S * (1 - sl / 100.0):
+        if sl and t >= sl_delay and v <= S * (1 - sl / 100.0):
             return v - S - fixed, "sl"
         if tp and v >= S * (1 + tp / 100.0):
             return v - S - fixed, "tp"
@@ -1196,6 +1198,8 @@ def cmd_exits(a) -> None:
                 if len(out) >= k:
                     break
             return out, hid
+        if a.sl_delays:
+            sl_delay_table(sel, a, mid_bt, days, sls)
         top, hid = distinct(sorted(cells, key=lambda c: -c["worse"]), a.top)
         print("   -- top %d by WORSE half (PASS = both halves > 0); %d same-result cells hidden --" % (len(top), hid))
         for c in top:
@@ -1224,6 +1228,51 @@ def cmd_exits(a) -> None:
         npass = sum(1 for c in cells if c["worse"] > 0)
         print("   %d of %d cells positive in both halves. With n ~%d a pick is only robust if its NEIGHBOURS "
               "(next hold / SL / TP) also pass.\n" % (npass, len(cells), len(sel)))
+
+
+def sl_delay_table(sel, a, mid_bt, days, sls) -> None:
+    """12-19 Jerome: AspeYeNt (-32.9%) and 3is7YNTe (-17.9%) hit SL 15 on the first reads after the migration and then
+    pumped (+44% at +60 s). Same hold / trail (--delay-at), SL x 'SL armed only from t >= D s after the migration'."""
+    try:
+        H, tr = [float(x) for x in a.delay_at.split("/")]
+    except ValueError:
+        print("   bad --delay-at %r (want HOLD/TRAIL)" % a.delay_at)
+        return
+    delays = [float(x) for x in a.sl_delays.split(",")]
+    trips = [0, 0, 0, 0]
+    for _p, S, path in sel:            # where the plain SL 15 (no delay) trips: how early
+        for t, v in path:
+            if t > H:
+                break
+            if v <= S * 0.85:
+                trips[0] += 1
+                trips[1] += t <= 2
+                trips[2] += t <= 5
+                trips[3] += t <= 10
+                break
+    print("   -- SL DELAY (hold %g, trail %s, TP off): SL checked only on reads >= D s after the migration --" % (
+        H, "off" if not tr else "%g" % tr))
+    print("   SL 15 with no delay trips in %d of %d trades: %d by +2 s, %d by +5 s, %d by +10 s" % (
+        trips[0], len(sel), trips[1], trips[2], trips[3]))
+    print("   cell = mean%% (h1/h2) [sl exits]; fills AT the read (live sells 1-2 slots later)")
+    print("   %7s " % "SL" + " ".join("%-26s" % ("D %gs" % d) for d in delays))
+    for sl in sls:
+        row = []
+        for d in delays:
+            pct, h1, h2, nsl = [], [], [], 0
+            for p, S, path in sel:
+                net, kind = exit_rule(path, S, a.fixed, int(H), sl, 0, tr, d)
+                if net is None:
+                    continue
+                pc = net / S * 100
+                pct.append(pc)
+                (h1 if p["mig_bt"] < mid_bt else h2).append(pc)
+                nsl += kind == "sl"
+            row.append("%-26s" % ("%+5.1f (%+5.1f/%+5.1f) [%d]" % (
+                statistics.mean(pct), statistics.mean(h1) if h1 else 0, statistics.mean(h2) if h2 else 0, nsl)
+                if pct else "-"))
+        print("   %7s " % ("off" if not sl else "%g" % sl) + " ".join(row))
+    print()
 
 
 def ride_path_slots(p: dict, S: float, fee_bps: float):
@@ -1499,6 +1548,9 @@ def main(argv=None):
     ap.add_argument("--tps", default="0,10,20,30,50", help="exits: take profit %% (0 = off)")
     ap.add_argument("--trails", default="0,10,20", help="exits: trailing stop %% off the peak (0 = off)")
     ap.add_argument("--show", default="", help="exits: cells to print at every cap, HOLD/SL/TP/TRAIL (0 = off), comma list, e.g. 30/15/0/10")
+    ap.add_argument("--sl-delays", default="", help="exits: SL x delay table, comma list of s after the migration "
+                                                     "before the SL is armed, e.g. 0,1,2,5,10,15 (empty = off)")
+    ap.add_argument("--delay-at", default="30/10", help="exits: HOLD/TRAIL for the SL delay table")
     ap.add_argument("--ref-sl", type=float, default=20.0, help="exits: SL for the hold x TP matrix")
     ap.add_argument("--top", type=int, default=15)
     ap.add_argument("--tp", type=float, default=0.0, help="drawdown: take profit %% (0 = off)")

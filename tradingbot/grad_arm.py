@@ -2283,13 +2283,17 @@ class Arm(gp.GradProbe):
             # 12-19 coordinator (trade as the study): the study's universe = no big (>= 5 SOL) buy in the migration
             # slot. A rival's Jito bundle that reverted because we completed first leaves NO trace on chain (Jito
             # drops failed bundles); what is visible: rivals' FAILED curve txs between our landing and the migration.
-            out["study_class"] = "big" if out.get("big_buy_rode") else "no_big"
+            out["study_class"] = ("unknown" if not out.get("mig_slot")
+                                  else "big" if out.get("big_buy_rode") else "no_big")
             try:
                 lo, hi = rec.get("landed_slot"), out.get("mig_slot")
                 sigs = self.rpc("getSignaturesForAddress", [info["curve"], {"limit": 100, "commitment": "confirmed"}]) or []
-                if lo:
-                    fails = [x for x in sigs if x.get("err") and x.get("slot") is not None and x["slot"] >= lo
-                             and (hi is None or x["slot"] <= hi + 2)]
+                if lo and hi is None:
+                    # 12-19 AspeYeNt: with no migration slot every failed curve tx after our landing counted (bots
+                    # keep retrying migrate on the curve), so rival_fails read 100 = the page limit.
+                    out["rival_fails_error"] = "no mig_slot: not counted"
+                elif lo:
+                    fails = [x for x in sigs if x.get("err") and x.get("slot") is not None and lo <= x["slot"] <= hi + 2]
                     out["rival_fails"] = len(fails)
                     out["rival_fail_slots"] = sorted({x["slot"] - lo for x in fails})[:10]
             except Exception as e:      # noqa: BLE001

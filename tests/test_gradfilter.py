@@ -242,6 +242,13 @@ def test_exits(tmp_path, capsys):
     assert gf.exit_rule(path, 1.0, 0.0, 60, 0, 20, 0) == (0.5, "tp")
     assert gf.exit_rule(path, 1.0, 0.0, 60, 0, 0, 0) == (0.5, "hold")
     assert gf.exit_rule([(0, 1.0), (5, 1.4), (10, 1.1)], 1.0, 0.0, 60, 0, 0, 20)[1] == "trail"
+    # SL delay: a dip at +5 s is ignored with the SL armed from +6 s, then the bag rides to the hold
+    assert gf.exit_rule(path, 1.0, 0.0, 60, 20, 0, 0, 6) == (0.5, "hold")
+    assert gf.exit_rule(path, 1.0, 0.0, 60, 20, 0, 0, 5) == (-0.25, "sl")
+    gf.main(["exits", "--dir", str(d), "--caps", "3", "--rts", "1", "--holds", "30", "--trails", "0,10",
+             "--sl-delays", "0,2,5,10", "--delay-at", "30/10"])
+    out = capsys.readouterr().out
+    assert "SL DELAY (hold 30, trail 10" in out and "D 10s" in out
 
 
 def test_slgap(tmp_path, capsys):
