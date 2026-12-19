@@ -154,3 +154,47 @@ def test_rts_gate():
 def test_window_covers_cap():
     assert 9.5 < ga.window_sol(24) < 10.5
     assert ga.window_sol(ga.near_byte29_for(11.0)) >= 11.0
+
+
+def test_curve_credit_cap_and_day_budget(tmp_path):
+    txs = _history()
+    rpc = FakeRPC(txs, now=1000)
+    t = _tracker(tmp_path / "a", rpc, chunks=1, limit=1, max_credits=30)     # 3 pages of 10 credits, then stop
+    t.watch(CURVE, 1.0)
+    _drain(t)
+    v = t.value(CURVE)
+    assert v["rts_state"] == "capped" and v["rts"] is None and v["rts_credits"] == 30 and v["rts_trades"] == 2
+    assert v["rts_txs"] == 10                                                 # counted first (10 credits)
+    busy = [dict(tx, slot=tx["slot"] + k * 1000) for k in range(3) for tx in txs]   # 30 txs > 1 credit x 10
+    rpc3 = FakeRPC(busy, now=10 ** 6)
+    t3 = _tracker(tmp_path / "c", rpc3, chunks=1, limit=1, max_credits=1)
+    t3.watch(CURVE, 1.0)
+    _drain(t3)
+    v3 = t3.value(CURVE)
+    assert v3["rts_state"] == "capped" and v3["rts_pages"] == 0 and v3["rts_credits"] == 10 and t3.h[CURVE].chunks == []
+    rpc2 = FakeRPC(txs, now=1000)
+    t2 = _tracker(tmp_path / "b", rpc2, chunks=1, limit=1, max_credits=0, day_credits=40, clock=lambda: 86400 * 5.5)
+    t2.watch(CURVE, 1.0)
+    _drain(t2)
+    v2 = t2.value(CURVE)
+    assert v2["rts_state"] == "budget" and v2["rts"] is None and t2.day_used >= 40
+
+
+def test_tail_only_after_a_push(tmp_path):
+    txs = _history()
+    rpc = FakeRPC(txs[:6], now=160)
+    stop = __import__("threading").Event()
+    t = _tracker(tmp_path, rpc, chunks=1, limit=100, tail_sol=3.0)
+    t.sleep = lambda s: stop.set()          # one tail_loop pass
+    t.watch(CURVE, 2.0)
+    _drain(t)
+    t.dirty[CURVE] = False
+    rpc.txs, rpc.now = txs, 1000
+    n = len(rpc.calls)
+    t.tail_loop(stop)
+    assert len(rpc.calls) == n                      # no push since the last read: no call
+    t.watch(CURVE, 1.9)                             # WS push: the curve changed
+    stop.clear()
+    t.tail_loop(stop)
+    assert len(rpc.calls) > n and t.value(CURVE)["rts_trades"] == 10
+
