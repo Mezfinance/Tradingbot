@@ -310,6 +310,7 @@ def test_copycat(tmp_path, capsys):
     assert "COPYCAT" in out and "past-only 10 min:" in out and "santana" in out
     i1 = out.index("past-only 1 min:")
     assert "copycat                n   0" in out[i1:out.index("past 1 min OR live")]
+    assert "later copy" in out and "first of its name" in out
     il = out.index("live twin (open")
     assert "copycat                n   0" not in out[il:out.index("past-only 1 min:")]
 

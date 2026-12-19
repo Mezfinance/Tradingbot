@@ -3,6 +3,10 @@
 Full dated status history of this repo, moved verbatim out of CLAUDE.md on 2026-11-28 to keep CLAUDE.md small. Newest entries first. Add detailed entries here; keep only a short summary in CLAUDE.md "Current state".
 
 
+## 2026-12-19 ~23:58 UTC: gradfilter copycat first-vs-later rank (md5 0bfbe7ff)
+
+Jerome: 'the first pool with a particular name might do well and the copycats are scams?'. `copycat` adds a rank block per cap: among same-name / ticker real migrations graduating within +-`--rank-h` 24 h, by curve creation time: first of its name / later copy (a twin created before ours, knowable at fire time) / no twin, each with halves. Trades with a missing creation time are dropped unless an earlier twin is known. Results pending.
+
 ## 2026-12-19 ~23:55 UTC: gradfilter copycat past-only + live twin (md5 49c3931e)
 
 Jerome's first copycat run (symmetric +-X, includes twins graduating AFTER ours, which live can't see): cap 3 +-60 copycat n39 -2.3% mean vs rest n100 +7.9%, cap 1.5 +-10 n9 -7.8% vs rest ~+10%; but copycats were h1 positive / h2 negative, so not consistent. Jerome: 'good filter' + 'also filter for curves that have other curves currently live with the same name'. `copycat` now prints: live twin (twin created before our migration, graduated after), past-only X min (twin graduated in the X min before), past OR live, rest of book each, flagged trades at the widest window. `names` also fetches creation times of real-migration mints sharing a name/ticker with a fetched pool (getTransactionsForAddress asc 1 sig, 10 credits each) -> created.jsonl; fetched pools use created_bt. Twins that never graduated are not in the data, so live twins undercount. Results pending.

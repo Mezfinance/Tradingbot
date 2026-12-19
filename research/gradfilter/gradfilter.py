@@ -1702,6 +1702,29 @@ def cmd_copycat(a) -> None:
             print("  past %g min OR live twin:" % X)
             print(stats([(p, S, v) for p, S, v, t in tw if t[0][X] or t[1]], "copycat"))
             print(stats([(p, S, v) for p, S, v, t in tw if not (t[0][X] or t[1])], "rest of book"))
+        # rank among same-name curves (Jerome: the first curve with a name does well, the later ones are scams)
+        first, later, alone, unk_rank = [], [], [], 0
+        for p, S, v in rows:
+            mine = created.get(p["mint"])
+            near = set()
+            for k in twin_keys(names, p["mint"]):
+                near |= {m for bt, m in by_key.get(k, []) if m != p["mint"] and abs(bt - p["mig_bt"]) <= a.rank_h * 3600}
+            if not near:
+                alone.append((p, S, v))
+                continue
+            cs = [created.get(m) for m in near]
+            if mine is None or any(c is None for c in cs):
+                unk_rank += 1
+                if mine is None or not any(c is not None and c < mine for c in cs):
+                    continue
+            (later if any(c is not None and c < mine for c in cs) else first).append((p, S, v))
+        print("  rank among same-name / ticker real migrations graduating within +-%g h (creation time order; "
+              "'later' is knowable at fire time):" % a.rank_h)
+        print(stats(first, "first of its name"))
+        print(stats(later, "later copy"))
+        print(stats(alone, "no twin"))
+        if unk_rank:
+            print("   (%d trades with a missing creation time: dropped unless an earlier twin is known)" % unk_rank)
         X = wins[-1]
         det = [(p, S, v, t) for p, S, v, t in tw if t[0][X] or t[1]]
         if det:
@@ -1766,6 +1789,7 @@ def main(argv=None):
     ap.add_argument("--seed", type=int, default=1)
     ap.add_argument("--sl-delay", type=float, default=0.0, help="drawdown / copycat: SL checked only from this many s "
                                                                  "after the migration")
+    ap.add_argument("--rank-h", type=float, default=24.0, help="copycat: +-hours for the first-vs-later name rank")
     ap.add_argument("--copy-windows", default="10,30,60", help="copycat: +-minutes for a same-name graduation")
     a = ap.parse_args(argv)
     {"events": cmd_events, "fetch": cmd_fetch, "report": cmd_report, "windows": cmd_windows, "sizing": cmd_sizing,
