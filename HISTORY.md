@@ -2,6 +2,14 @@
 
 Full dated status history of this repo, moved verbatim out of CLAUDE.md on 2026-11-28 to keep CLAUDE.md small. Newest entries first. Add detailed entries here; keep only a short summary in CLAUDE.md "Current state".
 
+## 2026-12-19 ~08:45 UTC: why DexScreener's near-graduation curves aren't on the grad card
+
+- DexScreener sorted by progress (Trending 6H): Grotlings 99.17%, BAWK 98.89%, LMBO 95.27% (OGDOGE quote), Forklift 92.56%, KURO 90.49%, BAWKPAD 90.38%, Quinn 89.35%, QED 87.07% ... Our card: 2 new curves at 0.5-0.8%.
+- Window maths (standard curve, 793.1M real tokens, vt = 279.9M + rt, vq = 1073M x 30 / vt): GRAD_NEAR_BYTE29 24 = rt < 26.4M tokens = progress >= 96.67% = ~10.0 SOL left incl. 1.25% fee. 92.56% = 20.3 SOL, 90.49% = 24.7, 87.07% = 31.2, 99.17% = 2.7.
+- Grotlings and BAWK sit inside the window but show 0% at 5m/1h/6h (no trades for hours). grad_arm only learns curves from Helius programSubscribe pushes, which come only when the account changes, and write_watched drops curves with no update for 30 min. So idle curves inside the window are invisible until their next trade. Trading impact: the first push then starts the rts load (from <= 8 SOL), so a wake-up buy that leaves <= 1.5 SOL can fire with rts unknown -> skip.
+- The two 0.5-0.8% curves (85.9 SOL left) on the card should never match the filter at their current reserves; unverified guess: pushed once in a transient state at creation (e.g. real_token 0). Not checked on chain.
+- `deploy/box-patches/gradsweep.py` md5 0dfadebb: read-only count of every curve matching the WS filters (24 getProgramAccounts, dataSlice 41 B) by SOL left (<=1.5 / <=3 / <=8 / >8), in grad-watched.txt or not, 10 closest to completion. Fix to follow the count: sweep at grad_arm start + every few minutes, seeding cstate / rts for idle in-window curves.
+
 ## 2026-12-19 ~06:45 UTC: grad live card labels (Jerome: no curves on the card, log says curves 1 / watching 2)
 
 - grad_arm minute line: `curves` = len(p.curves) = curves prepped this run (within max(GRAD_PREP_SOL 3, cap + 0.5) SOL of completion and >= GRAD_MIN_CURVE_SOL 60 at completion; never pruned, so it counts curves that since completed too). `watching` = len(grad-watched.txt) = every not-complete curve with a WS push or shred update in the last 30 min, no SOL filter (it feeds grad_watch's CPI-touch forward).
