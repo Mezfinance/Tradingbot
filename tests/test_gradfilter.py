@@ -231,9 +231,11 @@ def test_exits(tmp_path, capsys):
     with open(d / "pools.jsonl", "w") as fh:
         for i in range(300):
             fh.write(json.dumps(synth_pool(i, rng, i % 2 == 0)) + "\n")
-    gf.main(["exits", "--dir", str(d), "--caps", "3", "--rts", "1", "--holds", "30,60,300", "--trails", "0,20"])
+    gf.main(["exits", "--dir", str(d), "--caps", "3", "--rts", "1", "--holds", "30,60,300", "--trails", "0,20",
+             "--show", "30/15/0/20,45/15/0/10"])
     out = capsys.readouterr().out
     assert "== CAP 3.0" in out and "top" in out and "hold x SL" in out
+    assert "SHOW  hold   30 SL  15 TP off trail  20" in out and "45/15/0/10: not in the grid" in out
     # rule mechanics: SL trips at the first read under cost x 0.8, TP at the first read over cost x 1.2
     path = [(0, 1.0), (5, 0.75), (10, 1.5)]
     assert gf.exit_rule(path, 1.0, 0.0, 60, 20, 0, 0) == (-0.25, "sl")

@@ -1170,6 +1170,17 @@ def cmd_exits(a) -> None:
         live = [c for c in cells if c["H"] == 60 and c["sl"] == 20 and not c["tp"] and not c["tr"]]
         if live:
             print(line(live[0], "LIVE"))
+        for spec in (a.show or "").split(","):
+            if not spec.strip():
+                continue
+            try:
+                H, sl, tp, tr = [float(x) for x in spec.split("/")]
+            except ValueError:
+                print("   bad --show %r (want HOLD/SL/TP/TRAIL, 0 = off)" % spec)
+                continue
+            hit = [c for c in cells if c["H"] == H and c["sl"] == sl and c["tp"] == tp and c["tr"] == tr]
+            print(line(hit[0], "SHOW") if hit else "   SHOW  %s: not in the grid (add it to --holds/--sls/--tps/--trails)"
+                  % spec)
         def distinct(order, k):
             """Cells whose TP / trailing never trip give the same trades as a simpler cell: show the simplest once
             (grid order = hold, SL, TP, trail ascending, so the first seen is the simplest)."""
@@ -1383,6 +1394,7 @@ def main(argv=None):
     ap.add_argument("--sls", default="0,10,15,20,30", help="exits: stop loss %% (0 = off)")
     ap.add_argument("--tps", default="0,10,20,30,50", help="exits: take profit %% (0 = off)")
     ap.add_argument("--trails", default="0,10,20", help="exits: trailing stop %% off the peak (0 = off)")
+    ap.add_argument("--show", default="", help="exits: cells to print at every cap, HOLD/SL/TP/TRAIL (0 = off), comma list, e.g. 30/15/0/10")
     ap.add_argument("--ref-sl", type=float, default=20.0, help="exits: SL for the hold x TP matrix")
     ap.add_argument("--top", type=int, default=15)
     a = ap.parse_args(argv)

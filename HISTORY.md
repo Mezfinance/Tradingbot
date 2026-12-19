@@ -2,6 +2,10 @@
 
 Full dated status history of this repo, moved verbatim out of CLAUDE.md on 2026-11-28 to keep CLAUDE.md small. Newest entries first. Add detailed entries here; keep only a short summary in CLAUDE.md "Current state".
 
+## 2026-12-19 ~05:10 UTC: gradfilter exits --show (md5 c1f204b0)
+
+Jerome: 'run it up to a 20 sol cap' (exits grid at caps 1.5,3,5,7.5,10,15,20, rts <= 0.30, saved data, no credits). Each cap is its own trade set, so the chosen live cell (hold 30, SL 15, TP off, trail 10) may not sit in a cap's top list: `exits --show HOLD/SL/TP/TRAIL[,..]` (0 = off) prints those cells under the LIVE row at every cap, or says the cell isn't in the grid. Test extended. Results pending.
+
 ## 2026-12-19 ~04:55 UTC: rtscost fix (md5 c63341ae)
 
 Jerome's first `rtscost.py` run on the box crashed (`gradfilter` has no `window_rows`): the box keeps the old gradfilter.py while the fetch runs, the new one is `gradfilter.new`. rtscost now loads `gradfilter.new` from its own dir when the imported gradfilter lacks `window_rows`. Header that printed: 848 real migrations with full curve history over 10.0 d (85/day in the sample), credits per curve median 160 / p75 640 / p90 1,270 / p99 3,970 / max 9,430 / mean 493, uncapped 41,930/day. Scaled to all real migrations (~395/day from the events step) that is ~195k/day (~5.8M / 30 d) before the cap, start-SOL and push-only tail cuts, plus curves that reach the start and stall. The 3,000-credit per-curve cap trims only ~1-2% of curves (p99 3,970); coordinator set GRAD_RTS_DAY_CREDITS 100000 for the arm, which will likely bind late in each UTC day (rts unknown -> skip). Lower per-curve cap (~1,000-1,300 = p90) is the lever; rtscost's 'lost cap' column says what it costs in filter trades.
