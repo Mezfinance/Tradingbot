@@ -240,3 +240,25 @@ def test_exits(tmp_path, capsys):
     assert gf.exit_rule(path, 1.0, 0.0, 60, 0, 20, 0) == (0.5, "tp")
     assert gf.exit_rule(path, 1.0, 0.0, 60, 0, 0, 0) == (0.5, "hold")
     assert gf.exit_rule([(0, 1.0), (5, 1.4), (10, 1.1)], 1.0, 0.0, 60, 0, 0, 20)[1] == "trail"
+
+
+def test_rtscost(tmp_path, capsys):
+    import sys
+    sys.path.insert(0, os.path.join(HERE, "..", "research", "gradfilter"))
+    import rtscost
+    rng = random.Random(9)
+    d = tmp_path / "gf"
+    d.mkdir()
+    with open(d / "pools.jsonl", "w") as fh:
+        for i in range(200):
+            p = synth_pool(i, rng, i % 2 == 0)
+            p["curve_pages"] = 3 if i % 10 else 400          # every 10th pool very busy (4,000 credits)
+            fh.write(json.dumps(p) + "\n")
+    rtscost.main(["--dir", str(d), "--rts", "1", "--caps", "1000,0", "--starts", "3"])
+    out = capsys.readouterr().out
+    assert "RTS HISTORY COST from 200" in out and "trade set" in out
+    lines = [ln.split() for ln in out.splitlines() if ln.strip().startswith("3 ")]
+    capped = next(ln for ln in lines if ln[1] == "1000")
+    none = next(ln for ln in lines if ln[1] == "none")
+    assert capped[6] == "10%" and none[6] == "0%"
+    assert float(capped[3]) < float(none[3])

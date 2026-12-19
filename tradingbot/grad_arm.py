@@ -41,6 +41,8 @@ GRAD_MAX_LOSS_SOL 0.05 | GRAD_RESERVE_SOL 0.01 | GRAD_ROUTES jito,sender,staked 
 12-19 ride filter: GRAD_RTS 1 (page each watched curve's whole history, grad_rts.py) | GRAD_RIDE_MAX_RTS 0 (log only;
 e.g. 0.30 = skip ride fires whose round_trip_share is above it) | GRAD_RIDE_RTS_UNKNOWN skip|fire (history not done) |
 GRAD_RTS_THREADS 6 / _CHUNKS 6 / _LIMIT 250 / _TAIL_S 3 / _TAIL_SOL 3 / _DIR. CLI: grad_arm.py rts MINT.
+12-19 credits: GRAD_RTS_START_SOL 3 (load from <= this left, at least cap + 0.5), GRAD_RTS_MAX_CREDITS 3000 per curve
+(capped -> rts unknown), GRAD_RTS_DAY_CREDITS 150000 per UTC day, tail only after a WS push changed the curve.
 GRAD_SPLIT 1 (12-17 default: ONE Jito bundle, race = crank tx + buy tx, complete = curve tx + crank tx + buy tx;
 one tx overflowed the 64-entry instruction trace; non-bundle routes skipped; 0 = old single tx) |
 GRAD_CU_BUY 200000 | GRAD_CU_CURVE 200000 (GRAD_CU_CRANK = the crank tx in bundle mode).
@@ -571,6 +573,7 @@ class Arm(gp.GradProbe):
         self.ride_min_sol = RIDE_MIN_SOL
         self.rts = None                  # 12-19 grad_rts.Tracker (ride mode): live round_trip_share per curve
         self.ride_max_rts = 0.0          # GRAD_RIDE_MAX_RTS: 0 = log only; > 0 = skip ride fires with rts above it
+        self.rts_start_sol = 99.0         # GRAD_RTS_START_SOL: history load starts at <= this many SOL left
         self.rts_unknown = "skip"        # GRAD_RIDE_RTS_UNKNOWN: gate on and rts not ready -> skip | fire
         return self
 
@@ -584,7 +587,7 @@ class Arm(gp.GradProbe):
             if old is None or slot >= old[0]:   # an out-of-order (older) push never replaces a newer one
                 self.cstate[curve] = (slot, c, t, raw)
             rem = gc.complete_cost(c, CURVE_FEE_BPS)["with_fee"] / 1e9 if not c["complete"] else 0.0
-            if (self.rts is not None and not c["complete"]
+            if (self.rts is not None and not c["complete"] and rem <= self.rts_start_sol
                     and c["real_quote"] / 1e9 + rem >= self.min_curve_sol):
                 self.rts.watch(curve, rem)      # 12-19: page the curve's whole history in the background
             if (not c["complete"] and curve not in self.curves and curve not in self.prep_pending
@@ -2173,7 +2176,10 @@ class Arm(gp.GradProbe):
                                  tail_s=_env("GRAD_RTS_TAIL_S", grts.TAIL_S, float),
                                  tail_sol=max(_env("GRAD_RTS_TAIL_SOL", grts.TAIL_SOL, float), p.complete_max_sol + 1),
                                  path=os.environ.get("GRAD_RTS_DIR", grts.DIR),
-                                 active=lambda c: c in p.cstate and not p.cstate[c][1]["complete"])
+                                 active=lambda c: c in p.cstate and not p.cstate[c][1]["complete"],
+                                 max_credits=_env("GRAD_RTS_MAX_CREDITS", grts.MAX_CREDITS, int),
+                                 day_credits=_env("GRAD_RTS_DAY_CREDITS", grts.DAY_CREDITS, int))
+            p.rts_start_sol = max(_env("GRAD_RTS_START_SOL", 3.0, float), p.complete_max_sol + 0.5)
         p.start()
         log("[garm] %s | modes %s | complete at <= %.3f SOL left (%s) | lookup table %s (%d addresses) | pool migration "
             "fee %.4f SOL | hold %.0f s | min_out seed %.1f SOL, slip %d bps | skip curves < %.0f SOL" % (
@@ -2190,11 +2196,13 @@ class Arm(gp.GradProbe):
                     ("-%.0f%% vs buy cost" % p.ride_sl_pct) if p.ride_sl_pct > 0 and p.ride_hold_s > 0 else "off",
                     p.ride_tp_poll_s, p.ride_min_sol))
         if p.rts is not None:
-            log("[garm] RTS (round_trip_share from the curve's whole history): %s | %d threads, %d chunks/curve, "
-                "%d txs/page, tail every %.1f s within %.1f SOL | checkpoints %s" % (
+            log("[garm] RTS (round_trip_share from the curve's whole history): %s | load from <= %.1f SOL left | "
+                "cap %s credits/curve (capped -> unknown), %s credits/UTC day | %d threads, %d chunks/curve, "
+                "%d txs/page, tail within %.1f SOL after each WS push (>= %.1f s apart) | checkpoints %s" % (
                     ("SKIP ride fires with rts > %.3f (unknown -> %s)" % (p.ride_max_rts, p.rts_unknown))
-                    if p.ride_max_rts > 0 else "LOG ONLY (GRAD_RIDE_MAX_RTS 0)",
-                    p.rts.threads, p.rts.nchunks, p.rts.limit, p.rts.tail_s, p.rts.tail_sol, p.rts.path))
+                    if p.ride_max_rts > 0 else "LOG ONLY (GRAD_RIDE_MAX_RTS 0)", p.rts_start_sol,
+                    p.rts.max_credits or "no", p.rts.day_credits or "no",
+                    p.rts.threads, p.rts.nchunks, p.rts.limit, p.rts.tail_sol, p.rts.tail_s, p.rts.path))
         log("[garm] mayhem reserved recipients: pump %d, amm %d | pump user_volume_accumulator %s" % (
             len(pump_g["reserved_recipients"]), len(amm_reserved),
             "exists" if pump_g["uva_exists"] else "missing (complete txs init it)"))
@@ -2258,9 +2266,9 @@ def run(fire, out, log=print, stop=None):  # pragma: no cover - box I/O
                             p.sn["covers"], p.sn["mig"], p.sn["bad"], p.sn.get("touch", 0),
                             p.sn.get("touch_watched", 0), len(p._w_last or [])))
                     if p.rts is not None:
-                        log("[garm] rts history: %s | credits %d calls %d errors %d" % (
+                        log("[garm] rts history: %s | credits %d (UTC day %d of %s) calls %d errors %d" % (
                             " ".join("%s %d" % kv for kv in sorted(p.rts.stats().items())) or "none",
-                            p.rts.credits, p.rts.calls, p.rts.errors))
+                            p.rts.credits, p.rts.day_used, p.rts.day_credits or "no cap", p.rts.calls, p.rts.errors))
                     t_sum = time.time()
         except Exception as e:      # noqa: BLE001
             log("[garm] ws dropped: %r; reconnect in 3 s" % (e,))
@@ -2901,7 +2909,8 @@ def rts_cli(mint, log=print):  # pragma: no cover - box I/O
     t = grts.Tracker(cp.Http(timeout=90.0).post, "https://mainnet.helius-rpc.com/?api-key=" + k, lambda c: mint,
                      log=log, threads=_env("GRAD_RTS_THREADS", grts.THREADS, int),
                      chunks=_env("GRAD_RTS_CHUNKS", grts.CHUNKS, int), limit=_env("GRAD_RTS_LIMIT", grts.LIMIT, int),
-                     path=os.environ.get("GRAD_RTS_DIR", grts.DIR))
+                     path=os.environ.get("GRAD_RTS_DIR", grts.DIR),
+                     max_credits=_env("GRAD_RTS_MAX_CREDITS", 0, int), day_credits=0)
     stop = threading.Event()
     for i in range(t.threads):
         threading.Thread(target=t.worker, args=(stop,), daemon=True).start()
@@ -2913,7 +2922,7 @@ def rts_cli(mint, log=print):  # pragma: no cover - box I/O
         log("%5.0f s | %s chunks %s pages %d trades %d wallets %d both %d | credits %d" % (
             time.time() - t0, v.get("rts_state"), v.get("rts_chunks"), v.get("rts_pages") or 0,
             v.get("rts_trades") or 0, v.get("rts_wallets") or 0, v.get("rts_both") or 0, t.credits))
-        if v.get("rts_state") in ("ready", "error"):
+        if v.get("rts_state") in ("ready", "error", "capped", "budget"):
             break
     stop.set()
     log(json.dumps(dict(v, mint=mint, curve=curve, secs=round(time.time() - t0, 1), credits=t.credits)))

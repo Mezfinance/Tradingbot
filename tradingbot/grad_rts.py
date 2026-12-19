@@ -13,6 +13,11 @@ getTransactionsForAddress (MAIN key RPC url, status succeeded, jsonParsed, 10 cr
   * tail: from start_slot on, re-read every GRAD_RTS_TAIL_S while the curve is watched and within GRAD_RTS_TAIL_SOL of completion (asc, slot >= last slot seen,
     signatures already seen at that slot skipped).
 rts is READY once every history chunk is done; the tail keeps it current (rts_age_s = time since the last tail read).
+Credits (12-19, Jerome's speed test: H7Y2 = 10,280 credits, ~85k curve txs for 5,443 trades): init counts the curve's
+txs with signatures-only calls (10 credits per 1,000) and a curve whose full history would pass GRAD_RTS_MAX_CREDITS
+is not loaded (state 'capped' -> the trigger sees rts unknown; the same cap stops a history mid-way as a backstop), loading stops for the
+UTC day past GRAD_RTS_DAY_CREDITS (state 'budget'), and the tail reads a curve only after a WS push showed it
+changed (a stalled curve near completion costs nothing). The Arm starts a curve only at <= GRAD_RTS_START_SOL left.
 Every page is checkpointed to GRAD_RTS_DIR/<curve>.json (atomic), so a restart resumes where it stopped.
 Read-only, never sends anything.
 """
@@ -37,6 +42,8 @@ LIMIT = 250
 TAIL_S = 3.0
 TAIL_SOL = 3.0      # tail re-reads only while <= this many SOL are left (Arm passes max(this, cap + 1)): credits
 MAX_RETRIES = 4
+MAX_CREDITS = 3000   # per curve history (0 = no cap)
+DAY_CREDITS = 150000  # per UTC day, history + tail (0 = no cap)
 HERE = os.path.dirname(os.path.abspath(__file__))
 DIR = os.path.join(HERE, "grad-rts")
 
@@ -144,13 +151,14 @@ class Hist:
         self.tail_seen: list = []             # signatures already counted at tail_slot
         self.w: dict[str, int] = {}
         self.trades = self.pages = self.credits = 0
+        self.txs = None                       # succeeded curve txs at init (counted when a credit cap is set)
         self.err = None
         self.t_start = self.t_ready = self.t_tail = None
-        self.state = "new"                    # new -> hist -> ready | error
+        self.state = "new"                    # new -> hist -> ready | capped | budget | error
 
     def to_json(self):
         return {k: getattr(self, k) for k in ("curve", "mint", "first_slot", "start_slot", "chunks", "tail_slot",
-                                              "tail_seen", "w", "trades", "pages", "credits", "err", "t_start",
+                                              "tail_seen", "w", "trades", "pages", "credits", "txs", "err", "t_start",
                                               "t_ready", "t_tail", "state")}
 
     @classmethod
@@ -183,7 +191,8 @@ class Hist:
 
 class Tracker:
     def __init__(self, post, url, mint_fn, log=print, threads=THREADS, chunks=CHUNKS, limit=LIMIT, tail_s=TAIL_S,
-                 path=DIR, active=None, clock=time.time, sleep=time.sleep, tail_sol=TAIL_SOL):
+                 path=DIR, active=None, clock=time.time, sleep=time.sleep, tail_sol=TAIL_SOL,
+                 max_credits=MAX_CREDITS, day_credits=DAY_CREDITS):
         self.post, self.url, self.mint_fn, self.log = post, url, mint_fn, log
         self.threads, self.nchunks, self.limit, self.tail_s, self.tail_sol = threads, chunks, limit, tail_s, tail_sol
         self.path, self.active, self.clock, self.sleep = path, active or (lambda c: True), clock, sleep
@@ -194,6 +203,10 @@ class Tracker:
         self.seq = itertools.count()
         self.prio: dict[str, float] = {}
         self.credits = self.calls = self.errors = 0
+        self.max_credits, self.day_credits = max_credits, day_credits
+        self.day, self.day_used = None, 0
+        self.dirty: dict[str, bool] = {}
+        self._tl = threading.local()
         os.makedirs(path, exist_ok=True)
 
     # -- rpc ---------------------------------------------------------------------------------------------------
@@ -208,7 +221,13 @@ class Tracker:
             else:
                 if not r.get("error"):
                     res = r.get("result")
-                    self.credits += credits_fn(res)
+                    c = credits_fn(res)
+                    self.credits += c
+                    self._tl.cost = c
+                    day = int(self.clock() // 86400)
+                    if day != self.day:
+                        self.day, self.day_used = day, 0
+                    self.day_used += c
                     return res
                 err = str(r.get("error"))[:160]
             self.errors += 1
@@ -240,9 +259,15 @@ class Tracker:
         heapq.heappush(self.heap, (self.prio.get(curve, 99.0), next(self.seq), curve, step))
         self.cv.notify()
 
+    def over_day(self):
+        return bool(self.day_credits) and self.day == int(self.clock() // 86400) and self.day_used >= self.day_credits
+
     def watch(self, curve, rem_sol=99.0):
-        """Start (or resume from its checkpoint) the history of a curve; cheap and idempotent."""
+        """Start (or resume from its checkpoint) the history of a curve; cheap and idempotent. A changed rem_sol
+        (a WS push after a trade) marks the curve for the next tail read."""
         with self.lock:
+            if self.prio.get(curve) != rem_sol:
+                self.dirty[curve] = True
             self.prio[curve] = rem_sol         # latest SOL left: history order + whether the tail runs
             if curve in self.h:
                 return
@@ -252,8 +277,10 @@ class Tracker:
                     h = Hist.from_json(json.load(open(self._file(curve))))
                 except (OSError, ValueError, KeyError):
                     h = None
-            if h is None or h.state == "error":
-                h = Hist(curve)
+            if h is None or h.state in ("error", "budget"):
+                h = Hist(curve) if h is None or h.state == "error" else h
+                if h.state == "budget":
+                    h.state = "hist" if h.chunks else "new"
             self.h[curve] = h
             if h.state == "new":
                 self._push(curve, ("init",))
@@ -288,6 +315,21 @@ class Tracker:
             return self._init(h)
         if not self.active(h.curve):
             return       # curve no longer watched (completed / dropped): stop paging
+        if h.state != "hist":
+            return       # capped / budget / error: stop paging
+        if self.over_day():
+            with self.lock:
+                h.state = "budget"
+            self.log("[grts] %s day credit cap %d reached: history stopped" % (h.curve[:8], self.day_credits))
+            self.save(h)
+            return
+        if self.max_credits and h.credits >= self.max_credits:
+            with self.lock:
+                h.state = "capped"
+            self.log("[grts] %s history capped at %d credits (%d trades, %d wallets so far)" % (
+                h.curve[:8], h.credits, h.trades, len(h.w)))
+            self.save(h)
+            return
         ch = h.chunks[step[1]]
         opts = {"filters": {"slot": {"gte": ch["lo"], "lt": ch["hi"]}, "status": "succeeded"}}
         if ch.get("tok"):
@@ -298,6 +340,7 @@ class Tracker:
             for tx in data:
                 h.add(tx)
             h.pages += 1
+            h.credits += getattr(self._tl, "cost", 10)
             ch["pages"] = ch.get("pages", 0) + 1
             ch["tok"] = res.get("paginationToken")
             if not data or not ch["tok"]:
@@ -310,14 +353,40 @@ class Tracker:
         self.save(h)
 
     def _init(self, h):
+        if self.over_day():
+            h.state = "budget"
+            self.save(h)
+            return
         h.t_start = self.clock()
         if not h.mint:
             h.mint = self.mint_fn(h.curve)
             if not h.mint:
                 raise RuntimeError("no mint maps to this curve")
-        first = self.gtfa(h.curve, {"transactionDetails": "signatures", "limit": 1,
-                                    "filters": {"status": "succeeded"}}) or {}
-        d = first.get("data") or []
+        # signatures only (10 credits per call of up to 1,000): the first slot, and with a per-curve cap the curve's
+        # tx count first, so a curve too busy for the cap costs ~1% of its full history instead of the cap
+        allow = self.max_credits * 10 if self.max_credits else 0      # full txs the cap pays for (10 per 100)
+        d, n, tok = [], 0, None
+        while True:
+            o = {"transactionDetails": "signatures", "limit": 1000 if allow else 1, "filters": {"status": "succeeded"}}
+            if tok:
+                o["paginationToken"] = tok
+            r = self.gtfa(h.curve, o) or {}
+            page = r.get("data") or []
+            h.credits += 10
+            if not d:
+                d = page[:1]
+            n += len(page)
+            tok = r.get("paginationToken")
+            if allow and n > allow:
+                with self.lock:
+                    h.state = "capped"
+                self.log("[grts] %s too busy: > %d txs (cap %d credits), history not loaded" % (
+                    h.curve[:8], allow, self.max_credits))
+                self.save(h)
+                return
+            if not allow or not page or not tok:
+                break
+        h.txs = n if allow else None
         now = self.call("getSlot", [{"commitment": "processed"}])
         if not d or now is None:
             raise RuntimeError("no curve history")
@@ -341,7 +410,7 @@ class Tracker:
     # -- tail --------------------------------------------------------------------------------------------------
     def tail(self, h):
         """Read the curve's txs from tail_slot on (asc), skipping signatures already counted at tail_slot."""
-        if h.tail_slot is None or h.state not in ("hist", "ready"):
+        if h.tail_slot is None or h.state not in ("hist", "ready") or self.over_day():
             return
         tok, seen, lo = None, set(h.tail_seen), h.tail_slot     # filter fixed while paging with the token
         while True:
@@ -352,6 +421,7 @@ class Tracker:
             data = res.get("data") or []
             with self.lock:
                 h.pages += 1
+                h.credits += getattr(self._tl, "cost", 10)
                 for tx in data:
                     sig = ((tx.get("transaction") or {}).get("signatures") or [None])[0]
                     s = tx.get("slot")
@@ -374,6 +444,10 @@ class Tracker:
             for curve, h in list(self.h.items()):
                 if not self.active(curve) or self.prio.get(curve, 99.0) > self.tail_sol:
                     continue
+                with self.lock:
+                    if not self.dirty.get(curve):
+                        continue          # no WS push since the last read: nothing traded
+                    self.dirty[curve] = False
                 try:
                     self.tail(h)
                 except Exception as e:  # noqa: BLE001
@@ -396,7 +470,7 @@ class Tracker:
             done = sum(1 for c in h.chunks if c["done"])
             out = {"rts": round(share, 4) if h.ready else None, "rts_state": h.state,
                    "rts_partial": round(share, 4), "rts_wallets": n, "rts_both": both, "rts_trades": h.trades,
-                   "rts_pages": h.pages, "rts_chunks": "%d/%d" % (done, len(h.chunks)),
+                   "rts_pages": h.pages, "rts_credits": h.credits, "rts_txs": h.txs, "rts_chunks": "%d/%d" % (done, len(h.chunks)),
                    "rts_hist_s": round((h.t_ready or self.clock()) - h.t_start, 1) if h.t_start else None,
                    "rts_age_s": round(self.clock() - h.t_tail, 2) if h.t_tail else None}
             if h.err:

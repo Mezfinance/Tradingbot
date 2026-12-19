@@ -1,6 +1,7 @@
 import base64
 import json
 import time
+import types
 
 import pytest
 
@@ -1077,3 +1078,16 @@ def test_ride_sl_not_hit_sells_at_hold_end(tmp_path, monkeypatch):
     p.handle({"slot": 9, "curve": curve, "raw": _curve_raw(10 ** 11, 84 * 10 ** 9)}, None)
     t = _rows(tmp_path, "garm_trade")[-1]
     assert t["exit"] == "hold_backstop" and not t["tp"]["hit"] and t["tp"]["best_pct"] > 20
+
+
+def test_rts_history_starts_only_near_completion(tmp_path, monkeypatch):
+    """12-19: the rts history load starts at <= GRAD_RTS_START_SOL left (credits), not at window entry."""
+    p, http, routes, mint = _arm_split(tmp_path, monkeypatch)
+    seen = []
+    p.rts = types.SimpleNamespace(watch=lambda c, r: seen.append(round(r, 2)))
+    p.rts_start_sol = 3.0
+    curve = ga.curve_of(mint)
+    p.on_curve(9, curve, _curve_raw(5 * 10 ** 13, 80 * 10 ** 9))      # far from completion
+    assert not seen
+    p.on_curve(10, curve, _curve_raw(10 ** 11, 84 * 10 ** 9))         # near completion
+    assert len(seen) == 1 and seen[0] <= 3.0

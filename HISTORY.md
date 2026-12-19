@@ -2,6 +2,15 @@
 
 Full dated status history of this repo, moved verbatim out of CLAUDE.md on 2026-11-28 to keep CLAUDE.md small. Newest entries first. Add detailed entries here; keep only a short summary in CLAUDE.md "Current state".
 
+## 2026-12-19 ~04:30 UTC: rts history credits (grad_rts md5 f858361b, grad_arm md5 a97a9bd8, rtscost.py md5 c8736fe5)
+
+Jerome's speed test (`grad_arm.py rts H7Y2...`): history ready in 30 s (6/6 chunks, 348 pages, 5,443 trades, 1,185 wallets, rts 0.83) but 10,280 credits. Helius bills getTransactionsForAddress full txs at 10 credits per 100 returned (docs, billing/credits), signatures-only at 10 flat per call of up to 1,000. 10,280 / 348 = ~30 credits a page = full 250-tx pages, so the curve had ~85-100k succeeded txs for 5,443 trades (most txs on a busy curve are not counted trades by the study's parser, e.g. same-tx buy+sell volume bots: guess, unchecked). The study's probes had 211-1,290 credits per curve (52-129 pages of 100 on busy ones), so H7Y2 is an outlier, but ~395 real migrations/day (gradfilter events) x a few hundred credits each is ~5M+ credits / 30 d if every curve loads at window entry.
+- `_init` counts the curve's succeeded txs with signatures calls first (1,000 per call, 10 credits); a curve whose full history would pass GRAD_RTS_MAX_CREDITS (default 3000 = 30k txs) is marked 'capped' without loading (~1% of its full cost); the same cap stops a history mid-way as a backstop.
+- GRAD_RTS_DAY_CREDITS 150000 per UTC day (history + tail): past it loading stops ('budget'), triggers see rts unknown -> skip.
+- Tail: only after a WS push changed the curve's SOL left (a stalled curve near completion was re-read every 3 s = 12k credits/h).
+- grad_arm: history starts at <= GRAD_RTS_START_SOL 3 SOL left (at least cap + 0.5), not at window entry; start line shows load start + caps, minute line credits used today; `rts MINT` CLI stays uncapped (GRAD_RTS_MAX_CREDITS env to cap it).
+- `research/gradfilter/rtscost.py`: from gradfilter pools.jsonl (curve_pages x 10 credits), per START x per-curve cap: curves/day, credits/day, tail, 30-day total, and the study trade set (COMPLETE ride at --cap, no-big, rts <= --rts) kept / lost to the cap / lost to load time (--rate 340 credits/s from H7Y2). Only migrated curves are in the file (stalled curves that reach 3 SOL add cost, not counted). Results pending (Jerome runs it on the box in /root/ls/gradfilter).
+
 ## 2026-12-19 ~03:15 UTC: gradfilter `exits` (md5 34fc150e)
 Jerome: 'what are the best SL and TP and hold settings for this?' (live setup: COMPLETE ride, cap 1.5, round_trip_share <= 0.30, no-big class). `exits` grids hold 15..600 s x SL off/10/15/20/30 x TP off/10/20/30/50 x trailing off/10/20 on every pool read held (opening reserves, first ~100 pool txs, marks), per cap (default 1.5 and 3 for shape, ~27 trades at 1.5). Fills at the read that trips a rule (optimistic on gaps). Pick = best WORSE half, with neighbours passing too. Results pending (box run on the partial fetch).
 
