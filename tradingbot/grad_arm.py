@@ -144,6 +144,10 @@ RIDE_HOLD_S = 0.0
 # GRAD_RIDE_HOLD_S > 0 (Jerome's run: GRAD_RIDE_HOLD_S=60).
 RIDE_TP_PCT = 0.0
 RIDE_SL_PCT = 20.0
+# 12-19 Jerome (gradfilter exits2: hold 30 s, SL 15, trail 10 = best robust cell): TRAILING stop, sell when the bag's
+# value falls TRAIL % below the highest value seen in earlier reads of the hold; armed only once that peak is above
+# buy cost (as in gradfilter.exit_rule). 0 = off.
+RIDE_TRAIL_PCT = 0.0
 RIDE_TP_POLL_S = 0.15
 RIDE_BAG_WAIT_S = 6.0      # 12-18 H7Y2: our buy landed but the first balance read said 0 (node behind) -> bag never sold
 RIDE_SELL_MAX_S = 20.0         # fan-out sell: resend 50 ms, fresh tx + Jito each new slot at 2x fee (cap 8x)
@@ -569,6 +573,7 @@ class Arm(gp.GradProbe):
         self.ride_hold_s = RIDE_HOLD_S
         self.ride_tp_pct, self.ride_tp_poll_s = RIDE_TP_PCT, RIDE_TP_POLL_S
         self.ride_sl_pct = RIDE_SL_PCT
+        self.ride_trail_pct = RIDE_TRAIL_PCT
         self.ride_bag_wait_s = RIDE_BAG_WAIT_S
         self.ride_min_sol = RIDE_MIN_SOL
         self.rts = None                  # 12-19 grad_rts.Tracker (ride mode): live round_trip_share per curve
@@ -2015,9 +2020,10 @@ class Arm(gp.GradProbe):
         """12-18 Jerome TP / SL: poll the pool until the bag is worth >= cost x (1 + TP) (TP > 0) or
         <= cost x (1 - SL) (SL > 0), or limit_s passes. Returns the row (hit True/False, which 'tp'/'sl',
         best / worst / last %, reads, s_to_hit)."""
-        t0, tp, sl = self.clock(), self.ride_tp_pct, self.ride_sl_pct
+        t0, tp, sl, tr = self.clock(), self.ride_tp_pct, self.ride_sl_pct, getattr(self, "ride_trail_pct", 0.0)
         fee = info["st"]["fee_bps"]
-        out = {"tp_pct": tp, "sl_pct": sl, "cost_sol": round(cost_lam / 1e9, 6), "hit": False, "reads": 0,
+        peak = None      # highest % of EARLIER reads (trail checks against it, then it updates: gradfilter.exit_rule)
+        out = {"tp_pct": tp, "sl_pct": sl, "trail_pct": tr, "cost_sol": round(cost_lam / 1e9, 6), "hit": False, "reads": 0,
                "errors": 0, "best_pct": None, "worst_pct": None, "last_pct": None}
         while True:
             el = self.clock() - t0
@@ -2027,11 +2033,15 @@ class Arm(gp.GradProbe):
                 out["reads"] += 1
                 if pct is not None:
                     out["last_pct"] = round(pct, 2)
+                    trail_hit = bool(tr > 0 and peak is not None and peak > 0
+                                     and (1 + pct / 100.0) <= (1 + peak / 100.0) * (1 - tr / 100.0))
+                    peak = pct if peak is None else max(peak, pct)
                     if out["best_pct"] is None or pct > out["best_pct"]:
                         out.update(best_pct=round(pct, 2), best_s=round(el, 2))
                     if out["worst_pct"] is None or pct < out["worst_pct"]:
                         out.update(worst_pct=round(pct, 2), worst_s=round(el, 2))
-                    which = "tp" if tp > 0 and pct >= tp else ("sl" if sl > 0 and pct <= -sl else None)
+                    which = ("sl" if sl > 0 and pct <= -sl else "tp" if tp > 0 and pct >= tp
+                             else "trail" if trail_hit else None)
                     if which:
                         out.update(hit=True, which=which, s_to_hit=round(el, 3), hit_slot=st["slot"], hit_val_sol=round(val / 1e9, 6),
                                    hit_pct=round(pct, 2), hit_quote_sol=round(st["quote"] / 1e9, 4),
@@ -2056,11 +2066,14 @@ class Arm(gp.GradProbe):
             if self.ride_hold_s > 0:     # 12-17 Jerome option, default 0 (sell at once): hold after the migration
                 rec["hold_s"] = self.ride_hold_s
                 m8 = (info.get("mint") or "")[:8]
-                watch = self.ride_tp_pct > 0 or self.ride_sl_pct > 0
+                watch = self.ride_tp_pct > 0 or self.ride_sl_pct > 0 or getattr(self, "ride_trail_pct", 0) > 0
                 if watch and rec.get("cost_lam"):
-                    self.log("[garm] RIDE HOLD %s up to %.0f s after the migration, TP %s / SL %s vs cost %.4f SOL" % (
+                    self.log("[garm] RIDE HOLD %s up to %.0f s after the migration, TP %s / SL %s / TRAIL %s vs cost "
+                             "%.4f SOL" % (
                         m8, self.ride_hold_s, ("+%.0f%%" % self.ride_tp_pct) if self.ride_tp_pct > 0 else "off",
-                        ("-%.0f%%" % self.ride_sl_pct) if self.ride_sl_pct > 0 else "off", rec["cost_lam"] / 1e9))
+                        ("-%.0f%%" % self.ride_sl_pct) if self.ride_sl_pct > 0 else "off",
+                        ("%.0f%% off peak" % self.ride_trail_pct) if self.ride_trail_pct > 0 else "off",
+                        rec["cost_lam"] / 1e9))
                     tpr = self._ride_tp_watch(info, rec, rec.get("tokens"), rec["cost_lam"], self.ride_hold_s)
                     rec["tp"] = tpr
                     if tpr["hit"]:
@@ -2162,6 +2175,7 @@ class Arm(gp.GradProbe):
         p.ride_tp_pct = _env("GRAD_RIDE_TP_PCT", RIDE_TP_PCT, float)
         p.ride_tp_poll_s = _env("GRAD_RIDE_TP_POLL_S", RIDE_TP_POLL_S, float)
         p.ride_sl_pct = _env("GRAD_RIDE_SL_PCT", RIDE_SL_PCT, float)
+        p.ride_trail_pct = _env("GRAD_RIDE_TRAIL_PCT", RIDE_TRAIL_PCT, float)
         p.ride_bag_wait_s = _env("GRAD_RIDE_BAG_WAIT_S", RIDE_BAG_WAIT_S, float)
         p.ride_min_sol = _env("GRAD_RIDE_MIN_SOL", RIDE_MIN_SOL, float)
         p.ride_sell_max_s = _env("GRAD_RIDE_SELL_MAX_S", RIDE_SELL_MAX_S, float)
@@ -2189,11 +2203,13 @@ class Arm(gp.GradProbe):
                 p.seed_sol_lam / 1e9, p.slip_bps, p.min_curve_sol))
         if "ride" in p.modes:      # 12-17 Jerome read the gprobe banner's 'landed+N slots' as the ride hold
             log("[garm] RIDE: wait up to %.0f s for a bot migration | HOLD %.0f s after a bot's migration before the "
-                "sell (GRAD_RIDE_HOLD_S; self-crank sells at once) | TP %s | STOP LOSS %s | pool read every %.2f s | dust "
+                "sell (GRAD_RIDE_HOLD_S; self-crank sells at once) | TP %s | STOP LOSS %s | TRAIL %s | pool read every %.2f s | dust "
                 "floor %.3f SOL | (the [gprobe] 'sell at landed+N slots' is not used by ride)" % (
                     p.ride_wait_s, p.ride_hold_s,
                     ("+%.0f%% vs buy cost" % p.ride_tp_pct) if p.ride_tp_pct > 0 and p.ride_hold_s > 0 else "off",
                     ("-%.0f%% vs buy cost" % p.ride_sl_pct) if p.ride_sl_pct > 0 and p.ride_hold_s > 0 else "off",
+                    ("%.0f%% off the peak (armed above cost)" % p.ride_trail_pct)
+                    if p.ride_trail_pct > 0 and p.ride_hold_s > 0 else "off",
                     p.ride_tp_poll_s, p.ride_min_sol))
         if p.rts is not None:
             log("[garm] RTS (round_trip_share from the curve's whole history): %s | load from <= %.1f SOL left | "

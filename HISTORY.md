@@ -5,6 +5,9 @@ Full dated status history of this repo, moved verbatim out of CLAUDE.md on 2026-
 ## 2026-12-19 ~05:10 UTC: gradfilter exits --show (md5 c1f204b0)
 
 Jerome: 'run it up to a 20 sol cap' (exits grid at caps 1.5,3,5,7.5,10,15,20, rts <= 0.30, saved data, no credits). Each cap is its own trade set, so the chosen live cell (hold 30, SL 15, TP off, trail 10) may not sit in a cap's top list: `exits --show HOLD/SL/TP/TRAIL[,..]` (0 = off) prints those cells under the LIVE row at every cap, or says the cell isn't in the grid. Test extended. Results pending.
+## 2026-12-19 ~04:10 UTC: ride trailing stop (grad_arm md5 6c2daf66)
+
+Jerome picked the gradfilter exits2 best robust cell (hold 30 s, SL 15, trail 10). New GRAD_RIDE_TRAIL_PCT (default 0 = off) in `_ride_tp_watch`: each pool read (every 0.15 s, vaults + boost, pool fee) is compared with the peak of EARLIER reads; once that peak is above buy cost, a read at or below peak x (1 - trail) sells through the fan-out (exit 'trail'). SL is checked first, then TP, then trail, the same order as gradfilter.exit_rule. Start banner and RIDE HOLD log line print TRAIL. Tests: trail trips off the peak above cost; no trail when the peak never clears cost.
 
 ## 2026-12-19 ~04:55 UTC: rtscost fix (md5 c63341ae)
 
