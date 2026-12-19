@@ -2,6 +2,12 @@
 
 Full dated status history of this repo, moved verbatim out of CLAUDE.md on 2026-11-28 to keep CLAUDE.md small. Newest entries first. Add detailed entries here; keep only a short summary in CLAUDE.md "Current state".
 
+## 2026-12-19 ~06:45 UTC: grad live card labels (Jerome: no curves on the card, log says curves 1 / watching 2)
+
+- grad_arm minute line: `curves` = len(p.curves) = curves prepped this run (within max(GRAD_PREP_SOL 3, cap + 0.5) SOL of completion and >= GRAD_MIN_CURVE_SOL 60 at completion; never pruned, so it counts curves that since completed too). `watching` = len(grad-watched.txt) = every not-complete curve with a WS push or shred update in the last 30 min, no SOL filter (it feeds grad_watch's CPI-touch forward).
+- The card lists watched curves but hides those `curve_junk` rejects: quote not SOL, > 200 SOL at completion, or < min_curve_sol at completion. grad_arm's decide() returns None for the same < 60 SOL curves, so the 2 hidden curves were not tradeable. Card was right; labels (prepped <= 3.0 = max(3, 1.5 + 0.5), 60 SOL) were right too.
+- gradlive md5 cc4c1785: cfg adds rts_max / rts_unknown / rts_start_sol / rts_max_credits from the sniper's env; dashboard header prints them and shows the hidden reasons and read errors inline (mobile can't hover). Needs a supermeme deploy and a gradlive restart.
+
 ## 2026-12-19 ~06:30 UTC: rtscost busy-curve split (md5 fc802237)
 
 Jerome on the 92b0f737 cap: 'why would we want to allow busy curves to not get an rts, aren't they the ones we want?'. The cap only

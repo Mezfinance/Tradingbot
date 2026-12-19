@@ -256,7 +256,11 @@ def sniper_cfg(env):
             return d
     cmax = f("GRAD_COMPLETE_MAX_SOL", 5.0)
     return {"complete_max_sol": cmax, "min_curve_sol": f("GRAD_MIN_CURVE_SOL", 60.0),
-            "prep_sol": max(f("GRAD_PREP_SOL", 3.0), cmax + 0.5), "modes": env.get("GRAD_MODES", "complete,race")}
+            "prep_sol": max(f("GRAD_PREP_SOL", 3.0), cmax + 0.5), "modes": env.get("GRAD_MODES", "complete,race"),
+            # 12-19 (Jerome: card labels looked stale): the ride rts filter as the sniper runs it
+            "rts_max": f("GRAD_RIDE_MAX_RTS", 0.0), "rts_unknown": env.get("GRAD_RIDE_RTS_UNKNOWN", "skip"),
+            "rts_start_sol": max(f("GRAD_RTS_START_SOL", 3.0), cmax + 0.5),
+            "rts_max_credits": f("GRAD_RTS_MAX_CREDITS", 3000.0)}
 
 
 # -- box I/O --------------------------------------------------------------------------------------------------------
