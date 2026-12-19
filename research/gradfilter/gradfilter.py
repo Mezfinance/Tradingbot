@@ -1050,13 +1050,178 @@ def cmd_sizing(a) -> None:
           "checked on reads, so a fast crash can exit below -%g%%)." % a.sl)
 
 
+def ride_path(p: dict, S: float, fee_bps: float, tok: float | None = None):
+    """(t_after_migration_s, bag value SOL) for every pool read we have: opening reserves, the first ~100 pool txs,
+    then the marks. Same pricing as outcome() (vault + boost, pool fee)."""
+    if tok is None:
+        tok = curve_tokens(S)
+    if not tok:
+        return None
+    seq = [(p["mig_bt"], p["seed_sol"], p["seed_tok"])]
+    seq += [(e[0], e[4], e[5]) for e in p.get("early") or []]
+    seq += [(v[0], v[2], v[3]) for v in (p.get("marks") or {}).values() if v]
+    seq.sort(key=lambda x: x[0])
+    boost = p.get("boost")
+    if boost is None or boost < 0 or boost > 60:
+        boost = max(0.0, REAL_END - p["seed_sol"])
+    fee = fee_bps / 1e4
+    return [(t - p["mig_bt"], min(q, (1 - fee) * (q + boost) * tok / (b + tok))) for t, q, b in seq]
+
+
+def exit_rule(path, S: float, fixed: float, hold: int, sl: float, tp: float, trail: float):
+    """Walk the reads up to the hold: SL (value <= cost x (1 - sl)), TP (>= cost x (1 + tp)), trailing (<= peak x
+    (1 - trail), armed once the bag is above cost) fill AT the read that trips them; else the last read <= hold.
+    Returns (net SOL, exit kind)."""
+    peak, last = None, None
+    for t, v in path:
+        if t > hold:
+            break
+        last = v
+        if sl and v <= S * (1 - sl / 100.0):
+            return v - S - fixed, "sl"
+        if tp and v >= S * (1 + tp / 100.0):
+            return v - S - fixed, "tp"
+        if trail and peak is not None and peak > S and v <= peak * (1 - trail / 100.0):
+            return v - S - fixed, "trail"
+        peak = v if peak is None else max(peak, v)
+    return (last - S - fixed, "hold") if last is not None else (None, None)
+
+
+def cmd_exits(a) -> None:
+    """12-19 Jerome: 'best SL and TP and hold settings' for the live COMPLETE ride (cap, rts filter, no-big class).
+    Grid hold x SL x TP x trailing on every pool read we hold, n + both halves per cell, pick = best WORSE half."""
+    raw = [p for p in latest_rows(read_jsonl(os.path.join(a.dir, "pools.jsonl"))).values() if p.get("trades")]
+    raw.sort(key=lambda p: p["mig_bt"])
+    if not raw:
+        print("no pools")
+        return
+    holds = [int(x) for x in a.holds.split(",")]
+    sls = [float(x) for x in a.sls.split(",")]
+    tps = [float(x) for x in a.tps.split(",")]
+    trails = [float(x) for x in a.trails.split(",")]
+    hmax = max(holds)
+    mid_bt = raw[len(raw) // 2]["mig_bt"]
+    days = max((raw[-1]["mig_bt"] - raw[0]["mig_bt"]) / 86400, 1e-9)
+    print("EXITS: COMPLETE ride (buy the whole remainder at <= CAP SOL left), no-big class, round_trip_share <= %.2f, "
+          "pool fee %g bps, fixed %.4f SOL. %d pools over %.1f d; half = before / after %s UTC." % (
+              a.rts, a.fee_bps, a.fixed, len(raw), days, time.strftime("%m-%d %H:%M", time.gmtime(mid_bt))))
+    print("  Reads = opening reserves + the pool's first ~100 txs (fine path) + marks %s s (coarse after that). SL / TP /"
+          " trailing fill AT the read that trips them: a TP is optimistic when price gaps through it, an SL "
+          "optimistic in a fast crash. Trailing arms once the bag is above cost. 'worse half' = min(h1 mean, h2 "
+          "mean): the pick column.\n" % ",".join(str(m) for m in MARKS))
+    for cap in [float(x) for x in a.caps.split(",")]:
+        sel = []
+        for p in raw:
+            if not (p.get("marks") or {}).get(str(hmax)):
+                continue
+            w = window_rows(p, cap, a)
+            if w is None or w[1][1]["big_c"] >= a.big_sol:
+                continue
+            r = w[0].get("round_trip_share")
+            if r is None or r > a.rts:
+                continue
+            S = w[1][0]
+            path = ride_path(p, S, a.fee_bps)
+            if path:
+                sel.append((p, S, path))
+        n1 = sum(1 for p, _S, _x in sel if p["mig_bt"] < mid_bt)
+        print("== CAP %.1f SOL: n %d (h1 %d / h2 %d, %.1f/day), mean size %.2f SOL" % (
+            cap, len(sel), n1, len(sel) - n1, len(sel) / days,
+            statistics.mean(S for _p, S, _x in sel) if sel else 0))
+        if len(sel) < 5:
+            print("   too few trades\n")
+            continue
+        cov = sorted(max((t for t, _v in path if t <= hmax), default=0) for _p, _S, path in sel)
+        fine = sorted(max(((e[0] - p["mig_bt"]) for e in p.get("early") or []), default=0) for p, _S, _x in sel)
+        print("   fine path (first ~100 pool txs) reaches median +%.0f s after the migration (p25 +%.0f s); later "
+              "exits only see the marks." % (statistics.median(fine), fine[len(fine) // 4]))
+        cells = []
+        for H in holds:
+            for sl in sls:
+                for tp in tps:
+                    for tr in trails:
+                        pct, sol, h1, h2, kinds = [], [], [], [], {}
+                        for p, S, path in sel:
+                            net, kind = exit_rule(path, S, a.fixed, H, sl, tp, tr)
+                            if net is None:
+                                continue
+                            pc = net / S * 100
+                            pct.append(pc)
+                            sol.append(net)
+                            (h1 if p["mig_bt"] < mid_bt else h2).append(pc)
+                            kinds[kind] = kinds.get(kind, 0) + 1
+                        if len(pct) < 5 or not h1 or not h2:
+                            continue
+                        m1, m2 = statistics.mean(h1), statistics.mean(h2)
+                        cells.append({"H": H, "sl": sl, "tp": tp, "tr": tr, "n": len(pct), "mean": statistics.mean(pct),
+                                      "med": statistics.median(pct), "win": sum(1 for v in pct if v > 0) / len(pct),
+                                      "sol": statistics.mean(sol), "day": sum(sol) / days, "h1": m1, "h2": m2,
+                                      "worse": min(m1, m2), "worst": min(pct), "kinds": kinds})
+
+        def line(c, tag=""):
+            k = c["kinds"]
+            return ("   %-5s hold %4d SL %3s TP %3s trail %3s | n %3d mean %+6.1f%% med %+6.1f%% win %3.0f%% SOL/tr %+.4f "
+                    "SOL/day %+.3f | h1 %+6.1f h2 %+6.1f worse %+6.1f | worst %+6.1f%% | exits sl %d tp %d trail %d "
+                    "hold %d" % (tag, c["H"], "off" if not c["sl"] else "%g" % c["sl"],
+                                 "off" if not c["tp"] else "%g" % c["tp"], "off" if not c["tr"] else "%g" % c["tr"],
+                                 c["n"], c["mean"], c["med"], 100 * c["win"], c["sol"], c["day"], c["h1"], c["h2"],
+                                 c["worse"], c["worst"], k.get("sl", 0), k.get("tp", 0), k.get("trail", 0),
+                                 k.get("hold", 0)))
+        live = [c for c in cells if c["H"] == 60 and c["sl"] == 20 and not c["tp"] and not c["tr"]]
+        if live:
+            print(line(live[0], "LIVE"))
+        def distinct(order, k):
+            """Cells whose TP / trailing never trip give the same trades as a simpler cell: show the simplest once
+            (grid order = hold, SL, TP, trail ascending, so the first seen is the simplest)."""
+            seen, out, hid = set(), [], 0
+            simple = {(c["n"], round(c["mean"], 4), round(c["h1"], 4), round(c["h2"], 4)): c for c in reversed(cells)}
+            for c in order:
+                key = (c["n"], round(c["mean"], 4), round(c["h1"], 4), round(c["h2"], 4))
+                if key in seen:
+                    hid += 1
+                    continue
+                seen.add(key)
+                out.append(simple[key])
+                if len(out) >= k:
+                    break
+            return out, hid
+        top, hid = distinct(sorted(cells, key=lambda c: -c["worse"]), a.top)
+        print("   -- top %d by WORSE half (PASS = both halves > 0); %d same-result cells hidden --" % (len(top), hid))
+        for c in top:
+            print(line(c, "PASS" if c["worse"] > 0 else ""))
+        top, hid = distinct(sorted(cells, key=lambda c: -c["day"]), 8)
+        print("   -- top %d by SOL/day (for reference; may rest on one half) --" % len(top))
+        for c in top:
+            print(line(c))
+        print("   -- hold x SL (TP off, trail off): mean% (h1/h2) --")
+        print("   %6s " % "hold" + " ".join("%-22s" % ("SL " + ("off" if not s else "%g" % s)) for s in sls))
+        for H in holds:
+            row = []
+            for s in sls:
+                c = next((c for c in cells if c["H"] == H and c["sl"] == s and not c["tp"] and not c["tr"]), None)
+                row.append("%-22s" % ("%+5.1f (%+5.1f/%+5.1f)" % (c["mean"], c["h1"], c["h2"]) if c else "-"))
+            print("   %6d " % H + " ".join(row))
+        print("   -- hold x TP (SL %g, trail off): mean%% (h1/h2) --" % a.ref_sl)
+        print("   %6s " % "hold" + " ".join("%-22s" % ("TP " + ("off" if not t else "%g" % t)) for t in tps))
+        for H in holds:
+            row = []
+            for t in tps:
+                c = next((c for c in cells if c["H"] == H and c["sl"] == a.ref_sl and c["tp"] == t and not c["tr"]),
+                         None)
+                row.append("%-22s" % ("%+5.1f (%+5.1f/%+5.1f)" % (c["mean"], c["h1"], c["h2"]) if c else "-"))
+            print("   %6d " % H + " ".join(row))
+        npass = sum(1 for c in cells if c["worse"] > 0)
+        print("   %d of %d cells positive in both halves. With n ~%d a pick is only robust if its NEIGHBOURS "
+              "(next hold / SL / TP) also pass.\n" % (npass, len(cells), len(sel)))
+
+
 def _r(v):
     return None if v is None else round(v, 3)
 
 
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("cmd", choices=("events", "fetch", "report", "windows", "sizing"))
+    ap.add_argument("cmd", choices=("events", "fetch", "report", "windows", "sizing", "exits"))
     ap.add_argument("--dir", default="gradfilter")
     ap.add_argument("--days", type=float, default=10.0)
     ap.add_argument("--authority", help="pump withdraw authority (default: read from pump Global byte 113)")
@@ -1086,8 +1251,16 @@ def main(argv=None):
     ap.add_argument("--windows", default="1,2,3,5,10", help="windows: SOL-left caps")
     ap.add_argument("--rts", type=float, default=0.30, help="windows / sizing: round_trip_share cut (1 = off)")
     ap.add_argument("--grid", default="0.5:10:0.5", help="sizing: cap grid lo:hi:step SOL")
+    ap.add_argument("--caps", default="1.5,3", help="exits: caps to grid (each its own trade set)")
+    ap.add_argument("--holds", default="15,30,60,120,300,600", help="exits: holds, s after the migration")
+    ap.add_argument("--sls", default="0,10,15,20,30", help="exits: stop loss %% (0 = off)")
+    ap.add_argument("--tps", default="0,10,20,30,50", help="exits: take profit %% (0 = off)")
+    ap.add_argument("--trails", default="0,10,20", help="exits: trailing stop %% off the peak (0 = off)")
+    ap.add_argument("--ref-sl", type=float, default=20.0, help="exits: SL for the hold x TP matrix")
+    ap.add_argument("--top", type=int, default=15)
     a = ap.parse_args(argv)
-    {"events": cmd_events, "fetch": cmd_fetch, "report": cmd_report, "windows": cmd_windows, "sizing": cmd_sizing}[a.cmd](a)
+    {"events": cmd_events, "fetch": cmd_fetch, "report": cmd_report, "windows": cmd_windows, "sizing": cmd_sizing,
+     "exits": cmd_exits}[a.cmd](a)
 
 
 if __name__ == "__main__":

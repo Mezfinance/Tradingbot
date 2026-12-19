@@ -222,3 +222,21 @@ def test_sizing(tmp_path, capsys):
     assert "SOL/day peaks at cap" in out and "REGRESSION" in out and "Sharpe peaks" in out
     a, b, se = gf._ols([1, 2, 3, 4], [2, 4, 6, 8])
     assert abs(a) < 1e-9 and abs(b - 2) < 1e-9
+
+
+def test_exits(tmp_path, capsys):
+    rng = random.Random(7)
+    d = tmp_path / "gf"
+    d.mkdir()
+    with open(d / "pools.jsonl", "w") as fh:
+        for i in range(300):
+            fh.write(json.dumps(synth_pool(i, rng, i % 2 == 0)) + "\n")
+    gf.main(["exits", "--dir", str(d), "--caps", "3", "--rts", "1", "--holds", "30,60,300", "--trails", "0,20"])
+    out = capsys.readouterr().out
+    assert "== CAP 3.0" in out and "top" in out and "hold x SL" in out
+    # rule mechanics: SL trips at the first read under cost x 0.8, TP at the first read over cost x 1.2
+    path = [(0, 1.0), (5, 0.75), (10, 1.5)]
+    assert gf.exit_rule(path, 1.0, 0.0, 60, 20, 0, 0) == (-0.25, "sl")
+    assert gf.exit_rule(path, 1.0, 0.0, 60, 0, 20, 0) == (0.5, "tp")
+    assert gf.exit_rule(path, 1.0, 0.0, 60, 0, 0, 0) == (0.5, "hold")
+    assert gf.exit_rule([(0, 1.0), (5, 1.4), (10, 1.1)], 1.0, 0.0, 60, 0, 0, 20)[1] == "trail"

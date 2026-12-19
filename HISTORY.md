@@ -2,6 +2,9 @@
 
 Full dated status history of this repo, moved verbatim out of CLAUDE.md on 2026-11-28 to keep CLAUDE.md small. Newest entries first. Add detailed entries here; keep only a short summary in CLAUDE.md "Current state".
 
+## 2026-12-19 ~03:15 UTC: gradfilter `exits` (md5 34fc150e)
+Jerome: 'what are the best SL and TP and hold settings for this?' (live setup: COMPLETE ride, cap 1.5, round_trip_share <= 0.30, no-big class). `exits` grids hold 15..600 s x SL off/10/15/20/30 x TP off/10/20/30/50 x trailing off/10/20 on every pool read held (opening reserves, first ~100 pool txs, marks), per cap (default 1.5 and 3 for shape, ~27 trades at 1.5). Fills at the read that trips a rule (optimistic on gaps). Pick = best WORSE half, with neighbours passing too. Results pending (box run on the partial fetch).
+
 ## 2026-12-19 ~04:00 UTC: ride round_trip_share filter (grad_rts.py md5 d06c4097, grad_arm md5 402bafcf)
 
 Asked by the gradfilter thread for Jerome ('let's just smash it'; arming stays his): trade the first-look lead (no-big-buy class, round_trip_share at the ride buy <= ~0.30: +11..15% vs +0..4% base).
