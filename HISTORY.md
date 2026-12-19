@@ -2,6 +2,10 @@
 
 Full dated status history of this repo, moved verbatim out of CLAUDE.md on 2026-11-28 to keep CLAUDE.md small. Newest entries first. Add detailed entries here; keep only a short summary in CLAUDE.md "Current state".
 
+## 2026-12-19 ~01:20 UTC: gradwhy.py (why a coin isn't on the Grad live card)
+
+Jerome (00:44 UTC): BAWK (8J1rJYZN5S3zhFqm19mMY3pB7gW3CjJ3CM6VxczGpump) is close to graduation on DexScreener but not on our card. The card lists only curves grad_arm watches (grad-watched.txt): pump.fun curves within ~10.8 SOL of completion (GRAD_NEAR_BYTE29 24, byte 29 of the curve = real_token < ~26.4M tokens), minus gradlive's hidden ones (quote not SOL, > 200 SOL or < GRAD_MIN_CURVE_SOL 60 at completion). DexScreener's "close to graduation" covers much earlier progress. `deploy/box-patches/gradwhy.py MINT` (md5 7107e97e, read-only, one getAccountInfo): curve PDA, complete, real SOL, tokens left, SOL to complete, SOL at completion, quote, byte29 vs the window, listed in grad-watched.txt + its age, grad_arm / gradlive running, VERDICT line. Not run yet (sandbox has no Solana RPC).
+
 ## 2026-12-19 ~01:10 UTC: graduation pumps vs fades filter (gradfilter.py)
 
 Jerome (00:37 UTC): 'let's get onto a pumps v fades filter for graduations'. Goal: tell from what is known when the ride sniper buys (curve has <= 1 SOL left) whether the coin pumps or fades after a bot migrates, priced as the ride trade (60 s hold, SL 20%).
