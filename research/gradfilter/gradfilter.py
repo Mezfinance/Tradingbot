@@ -16,6 +16,9 @@ HELIUS_API_KEY, else HELIUS_MAIN_KEY, else the api-key in RPC). Checkpoints ever
     python3 -u gradfilter.py windows --dir D [--windows 1,2,3,5,10] [--rts 0.30]
                                                                 bigger entry windows: reach + ride P&L, complete vs
                                                                 early entry, round_trip_share split
+    python3 -u gradfilter.py sizing --dir D [--grid 0.5:10:0.5] [--rts 0.30]
+                                                                how much SOL to load: COMPLETE ride per cap, SOL/day,
+                                                                halves, marginal SOL/day, regression of % on size
 
 Universe = the pump withdraw authority's successful txs that carry a migrate_v2 (top level or CPI): every
 migration, not the watcher's GeckoTerminal survivors. Pools are fetched in a fixed pseudo-random order, so a
@@ -926,13 +929,134 @@ def cmd_windows(a) -> None:
         print()
 
 
+def _ols(xs, ys):
+    """y = a + b x; returns a, b, se_b."""
+    n = len(xs)
+    if n < 3:
+        return float("nan"), float("nan"), float("nan")
+    mx, my = statistics.mean(xs), statistics.mean(ys)
+    sxx = sum((x - mx) ** 2 for x in xs)
+    if sxx <= 0:
+        return my, float("nan"), float("nan")
+    b = sum((x - mx) * (y - my) for x, y in zip(xs, ys)) / sxx
+    a = my - b * mx
+    res = sum((y - a - b * x) ** 2 for x, y in zip(xs, ys))
+    return a, b, (res / (n - 2) / sxx) ** 0.5
+
+
+def cmd_sizing(a) -> None:
+    """12-19 Jerome: 'regression analysis on how much SOL we should load'. COMPLETE ride (buy the whole remainder
+    when <= cap SOL is left), rts <= --rts, no-big class, cap grid --grid; per cap: trades/day, size, return, SOL/trade,
+    SOL/day by half, marginal SOL/day per extra SOL of cap; then OLS of ride % on bag size."""
+    raw = [p for p in latest_rows(read_jsonl(os.path.join(a.dir, "pools.jsonl"))).values() if p.get("trades")]
+    raw.sort(key=lambda p: p["mig_bt"])
+    if not raw:
+        print("no pools")
+        return
+    days = max((raw[-1]["mig_bt"] - raw[0]["mig_bt"]) / 86400, 1e-9)
+    mid_bt = raw[len(raw) // 2]["mig_bt"]
+    lo, hi, st = (float(x) for x in a.grid.split(":"))
+    caps = []
+    x = lo
+    while x <= hi + 1e-9:
+        caps.append(round(x, 4))
+        x += st
+    print("SIZING: COMPLETE ride = buy the whole remainder when the curve first has <= CAP SOL left, hold %d s, SL %g%%, "
+          "no-big class, filter round_trip_share <= %.2f%s. %d pools over %.1f d; half = before / after %s UTC.\n" % (
+              a.hold, a.sl, a.rts, "" if a.rts < 1 else " (off)", len(raw), days,
+              time.strftime("%m-%d %H:%M", time.gmtime(mid_bt))))
+    print("  wallet = cap x 1.0125 + 0.05 SOL; Sharpe = mean / stdev of DAILY SOL P&L (UTC days, days with no trade "
+          "count as 0) x sqrt(365); %/day = SOL/day / wallet.")
+    print("  %5s %6s %5s %6s %6s %8s %8s %5s %9s %8s %8s %8s %7s %8s %6s %6s %6s %7s" % (
+        "cap", "wallet", "n", "/day", "size", "mean%", "med%", "win", "SOL/tr", "SOL/day", "h1/day", "h2/day", "worst",
+        "dSOL/d", "Sharpe", "Sh h1", "Sh h2", "%/day"))
+    day0 = int(raw[0]["mig_bt"] // 86400)
+    nday = int(raw[-1]["mig_bt"] // 86400) - day0 + 1
+    mid_day = int(mid_bt // 86400) - day0
+
+    def sharpe(sel_, d_lo, d_hi):
+        daily = [0.0] * nday
+        for p_, S_, o_ in sel_:
+            daily[int(p_["mig_bt"] // 86400) - day0] += o_["ride_net"]
+        part = daily[d_lo:d_hi]
+        if len(part) < 3:
+            return float("nan")
+        sd = statistics.pstdev(part)
+        return statistics.mean(part) / sd * 365 ** 0.5 if sd > 0 else float("nan")
+    best_sh = None
+    prev = None
+    best = None
+    rows_by_cap = {}
+    for X in caps:
+        sel = []
+        for p in raw:
+            w = window_rows(p, X, a)
+            if w is None or w[1][1]["big_c"] >= a.big_sol:
+                continue
+            r = w[0].get("round_trip_share")
+            if r is None or r > a.rts:
+                continue
+            sel.append((p, w[1][0], w[1][1]))
+        rows_by_cap[X] = sel
+        if not sel:
+            print("  %5.1f     0" % X)
+            continue
+        pct = [o["ride_pct"] for _, S, o in sel]
+        sol = [o["ride_net"] for _, S, o in sel]
+        d1 = max((mid_bt - raw[0]["mig_bt"]) / 86400, 1e-9)
+        d2 = max((raw[-1]["mig_bt"] - mid_bt) / 86400, 1e-9)
+        h1 = sum(o["ride_net"] for p, S, o in sel if p["mig_bt"] < mid_bt) / d1
+        h2 = sum(o["ride_net"] for p, S, o in sel if p["mig_bt"] >= mid_bt) / d2
+        perday = sum(sol) / days
+        marg = (perday - prev[1]) / (X - prev[0]) if prev else float("nan")
+        prev = (X, perday)
+        if best is None or perday > best[1]:
+            best = (X, perday)
+        wallet = X * 1.0125 + 0.05
+        sh, sh1, sh2 = sharpe(sel, 0, nday), sharpe(sel, 0, mid_day), sharpe(sel, mid_day, nday)
+        if sh == sh and (best_sh is None or sh > best_sh[1]):
+            best_sh = (X, sh, wallet)
+        print("  %5.1f %6.2f %5d %6.1f %6.2f %+8.1f %+8.1f %4.0f%% %+9.4f %+8.2f %+8.2f %+8.2f %+7.2f %+8.2f %6.2f "
+              "%6.2f %6.2f %+6.2f%%" % (
+                  X, wallet, len(sel), len(sel) / days, statistics.mean(S for _, S, _o in sel), statistics.mean(pct),
+                  statistics.median(pct), 100 * sum(1 for v in pct if v > 0) / len(pct), statistics.mean(sol), perday,
+                  h1, h2, min(sol), marg, sh, sh1, sh2, 100 * perday / wallet))
+    if best:
+        print("\n  SOL/day peaks at cap %.1f (%+.2f SOL/day). dSOL/d = extra SOL/day per extra SOL of cap; when it drops "
+              "towards 0 the extra size adds little." % best)
+    if best_sh:
+        print("  Sharpe peaks at cap %.1f (Sharpe %.2f, wallet %.2f SOL). Sharpe on %d days only: treat differences "
+              "under ~0.5 as noise." % (best_sh[0], best_sh[1], best_sh[2], nday))
+    big = rows_by_cap.get(caps[-1]) or []
+    if len(big) >= 10:
+        xs = [S for _, S, _o in big]
+        ys = [o["ride_pct"] for _, S, o in big]
+        a0, b, se = _ols(xs, ys)
+        print("\n== REGRESSION on the cap %.1f set (every trade sized by the remainder it found, n %d): ride %% = %+.2f "
+              "%+.2f x size  (slope se %.2f, t %.1f)" % (caps[-1], len(big), a0, b, se, b / se if se else float("nan")))
+        for name, part in (("half 1", [r for r in big if r[0]["mig_bt"] < mid_bt]),
+                           ("half 2", [r for r in big if r[0]["mig_bt"] >= mid_bt])):
+            a1, b1, se1 = _ols([S for _, S, _o in part], [o["ride_pct"] for _, S, o in part])
+            print("   %s n %3d: %+.2f %+.2f x size (se %.2f)" % (name, len(part), a1, b1, se1))
+        for lo_s, hi_s in ((0, 1), (1, 2), (2, 3), (3, 5), (5, 7.5), (7.5, 1e9)):
+            b_ = [o for _, S, o in big if lo_s <= S < hi_s]
+            if b_:
+                print("   size %4.1f-%-5s n %3d  mean %+6.1f%%  median %+6.1f%%  SOL/trade %+.4f" % (
+                    lo_s, ("%.1f" % hi_s) if hi_s < 1e9 else "max", len(b_),
+                    statistics.mean(o["ride_pct"] for o in b_), statistics.median(o["ride_pct"] for o in b_),
+                    statistics.mean(o["ride_net"] for o in b_)))
+    print("\n  Wallet to hold for a cap C: C x 1.0125 (curve fee) + ~0.01 SOL (token account rent, priority, tips) + "
+          "reserve; one open trade at a time. Worst single trade above is the realised floor in this sample (SL is "
+          "checked on reads, so a fast crash can exit below -%g%%)." % a.sl)
+
+
 def _r(v):
     return None if v is None else round(v, 3)
 
 
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("cmd", choices=("events", "fetch", "report", "windows"))
+    ap.add_argument("cmd", choices=("events", "fetch", "report", "windows", "sizing"))
     ap.add_argument("--dir", default="gradfilter")
     ap.add_argument("--days", type=float, default=10.0)
     ap.add_argument("--authority", help="pump withdraw authority (default: read from pump Global byte 113)")
@@ -960,9 +1084,10 @@ def main(argv=None):
                                                                 "migration slot only")
     ap.add_argument("--dump", action="store_true")
     ap.add_argument("--windows", default="1,2,3,5,10", help="windows: SOL-left caps")
-    ap.add_argument("--rts", type=float, default=0.30, help="windows: round_trip_share cut")
+    ap.add_argument("--rts", type=float, default=0.30, help="windows / sizing: round_trip_share cut (1 = off)")
+    ap.add_argument("--grid", default="0.5:10:0.5", help="sizing: cap grid lo:hi:step SOL")
     a = ap.parse_args(argv)
-    {"events": cmd_events, "fetch": cmd_fetch, "report": cmd_report, "windows": cmd_windows}[a.cmd](a)
+    {"events": cmd_events, "fetch": cmd_fetch, "report": cmd_report, "windows": cmd_windows, "sizing": cmd_sizing}[a.cmd](a)
 
 
 if __name__ == "__main__":
