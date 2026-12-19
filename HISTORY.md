@@ -2,6 +2,9 @@
 
 Full dated status history of this repo, moved verbatim out of CLAUDE.md on 2026-11-28 to keep CLAUDE.md small. Newest entries first. Add detailed entries here; keep only a short summary in CLAUDE.md "Current state".
 
+## 2026-12-19 ~03:55 UTC: gradfilter `slgap` (md5 07622b70)
+Jerome: 'do we have stats on how often the SL will fail and what impact that may have on the overall return?' (chosen setup cap 1.5, rts <= 0.30, hold 30 s, SL 15). The exits grid filled every SL at the read that tripped it. `slgap` takes each SL exit and reprices it at the pool state at the end of slot trigger+0/1/2/3 (live sells land ~1-2 slots after the trigger) and at the next read; prints the fill distribution vs cost (count worse than the stop, -30%, -50%), the whole book's mean / median / win / SOL per trade / halves per fill model (plus no SL), trips that fell on a coarse mark (no slot path: real gap unknown), worst 8. Live reference passed by the coordinator: CzjfqbWQ read -21% at the trigger, filled -87% (not verified here). Results pending (box run).
+
 ## 2026-12-19 ~03:15 UTC: gradfilter `exits` (md5 34fc150e)
 Jerome: 'what are the best SL and TP and hold settings for this?' (live setup: COMPLETE ride, cap 1.5, round_trip_share <= 0.30, no-big class). `exits` grids hold 15..600 s x SL off/10/15/20/30 x TP off/10/20/30/50 x trailing off/10/20 on every pool read held (opening reserves, first ~100 pool txs, marks), per cap (default 1.5 and 3 for shape, ~27 trades at 1.5). Fills at the read that trips a rule (optimistic on gaps). Pick = best WORSE half, with neighbours passing too. Results pending (box run on the partial fetch).
 

@@ -240,3 +240,20 @@ def test_exits(tmp_path, capsys):
     assert gf.exit_rule(path, 1.0, 0.0, 60, 0, 20, 0) == (0.5, "tp")
     assert gf.exit_rule(path, 1.0, 0.0, 60, 0, 0, 0) == (0.5, "hold")
     assert gf.exit_rule([(0, 1.0), (5, 1.4), (10, 1.1)], 1.0, 0.0, 60, 0, 0, 20)[1] == "trail"
+
+
+def test_slgap(tmp_path, capsys):
+    path = [(0, 100, 1.0, True), (2, 101, 0.8, True), (2, 101, 0.7, True), (3, 102, 0.4, True), (9, 105, 0.3, True),
+            (60, 300, 1.1, False)]
+    f = gf.sl_fills(path, 1.0, 60, 15, [0, 1, 2, 3])
+    assert f["read"] == 0.8 and f["lag0"] == 0.7 and f["lag1"] == 0.4 and f["lag3"] == 0.4 and f["next"] == 0.7
+    assert gf.sl_fills(path, 1.0, 1, 15, [1]) is None
+    rng = random.Random(9)
+    d = tmp_path / "gf"
+    d.mkdir()
+    with open(d / "pools.jsonl", "w") as fh:
+        for i in range(200):
+            fh.write(json.dumps(synth_pool(i, rng, i % 2 == 0)) + "\n")
+    gf.main(["slgap", "--dir", str(d), "--caps", "3", "--rts", "1", "--hold", "30", "--sl", "15"])
+    out = capsys.readouterr().out
+    assert "WHOLE BOOK" in out and "end slot +2" in out
