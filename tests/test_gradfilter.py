@@ -93,6 +93,10 @@ def test_features_outcome_and_report(tmp_path, capsys):
     assert f and f["uniq_buyers"] >= 1 and 0 <= f["top10"] <= 1 and f["age_s"] > 0
     o = gf.outcome(p, 1.0, 60, 20, 125, 0.004)
     assert o["ride_pct"] > 0 and not o["sl_hit"]
+    pp = dict(p, reached_start=False)                 # page cap hit: totals dropped, recent windows kept
+    fp = gf.features(pp, 1.0)
+    assert fp["n_trades"] is None and fp["uniq_buyers"] is None and fp.get("age_s") is None
+    assert fp["tr_60"] is not None or pp["trades"][0][0] > 0
     o2 = gf.outcome(synth_pool(1, rng, False), 1.0, 60, 20, 125, 0.004)
     assert o2["sl_hit"] and o2["ride_pct"] < -15
     gf.main(["report", "--dir", str(d), "--shuffles", "3", "--min-n", "10"])

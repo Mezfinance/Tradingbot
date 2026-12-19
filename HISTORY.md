@@ -2,6 +2,13 @@
 
 Full dated status history of this repo, moved verbatim out of CLAUDE.md on 2026-11-28 to keep CLAUDE.md small. Newest entries first. Add detailed entries here; keep only a short summary in CLAUDE.md "Current state".
 
+## 2026-12-19 ~01:00 UTC: gradfilter fixes after events + first probe pools (md5 fb1320c2)
+
+- events (10 d): 12,515 migrate_v2 rows, 6,122 'real' but only 3,949 unique pools: successful later migrate_v2 calls on an already-migrated curve are no-ops (logged 'already migrated') and still list the withdraw authority; seed read from the pool's post balances passes the real filter. fetch kept the FIRST row per pool = the newest (file is desc), so a probe pool could carry a no-op's time; now keeps the lowest slot. ~395 real migrations/day.
+- probe: 211-521 credits per pool; 2 of 3 pools hit the 40-page cap before creation (292 / 335 trades in 4,000 txs = failed txs). Curve history now status=succeeded; when the cap still hits, whole-life features (counts, buyers, max buy, t_half/t_80, busy / round-trip share) are None, 60/300 s windows kept only if covered.
+- Jerome: pull to 10 minutes: MARKS + 240 / 420 / 600 s, report plain holds +600 s, `--hold` up to 600.
+- Rerun: rm pools.jsonl (probe rows used the newest event + unfiltered history).
+
 ## 2026-12-19 ~01:10 UTC: graduation pumps vs fades filter (gradfilter.py)
 
 Jerome (00:37 UTC): 'let's get onto a pumps v fades filter for graduations'. Goal: tell from what is known when the ride sniper buys (curve has <= 1 SOL left) whether the coin pumps or fades after a bot migrates, priced as the ride trade (60 s hold, SL 20%).
