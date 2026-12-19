@@ -163,7 +163,7 @@ WATCH_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "grad-watc
 # GRAD_SWEEP_S, seeds cstate / grad-watched.txt / prep / rts for open SOL curves; it never queues a decide (a trade
 # still needs a real push), so a swept curve fires only on its next trade, with rts already loaded. getProgramAccountsV2
 # (paged) with complete == 0 added: byte29 0 alone matches every completed curve (Helius refused plain gPA, 10M+).
-SWEEP_S = 300.0               # GRAD_SWEEP_S (0 = off)
+SWEEP_S = 0.0                 # GRAD_SWEEP_S: repeat every N s (0 = start only; 12-19 a full scan = ~3,500 pages)
 SWEEP_MAX = 2000              # GRAD_SWEEP_MAX: seed at most this many curves per sweep, closest to completion first
 MAX_CURVE_SOL = 200.0         # GRAD_SWEEP_MAX_CURVE_SOL: > this SOL at completion = non-standard curve, not seeded
 
@@ -743,6 +743,8 @@ class Arm(gp.GradProbe):
             except Exception as e:     # noqa: BLE001
                 self.log("[garm] sweep failed: %r" % (e,))
             first = False
+            if not every or every <= 0:     # 12-19 ~13:30: start-only sweep (a full scan ~3,500 pages)
+                return
             t_end = time.time() + every
             while time.time() < t_end and not (stop and stop.is_set()):
                 time.sleep(1.0)
@@ -2439,14 +2441,16 @@ def run(fire, out, log=print, stop=None):  # pragma: no cover - box I/O
     p.sweep_max_curve_sol = _env("GRAD_SWEEP_MAX_CURVE_SOL", MAX_CURVE_SOL, float)
     p.sweep_max_pages = _env("GRAD_SWEEP_MAX_PAGES", 20000, int)
     sweep_rts = _env("GRAD_SWEEP_RTS_SOL", p.rts_start_sol, float)
-    if sweep_s > 0:
-        log("[garm] SWEEP: every curve in the window read at start + every %.0f s (idle curves never get a WS push) | "
-            "seed max %d | rts preload <= %.1f SOL left (GRAD_SWEEP_RTS_SOL) | no trade without a real push" % (
-                sweep_s, p.sweep_max, sweep_rts))
+    if _env("GRAD_SWEEP", 1, int):
+        log("[garm] SWEEP: every open curve in the window read at start%s (idle curves never get a WS push; "
+            "one scan ~3,500 pages) | seed max %d | rts preload <= %.1f SOL left (GRAD_SWEEP_RTS_SOL) | "
+            "no trade without a real push" % (
+                (" + every %.0f s (changed since the last full scan)" % sweep_s) if sweep_s > 0 else " only",
+                p.sweep_max, sweep_rts))
         threading.Thread(target=p.sweep_loop, args=(nb, sweep_s, stop, sweep_rts), daemon=True,
                          name="garm-sweep").start()
     else:
-        log("[garm] sweep OFF (GRAD_SWEEP_S=0): idle curves are seen only on their next trade")
+        log("[garm] sweep OFF (GRAD_SWEEP=0): idle curves are seen only on their next trade")
     n, t_sum, t_w = 0, time.time(), 0.0
     while not (stop and stop.is_set()):
         try:

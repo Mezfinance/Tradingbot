@@ -2,6 +2,12 @@
 
 Full dated status history of this repo, moved verbatim out of CLAUDE.md on 2026-11-28 to keep CLAUDE.md small. Newest entries first. Add detailed entries here; keep only a short summary in CLAUDE.md "Current state".
 
+## 2026-12-19 ~13:35 UTC: grad sniper sweep read + start-only default
+- Jerome's gradsweep 59ab05b0 run: scan COMPLETE, 3,502 pages, 210 s, 1,717 open curves (real_token < 2^48 raw), 54 in the byte29 < 24 window; 4 with <= 1.5 SOL left (3 with ~0 real SOL), 50 with > 8 left and 9,955..~993k 'real SOL'. Coordinator: looks like junk.
+- Cause: gradsweep's 41-byte slice had no quote mint and no 60 / 200 SOL-at-completion check, so it listed non-SOL-quote curves (real_quote in another token's units) and tiny / non-standard curves. grad_arm's `seed_curve` skips all of these (first sweep log: 'skipped quote not SOL 1'). gradsweep md5 f089b3a3: slice 8..115, quote mint compared with WSOL, prints 'grad_arm skips' by class + 'TRADEABLE (SOL quote, 60..200 SOL at completion)'; tables over tradeable rows only. Mock: SOL / USDC-quote / tiny curve -> 1 tradeable.
+- grad_arm md5 40a52346: sweep at start only by default (GRAD_SWEEP 1, GRAD_SWEEP_S 0; > 0 repeats with changedSinceSlot), GRAD_SWEEP=0 turns it off. A full scan is ~3,500 getProgramAccountsV2 calls; credit cost per call is not in Helius docs (unverified; ~10 would mean ~35k per scan, ~10M/day at 5 min).
+- tests/test_grad_arm.py 52 passed (one flaky jsonl read seen in 1 of 3 runs, also not reproduced on the stashed tree; pre-existing race in a test reading a file a thread writes).
+
 ## 2026-12-19 ~13:25 UTC: sweep fix (one scan to the end); Grotlings curve already complete on chain
 
 Jerome's box read (df36f8c6): sweep (start) '1 curves in window ... skipped quote not SOL 1 | 1200 calls'. 1,200 = 24 byte29 filters x the 50-page cap: Helius getProgramAccountsV2 pages over its index and returns few or no accounts per page until paginationKey is null (docs: 'may return fewer accounts than your limit due to filtering', continue until null), so every scan was cut short and found almost nothing. Grotlings (3jzwnKwR...pump) gradwhy: curve 2WSBhjDv... complete True, real SOL 0, real tokens 0 = the curve's SOL has been withdrawn (what migration does); DexScreener's 99.1% / $22k does not match the chain; not a sweep bug. The earlier '> 200 SOL' read was a misunderstanding (gradwhy said < 60 because real SOL is 0).

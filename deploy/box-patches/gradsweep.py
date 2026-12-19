@@ -4,7 +4,7 @@ watching? (12-19, Jerome: DexScreener shows curves at 99% progress that are miss
 grad_arm only learns about a curve from a WS push, and Helius pushes an account only when it CHANGES. A curve that
 sat untraded inside the window since grad_arm started never gets pushed, and grad_arm drops a curve after 30 min
 with no update. This sweep reads every curve in the window once (getProgramAccounts, the same memcmp filters as the
-WS subscription plus complete == 0, getProgramAccountsV2 pages, 41-byte dataSlice), then splits them by SOL left and by whether they are in grad-watched.txt. READ-ONLY, one paged scan.
+WS subscription plus complete == 0, getProgramAccountsV2 pages, 107-byte dataSlice), applies grad_arm's seed filters (quote SOL, 60..200 SOL at completion), then splits them by SOL left and by whether they are in grad-watched.txt. READ-ONLY, one paged scan.
 
     cd /root/ls/prev2 && set -a; . ~/.shredenv; set +a; ~/sv/bin/python -u gradsweep.py
 
@@ -22,6 +22,10 @@ PUMP = "6EF8rrecthR5Dkzon8Nwu78hRvfCKubJ14M5uBEwF6P"
 DISC = bytes([23, 183, 248, 55, 96, 216, 172, 96])
 NEAR_BYTE29 = int(os.environ.get("GRAD_NEAR_BYTE29", "24"))
 FEE = 0.0125
+MIN_SOL = float(os.environ.get("GRAD_MIN_CURVE_SOL", "60"))
+MAX_SOL = float(os.environ.get("GRAD_SWEEP_MAX_CURVE_SOL", "200"))
+# WSOL mint So11111111111111111111111111111111111111112 as raw bytes
+WSOL = bytes.fromhex("069b8857feab8184fb687f634618c035dac439dc1aeb3b5598a0f00000000001")
 MAX_PAGES = int(os.environ.get("SWEEP_MAX_PAGES", "20000"))
 B58 = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz"
 
@@ -67,7 +71,7 @@ def main():
             {"memcmp": {"offset": 48, "bytes": b58(bytes([0]))}}]
     key_, t0 = None, time.time()
     while True:
-        cfg = {"encoding": "base64", "filters": filt, "dataSlice": {"offset": 8, "length": 41}, "limit": 10000}
+        cfg = {"encoding": "base64", "filters": filt, "dataSlice": {"offset": 8, "length": 107}, "limit": 10000}
         if key_:
             cfg["paginationKey"] = key_
         r = rpc(url, "getProgramAccountsV2", [PUMP, cfg])
@@ -83,7 +87,9 @@ def main():
             if raw[21] >= NEAR_BYTE29:      # byte 29 of the account
                 outside += 1
                 continue
-            rows.append((a["pubkey"], vt, vq, rt, rq, done))
+            q = raw[75:107] if len(raw) >= 107 else b""
+            quote_sol = (not q) or (not any(q)) or q == WSOL
+            rows.append((a["pubkey"], vt, vq, rt, rq, done, quote_sol))
         key_ = res.get("paginationKey")
         if calls % 100 == 0:
             print("  page %d: open curves read %d, in window %d, %.0f s" % (calls, scanned, len(rows), time.time() - t0),
@@ -93,9 +99,22 @@ def main():
     print("scan %s: %d pages, %.0f s | open curves read %d (real_token < 2^48 raw) | in window %d | outside %d" % (
         "COMPLETE" if not key_ else "CUT at SWEEP_MAX_PAGES", calls, time.time() - t0, scanned, len(rows), outside))
     print("calls %d" % calls)
-    open_ = [r for r in rows if not r[5] and r[3] > 0]
+    open_all = [r for r in rows if not r[5] and r[3] > 0]
+    cls = collections.Counter()
+    open_ = []
+    for r in open_all:
+        tot = r[4] / 1e9 + sol_left(r[1], r[2], r[3])
+        k = ("quote not SOL" if not r[6] else "small (< %g SOL at completion)" % MIN_SOL if tot < MIN_SOL
+             else "non-standard (> %g SOL at completion)" % MAX_SOL if tot > MAX_SOL else None)
+        if k:
+            cls[k] += 1
+        else:
+            open_.append(r[:6])
     print("\ncurves matching the WS filter: %d (complete %d, empty %d, open %d)" % (
-        len(rows), sum(r[5] for r in rows), sum(1 for r in rows if not r[5] and r[3] == 0), len(open_)))
+        len(rows), sum(r[5] for r in rows), sum(1 for r in rows if not r[5] and r[3] == 0), len(open_all)))
+    print("grad_arm skips (same as the sweep's seed filters): %s" % (
+        ", ".join("%s %d" % kv for kv in sorted(cls.items())) or "none"))
+    print("TRADEABLE (SOL quote, %g..%g SOL at completion): %d" % (MIN_SOL, MAX_SOL, len(open_)))
     b = collections.Counter()
     bw = collections.Counter()
     for c, vt, vq, rt, rq, _ in open_:
@@ -103,12 +122,12 @@ def main():
         k = "<=1.5" if s <= 1.5 else "<=3" if s <= 3 else "<=8" if s <= 8 else ">8"
         b[k] += 1
         bw[k] += c in watched
-    print("open curves by SOL left (in grad-watched.txt / total):")
+    print("tradeable curves by SOL left (in grad-watched.txt / total):")
     for k in ("<=1.5", "<=3", "<=8", ">8"):
         print("  %-6s %d / %d" % (k, bw[k], b[k]))
     print("grad-watched.txt lists %d curves; %d of them are not in this sweep (left the window or completed)" % (
         len(watched), len(watched - {r[0] for r in rows})))
-    print("\n10 open curves closest to completion (curve, SOL left, real SOL, watched):")
+    print("\n10 tradeable curves closest to completion (curve, SOL left, real SOL, watched):")
     for c, vt, vq, rt, rq, _ in sorted(open_, key=lambda r: sol_left(r[1], r[2], r[3]))[:10]:
         print("  %s %7.3f %7.2f %s" % (c, sol_left(vt, vq, rt), rq / 1e9, "yes" if c in watched else "no"))
 
