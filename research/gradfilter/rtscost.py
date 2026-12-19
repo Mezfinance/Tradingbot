@@ -23,6 +23,19 @@ import types
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import gradfilter as gf  # noqa: E402
 
+if not hasattr(gf, "window_rows"):
+    # box: the running fetch keeps the old gradfilter.py; the newer copy sits
+    # beside it as gradfilter.new
+    import importlib.machinery as _im
+    import importlib.util as _iu
+    _p = os.path.join(os.path.dirname(os.path.abspath(__file__)), "gradfilter.new")
+    if not os.path.exists(_p):
+        sys.exit("rtscost: gradfilter.py has no window_rows and no gradfilter.new beside it")
+    _ld = _im.SourceFileLoader("gradfilter_new", _p)
+    _sp = _iu.spec_from_loader("gradfilter_new", _ld)
+    gf = _iu.module_from_spec(_sp)
+    _ld.exec_module(gf)
+
 
 def first_at(tr, X):
     return next((r for r in tr if gf.REAL_END - gf.real_sol_from_ata(r[5]) <= X), None)
