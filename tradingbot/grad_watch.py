@@ -393,7 +393,10 @@ class GradWatch:
         rec = {"kind": "verify", "pool": ev["pool"], "slot": ev["slot"], "ts": self.clock(), "ok": None, "why": None,
                "payer": ev.get("payer"), "v": ev.get("v"), "attempts": len(ev.get("attempts") or [1])}
         try:
-            tx = self.fetch_tx(ev["pool"])
+            try:
+                tx = self.fetch_tx(ev["pool"], ev.get("slot"))
+            except TypeError:          # an older one-argument fetch
+                tx = self.fetch_tx(ev["pool"])
             rec.update(check_migration_tx(tx, ev))
         except Exception as e:         # noqa: BLE001
             rec["why"] = "fetch error %r" % (e,)
@@ -412,6 +415,9 @@ class GradWatch:
 #   pool_older     the pool existed long before (>= 150 slots or > 5,000 sigs): a stray migrate on a live pool
 #   no_pool        no tx at the pool address 20 s later: the attempt failed and nothing migrated (yet)
 #   no_pump_found  first slot fetched but no pump.fun tx among its first 12 sigs
+#   create_unseen  12-19: no tx that created the pool account among the first 12 tries (pump v3 curve buys list the
+#                  pool address before it exists, so the oldest sig is no longer the migration; the migration is
+#                  now the tx where the pool's lamports go 0 -> > 0, the observed slot is tried first)
 # layout_ok = the decoded vaults hold the decoded mints in the REAL migration tx (decode check independent of timing).
 def check_migration_tx(tx, ev):
     """The pool's migration tx (make_fetch_tx) vs the decoded event -> {ok, cls, why, d_slot, layout_ok, seed_sol,
@@ -439,7 +445,10 @@ def check_migration_tx(tx, ev):
         out["seed_sol"] = qv[1]
     d = None if tx.get("slot") is None else ev["slot"] - tx["slot"]
     out["d_slot"] = d
-    if tx.get("_capped") or (d is not None and d >= 150):
+    out["created"] = tx.get("_created")
+    if tx.get("_created") is False and not tx.get("_capped"):
+        cls = "create_unseen"          # 12-19: no tx that created the pool among the first tries (v3 buys list it)
+    elif tx.get("_capped") or (d is not None and d >= 150):
         cls = "pool_older"
     elif not has_pump:
         cls = "no_pump_found"
@@ -467,8 +476,25 @@ def make_fetch_tx(rpc_url, timeout=10, max_tries=12):
         req = urllib.request.Request(rpc_url, data=body, headers={"Content-Type": "application/json"})
         return json.load(urllib.request.urlopen(req, timeout=timeout)).get("result")
 
-    def fetch(pool):
-        before, allsigs = None, []
+    def keys_of(tx):
+        msg = (tx.get("transaction") or {}).get("message") or {}
+        keys = [k if isinstance(k, str) else k.get("pubkey") for k in msg.get("accountKeys") or []]
+        la = (tx.get("meta") or {}).get("loadedAddresses") or {}
+        return keys + list(la.get("writable") or []) + list(la.get("readonly") or [])
+
+    def created(tx, pool):
+        """The tx that CREATED the pool account (lamports 0 -> > 0): the real migration. 12-19: pump v3 curve buys
+        (BuyExactQuoteInV3) list the not-yet-created pool address, so the pool's oldest signature can be a curve
+        buy minutes before the migration (DJkYXKvn: 0.3 SOL v3 buy 05:44, MigrateV2 05:55 -> was 'pool_older')."""
+        keys, meta = keys_of(tx), tx.get("meta") or {}
+        if pool not in keys:
+            return False
+        i = keys.index(pool)
+        pre, post = meta.get("preBalances") or [], meta.get("postBalances") or []
+        return i < len(pre) and i < len(post) and pre[i] == 0 and post[i] > 0
+
+    def fetch(pool, slot=None):
+        before, allsigs, every = None, [], []
         for _ in range(5):
             opts = {"limit": 1000, "commitment": "confirmed"}
             if before:
@@ -477,6 +503,7 @@ def make_fetch_tx(rpc_url, timeout=10, max_tries=12):
             if not sigs:
                 break
             allsigs = sigs
+            every += sigs
             if len(sigs) < 1000:
                 break
             before = sigs[-1]["signature"]
@@ -485,22 +512,31 @@ def make_fetch_tx(rpc_url, timeout=10, max_tries=12):
         capped = len(allsigs) >= 1000
         first_slot = min(s.get("slot") or 0 for s in allsigs)
         meta = {"_first_slot": first_slot, "_capped": capped}
-        cands = [s["signature"] for s in reversed(allsigs) if s.get("slot") == first_slot and not s.get("err")]
-        first = None
-        for i, sig in enumerate(cands[:max_tries]):
+        ok = [s for s in reversed(every) if not s.get("err")]          # oldest first
+        cands = [s["signature"] for s in ok if s.get("slot") == first_slot]
+        order = ([s["signature"] for s in ok if slot is not None and s.get("slot") == slot] + cands
+                 + [s["signature"] for s in ok])
+        seen, first, fallback = set(), None, None
+        for sig in order:
+            if sig in seen:
+                continue
+            seen.add(sig)
+            if len(seen) > max_tries:
+                break
             tx = call("getTransaction", [sig, {"encoding": "json", "commitment": "confirmed",
                                                "maxSupportedTransactionVersion": 1}])
             if not tx:
                 continue
             first = first or tx
-            msg = (tx.get("transaction") or {}).get("message") or {}
-            keys = [k if isinstance(k, str) else k.get("pubkey") for k in msg.get("accountKeys") or []]
-            if PUMP in keys:
-                tx.update(meta, _tried=i + 1, _slot_sigs=len(cands))
+            if created(tx, pool):
+                tx.update(meta, _tried=len(seen), _slot_sigs=len(cands), _created=True)
                 return tx
-        if first is not None:
-            first.update(meta, _tried=min(len(cands), max_tries), _slot_sigs=len(cands))
-        return first
+            if fallback is None and sig in cands and PUMP in keys_of(tx):
+                fallback = tx
+        out = fallback or first
+        if out is not None:
+            out.update(meta, _tried=len(seen), _slot_sigs=len(cands), _created=False)
+        return out
     return fetch
 
 

@@ -40,6 +40,8 @@ THREADS = 6
 CHUNKS = 6
 LIMIT = 250
 TAIL_S = 3.0
+RETRY_S = 2.0       # 12-19 (SCLAUDE 'history error'): an errored history is retried this long after the error ...
+RETRY_MAX = 5       # ... up to this many times per process (was: never retried while the sniper ran)
 TAIL_SOL = 3.0      # tail re-reads only while <= this many SOL are left (Arm passes max(this, cap + 1)): credits
 MAX_RETRIES = 4
 MAX_CREDITS = 3000   # per curve history (0 = no cap)
@@ -153,6 +155,7 @@ class Hist:
         self.trades = self.pages = self.credits = 0
         self.txs = None                       # succeeded curve txs at init (counted when a credit cap is set)
         self.err = None
+        self.t_err, self.retries, self.gen = None, 0, 0    # in memory only: retry clock / count, step generation
         self.t_start = self.t_ready = self.t_tail = None
         self.state = "new"                    # new -> hist -> ready | capped | budget | error
 
@@ -270,6 +273,13 @@ class Tracker:
                 self.dirty[curve] = True
             self.prio[curve] = rem_sol         # latest SOL left: history order + whether the tail runs
             if curve in self.h:
+                h = self.h[curve]
+                if (h.state == "error" and h.retries < RETRY_MAX and h.t_err is not None
+                        and self.clock() - h.t_err >= RETRY_S):
+                    h.retries += 1
+                    self.log("[grts] %s retry %d after: %s" % (curve[:8], h.retries, h.err))
+                    h.state = "hist" if h.chunks else "new"
+                    self._queue(curve, h)
                 return
             h = None
             if os.path.exists(self._file(curve)):
@@ -282,12 +292,17 @@ class Tracker:
                 if h.state == "budget":
                     h.state = "hist" if h.chunks else "new"
             self.h[curve] = h
-            if h.state == "new":
-                self._push(curve, ("init",))
-            else:
-                for i, ch in enumerate(h.chunks):
-                    if not ch["done"]:
-                        self._push(curve, ("chunk", i))
+            self._queue(curve, h)
+
+    def _queue(self, curve, h):
+        """Queue a history's remaining steps under a new generation (steps of an older one are dropped). Lock held."""
+        h.gen = getattr(h, "gen", 0) + 1
+        if h.state == "new":
+            self._push(curve, ("init", None, h.gen))
+        else:
+            for i, ch in enumerate(h.chunks):
+                if not ch["done"]:
+                    self._push(curve, ("chunk", i, h.gen))
 
     def worker(self, stop=None):
         while stop is None or not stop.is_set():
@@ -300,17 +315,22 @@ class Tracker:
                 h = self.h.get(curve)
             if h is None:
                 continue
+            self.run_step(h, step)
+
+    def run_step(self, h, step):
+        try:
+            self.step(h, step)
+        except Exception as e:  # noqa: BLE001
+            h.err, h.state, h.t_err = repr(e)[:200], "error", self.clock()
+            self.log("[grts] %s %s failed: %s" % (h.curve[:8], step[0], h.err))
             try:
-                self.step(h, step)
-            except Exception as e:  # noqa: BLE001
-                h.err, h.state = repr(e)[:200], "error"
-                self.log("[grts] %s %s failed: %s" % (curve[:8], step[0], h.err))
-                try:
-                    self.save(h)
-                except OSError:
-                    pass
+                self.save(h)
+            except OSError:
+                pass
 
     def step(self, h, step):
+        if len(step) > 2 and step[2] != getattr(h, "gen", 0):
+            return       # queued before a retry: the retry queued its own copy
         if step[0] == "init":
             return self._init(h)
         if not self.active(h.curve):
@@ -349,7 +369,7 @@ class Tracker:
                 h.state, h.t_ready = "ready", self.clock()
             else:
                 if not ch["done"]:
-                    self._push(h.curve, ("chunk", step[1]))
+                    self._push(h.curve, ("chunk", step[1], h.gen))
         self.save(h)
 
     def _init(self, h):
@@ -404,7 +424,7 @@ class Tracker:
                 h.state, h.t_ready = "ready", self.clock()
             for i, c in enumerate(h.chunks):
                 if not c["done"]:
-                    self._push(h.curve, ("chunk", i))
+                    self._push(h.curve, ("chunk", i, h.gen))
         self.save(h)
 
     # -- tail --------------------------------------------------------------------------------------------------

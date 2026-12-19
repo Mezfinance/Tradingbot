@@ -188,7 +188,8 @@ def test_fetch_tx_picks_the_migration_among_same_slot_sigs(monkeypatch):
     sigs = [{"signature": "later", "slot": 101}, {"signature": "mig", "slot": 100},
             {"signature": "snipe", "slot": 100}]          # list newest first; same-slot order not guaranteed
     txs = {"snipe": {"slot": 100, "transaction": {"message": {"accountKeys": ["P", gw.PUMP_AMM]}}},
-           "mig": {"slot": 100, "transaction": {"message": {"accountKeys": ["M", gw.PUMP]}}}}
+           "mig": {"slot": 100, "transaction": {"message": {"accountKeys": ["M", gw.PUMP]}}},
+           "later": {"slot": 101, "transaction": {"message": {"accountKeys": ["L"]}}}}
     calls = []
 
     def fake_open(req, timeout=None):
@@ -199,7 +200,40 @@ def test_fetch_tx_picks_the_migration_among_same_slot_sigs(monkeypatch):
     monkeypatch.setattr(gw.urllib.request, "urlopen", fake_open)
     tx = gw.make_fetch_tx("https://x")("POOL")
     assert gw.PUMP in tx["transaction"]["message"]["accountKeys"]
-    assert tx["_tried"] == 2 and tx["_slot_sigs"] == 2
+    assert tx["_slot_sigs"] == 2 and tx["_created"] is False
+
+
+def test_fetch_tx_finds_pool_creation_past_v3_curve_buys(monkeypatch):
+    """12-19 DJkYXKvn: a pump v3 curve buy listed the pool address 11 min before the migration; the migration is
+    the tx that creates the pool account (lamports 0 -> > 0), tried first at the observed slot."""
+    import io
+    import json as _j
+    sigs = [{"signature": "mig", "slot": 3165}, {"signature": "v3buy", "slot": 118}]   # newest first
+    txs = {"v3buy": {"slot": 118, "meta": {"preBalances": [5, 0], "postBalances": [4, 0]},
+                     "transaction": {"message": {"accountKeys": ["U", "POOL", gw.PUMP]}}},
+           "mig": {"slot": 3165, "meta": {"preBalances": [9, 0], "postBalances": [8, 3]},
+                   "transaction": {"message": {"accountKeys": ["C", "POOL", gw.PUMP]}}}}
+    got = []
+
+    def fake_open(req, timeout=None):
+        body = _j.loads(req.data)
+        if body["method"] == "getSignaturesForAddress":
+            res = sigs
+        else:
+            got.append(body["params"][0])
+            res = txs[body["params"][0]]
+        return io.BytesIO(_j.dumps({"result": res}).encode())
+    monkeypatch.setattr(gw.urllib.request, "urlopen", fake_open)
+    f = gw.make_fetch_tx("https://x")
+    tx = f("POOL", 3165)
+    assert tx["slot"] == 3165 and tx["_created"] is True and got == ["mig"]
+    got.clear()
+    tx2 = f("POOL")                       # no slot: oldest first, still finds the creation
+    assert tx2["slot"] == 3165 and got == ["v3buy", "mig"]
+    ev = {"slot": 3165, "base_vault": "B", "quote_vault": "Q", "mint": "M", "quote_mint": "W"}
+    assert gw.check_migration_tx(tx, ev)["cls"] in ("ok", "layout_bad")
+    tx2["_created"] = False
+    assert gw.check_migration_tx(tx2, ev)["cls"] == "create_unseen"
 
 
 def test_slow_hook_and_gc_in_summary_line():

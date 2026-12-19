@@ -131,6 +131,38 @@ def test_checkpoint_resume(tmp_path):
     assert v["rts_trades"] == 10 and v["rts_state"] == "ready"
 
 
+def test_errored_history_is_retried(tmp_path):
+    """12-19 SCLAUDE: one failed call left the history in 'error' for the whole run (skip 'rts unknown (history
+    error'). Now the next WS push >= RETRY_S later resumes it; steps queued before the retry are dropped."""
+    txs = _history()
+    rpc = FakeRPC(txs, now=1000)
+    boom = {"n": grts.MAX_RETRIES}
+    post = rpc.post
+
+    def flaky(url, payload):
+        if payload["method"] != "getSlot" and boom["n"]:
+            boom["n"] -= 1
+            raise OSError("timed out")
+        return post(url, payload)
+    clock = [100.0]
+    t = grts.Tracker(flaky, "https://rpc", lambda c: MINT, log=lambda *a: None, path=str(tmp_path),
+                     sleep=lambda s: None, clock=lambda: clock[0], chunks=2, limit=1)
+    t.watch(CURVE, 2.0)
+    _, _, c, step = __import__("heapq").heappop(t.heap)
+    t.run_step(t.h[c], step)
+    assert t.value(CURVE)["rts_state"] == "error"
+    t.watch(CURVE, 1.9)                  # same second: no retry yet
+    assert not t.heap
+    clock[0] += grts.RETRY_S
+    t.watch(CURVE, 1.8)
+    assert t.h[CURVE].retries == 1 and t.heap
+    while t.heap:
+        _, _, c, step = __import__("heapq").heappop(t.heap)
+        t.run_step(t.h[c], step)
+    v = t.value(CURVE)
+    assert v["rts_state"] == "ready" and v["rts_trades"] == 10 and abs(v["rts"] - 2 / 6) < 1e-3
+
+
 def test_rts_gate():
     class R:
         def __init__(self, v):
