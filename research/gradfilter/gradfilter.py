@@ -1215,13 +1215,140 @@ def cmd_exits(a) -> None:
               "(next hold / SL / TP) also pass.\n" % (npass, len(cells), len(sel)))
 
 
+def ride_path_slots(p: dict, S: float, fee_bps: float):
+    """Like ride_path, with the slot of each read and whether it is a fine read (pool's first ~100 txs) or a mark:
+    (t_after_migration_s, slot, bag value SOL, fine)."""
+    tok = curve_tokens(S)
+    if not tok:
+        return None
+    seq = [(p["mig_bt"], p.get("mig_slot") or 0, p["seed_sol"], p["seed_tok"], True)]
+    seq += [(e[0], e[1] or 0, e[4], e[5], True) for e in p.get("early") or []]
+    seq += [(v[0], v[1] or 0, v[2], v[3], False) for v in (p.get("marks") or {}).values() if v]
+    seq.sort(key=lambda x: (x[0], x[1]))
+    boost = p.get("boost")
+    if boost is None or boost < 0 or boost > 60:
+        boost = max(0.0, REAL_END - p["seed_sol"])
+    fee = fee_bps / 1e4
+    return [(t - p["mig_bt"], sl, min(q, (1 - fee) * (q + boost) * tok / (b + tok)), fine) for t, sl, q, b, fine in seq]
+
+
+def sl_fills(path, S: float, hold: int, sl: float, lags):
+    """The SL trigger read (first read <= cost x (1 - sl) within the hold) and the bag value if the sell fills at that
+    read (lag 'read') or at the pool state after slot trigger_slot + k for each k in lags (our real send -> land lag).
+    None when the stop never trips."""
+    trig = None
+    for i, (t, slot, v, fine) in enumerate(path):
+        if t > hold:
+            break
+        if v <= S * (1 - sl / 100.0):
+            trig = i
+            break
+    if trig is None:
+        return None
+    t0, s0, v0, fine0 = path[trig]
+    prev_t = path[trig - 1][0] if trig > 0 else t0
+    out = {"t": t0, "fine": fine0, "gap_s": t0 - prev_t, "read": v0}
+    for k in lags:                         # pool state after slot s0 + k: last read at / after the trigger in it
+        inside = [x for x in path[trig + 1:] if x[1] and x[1] <= s0 + k]
+        out["lag%d" % k] = inside[-1][2] if inside else v0
+    later = [x for x in path[trig + 1:]]
+    out["next"] = later[0][2] if later else v0
+    out["next_dt"] = (later[0][0] - t0) if later else 0
+    return out
+
+
+def cmd_slgap(a) -> None:
+    """12-19 Jerome: 'how often will the SL fail and what impact may that have on the overall return?' For the chosen
+    ride (cap, rts filter, no-big class, hold --hold, SL --sl): every SL exit priced at the read that trips it (what
+    the exits grid assumes) vs the pool state 1/2/3/4 slots later (our sell's real send -> land lag) and the next read;
+    distribution of the fill vs the stop level, and the whole book's return under each fill model, both halves."""
+    raw = [p for p in latest_rows(read_jsonl(os.path.join(a.dir, "pools.jsonl"))).values() if p.get("trades")]
+    raw.sort(key=lambda p: p["mig_bt"])
+    if not raw:
+        print("no pools")
+        return
+    mid_bt = raw[len(raw) // 2]["mig_bt"]
+    lags = [0, 1, 2, 3]
+    print("SL GAP: COMPLETE ride, no-big class, round_trip_share <= %.2f, hold %d s, SL %g%%, pool fee %g bps, fixed "
+          "%.4f SOL. %d pools; half = before / after %s UTC." % (
+              a.rts, a.hold, a.sl, a.fee_bps, a.fixed, len(raw), time.strftime("%m-%d %H:%M", time.gmtime(mid_bt))))
+    print("  'read' = sell fills at the pool read that trips the stop (the exits grid). 'end slot +k' = sell fills at the "
+          "pool state at the END of slot trigger+k (+0 = rest of the trigger slot; live sells land ~1-2 slots after "
+          "the trigger, and filling at the end of the landing slot is the conservative case). A trigger on a coarse "
+          "MARK read (past the pool's first ~100 txs) has no slot-level path behind it: its +k rows equal the read "
+          "and the true gap is unknown (counted separately).\n")
+    for cap in [float(x) for x in a.caps.split(",")]:
+        rows = []
+        for p in raw:
+            if not (p.get("marks") or {}).get(str(a.hold)):
+                continue
+            w = window_rows(p, cap, a)
+            if w is None or w[1][1]["big_c"] >= a.big_sol:
+                continue
+            r = w[0].get("round_trip_share")
+            if r is None or r > a.rts:
+                continue
+            S = w[1][0]
+            path = ride_path_slots(p, S, a.fee_bps)
+            if not path:
+                continue
+            last = [v for t, _s, v, _f in path if t <= a.hold]
+            if not last:
+                continue
+            f = sl_fills(path, S, a.hold, a.sl, lags)
+            rows.append((p, S, last[-1], f))
+        n = len(rows)
+        trips = [(p, S, f) for p, S, _h, f in rows if f]
+        print("== CAP %.1f SOL: %d trades, SL trips %d (%.0f%%)" % (cap, n, len(trips), 100 * len(trips) / max(n, 1)))
+        if not n:
+            continue
+        fine = [x for x in trips if x[2]["fine"]]
+        print("   trigger on a fine read (slot-level path) %d, on a coarse mark %d (median gap to the read before: "
+              "%.0f s)" % (len(fine), len(trips) - len(fine),
+                           statistics.median([x[2]["gap_s"] for x in trips if not x[2]["fine"]]) if
+                           len(trips) > len(fine) else 0))
+        if trips:
+            print("   SL exit fill vs cost (%%), all trips: %8s %8s %8s %8s %8s | worse than -%g%% / -30%% / -50%%" % (
+                "median", "mean", "p10", "worst", "n", a.sl))
+            for key, label in [("read", "at trigger read")] + [("lag%d" % k, "end slot +%d" % k) for k in lags] + [("next", "next read")]:
+                pc = [(x[2][key] - x[1] - a.fixed) / x[1] * 100 for x in trips]
+                pcs = sorted(pc)
+                print("     %-16s %+8.1f %+8.1f %+8.1f %+8.1f %8d | %d / %d / %d" % (
+                    label, statistics.median(pc), statistics.mean(pc), pcs[len(pcs) // 10], pcs[0], len(pc), sum(1 for v in pc if v < -a.sl - 0.5), sum(1 for v in pc if v < -30),
+                    sum(1 for v in pc if v < -50)))
+            nd = [x[2]["next_dt"] for x in trips]
+            print("     (next read comes a median %.1f s after the trigger read)" % statistics.median(nd))
+        print("   WHOLE BOOK return per fill model (non-SL trades exit at the hold read either way):")
+        print("     %-16s %8s %8s %6s %9s %8s %8s" % ("SL fills at", "mean%", "med%", "win", "SOL/tr", "h1", "h2"))
+        for key, label in [("read", "trigger read")] + [("lag%d" % k, "end slot +%d" % k) for k in lags] + [("next", "next read"), ("none", "no SL")]:
+            pc, sol, h1, h2 = [], [], [], []
+            for p, S, v_hold, f in rows:
+                v = v_hold if (f is None or key == "none") else f[key]
+                net = v - S - a.fixed
+                pc.append(net / S * 100)
+                sol.append(net)
+                (h1 if p["mig_bt"] < mid_bt else h2).append(net / S * 100)
+            print("     %-16s %+8.1f %+8.1f %5.0f%% %+9.4f %+8.1f %+8.1f" % (
+                label, statistics.mean(pc), statistics.median(pc), 100 * sum(1 for v in pc if v > 0) / len(pc),
+                statistics.mean(sol), statistics.mean(h1) if h1 else float("nan"),
+                statistics.mean(h2) if h2 else float("nan")))
+        if trips:
+            print("   worst 8 SL exits (by end slot +2):")
+            for p, S, f in sorted(trips, key=lambda x: x[2]["lag2"])[:8]:
+                print("     %s  size %.2f  trip +%.1f s %s  read %+6.1f%%  +1 %+6.1f%%  +2 %+6.1f%%  next %+6.1f%%" % (
+                    p["mint"][:8], S, f["t"], "fine" if f["fine"] else "MARK",
+                    (f["read"] - S) / S * 100, (f["lag1"] - S) / S * 100, (f["lag2"] - S) / S * 100,
+                    (f["next"] - S) / S * 100))
+        print()
+
+
 def _r(v):
     return None if v is None else round(v, 3)
 
 
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("cmd", choices=("events", "fetch", "report", "windows", "sizing", "exits"))
+    ap.add_argument("cmd", choices=("events", "fetch", "report", "windows", "sizing", "exits", "slgap"))
     ap.add_argument("--dir", default="gradfilter")
     ap.add_argument("--days", type=float, default=10.0)
     ap.add_argument("--authority", help="pump withdraw authority (default: read from pump Global byte 113)")
@@ -1260,7 +1387,7 @@ def main(argv=None):
     ap.add_argument("--top", type=int, default=15)
     a = ap.parse_args(argv)
     {"events": cmd_events, "fetch": cmd_fetch, "report": cmd_report, "windows": cmd_windows, "sizing": cmd_sizing,
-     "exits": cmd_exits}[a.cmd](a)
+     "exits": cmd_exits, "slgap": cmd_slgap}[a.cmd](a)
 
 
 if __name__ == "__main__":
