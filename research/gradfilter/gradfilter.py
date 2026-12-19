@@ -1357,9 +1357,113 @@ def _r(v):
     return None if v is None else round(v, 3)
 
 
+
+def max_dd(nets):
+    """Peak-to-trough drop of the cumulative SOL P&L (start at 0), plus the worst losing streak (count, SOL)."""
+    cum = peak = dd = 0.0
+    run_n = run_sol = best_n = 0
+    best_sol = worst_sol = 0.0
+    for v in nets:
+        cum += v
+        peak = max(peak, cum)
+        dd = max(dd, peak - cum)
+        if v < 0:
+            run_n += 1
+            run_sol += v
+            best_n = max(best_n, run_n)
+            worst_sol = min(worst_sol, run_sol)
+        else:
+            run_n, run_sol = 0, 0.0
+    return dd, best_n, worst_sol
+
+
+def cmd_drawdown(a) -> None:
+    """12-19 Jerome: 'every cap in between' + 'the drawdown report to see how much sol we should be loading for each
+    cap', at one exit rule (default the live one: hold 30, SL 15, trail 10). COMPLETE ride, no-big, rts filter."""
+    import random
+    raw = [p for p in latest_rows(read_jsonl(os.path.join(a.dir, "pools.jsonl"))).values() if p.get("trades")]
+    raw.sort(key=lambda p: p["mig_bt"])
+    if not raw:
+        print("no pools")
+        return
+    evs = {r["pool"] for r in read_jsonl(os.path.join(a.dir, "events.jsonl")) if is_real(r, a)}
+    scale = max(len(evs) / len(raw), 1.0) if evs else 1.0
+    days = max((raw[-1]["mig_bt"] - raw[0]["mig_bt"]) / 86400, 1e-9)
+    mid_bt = raw[len(raw) // 2]["mig_bt"]
+    lo, hi, st = [float(x) for x in a.grid.split(":")]
+    caps = []
+    c = lo
+    while c <= hi + 1e-9:
+        caps.append(round(c, 4))
+        c += st
+    rng = random.Random(a.seed)
+    print("DRAWDOWN: COMPLETE ride, no-big, round_trip_share <= %.2f, exit hold %d s / SL %s / TP %s / trail %s, fee "
+          "%g bps, fixed %.4f SOL. Sample %d pools over %.1f d = 1 in %.2f of the %d real migrations (fetch order is "
+          "random), so live trades/day = sample x %.2f." % (
+              a.rts, a.hold, a.sl or "off", a.tp or "off", a.trail or "off", a.fee_bps, a.fixed, len(raw), days,
+              scale, len(evs), scale))
+    print("  buy = biggest remainder bought at that cap (x fee) + reserve %.2f SOL. HIST = the sample's own trades in "
+          "time order (sample pace). SIM = %d reshuffles with replacement of the cap's trades over %d live days "
+          "(%s trades), max drawdown p50 / p95 / p99; trades assumed independent, one at a time. WALLET = buy + "
+          "%.1f x SIM p99 drawdown (margin). Streak = most losses in a row and the most SOL lost in a row.\n" % (
+              a.reserve, a.sims, a.horizon_days, "live/day x days", a.margin))
+    hdr = ("%5s %4s %6s %6s %6s %7s %7s %7s | %6s %4s %6s %6s | %6s %6s %6s %4s | %6s %6s" % (
+        "cap", "n", "live/d", "mean%", "med%", "SOL/tr", "SOL/d", "h1/h2%", "histDD", "strk", "strkSOL", "worst",
+        "DDp50", "DDp95", "DDp99", "sk95", "buy", "WALLET"))
+    print(hdr)
+    print("-" * len(hdr))
+    hmax = a.hold
+    for cap in caps:
+        rows = []
+        for p in raw:
+            if not (p.get("marks") or {}).get(str(hmax)):
+                continue
+            w = window_rows(p, cap, a)
+            if w is None or w[1][1]["big_c"] >= a.big_sol:
+                continue
+            r = w[0].get("round_trip_share")
+            if r is None or r > a.rts:
+                continue
+            S = w[1][0]
+            path = ride_path(p, S, a.fee_bps)
+            if not path:
+                continue
+            net, _k = exit_rule(path, S, a.fixed, a.hold, a.sl, a.tp, a.trail)
+            if net is not None:
+                rows.append((p["mig_bt"], S, net))
+        if len(rows) < 5:
+            print("%5.1f %4d   too few trades" % (cap, len(rows)))
+            continue
+        nets = [v for _t, _S, v in rows]
+        pct = [v / S * 100 for _t, S, v in rows]
+        h1 = [v / S * 100 for t, S, v in rows if t < mid_bt]
+        h2 = [v / S * 100 for t, S, v in rows if t >= mid_bt]
+        live_day = len(rows) / days * scale
+        dd, sk, sks = max_dd(nets)
+        horizon = max(int(round(live_day * a.horizon_days)), len(rows))
+        sims, sks_sim = [], []
+        for _ in range(a.sims):
+            d, k, _x = max_dd(rng.choice(nets) for _i in range(horizon))
+            sims.append(d)
+            sks_sim.append(k)
+        sims.sort()
+        sks_sim.sort()
+        q = lambda xs, f: xs[min(len(xs) - 1, int(f * len(xs)))]
+        buy = max(S for _t, S, _v in rows) + a.reserve
+        print("%5.1f %4d %6.1f %+6.1f %+6.1f %+7.4f %+7.3f %+3.0f/%+3.0f | %6.3f %4d %+6.3f %+6.3f | %6.3f %6.3f %6.3f "
+              "%4d | %6.2f %6.2f" % (
+                  cap, len(rows), live_day, statistics.mean(pct), statistics.median(pct), statistics.mean(nets),
+                  statistics.mean(nets) * live_day, statistics.mean(h1) if h1 else 0, statistics.mean(h2) if h2 else 0,
+                  dd, sk, sks, min(nets), q(sims, 0.5), q(sims, 0.95), q(sims, 0.99), q(sks_sim, 0.95), buy,
+                  buy + a.margin * q(sims, 0.99)))
+    print("\n  Read: WALLET is what to load so a p99 bad run over %d days (x %.1f margin) still leaves enough for the "
+          "next full-cap buy. If SOL/d is negative the drawdown grows without bound: no wallet size fixes that." % (
+              a.horizon_days, a.margin))
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("cmd", choices=("events", "fetch", "report", "windows", "sizing", "exits", "slgap"))
+    ap.add_argument("cmd", choices=("events", "fetch", "report", "windows", "sizing", "exits", "slgap", "drawdown"))
     ap.add_argument("--dir", default="gradfilter")
     ap.add_argument("--days", type=float, default=10.0)
     ap.add_argument("--authority", help="pump withdraw authority (default: read from pump Global byte 113)")
@@ -1397,9 +1501,16 @@ def main(argv=None):
     ap.add_argument("--show", default="", help="exits: cells to print at every cap, HOLD/SL/TP/TRAIL (0 = off), comma list, e.g. 30/15/0/10")
     ap.add_argument("--ref-sl", type=float, default=20.0, help="exits: SL for the hold x TP matrix")
     ap.add_argument("--top", type=int, default=15)
+    ap.add_argument("--tp", type=float, default=0.0, help="drawdown: take profit %% (0 = off)")
+    ap.add_argument("--trail", type=float, default=0.0, help="drawdown: trailing stop %% off the peak (0 = off)")
+    ap.add_argument("--reserve", type=float, default=0.05, help="drawdown: SOL kept for fees / rent beside the buy")
+    ap.add_argument("--margin", type=float, default=1.5, help="drawdown: wallet = buy + margin x p99 drawdown")
+    ap.add_argument("--horizon-days", type=float, default=30.0, help="drawdown: simulated live days")
+    ap.add_argument("--sims", type=int, default=2000)
+    ap.add_argument("--seed", type=int, default=1)
     a = ap.parse_args(argv)
     {"events": cmd_events, "fetch": cmd_fetch, "report": cmd_report, "windows": cmd_windows, "sizing": cmd_sizing,
-     "exits": cmd_exits, "slgap": cmd_slgap}[a.cmd](a)
+     "exits": cmd_exits, "slgap": cmd_slgap, "drawdown": cmd_drawdown}[a.cmd](a)
 
 
 if __name__ == "__main__":

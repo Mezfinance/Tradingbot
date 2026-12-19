@@ -2,6 +2,10 @@
 
 Full dated status history of this repo, moved verbatim out of CLAUDE.md on 2026-11-28 to keep CLAUDE.md small. Newest entries first. Add detailed entries here; keep only a short summary in CLAUDE.md "Current state".
 
+## 2026-12-19 ~05:20 UTC: gradfilter drawdown (md5 8db1d80c)
+
+Jerome: 'all of the amounts in between too' + 'the drawdown report to see how much sol we should be loading for each cap'. `drawdown --grid 1:20:0.5 --rts 0.30 --hold 30 --sl 15 --trail 10` prints per cap at that exit: live trades/day (sample scaled by real migrations / fetched pools), mean / median, SOL/trade, SOL/day, halves, the sample's own max drawdown + worst losing streak, a 30-day reshuffle (2,000 sims) p50/p95/p99 max drawdown + p95 streak, and WALLET = biggest buy + 0.05 reserve + 1.5 x p99 drawdown. Trades taken as independent, one at a time. The exits grid runs the same caps with `--show 30/15/0/10`. Results pending.
+
 ## 2026-12-19 ~05:10 UTC: gradfilter exits --show (md5 c1f204b0)
 
 Jerome: 'run it up to a 20 sol cap' (exits grid at caps 1.5,3,5,7.5,10,15,20, rts <= 0.30, saved data, no credits). Each cap is its own trade set, so the chosen live cell (hold 30, SL 15, TP off, trail 10) may not sit in a cap's top list: `exits --show HOLD/SL/TP/TRAIL[,..]` (0 = off) prints those cells under the LIVE row at every cap, or says the cell isn't in the grid. Test extended. Results pending.

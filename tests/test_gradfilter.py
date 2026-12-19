@@ -261,6 +261,20 @@ def test_slgap(tmp_path, capsys):
     assert "WHOLE BOOK" in out and "end slot +2" in out
 
 
+def test_drawdown(tmp_path, capsys):
+    assert gf.max_dd([1, -2, -1, 3, -0.5]) == (3, 2, -3)
+    rng = random.Random(11)
+    d = tmp_path / "gf"
+    d.mkdir()
+    with open(d / "pools.jsonl", "w") as fh:
+        for i in range(200):
+            fh.write(json.dumps(synth_pool(i, rng, i % 2 == 0)) + "\n")
+    gf.main(["drawdown", "--dir", str(d), "--grid", "1:3:1", "--rts", "1", "--hold", "30", "--sl", "15",
+             "--trail", "10", "--sims", "50"])
+    out = capsys.readouterr().out
+    assert "DRAWDOWN" in out and "WALLET" in out and "  3.0 " in out
+
+
 def test_rtscost(tmp_path, capsys):
     import sys
     sys.path.insert(0, os.path.join(HERE, "..", "research", "gradfilter"))
