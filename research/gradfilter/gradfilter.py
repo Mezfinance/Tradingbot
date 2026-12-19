@@ -13,6 +13,9 @@ HELIUS_API_KEY, else HELIUS_MAIN_KEY, else the api-key in RPC). Checkpoints ever
                                                                 per real migration (seed 50-100 SOL): curve history
                                                                 to the migration + pool reads to +3600 s (19 marks)
     python3 -u gradfilter.py report --dir D [--hold 60] [--sl 20] [--size 1] [--cap 1] > report.txt
+    python3 -u gradfilter.py windows --dir D [--windows 1,2,3,5,10] [--rts 0.30]
+                                                                bigger entry windows: reach + ride P&L, complete vs
+                                                                early entry, round_trip_share split
 
 Universe = the pump withdraw authority's successful txs that carry a migrate_v2 (top level or CPI): every
 migration, not the watcher's GeckoTerminal survivors. Pools are fetched in a fixed pseudo-random order, so a
@@ -570,8 +573,11 @@ def features(p: dict, cap: float) -> dict | None:
     return f
 
 
-def outcome(p: dict, S: float, hold: int, sl: float, fee_bps: float, fixed: float) -> dict | None:
-    tok = curve_tokens(S)
+def outcome(p: dict, S: float, hold: int, sl: float, fee_bps: float, fixed: float, tok: float | None = None) -> dict | None:
+    if tok is None:
+        tok = curve_tokens(S)
+    if not tok:
+        return None
     seq = [(p["mig_bt"], p["seed_sol"], p["seed_tok"])]
     seq += [(e[0], e[4], e[5]) for e in p.get("early") or []]
     seq += [(v[0], v[2], v[3]) for v in (p.get("marks") or {}).values() if v]
@@ -822,13 +828,111 @@ def cmd_report(a) -> None:
                 _r(f.get("dev_share")), f.get("t_80")))
 
 
+def early_tokens(ata_after: float, S: float, fee_bps: float = 125.0) -> float | None:
+    """Tokens for S SOL bought on the curve right after a trade that left its token account at ata_after."""
+    vt = ata_after + ATA_TO_VT
+    if vt <= VT_END:
+        return None
+    vq = K / vt
+    net = S / (1 + fee_bps / 1e4)
+    left_vq = VQ_END - vq
+    if net >= left_vq:                     # S would complete the curve: only the remainder is bought
+        return vt - VT_END
+    return vt - K / (vq + net)
+
+
+def window_rows(p: dict, X: float, a):
+    """Entry the first time the curve has <= X SOL left. Returns (features, complete-mode outcome,
+    early-mode outcome, gap_s to the next curve trade, wait_s to completion) or None if never inside the window
+    before the completing trade."""
+    tr = p["trades"]
+    if not tr:
+        return None
+    i = next((k for k, r in enumerate(tr) if REAL_END - real_sol_from_ata(r[5]) <= X), None)
+    if i is None:
+        return None
+    left = REAL_END - real_sol_from_ata(tr[i][5])
+    if left <= 0.005:                      # this trade jumped from > X to complete: never reachable at X
+        return None
+    f = features(p, X)
+    if f is None:
+        return None
+    t_i = tr[i][0]
+    nxt = tr[i + 1][0] if i + 1 < len(tr) else p["mig_bt"]
+    S_c = left * (1 + a.fee_bps / 1e4)                       # complete mode: we buy the whole remainder
+    oc = outcome(p, S_c, a.hold, a.sl, a.fee_bps, a.fixed)
+    S_e = min(a.size, S_c)                                   # early mode: fixed size, someone else completes
+    oe = outcome(p, S_e, a.hold, a.sl, a.fee_bps, a.fixed, tok=early_tokens(tr[i][5], S_e, a.fee_bps))
+    if oc is None or oe is None:
+        return None
+    t_end = next((r[0] for r in tr[i:] if REAL_END - real_sol_from_ata(r[5]) <= 0.005), p["mig_bt"])
+    return f, (S_c, oc), (S_e, oe), nxt - t_i, t_end - t_i
+
+
+def cmd_windows(a) -> None:
+    """12-19 Jerome 'how do we reach it?': what bigger windows reach and return, complete vs early entry,
+    with the round_trip_share filter inside each window."""
+    raw = list(latest_rows(read_jsonl(os.path.join(a.dir, "pools.jsonl"))).values())
+    raw = [p for p in raw if p.get("trades")]
+    raw.sort(key=lambda p: p["mig_bt"])
+    days = max((raw[-1]["mig_bt"] - raw[0]["mig_bt"]) / 86400, 1e-9) if raw else 1
+    caps = [float(x) for x in a.windows.split(",")]
+    print("WINDOWS: entry the first time the curve has <= X SOL left (WS push), hold %d s after the migration, "
+          "SL %g%%, pool fee %g bps, fixed %.4f SOL. %d fetched pools over %.1f d (fair sample)." % (
+              a.hold, a.sl, a.fee_bps, a.fixed, len(raw), days))
+    print("  COMPLETE = we buy the whole remainder (<= X SOL) and complete the curve (the live ride, bigger cap).")
+    print("  EARLY    = we buy %g SOL at <= X left and wait for someone else to complete. CAVEAT: only curves that "
+          "DID complete are in this data; curves that reached X left and then died are missing, so EARLY is "
+          "biased up and the bias grows with X." % a.size)
+    print("  rows = pools with no big (>= %g SOL) buy in the migration slot (our class); 'rts' = round_trip_share "
+          "at entry; half = first / second half of the sample in time.\n" % a.big_sol)
+    for X in caps:
+        rows = []
+        for p in raw:
+            w = window_rows(p, X, a)
+            if w is None:
+                continue
+            rows.append((p, w))
+        nb = [(p, w) for p, w in rows if w[1][1]["big_c"] < a.big_sol]
+        print("== X = %g SOL: reachable %d of %d (%.0f%%, ~%.0f/day), no-big %d" % (
+            X, len(rows), len(raw), 100 * len(rows) / max(len(raw), 1), len(rows) / days, len(nb)))
+        if not nb:
+            continue
+        gaps = sorted(w[3] for p, w in nb)
+        waits = sorted(w[4] for p, w in nb)
+        print("   time to the next curve trade after entry: median %.0f s, <= 1 s %.0f%% (we must land first); "
+              "entry -> completion median %.0f s, p90 %.0f s" % (
+                  statistics.median(gaps), 100 * sum(1 for g in gaps if g <= 1) / len(gaps),
+                  statistics.median(waits), waits[int(len(waits) * 0.9)]))
+        half = len(nb) // 2
+        for mode, k in (("COMPLETE", 1), ("EARLY", 2)):
+            size = [w[k][0] for p, w in nb]
+            print("   %-8s mean size %.2f SOL" % (mode, statistics.mean(size)))
+            for label, sel in (("all", nb),
+                               ("rts <= %.2f" % a.rts, [x for x in nb if x[1][0].get("round_trip_share") is not None
+                                                     and x[1][0]["round_trip_share"] <= a.rts]),
+                               ("rts >  %.2f" % a.rts, [x for x in nb if x[1][0].get("round_trip_share") is not None
+                                                     and x[1][0]["round_trip_share"] > a.rts])):
+                if not sel:
+                    continue
+                pct = [w[k][1]["ride_pct"] for p, w in sel]
+                sol = [w[k][1]["ride_net"] for p, w in sel]
+                ids = {id(x) for x in nb[:half]}
+                h1 = [w[k][1]["ride_pct"] for x in sel for p, w in [x] if id(x) in ids]
+                h2 = [w[k][1]["ride_pct"] for x in sel for p, w in [x] if id(x) not in ids]
+                print("     %-12s %s  SOL/trade %+.4f  SOL/day %+.2f  half %+.1f / %+.1f" % (
+                    label, stats(pct), statistics.mean(sol), sum(sol) / days,
+                    statistics.mean(h1) if h1 else float("nan"), statistics.mean(h2) if h2 else float("nan")))
+        print()
+
+
 def _r(v):
     return None if v is None else round(v, 3)
 
 
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("cmd", choices=("events", "fetch", "report"))
+    ap.add_argument("cmd", choices=("events", "fetch", "report", "windows"))
     ap.add_argument("--dir", default="gradfilter")
     ap.add_argument("--days", type=float, default=10.0)
     ap.add_argument("--authority", help="pump withdraw authority (default: read from pump Global byte 113)")
@@ -855,8 +959,10 @@ def main(argv=None):
     ap.add_argument("--no-big-only", action="store_true", help="features/rules on pools without a big buy in the "
                                                                 "migration slot only")
     ap.add_argument("--dump", action="store_true")
+    ap.add_argument("--windows", default="1,2,3,5,10", help="windows: SOL-left caps")
+    ap.add_argument("--rts", type=float, default=0.30, help="windows: round_trip_share cut")
     a = ap.parse_args(argv)
-    {"events": cmd_events, "fetch": cmd_fetch, "report": cmd_report}[a.cmd](a)
+    {"events": cmd_events, "fetch": cmd_fetch, "report": cmd_report, "windows": cmd_windows}[a.cmd](a)
 
 
 if __name__ == "__main__":

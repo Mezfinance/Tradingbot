@@ -185,3 +185,26 @@ def test_fetch_refetches_cut_off_history(tmp_path, monkeypatch):
     assert gf.latest_rows(rows)[POOL]["reached_start"]
     gf.main(["fetch", "--dir", str(d), "--rps", "1000"])          # nothing left to fetch
     assert len((d / "pools.jsonl").read_text().splitlines()) == 2
+
+
+def test_windows_complete_vs_early(tmp_path, capsys):
+    rng = random.Random(3)
+    d = tmp_path / "gf"
+    d.mkdir()
+    with open(d / "pools.jsonl", "w") as fh:
+        for i in range(60):
+            fh.write(json.dumps(synth_pool(i, rng, i % 2 == 0)) + "\n")
+    p = synth_pool(0, rng, True)
+    # early tokens at a point with more SOL left buy MORE tokens than the last-S tokens
+    i = next(k for k, r in enumerate(p["trades"]) if gf.REAL_END - gf.real_sol_from_ata(r[5]) <= 5)
+    left = gf.REAL_END - gf.real_sol_from_ata(p["trades"][i][5])
+    if left > 1.5:
+        assert gf.early_tokens(p["trades"][i][5], 1.0) > gf.curve_tokens(1.0)
+    # asking for more than is left buys exactly the remainder
+    assert abs(gf.early_tokens(p["trades"][i][5], 100.0) - (p["trades"][i][5] + gf.ATA_TO_VT - gf.VT_END)) < 1
+    gf.main(["windows", "--dir", str(d), "--windows", "1,3,5"])
+    out = capsys.readouterr().out
+    assert "== X = 5 SOL" in out and "COMPLETE" in out and "EARLY" in out and "rts <=" in out
+    n1 = int(out.split("== X = 1 SOL: reachable ")[1].split()[0])
+    n5 = int(out.split("== X = 5 SOL: reachable ")[1].split()[0])
+    assert n5 >= n1

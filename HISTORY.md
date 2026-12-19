@@ -2,6 +2,12 @@
 
 Full dated status history of this repo, moved verbatim out of CLAUDE.md on 2026-11-28 to keep CLAUDE.md small. Newest entries first. Add detailed entries here; keep only a short summary in CLAUDE.md "Current state".
 
+## 2026-12-19 ~03:00 UTC: gradfilter first look + `windows` (md5 07a0ddc8)
+
+First report (fetch ~1/3 done, 537 pools): all pools +11.3% mean at 60 s / SL 20, but the 53 pools with a >= 5 SOL buy in the migration slot carry it (+82%); our class (no big buy) +2.3% mean / +4.9% median. Hold: +5 min about the same, +10 min median -6..-13%, +30/+60 min -91/-94%. Within the no-big class (`--no-big-only`): round_trip_share (share of curve wallets that both bought and sold) <= ~0.24-0.30 = lowest fifth +11.9% / +12.7% median, both halves, rules tested out of sample +13.6..15.1% (early->late, base +4.3) and +11.4% (late->early, base +0.3); dev bought >= 15 SOL second; buyers_300 199-371 fades (-12% mean both halves). Shuffled control +10..14 pts on train. 323 of 470 completions: the final buy jumped past the 1 SOL window (unreachable for the ride).
+
+Jerome 'let's just smash it, how do we reach it?': `windows` prints, per window X (default 1,2,3,5,10 SOL left), how many completions are reachable (a curve trade left 0 < left <= X), time to the next curve trade and to completion, and two entries: COMPLETE (buy the whole remainder, = the live ride with GRAD_COMPLETE_MAX_SOL X) and EARLY (fixed --size at <= X left, someone else completes; biased up because curves that reached X and died are not in a migrations-only sample), each all / rts <= --rts / rts > --rts with halves, SOL/trade and SOL/day. `outcome(..., tok=)` takes a token override; `early_tokens` prices a curve buy at a given state. Test added.
+
 ## 2026-12-19 ~01:05 UTC: gradfilter full curve history (md5 17301d5a)
 
 - Probe 2 (382ff70a, 20 pools): 394 credits/pool, 6.7 s/pool, marks 19/19 on all; 8/20 busy curves still hit the 40-page cap (626-3,191 trades in 4,000 succeeded txs).
