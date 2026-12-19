@@ -282,6 +282,32 @@ def test_drawdown(tmp_path, capsys):
     assert "DRAWDOWN" in out and "WALLET" in out and "  3.0 " in out
 
 
+def test_copycat(tmp_path, capsys):
+    assert gf.norm_name(" SanTana! ") == "santana"
+    rng = random.Random(13)
+    d = tmp_path / "gf"
+    d.mkdir()
+    pools = [synth_pool(i, rng, i % 2 == 0) for i in range(200)]
+    with open(d / "pools.jsonl", "w") as fh, open(d / "events.jsonl", "w") as fe, open(d / "names.jsonl", "w") as fn:
+        for p in pools:
+            fh.write(json.dumps(p) + "\n")
+            fe.write(json.dumps({"pool": p["pool"], "mint": p["mint"], "slot": 1, "bt": p["mig_bt"], "quote": gf.WSOL,
+                                 "seed_sol": 80.0, "seed_tok": 2.0e8}) + "\n")
+            nm = "SANTANA" if int(p["mint"][1:]) % 10 == 0 else "coin%s" % p["mint"]
+            fn.write(json.dumps({"mint": p["mint"], "name": nm, "symbol": nm[:6]}) + "\n")
+        # a twin of every 'santana' mint graduating 5 min later (not fetched)
+        for p in pools[::10]:
+            fe.write(json.dumps({"pool": "X" + p["pool"], "mint": "X" + p["mint"], "slot": 1, "bt": p["mig_bt"] + 300,
+                                 "quote": gf.WSOL, "seed_sol": 80.0, "seed_tok": 2.0e8}) + "\n")
+            fn.write(json.dumps({"mint": "X" + p["mint"], "name": "santana", "symbol": "SANTA"}) + "\n")
+    gf.main(["copycat", "--dir", str(d), "--caps", "3", "--rts", "1", "--hold", "30", "--sl", "15", "--sl-delay", "2",
+             "--trail", "10", "--copy-windows", "1,10"])
+    out = capsys.readouterr().out
+    assert "COPYCAT" in out and "+-10 min:" in out and "santana" in out
+    i1 = out.index("+-1 min:")
+    assert "copycat                n   0" in out[i1:out.index("+-10 min:")]
+
+
 def test_rtscost(tmp_path, capsys):
     import sys
     sys.path.insert(0, os.path.join(HERE, "..", "research", "gradfilter"))

@@ -3,6 +3,10 @@
 Full dated status history of this repo, moved verbatim out of CLAUDE.md on 2026-11-28 to keep CLAUDE.md small. Newest entries first. Add detailed entries here; keep only a short summary in CLAUDE.md "Current state".
 
 
+## 2026-12-19 ~23:45 UTC: gradfilter copycat clusters (md5 a5d070b9)
+
+Jerome: three SANTANA curves graduated at about the same time and ours (YgFGcGhA) dumped -34%, 'let's do the check to see if it's worth adding'. pools.jsonl has no token names, so `names` fetches name + ticker for every real migration's mint with Helius DAS getAssetBatch (1,000 mints per call, ~4 calls, ~40 credits) into names.jsonl. `copycat` splits the live ride set (cap, rts <= 0.30, hold 30, SL 15 from 2 s, trail 10) by whether another real migration with the same name or ticker (case and punctuation ignored, look-up over the whole events.jsonl universe) graduated within +-10 / 30 / 60 min; n, mean, median, win, SOL/trade, total and both halves for copycat vs the rest, and the copycat trades listed. Results pending.
+
 ## 2026-12-19 ~23:30 UTC: grad sniper SL armed 2 s into the hold
 
 - Jerome ran `gradfilter.py exits --sl-delays 0,1,2,5,10,15` (md5 a47cbb48, 77 live-class trades, cap 1.5, rts <= 0.30, hold 30, trail 10): plain SL 15 trips in 26 of 77 (17 by +2 s). SL off +7.2% (halves 5.5 / 9.6); SL 15 D 0 +6.6%; SL 15 D 2 +7.9% (5.5 / 11.2, 5 SL exits); SL 30 D 0 +7.4%; D 5-15 ~ +7.2%. Jerome approved D 2 s ('yeah let's do it').

@@ -1477,7 +1477,7 @@ def cmd_drawdown(a) -> None:
             path = ride_path(p, S, a.fee_bps)
             if not path:
                 continue
-            net, _k = exit_rule(path, S, a.fixed, a.hold, a.sl, a.tp, a.trail)
+            net, _k = exit_rule(path, S, a.fixed, a.hold, a.sl, a.tp, a.trail, a.sl_delay)
             if net is not None:
                 rows.append((p["mig_bt"], S, net))
         if len(rows) < 5:
@@ -1510,9 +1510,139 @@ def cmd_drawdown(a) -> None:
               a.horizon_days, a.margin))
 
 
+
+# -- copycat clusters (12-19 Jerome: three SANTANA curves graduated together, ours dumped -34%) ----------------------
+def norm_name(x) -> str:
+    return re.sub(r"[^0-9a-z]", "", (x or "").lower())
+
+
+def cmd_names(a) -> None:
+    """Name + ticker of every real migration's mint via Helius DAS getAssetBatch (1,000 mints per call, counted as
+    10 credits) -> d/names.jsonl; a rerun fetches only mints not saved yet."""
+    out = os.path.join(a.dir, "names.jsonl")
+    have = {r["mint"] for r in read_jsonl(out)}
+    mints = sorted({r["mint"] for r in read_jsonl(os.path.join(a.dir, "events.jsonl")) if is_real(r, a)} - have)
+    calls = (len(mints) + 999) // 1000
+    print("real-migration mints without a name: %d -> %d getAssetBatch calls, ~%d credits (cap %d)" % (
+        len(mints), calls, calls * 10, a.max_credits), flush=True)
+    rpc = RPC(a.rps, a.max_credits)
+    with open(out, "a") as fh:
+        for i in range(0, len(mints), 1000):
+            chunk = mints[i:i + 1000]
+            try:
+                res = rpc.call("getAssetBatch", {"ids": chunk}, 10)
+            except CapReached:
+                print("credit cap reached", flush=True)
+                break
+            if res is None:
+                print("  batch %d failed, rerun to retry" % (i // 1000), flush=True)
+                continue
+            got = {}
+            for r in res:
+                if not r:
+                    continue
+                md = (r.get("content") or {}).get("metadata") or {}
+                got[r.get("id")] = (md.get("name"), md.get("symbol"))
+            for m in chunk:
+                nm, sy = got.get(m, (None, None))
+                fh.write(json.dumps({"mint": m, "name": nm, "symbol": sy}) + "\n")
+            fh.flush()
+            print("  %d / %d mints, credits %d" % (min(i + 1000, len(mints)), len(mints), rpc.credits), flush=True)
+    print("done, credits used %d" % rpc.credits)
+
+
+def ride_trades(raw, cap, a):
+    """The live COMPLETE ride set at one cap (no-big, rts filter) priced with the exit rule -> [(pool row, S, net)]."""
+    out = []
+    for p in raw:
+        if not (p.get("marks") or {}).get(str(a.hold)):
+            continue
+        w = window_rows(p, cap, a)
+        if w is None or w[1][1]["big_c"] >= a.big_sol:
+            continue
+        r = w[0].get("round_trip_share")
+        if r is None or r > a.rts:
+            continue
+        S = w[1][0]
+        path = ride_path(p, S, a.fee_bps)
+        if not path:
+            continue
+        net, _k = exit_rule(path, S, a.fixed, a.hold, a.sl, a.tp, a.trail, a.sl_delay)
+        if net is not None:
+            out.append((p, S, net))
+    return out
+
+
+def cmd_copycat(a) -> None:
+    """Split the live ride set by whether ANOTHER real migration with the same name or ticker (case / punctuation
+    ignored) graduated within +-X min. Universe for the look-up = every real migration in events.jsonl (not only the
+    fetched sample), names from names.jsonl (run `names` first)."""
+    names = {r["mint"]: (norm_name(r.get("name")), norm_name(r.get("symbol"))) for r in
+             read_jsonl(os.path.join(a.dir, "names.jsonl"))}
+    if not names:
+        print("no names.jsonl: run `names` first")
+        return
+    evs = {}
+    for r in read_jsonl(os.path.join(a.dir, "events.jsonl")):
+        if is_real(r, a) and (r["pool"] not in evs or r["slot"] < evs[r["pool"]]["slot"]):
+            evs[r["pool"]] = r
+    by_key = {}
+    for e in evs.values():
+        nm, sy = names.get(e["mint"], ("", ""))
+        for k in {("n", nm), ("s", sy)}:
+            if k[1]:
+                by_key.setdefault(k, []).append((int(e["bt"]), e["mint"]))
+    raw = [p for p in latest_rows(read_jsonl(os.path.join(a.dir, "pools.jsonl"))).values() if p.get("trades")]
+    raw.sort(key=lambda p: p["mig_bt"])
+    mid_bt = raw[len(raw) // 2]["mig_bt"]
+    named = sum(1 for e in evs.values() if any(names.get(e["mint"], ("", ""))))
+    print("COPYCAT: ride COMPLETE, no-big, rts <= %.2f, hold %d s, SL %s (from %g s), TP %s, trail %s. Look-up "
+          "universe %d real migrations, %d with a name or ticker. Copycat = another mint with the same name OR ticker "
+          "graduated within +-X min.\n" % (a.rts, a.hold, a.sl or "off", a.sl_delay, a.tp or "off", a.trail or "off",
+                                           len(evs), named))
+
+    def stats(rows, label):
+        if not rows:
+            return "   %-22s n   0" % label
+        pc = [v / S * 100 for _p, S, v in rows]
+        h1 = [v / S * 100 for p, S, v in rows if p["mig_bt"] < mid_bt]
+        h2 = [v / S * 100 for p, S, v in rows if p["mig_bt"] >= mid_bt]
+        f = lambda xs: "%+6.1f" % statistics.mean(xs) if xs else "   n/a"
+        return ("   %-22s n %3d mean %+6.1f%% med %+6.1f%% win %3.0f%% SOL/tr %+.4f total %+7.3f | h1 %s (n %d) h2 %s "
+                "(n %d)" % (label, len(rows), statistics.mean(pc), statistics.median(pc),
+                            100 * sum(1 for v in pc if v > 0) / len(pc), statistics.mean(v for _p, _S, v in rows),
+                            sum(v for _p, _S, v in rows), f(h1), len(h1), f(h2), len(h2)))
+    wins = [float(x) for x in a.copy_windows.split(",")]
+    for cap in [float(x) for x in a.caps.split(",")]:
+        rows = ride_trades(raw, cap, a)
+        print("== CAP %.1f SOL: %d trades (no name for %d)" % (
+            cap, len(rows), sum(1 for p, _S, _v in rows if not any(names.get(p["mint"], ("", ""))))))
+        print(stats(rows, "all"))
+        for X in wins:
+            cc, rest, detail = [], [], []
+            for p, S, v in rows:
+                nm, sy = names.get(p["mint"], ("", ""))
+                twins = set()
+                for k in {("n", nm), ("s", sy)}:
+                    if k[1]:
+                        twins |= {m for bt, m in by_key.get(k, []) if m != p["mint"] and
+                                  abs(bt - p["mig_bt"]) <= X * 60}
+                (cc if twins else rest).append((p, S, v))
+                if twins:
+                    detail.append((p, S, v, len(twins), nm or sy))
+            print("  +-%g min:" % X)
+            print(stats(cc, "copycat"))
+            print(stats(rest, "rest of book"))
+            if X == wins[-1] and detail:
+                for p, S, v, k, nm in sorted(detail, key=lambda d: d[0]["mig_bt"]):
+                    print("      %s %s %-16s twins %d  %+6.1f%%" % (
+                        time.strftime("%m-%d %H:%M", time.gmtime(p["mig_bt"])), p["mint"][:8], nm[:16], k,
+                        v / S * 100))
+        print()
+
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("cmd", choices=("events", "fetch", "report", "windows", "sizing", "exits", "slgap", "drawdown"))
+    ap.add_argument("cmd", choices=("events", "fetch", "report", "windows", "sizing", "exits", "slgap", "drawdown", "names", "copycat"))
     ap.add_argument("--dir", default="gradfilter")
     ap.add_argument("--days", type=float, default=10.0)
     ap.add_argument("--authority", help="pump withdraw authority (default: read from pump Global byte 113)")
@@ -1560,9 +1690,12 @@ def main(argv=None):
     ap.add_argument("--horizon-days", type=float, default=30.0, help="drawdown: simulated live days")
     ap.add_argument("--sims", type=int, default=2000)
     ap.add_argument("--seed", type=int, default=1)
+    ap.add_argument("--sl-delay", type=float, default=0.0, help="drawdown / copycat: SL checked only from this many s "
+                                                                 "after the migration")
+    ap.add_argument("--copy-windows", default="10,30,60", help="copycat: +-minutes for a same-name graduation")
     a = ap.parse_args(argv)
     {"events": cmd_events, "fetch": cmd_fetch, "report": cmd_report, "windows": cmd_windows, "sizing": cmd_sizing,
-     "exits": cmd_exits, "slgap": cmd_slgap, "drawdown": cmd_drawdown}[a.cmd](a)
+     "exits": cmd_exits, "slgap": cmd_slgap, "drawdown": cmd_drawdown, "names": cmd_names, "copycat": cmd_copycat}[a.cmd](a)
 
 
 if __name__ == "__main__":
