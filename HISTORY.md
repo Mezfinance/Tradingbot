@@ -2,6 +2,15 @@
 
 Full dated status history of this repo, moved verbatim out of CLAUDE.md on 2026-11-28 to keep CLAUDE.md small. Newest entries first. Add detailed entries here; keep only a short summary in CLAUDE.md "Current state".
 
+## 2026-12-19 ~01:10 UTC: graduation pumps vs fades filter (gradfilter.py)
+
+Jerome (00:37 UTC): 'let's get onto a pumps v fades filter for graduations'. Goal: tell from what is known when the ride sniper buys (curve has <= 1 SOL left) whether the coin pumps or fades after a bot migrates, priced as the ride trade (60 s hold, SL 20%).
+
+- Data on hand doesn't cover it: flows-grad2 (12-16) has the pool after the migration but no curve history, comes from the watcher's GT feed and ends 12-05. New `research/gradfilter/gradfilter.py` (md5 99a5522e, stdlib, read-only): universe = every successful migrate_v2 from the pump withdraw authority's history (unbiased, current regime); per real migration the curve's full history (desc, cap 40 pages) and the pool path (first 100 txs + point reads at +5..300 s), pool boost read on chain.
+- Features at the first curve state with <= cap SOL left: age, trade / buyer / seller counts, buy and sell SOL, last 60 / 300 s flow, max buys, time from 50% and 80% of the curve, busy-wallet share, round trippers, holders / top1 / top10 (net curve trades, transfers not seen), dev buy / share / sold, launch-slot buyers, snipers still holding, hour, mayhem / cashback flags. Holder / dev / age features only where the history reached creation.
+- Report: base (all / no big buy in the migration slot / big buy), fifths per feature with time halves, single + pair rules picked on one half and scored on the other (both ways), shuffled-label control. Caveats: SL checked on reads (1 s blockTime), historic path holds the real completer's bundle (split shown); credits ~150-550 per pool (probe prints).
+- Tests tests/test_gradfilter.py (synthetic curve + pool, fake RPC paging). Not yet run on chain: withdraw authority read from pump Global byte 113 and Helius filters status + blockTime together are unverified until the box run.
+
 ## 2026-12-18 ~23:10 UTC: Grad sniper tab Close button
 
 Jerome 22:48 UTC: "you need to give me a close button on the dashboard" (after the H7Y2KbTN bag was left unsold). Supermeme on Fly can't reach the box, so the button queues a request and a box worker sells.

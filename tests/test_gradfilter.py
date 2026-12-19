@@ -1,0 +1,166 @@
+import importlib.util
+import json
+import os
+import random
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+_spec = importlib.util.spec_from_file_location("gradfilter", os.path.join(HERE, "..", "research", "gradfilter",
+                                                                          "gradfilter.py"))
+gf = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(gf)
+
+MINT, CURVE, POOL = "Mint1111", "Curve111", "Pool1111"
+
+
+def tb(owner, mint, amt, dec=6):
+    return {"owner": owner, "mint": mint, "uiTokenAmount": {"amount": str(int(round(amt * 10 ** dec))),
+                                                            "decimals": dec, "uiAmount": None}}
+
+
+def curve_tx(bt, slot, trader, sol, tok_before, tok_after, trader_before, trader_after, create=False):
+    pre = [] if create else [tb(CURVE, MINT, tok_before)]
+    if trader_before is not None:
+        pre.append(tb(trader, MINT, trader_before))
+    post = [tb(CURVE, MINT, tok_after)]
+    if trader_after is not None:
+        post.append(tb(trader, MINT, trader_after))
+    return {"blockTime": bt, "slot": slot,
+            "transaction": {"signatures": ["s%d" % slot], "message": {
+                "accountKeys": [{"pubkey": trader}, {"pubkey": CURVE}], "instructions": []}},
+            "meta": {"err": None, "preBalances": [10 ** 10, 10 ** 9], "postBalances": [10 ** 10, int(10 ** 9 + sol * 1e9)],
+                     "preTokenBalances": pre, "postTokenBalances": post}}
+
+
+def test_curve_trade_buy_sell_and_create():
+    t = gf.curve_trade(curve_tx(1, 1, "W1", 1.0, 5e8, 4.9e8, 0, 1e7), CURVE, MINT)
+    assert t[0] == "W1" and abs(t[1] - 1.0) < 1e-9 and abs(t[2] - 1e7) < 1
+    t = gf.curve_trade(curve_tx(1, 1, "W1", -0.5, 4.9e8, 4.95e8, 1e7, 5e6), CURVE, MINT)
+    assert t[2] < 0 and t[1] < 0
+    t = gf.curve_trade(curve_tx(1, 1, "Dev", 0.5, None, 1e9 - 2e7, None, 2e7, create=True), CURVE, MINT)
+    assert t[0] == "Dev" and abs(t[2] - 2e7) < 1
+
+
+def test_migration_row():
+    data = gf.b58encode(gf.MIGRATE_V2 + b"\0" * 4)
+    acc = ["G", "W", MINT, gf.WSOL, CURVE, "a", "b", "user", "sys", "amm", POOL]
+    tx = {"slot": 9, "blockTime": 100,
+          "transaction": {"signatures": ["sig"], "message": {"accountKeys": [{"pubkey": "Cranker"}],
+                                                             "instructions": [{"programId": gf.PUMP, "accounts": acc,
+                                                                               "data": data}]}},
+          "meta": {"err": None, "postTokenBalances": [tb(POOL, MINT, 2.069e8), tb(POOL, gf.WSOL, 67.4, 9)]}}
+    r = gf.migration_row(tx)
+    assert r["pool"] == POOL and r["curve"] == CURVE and abs(r["seed_sol"] - 67.4) < 1e-6
+    assert r["cranker"] == "Cranker"
+
+
+def synth_pool(i, rng, pump):
+    bt0 = 1_700_000_000 + i * 600
+    trades, wallets = [], ["Dev"] + ["W%d" % k for k in range(30)]
+    ata = 1e9 - 2e7
+    trades.append([bt0, 1000, 0, 0.6, 2e7, ata])
+    t = bt0
+    while gf.REAL_END - gf.real_sol_from_ata(ata) > 0.01:
+        t += rng.randint(1, 20)
+        left = gf.REAL_END - gf.real_sol_from_ata(ata)
+        sol = min(left, rng.uniform(0.2, 3.0))
+        vt = ata + gf.ATA_TO_VT
+        vq = gf.K / vt
+        tok = vt - gf.K / (vq + sol)
+        ata -= tok
+        trades.append([t, 1000 + len(trades), rng.randint(1, 30), sol, tok, ata])
+    mig = t + 1
+    q, b = 67.4, 2.069e8
+    k = 1.25 if pump else 0.6
+    marks = {}
+    for m in gf.MARKS:
+        f = 1 + (k - 1) * min(m, 60) / 60
+        marks[str(m)] = [mig + m, 5000 + m, q * f, b / f]
+    return {"pool": "P%d" % i, "mint": "M%d" % i, "curve": "C", "mig_sig": "s", "mig_slot": 5000, "mig_bt": mig,
+            "seed_sol": q, "seed_tok": b, "creator": "Dev", "created_bt": bt0, "reached_start": True,
+            "wallets": wallets, "trades": trades, "early": [[mig, 5000, "x", 0.5, q + 0.5, b * q / (q + 0.5)]],
+            "marks": marks, "boost": 17.6, "curve_flags": [0, 0]}
+
+
+def test_features_outcome_and_report(tmp_path, capsys):
+    rng = random.Random(1)
+    d = tmp_path / "gf"
+    d.mkdir()
+    with open(d / "pools.jsonl", "w") as fh:
+        for i in range(120):
+            fh.write(json.dumps(synth_pool(i, rng, i % 3 == 0)) + "\n")
+    p = synth_pool(0, rng, True)
+    f = gf.features(p, 1.0)
+    assert f and f["uniq_buyers"] >= 1 and 0 <= f["top10"] <= 1 and f["age_s"] > 0
+    o = gf.outcome(p, 1.0, 60, 20, 125, 0.004)
+    assert o["ride_pct"] > 0 and not o["sl_hit"]
+    o2 = gf.outcome(synth_pool(1, rng, False), 1.0, 60, 20, 125, 0.004)
+    assert o2["sl_hit"] and o2["ride_pct"] < -15
+    gf.main(["report", "--dir", str(d), "--shuffles", "3", "--min-n", "10"])
+    out = capsys.readouterr().out
+    assert "== BASE" in out and "== RULES" in out and "SHUFFLED" in out
+
+
+class FakeRPC:
+    """Curve history in 2 desc pages, pool asc page, point reads, accounts."""
+
+    def __init__(self, *a, **k):
+        self.credits, self.calls, self.cap = 0, 0, 10 ** 9
+        bt0 = 1000
+        ata, txs, prev = 1e9 - 2e7, [curve_tx(bt0, 1, "Dev", 0.6, None, 1e9 - 2e7, None, 2e7, create=True)], {}
+        t = bt0
+        for k in range(150):
+            if gf.REAL_END - gf.real_sol_from_ata(ata) <= 0.001:
+                break
+            t += 2
+            vt = ata + gf.ATA_TO_VT
+            left = gf.REAL_END - gf.real_sol_from_ata(ata)
+            sol = min(left, 1.3)
+            tok = vt - gf.K / (gf.K / vt + sol)
+            w = "W%d" % (k % 7)
+            txs.append(curve_tx(t, 2 + k, w, sol, ata, ata - tok, prev.get(w, 0), prev.get(w, 0) + tok))
+            prev[w] = prev.get(w, 0) + tok
+            ata -= tok
+        self.mig_bt = t + 1
+        self.curve_desc = list(reversed(txs))
+        self.pool_txs = []
+        q, b = 67.4, 2.069e8
+        for s in range(0, 200, 2):
+            q2 = q * (1 + 0.002 * (1 if s < 60 else -3))
+            b2 = q * b / q2
+            self.pool_txs.append({"blockTime": self.mig_bt + s, "slot": 9000 + s,
+                                  "transaction": {"signatures": ["p%d" % s], "message": {"accountKeys": [{"pubkey": "X"}]}},
+                                  "meta": {"err": None, "preTokenBalances": [tb(POOL, MINT, b), tb(POOL, gf.WSOL, q, 9)],
+                                           "postTokenBalances": [tb(POOL, MINT, b2), tb(POOL, gf.WSOL, q2, 9)]}})
+            q, b = q2, b2
+
+    def gtfa(self, address, opts):
+        self.credits += 10
+        if address == CURVE:
+            i = int(opts.get("paginationToken") or 0)
+            page = self.curve_desc[i:i + 100]
+            return {"data": page, "paginationToken": str(i + 100) if i + 100 < len(self.curve_desc) else None}
+        if opts.get("sortOrder") == "asc":
+            return {"data": self.pool_txs[:20], "paginationToken": "x"}
+        lte = opts["filters"]["blockTime"]["lte"]
+        return {"data": [t for t in reversed(self.pool_txs) if t["blockTime"] <= lte][:25]}
+
+    def accounts(self, addrs):
+        raw = bytearray(300)
+        raw[245:261] = int(17.6e9).to_bytes(16, "little", signed=True)
+        return {POOL: bytes(raw), CURVE: bytes(100)}
+
+
+def test_fetch_pool_fake_rpc(tmp_path):
+    rpc = FakeRPC()
+
+    class A:
+        curve_pages = 40
+    ev = {"curve": CURVE, "mint": MINT, "pool": POOL, "bt": rpc.mig_bt, "sig": "m", "slot": 9000, "seed_sol": 67.4,
+          "seed_tok": 2.069e8}
+    rec = gf.fetch_pool(rpc, ev, A)
+    assert rec["reached_start"] and rec["creator"] == "Dev" and rec["curve_pages"] == 1 + (len(rpc.curve_desc) > 100)
+    assert abs(rec["boost"] - 17.6) < 1e-6 and all(rec["marks"][str(m)] for m in gf.MARKS)
+    f = gf.features(rec, 1.0)
+    assert f["dev_buy_sol"] > 0 and f["holders"] >= 7
+    o = gf.outcome(rec, 1.0, 60, 20, 125, 0.004)
+    assert o is not None and o["best_pct"] >= o["ride_pct"]

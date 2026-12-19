@@ -1,0 +1,839 @@
+#!/usr/bin/env python3
+"""12-19 Jerome: 'let's get onto a pumps v fades filter for graduations'.
+
+Which pump.fun graduations pump after the migration and which fade, judged ONLY on what is known when the ride
+sniper buys (the curve has <= --cap SOL left), and priced as the ride trade: buy the last S SOL of the curve,
+a bot migrates, sell at +hold s after the migration or at the first read 20% under cost (SL).
+
+Stdlib only, read-only (Helius getTransactionsForAddress / getAccountInfo on the MAIN key from env:
+HELIUS_API_KEY, else HELIUS_MAIN_KEY, else the api-key in RPC). Checkpoints every page / pool; a rerun resumes.
+
+    python3 -u gradfilter.py events --dir D --days 10          every successful pump.fun migrate_v2 (chain, unbiased)
+    python3 -u gradfilter.py fetch  --dir D --max-credits 300000 [--probe 20]
+                                                                per real migration (seed 50-100 SOL): curve history
+                                                                to the migration + pool reads to +300 s
+    python3 -u gradfilter.py report --dir D [--hold 60] [--sl 20] [--size 1] [--cap 1] > report.txt
+
+Universe = the pump withdraw authority's successful txs that carry a migrate_v2 (top level or CPI): every
+migration, not the watcher's GeckoTerminal survivors. Pools are fetched in a fixed pseudo-random order, so a
+partial fetch is a fair sample.
+
+Pricing: bag = tokens for the last S SOL of a standard curve (gradcomplete.curve_tokens); value at a read =
+constant product into the pool's vault reserves + the pool's boost (virtual quote @245, read on chain; else
+85 - opening vault SOL), pool fee --fee-bps, capped at vault SOL; net = value - S - --fixed (tips + tx fees).
+Reads: the pool's first 100 txs (fine path for the first seconds) + one point read per mark (newest pool tx at or
+before mig + m s). SL is checked on those reads only (blockTime is 1 s), so a fast crash between reads is missed
+and the SL exit price is the read's, not a worse fill. The historic path contains whatever the real completer
+did, incl. a big buy bundled with the migration (rarely there when WE complete: bundlefix 95/98); every table is
+also split by that class.
+"""
+from __future__ import annotations
+
+import argparse
+import base64
+import hashlib
+import json
+import os
+import random
+import re
+import statistics
+import sys
+import time
+import urllib.request
+
+PUMP = "6EF8rrecthR5Dkzon8Nwu78hRvfCKubJ14M5uBEwF6P"
+PUMP_GLOBAL = "4wTV1YmiEkRvAtNtsSGPtUrqRYQMe5SKy2uB4Jjaxnjf"
+WSOL = "So11111111111111111111111111111111111111112"
+MIGRATE_V2 = bytes.fromhex("bbcb121fceedfe29")
+# MigrateV2 account order (tradingbot/grad_crank.NAMES)
+I_MINT, I_QUOTE, I_CURVE, I_POOL = 2, 3, 4, 10
+B58 = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz"
+
+VT0, VQ0, RT0 = 1_073_000_000.0, 30.0, 793_100_000.0
+VT_END = VT0 - RT0
+K = VT0 * VQ0
+VQ_END = K / VT_END                     # ~115.0 virtual SOL at completion
+REAL_END = VQ_END - VQ0                 # ~85.0 real SOL
+ATA_TO_VT = VT_END - (1_000_000_000.0 - RT0)   # curve token account + this = virtual tokens (~73.0M)
+MARKS = (5, 10, 15, 20, 30, 45, 60, 90, 120, 180, 300)
+SUPPLY = 1_000_000_000.0
+
+
+# -- helpers -------------------------------------------------------------------------------------------------------
+def b58decode(s: str) -> bytes:
+    n = 0
+    for ch in s:
+        n = n * 58 + B58.index(ch)
+    body = n.to_bytes((n.bit_length() + 7) // 8, "big") if n else b""
+    return b"\0" * (len(s) - len(s.lstrip("1"))) + body
+
+
+def b58encode(raw: bytes) -> str:
+    n = int.from_bytes(raw, "big")
+    out = ""
+    while n:
+        n, r = divmod(n, 58)
+        out = B58[r] + out
+    return "1" * (len(raw) - len(raw.lstrip(b"\0"))) + out
+
+
+def api_key() -> str:
+    k = os.environ.get("HELIUS_API_KEY") or os.environ.get("HELIUS_MAIN_KEY") or ""
+    if not k:
+        m = re.search(r"api-key=([0-9a-fA-F-]{20,})", os.environ.get("RPC", "") + " " + os.environ.get("RPC_URL", ""))
+        k = m.group(1) if m else ""
+    if not k:
+        raise SystemExit("no Helius key: set HELIUS_API_KEY (main key), or source ~/.shredenv on the box")
+    return k
+
+
+def save_atomic(path: str, obj) -> None:
+    tmp = path + ".tmp"
+    with open(tmp, "w") as fh:
+        json.dump(obj, fh)
+    os.replace(tmp, path)
+
+
+def read_jsonl(path: str):
+    if not os.path.exists(path):
+        return
+    with open(path) as fh:
+        for line in fh:
+            try:
+                yield json.loads(line)
+            except ValueError:
+                pass
+
+
+class RPC:
+    def __init__(self, rps: float = 8.0, credits_cap: int = 10 ** 9):
+        self.url = "https://mainnet.helius-rpc.com/?api-key=" + api_key()
+        self.gap = 1.0 / max(rps, 0.1)
+        self.last = 0.0
+        self.credits = 0
+        self.cap = credits_cap
+        self.calls = 0
+
+    def call(self, method: str, params: list, credits: int = 10):
+        if self.credits + credits > self.cap:
+            raise CapReached()
+        body = json.dumps({"jsonrpc": "2.0", "id": 1, "method": method, "params": params}).encode()
+        wait = 2.0
+        for attempt in range(8):
+            d = self.last + self.gap - time.time()
+            if d > 0:
+                time.sleep(d)
+            self.last = time.time()
+            self.calls += 1
+            try:
+                req = urllib.request.Request(self.url, data=body, headers={"Content-Type": "application/json"})
+                with urllib.request.urlopen(req, timeout=60) as r:
+                    out = json.loads(r.read())
+            except Exception as exc:  # noqa: BLE001
+                msg = str(exc).replace(self.url, "<rpc>")
+                print("  WARN %s attempt %d: %s" % (method, attempt + 1, msg[:160]), file=sys.stderr, flush=True)
+                time.sleep(wait)
+                wait = min(wait * 2, 60)
+                continue
+            self.credits += credits
+            if out.get("error"):
+                print("  WARN %s error: %s" % (method, str(out["error"])[:200]), file=sys.stderr, flush=True)
+                if attempt < 2:
+                    time.sleep(wait)
+                    continue
+                return None
+            return out.get("result")
+        return None
+
+    def gtfa(self, address: str, opts: dict):
+        o = {"transactionDetails": "full", "limit": 100, "encoding": "jsonParsed",
+             "maxSupportedTransactionVersion": 1}
+        o.update(opts)
+        return self.call("getTransactionsForAddress", [address, o], 10)
+
+    def accounts(self, addrs: list):
+        res = self.call("getMultipleAccounts", [addrs, {"encoding": "base64", "commitment": "confirmed"}], 1)
+        out = {}
+        for a, v in zip(addrs, (res or {}).get("value") or [None] * len(addrs)):
+            out[a] = base64.b64decode(v["data"][0]) if v and v.get("data") else None
+        return out
+
+
+class CapReached(Exception):
+    pass
+
+
+def keys_of(tx: dict) -> list:
+    msg = ((tx.get("transaction") or {}).get("message") or {})
+    return [a.get("pubkey") if isinstance(a, dict) else a for a in msg.get("accountKeys") or []]
+
+
+def tok_amount(b: dict) -> float:
+    u = b.get("uiTokenAmount") or {}
+    try:
+        return int(u.get("amount") or 0) / 10 ** int(u.get("decimals") or 0)
+    except (TypeError, ValueError):
+        return float(u.get("uiAmount") or 0.0)
+
+
+def balances(tx: dict, side: str) -> dict:
+    """(owner, mint) -> amount from pre/postTokenBalances."""
+    out = {}
+    for b in (tx.get("meta") or {}).get(side) or []:
+        k = (b.get("owner"), b.get("mint"))
+        out[k] = out.get(k, 0.0) + tok_amount(b)
+    return out
+
+
+def find_migrate(tx: dict) -> list | None:
+    """Account list of a pump migrate_v2 (top level or inner) in a jsonParsed tx."""
+    msg = ((tx.get("transaction") or {}).get("message") or {})
+    ixs = list(msg.get("instructions") or [])
+    for inner in (tx.get("meta") or {}).get("innerInstructions") or []:
+        ixs += inner.get("instructions") or []
+    for ix in ixs:
+        if ix.get("programId") != PUMP or "data" not in ix:
+            continue
+        try:
+            if b58decode(ix["data"])[:8] == MIGRATE_V2:
+                return list(ix.get("accounts") or [])
+        except ValueError:
+            continue
+    return None
+
+
+def pool_state(tx: dict, pool: str, mint: str, side: str = "postTokenBalances"):
+    bal = balances(tx, side)
+    b, q = bal.get((pool, mint)), bal.get((pool, WSOL))
+    return (q, b) if b and q else None
+
+
+# -- events --------------------------------------------------------------------------------------------------------
+def withdraw_authority(rpc: RPC) -> str:
+    raw = rpc.accounts([PUMP_GLOBAL]).get(PUMP_GLOBAL)
+    if not raw or len(raw) < 145:
+        raise SystemExit("pump Global account unreadable")
+    return b58encode(raw[113:145])
+
+
+def migration_row(tx: dict) -> dict | None:
+    if (tx.get("meta") or {}).get("err") is not None:
+        return None
+    acc = find_migrate(tx)
+    if not acc or len(acc) <= I_POOL:
+        return None
+    mint, quote, curve, pool = acc[I_MINT], acc[I_QUOTE], acc[I_CURVE], acc[I_POOL]
+    st = pool_state(tx, pool, mint)
+    sig = ((tx.get("transaction") or {}).get("signatures") or [None])[0]
+    return {"sig": sig, "slot": tx.get("slot"), "bt": tx.get("blockTime"), "mint": mint, "quote": quote,
+            "curve": curve, "pool": pool, "cranker": (keys_of(tx) or [None])[0],
+            "seed_sol": st[0] if st else None, "seed_tok": st[1] if st else None}
+
+
+def cmd_events(a) -> None:
+    os.makedirs(a.dir, exist_ok=True)
+    rpc = RPC(a.rps, a.max_credits)
+    auth = a.authority or withdraw_authority(rpc)
+    st_path, ev_path = os.path.join(a.dir, "events_state.json"), os.path.join(a.dir, "events.jsonl")
+    st = json.load(open(st_path)) if os.path.exists(st_path) else {}
+    if st.get("done"):
+        print("events already complete (%s); delete %s to refetch" % (st.get("note"), st_path))
+        return
+    since = st.get("since") or int(time.time() - a.days * 86400)
+    st.setdefault("since", since)
+    st.setdefault("start", int(time.time()))
+    seen = {r["sig"] for r in read_jsonl(ev_path)}
+    print("withdraw authority %s; migrations back to %s UTC; %d already saved" % (
+        auth, time.strftime("%m-%d %H:%M", time.gmtime(since)), len(seen)), flush=True)
+    pages, n_new = 0, 0
+    with open(ev_path, "a") as fh:
+        while True:
+            opts = {"sortOrder": "desc", "filters": {"status": "succeeded",
+                                                      "blockTime": {"gte": since, "lte": st["start"]}}}
+            if st.get("token"):
+                opts["paginationToken"] = st["token"]
+            try:
+                res = rpc.gtfa(auth, opts)
+            except CapReached:
+                print("credit cap reached; rerun to continue", flush=True)
+                break
+            if res is None:
+                print("call failed; rerun to continue", flush=True)
+                break
+            data = res.get("data") or []
+            pages += 1
+            for tx in data:
+                r = migration_row(tx)
+                if r and r["sig"] not in seen:
+                    seen.add(r["sig"])
+                    fh.write(json.dumps(r) + "\n")
+                    n_new += 1
+            fh.flush()
+            st["token"] = res.get("paginationToken")
+            oldest = min((t.get("blockTime") or 0 for t in data), default=0)
+            st["oldest"] = oldest or st.get("oldest")
+            if not data or not st["token"]:
+                st["done"] = True
+                st["note"] = "to %s" % time.strftime("%m-%d %H:%M", time.gmtime(st.get("oldest") or since))
+            save_atomic(st_path, st)
+            if pages % 10 == 0 or st.get("done"):
+                print("pages %d, migrations %d (+%d), oldest %s, credits %d" % (
+                    pages, len(seen), n_new, time.strftime("%m-%d %H:%M", time.gmtime(st.get("oldest") or since)),
+                    rpc.credits), flush=True)
+            if st.get("done"):
+                break
+    real = [r for r in read_jsonl(ev_path) if is_real(r, a)]
+    print("saved %d migrations, %d real (seed %g-%g SOL, %g-%g tokens, WSOL quote)" % (
+        len(seen), len(real), a.seed_lo, a.seed_hi, a.tok_lo, a.tok_hi))
+
+
+def is_real(r: dict, a) -> bool:
+    return (r.get("quote") == WSOL and r.get("seed_sol") and r.get("seed_tok")
+            and a.seed_lo <= r["seed_sol"] <= a.seed_hi and a.tok_lo <= r["seed_tok"] <= a.tok_hi)
+
+
+# -- fetch ---------------------------------------------------------------------------------------------------------
+def curve_trade(tx: dict, curve: str, mint: str):
+    """One curve tx -> (trader, sol_in_to_curve, tokens_to_trader, curve_ata_after) or None."""
+    meta = tx.get("meta") or {}
+    if meta.get("err") is not None:
+        return None
+    keys = keys_of(tx)
+    sol = 0.0
+    if curve in keys:
+        i = keys.index(curve)
+        pre, post = meta.get("preBalances") or [], meta.get("postBalances") or []
+        if i < len(pre) and i < len(post):
+            sol += (post[i] - pre[i]) / 1e9
+    pre, post = balances(tx, "preTokenBalances"), balances(tx, "postTokenBalances")
+    sol += post.get((curve, WSOL), 0.0) - pre.get((curve, WSOL), 0.0)
+    if find_migrate(tx):
+        return None
+    c0, c1 = pre.get((curve, mint)), post.get((curve, mint))
+    if c1 is None:
+        return None
+    d_curve = c1 - (c0 if c0 is not None else SUPPLY)     # create+dev buy: the curve account starts with the supply
+    if abs(d_curve) < 1e-6:
+        return None
+    best, who = 0.0, None
+    for (owner, m), v in post.items():
+        if m != mint or owner == curve:
+            continue
+        d = v - pre.get((owner, m), 0.0)
+        if d * d_curve < 0 and abs(d) > abs(best):
+            best, who = d, owner
+    for (owner, m), v in pre.items():          # a seller whose token account closed
+        if m == mint and owner != curve and (owner, m) not in post and -v * d_curve < 0 and v > abs(best):
+            best, who = -v, owner
+    if who is None:
+        who = (keys or [None])[0]
+        best = -d_curve
+    return who, round(sol, 9), round(best, 3), round(c1, 3)
+
+
+def fetch_curve(rpc: RPC, curve: str, mint: str, mig_bt: int, max_pages: int):
+    """Curve txs newest-first from the migration back to creation (or max_pages). Returns (rows asc, reached start,
+    creator, created_bt, pages)."""
+    rows, tok, pages, reached, first = [], None, 0, False, None
+    while pages < max_pages:
+        opts = {"sortOrder": "desc", "filters": {"blockTime": {"lte": int(mig_bt) + 1}}}
+        if tok:
+            opts["paginationToken"] = tok
+        res = rpc.gtfa(curve, opts)
+        if res is None:
+            raise RuntimeError("curve history call failed")
+        pages += 1
+        data = res.get("data") or []
+        for tx in data:
+            first = tx
+            t = curve_trade(tx, curve, mint)
+            if t:
+                rows.append([tx.get("blockTime"), tx.get("slot")] + list(t))
+        tok = res.get("paginationToken")
+        if not data or not tok:
+            reached = True
+            break
+    rows.reverse()
+    creator = created = None
+    if reached and first is not None:
+        creator, created = (keys_of(first) or [None])[0], first.get("blockTime")
+    return rows, reached, creator, created, pages
+
+
+def pool_point(rpc: RPC, pool: str, mint: str, ts: int):
+    res = rpc.gtfa(pool, {"sortOrder": "desc", "limit": 25, "filters": {"blockTime": {"lte": int(ts)},
+                                                                         "status": "succeeded"}})
+    for tx in (res or {}).get("data") or []:
+        st = pool_state(tx, pool, mint)
+        if st:
+            return [tx.get("blockTime"), tx.get("slot"), round(st[0], 6), round(st[1], 3)]
+    return None
+
+
+def fetch_pool(rpc: RPC, ev: dict, a) -> dict:
+    curve, mint, pool, bt = ev["curve"], ev["mint"], ev["pool"], int(ev["bt"])
+    c0 = rpc.credits
+    trades, reached, creator, created, pages = fetch_curve(rpc, curve, mint, bt, a.curve_pages)
+    wallets, widx, rows = [], {}, []
+    for r in trades:
+        w = r[2]
+        if w not in widx:
+            widx[w] = len(wallets)
+            wallets.append(w)
+        rows.append([r[0], r[1], widx[w], r[3], r[4], r[5]])
+    # pool: first 100 txs (fine early path + migration-slot flow), then one point read per mark
+    res = rpc.gtfa(pool, {"sortOrder": "asc", "filters": {"status": "succeeded"}})
+    early = []
+    for tx in (res or {}).get("data") or []:
+        st = pool_state(tx, pool, mint)
+        if not st:
+            continue
+        pre = pool_state(tx, pool, mint, "preTokenBalances")
+        d_sol = st[0] - pre[0] if pre else None
+        early.append([tx.get("blockTime"), tx.get("slot"), ((keys_of(tx) or [""])[0] or "")[:12],
+                      round(d_sol, 6) if d_sol is not None else None, round(st[0], 6), round(st[1], 3)])
+    marks = {}
+    last_bt = early[-1][0] if early else bt
+    for m in MARKS:
+        if bt + m <= last_bt:          # covered by the first 100 txs: take the newest early row at or before it
+            cand = [e for e in early if e[0] <= bt + m]
+            if cand:
+                e = cand[-1]
+                marks[str(m)] = [e[0], e[1], e[4], e[5]]
+                continue
+        marks[str(m)] = pool_point(rpc, pool, mint, bt + m)
+    acc = rpc.accounts([pool, curve])
+    praw, craw = acc.get(pool), acc.get(curve)
+    boost = None
+    if praw and len(praw) >= 261:
+        boost = int.from_bytes(praw[245:261], "little", signed=True) / 1e9
+    flags = [craw[81], craw[82]] if craw and len(craw) > 82 else None
+    return {"pool": pool, "mint": mint, "curve": curve, "mig_sig": ev["sig"], "mig_slot": ev["slot"], "mig_bt": bt,
+            "cranker": ev.get("cranker"), "seed_sol": ev["seed_sol"], "seed_tok": ev["seed_tok"],
+            "creator": creator, "created_bt": created, "reached_start": reached, "curve_pages": pages,
+            "wallets": wallets, "trades": rows, "early": early, "marks": marks, "boost": boost,
+            "curve_flags": flags, "credits": rpc.credits - c0, "fetched": int(time.time())}
+
+
+def order_key(pool: str) -> str:
+    return hashlib.md5(pool.encode()).hexdigest()
+
+
+def cmd_fetch(a) -> None:
+    ev_path, out = os.path.join(a.dir, "events.jsonl"), os.path.join(a.dir, "pools.jsonl")
+    evs = {}
+    for r in read_jsonl(ev_path):
+        if is_real(r, a) and r["pool"] not in evs:
+            evs[r["pool"]] = r
+    done = {r.get("pool") for r in read_jsonl(out)}
+    bad_path = os.path.join(a.dir, "fetch_errors.jsonl")
+    bad = {}
+    for r in read_jsonl(bad_path):
+        bad[r["pool"]] = bad.get(r["pool"], 0) + 1
+    todo = [e for p, e in sorted(evs.items(), key=lambda kv: order_key(kv[0]))
+            if p not in done and bad.get(p, 0) < 3]
+    if a.probe:
+        todo = todo[:a.probe]
+    print("real migrations %d, fetched %d, to fetch now %d, cap %d credits" % (len(evs), len(done), len(todo),
+                                                                                 a.max_credits), flush=True)
+    rpc = RPC(a.rps, a.max_credits)
+    t0, n = time.time(), 0
+    with open(out, "a") as fh, open(bad_path, "a") as fb:
+        for ev in todo:
+            if rpc.credits + a.curve_pages * 10 + 150 > a.max_credits:
+                print("credit cap reached; rerun with a higher --max-credits to continue", flush=True)
+                break
+            try:
+                rec = fetch_pool(rpc, ev, a)
+            except CapReached:
+                print("credit cap reached", flush=True)
+                break
+            except Exception as exc:  # noqa: BLE001
+                fb.write(json.dumps({"pool": ev["pool"], "err": str(exc)[:200], "t": int(time.time())}) + "\n")
+                fb.flush()
+                print("  ERR %s %s" % (ev["pool"][:10], str(exc)[:120]), file=sys.stderr, flush=True)
+                continue
+            fh.write(json.dumps(rec, separators=(",", ":")) + "\n")
+            fh.flush()
+            n += 1
+            if a.probe or n % 25 == 0:
+                print("  %s trades %d pages %d start %s marks %d/%d boost %s credits %d | total %d pools, %d credits, "
+                      "%.0f s" % (rec["pool"][:10], len(rec["trades"]), rec["curve_pages"], rec["reached_start"],
+                                  sum(1 for v in rec["marks"].values() if v), len(MARKS), rec["boost"], rec["credits"],
+                                  n, rpc.credits, time.time() - t0), flush=True)
+    print("done this run: %d pools, %d credits (%.0f per pool), %d calls" % (n, rpc.credits, rpc.credits / max(n, 1),
+                                                                             rpc.calls))
+
+
+# -- features + outcome --------------------------------------------------------------------------------------------
+def curve_tokens(S: float, fee_bps: float = 125.0):
+    net = S / (1 + fee_bps / 1e4)
+    vq_before = VQ_END - net
+    return None if vq_before <= VQ0 else K / vq_before - VT_END
+
+
+def real_sol_from_ata(ata: float) -> float:
+    vt = ata + ATA_TO_VT
+    return K / vt - VQ0 if vt > 0 else REAL_END
+
+
+def features(p: dict, cap: float) -> dict | None:
+    """Everything known when the curve first has <= cap SOL left (the ride sniper's buy). None if never reachable
+    (the final buy jumped over the window)."""
+    tr = p["trades"]
+    if not tr:
+        return None
+    cut = None
+    for i, r in enumerate(tr):
+        left = REAL_END - real_sol_from_ata(r[5])
+        if left <= cap:
+            cut = i
+            break
+    if cut is None:
+        return None
+    left_at = REAL_END - real_sol_from_ata(tr[cut][5])
+    reach = left_at > 0.005
+    pre = tr[:cut + 1] if reach else tr[:cut]      # if this trade completed the curve we buy before it
+    if not pre:
+        return None
+    t_dec = pre[-1][0]
+    f = {"reachable": reach, "left_at": round(left_at, 4)}
+    buys = [r for r in pre if r[3] > 0]
+    sells = [r for r in pre if r[3] < 0]
+    f["n_trades"] = len(pre)
+    f["n_buy"], f["n_sell"] = len(buys), len(sells)
+    f["uniq_buyers"] = len({r[2] for r in buys})
+    f["uniq_wallets"] = len({r[2] for r in pre})
+    f["buy_sol"] = sum(r[3] for r in buys)
+    f["sell_sol"] = -sum(r[3] for r in sells)
+    f["sell_frac"] = f["sell_sol"] / f["buy_sol"] if f["buy_sol"] else None
+    f["max_buy"] = max((r[3] for r in buys), default=0.0)
+    for w in (60, 300):
+        rr = [r for r in pre if r[0] >= t_dec - w]
+        b = [r for r in rr if r[3] > 0]
+        f["tr_%d" % w] = len(rr)
+        f["buy_%d" % w] = sum(r[3] for r in b)
+        f["sell_%d" % w] = -sum(r[3] for r in rr if r[3] < 0)
+        f["buyers_%d" % w] = len({r[2] for r in b})
+        f["maxbuy_%d" % w] = max((r[3] for r in b), default=0.0)
+    for frac, name in ((0.5, "t_half"), (0.8, "t_80")):
+        hit = next((r[0] for r in pre if real_sol_from_ata(r[5]) >= frac * REAL_END), None)
+        f[name] = t_dec - hit if hit is not None else None
+    churn = {}
+    for r in pre:
+        churn[r[2]] = churn.get(r[2], 0) + 1
+    f["busy_wallet_share"] = sum(c for c in churn.values() if c >= 10) / len(pre)
+    both = {r[2] for r in buys} & {r[2] for r in sells}
+    f["round_trip_share"] = len(both) / max(f["uniq_wallets"], 1)
+    f["hour"] = time.gmtime(t_dec).tm_hour
+    fl = p.get("curve_flags")
+    f["mayhem"] = fl[0] if fl else None
+    f["cashback"] = fl[1] if fl else None
+    if p.get("reached_start"):
+        f["age_s"] = t_dec - (p.get("created_bt") or pre[0][0])
+        hold = {}
+        for r in pre:
+            hold[r[2]] = hold.get(r[2], 0.0) + r[4]
+        pos = sorted((v for v in hold.values() if v > 1.0), reverse=True)
+        f["holders"] = len(pos)
+        f["top1"] = pos[0] / SUPPLY if pos else 0.0
+        f["top10"] = sum(pos[:10]) / SUPPLY
+        cw = p["wallets"].index(p["creator"]) if p.get("creator") in p["wallets"] else None
+        t_create = pre[0][0]
+        f["dev_buy_sol"] = sum(r[3] for r in pre if r[2] == cw and r[0] <= t_create + 1 and r[3] > 0) \
+            if cw is not None else 0.0
+        f["dev_share"] = max(hold.get(cw, 0.0), 0.0) / SUPPLY if cw is not None else 0.0
+        f["dev_sold"] = int(any(r[2] == cw and r[3] < 0 for r in pre)) if cw is not None else 0
+        s0 = pre[0][1]
+        f["launch_slot_buyers"] = len({r[2] for r in pre if r[1] == s0 and r[3] > 0})
+        f["launch_slot_sol"] = sum(r[3] for r in pre if r[1] == s0 and r[3] > 0)
+        early = [r for r in pre if r[0] <= t_create + 10 and r[3] > 0]
+        bought = {}
+        for r in early:
+            bought[r[2]] = bought.get(r[2], 0.0) + r[4]
+        tot = sum(bought.values())
+        f["snipers_held"] = sum(min(max(hold.get(w, 0.0), 0.0), v) for w, v in bought.items()) / tot if tot else None
+    return f
+
+
+def outcome(p: dict, S: float, hold: int, sl: float, fee_bps: float, fixed: float) -> dict | None:
+    tok = curve_tokens(S)
+    seq = [(p["mig_bt"], p["seed_sol"], p["seed_tok"])]
+    seq += [(e[0], e[4], e[5]) for e in p.get("early") or []]
+    seq += [(v[0], v[2], v[3]) for v in (p.get("marks") or {}).values() if v]
+    seq.sort(key=lambda x: x[0])
+    boost = p.get("boost")
+    if boost is None or boost < 0 or boost > 60:
+        boost = max(0.0, REAL_END - p["seed_sol"])
+    fee = fee_bps / 1e4
+
+    def val(q, b):
+        return min(q, (1 - fee) * (q + boost) * tok / (b + tok))
+
+    def mark_val(t):
+        cand = [x for x in seq if x[0] <= p["mig_bt"] + t]
+        return val(cand[-1][1], cand[-1][2]) if cand else None
+
+    if not (p.get("marks") or {}).get(str(hold)):
+        return None
+    out = {"open_net": val(p["seed_sol"], p["seed_tok"]) - S - fixed}
+    v_hold = mark_val(hold)
+    if v_hold is None:
+        return None
+    out["hold_net"] = v_hold - S - fixed
+    exit_v, sl_hit = v_hold, False
+    for t, q, b in seq:
+        if t > p["mig_bt"] + hold:
+            break
+        v = val(q, b)
+        if sl and v <= S * (1 - sl / 100.0):
+            exit_v, sl_hit = v, True
+            break
+    out["ride_net"] = exit_v - S - fixed
+    out["ride_pct"] = out["ride_net"] / S * 100
+    out["sl_hit"] = sl_hit
+    out["best_pct"] = max((val(q, b) for t, q, b in seq if t <= p["mig_bt"] + hold), default=v_hold) / S * 100 - 100
+    for m in (30, 120, 300):
+        v = mark_val(m)
+        out["net_%d" % m] = (v - S - fixed) / S * 100 if v is not None and (p.get("marks") or {}).get(str(m)) \
+            else None
+    mig_slot = p.get("mig_slot")
+    slot_c = [e for e in p.get("early") or [] if e[1] == mig_slot and e[3] and e[3] > 0]
+    out["big_c"] = max((e[3] for e in slot_c), default=0.0)
+    return out
+
+
+def load(a):
+    pools = []
+    for p in read_jsonl(os.path.join(a.dir, "pools.jsonl")):
+        f = features(p, a.cap)
+        if f is None:
+            continue
+        o = outcome(p, a.size, a.hold, a.sl, a.fee_bps, a.fixed)
+        if o is None:
+            continue
+        pools.append({"pool": p["pool"], "mint": p["mint"], "bt": p["mig_bt"], "f": f, "o": o,
+                      "partial": not p.get("reached_start")})
+    pools.sort(key=lambda r: r["bt"])
+    return pools
+
+
+# -- report --------------------------------------------------------------------------------------------------------
+FEATS = ["age_s", "n_trades", "n_buy", "n_sell", "uniq_buyers", "uniq_wallets", "buy_sol", "sell_sol", "sell_frac",
+         "max_buy", "tr_60", "buy_60", "sell_60", "buyers_60", "maxbuy_60", "tr_300", "buy_300", "sell_300",
+         "buyers_300", "maxbuy_300", "t_half", "t_80", "busy_wallet_share", "round_trip_share", "holders", "top1",
+         "top10", "dev_buy_sol", "dev_share", "dev_sold", "launch_slot_buyers", "launch_slot_sol", "snipers_held",
+         "hour", "mayhem", "cashback"]
+
+
+def stats(vals: list) -> str:
+    if not vals:
+        return "n    0"
+    wins = sum(1 for v in vals if v > 0) / len(vals) * 100
+    return "n %4d  mean %+7.1f%%  median %+7.1f%%  win %3.0f%%" % (len(vals), statistics.mean(vals),
+                                                                  statistics.median(vals), wins)
+
+
+def y(r):
+    return r["o"]["ride_pct"]
+
+
+def quantile_cuts(vals, k):
+    s = sorted(vals)
+    return sorted({s[min(len(s) - 1, int(len(s) * i / k))] for i in range(1, k)})
+
+
+def rule_hits(rows, f, op, c):
+    out = []
+    for r in rows:
+        v = r["f"].get(f)
+        if v is None:
+            continue
+        if (op == ">=" and v >= c) or (op == "<=" and v <= c):
+            out.append(r)
+    return out
+
+
+def single_rules(rows, min_n):
+    rules = []
+    for f in FEATS:
+        vals = [r["f"].get(f) for r in rows if r["f"].get(f) is not None]
+        if len(vals) < min_n:
+            continue
+        for c in quantile_cuts(vals, 10):
+            for op in (">=", "<="):
+                h = rule_hits(rows, f, op, c)
+                if len(h) >= min_n:
+                    rules.append(((f, op, c), statistics.mean(y(r) for r in h), len(h)))
+    rules.sort(key=lambda x: -x[1])
+    return rules
+
+
+def pair_hits(rows, r1, r2):
+    a = {id(r) for r in rule_hits(rows, *r1)}
+    return [r for r in rule_hits(rows, *r2) if id(r) in a]
+
+
+def pick_and_score(train, test, min_n, top=8):
+    singles = single_rules(train, min_n)
+    best = singles[:top]
+    pairs = []
+    pool = [s[0] for s in singles[:30]]
+    for i in range(len(pool)):
+        for j in range(i + 1, len(pool)):
+            if pool[i][0] == pool[j][0]:
+                continue
+            h = pair_hits(train, pool[i], pool[j])
+            if len(h) >= min_n:
+                pairs.append(((pool[i], pool[j]), statistics.mean(y(r) for r in h), len(h)))
+    pairs.sort(key=lambda x: -x[1])
+    return best, pairs[:top]
+
+
+def fmt_rule(rule):
+    if isinstance(rule[0], tuple):
+        return " AND ".join(fmt_rule(x) for x in rule)
+    f, op, c = rule
+    return "%s %s %s" % (f, op, ("%.4g" % c))
+
+
+def cmd_report(a) -> None:
+    rows = load(a)
+    raw = list(read_jsonl(os.path.join(a.dir, "pools.jsonl")))
+    print("pump.fun graduations, pumps vs fades (gradfilter.py). Ride trade: last %g SOL of the curve, sell at "
+          "+%d s after the migration or SL %g%% on reads; pool fee %g bps, fixed %.4f SOL" % (
+              a.size, a.hold, a.sl, a.fee_bps, a.fixed))
+    print("fetched %d real migrations; usable %d (curve had <= %g SOL left at some point and the pool path reaches "
+          "+%d s); partial curve history %d" % (len(raw), len(rows), a.cap, a.hold,
+                                                sum(1 for r in rows if r["partial"])))
+    if not rows:
+        return
+    n_unreach = sum(1 for r in rows if not r["f"]["reachable"])
+    print("final buy jumped over the %g SOL window (sniper can't buy; priced as if bought just before it): %d" % (
+        a.cap, n_unreach))
+    if a.reachable_only:
+        rows = [r for r in rows if r["f"]["reachable"]]
+        print("--reachable-only: %d rows" % len(rows))
+    t0, t1 = rows[0]["bt"], rows[-1]["bt"]
+    print("migrations %s .. %s UTC (%.1f d), ~%.0f real migrations/day in this sample\n" % (
+        time.strftime("%m-%d %H:%M", time.gmtime(t0)), time.strftime("%m-%d %H:%M", time.gmtime(t1)),
+        (t1 - t0) / 86400, len(rows) / max((t1 - t0) / 86400, 1e-9)))
+
+    big = [r for r in rows if r["o"]["big_c"] >= a.big_sol]
+    nobig = [r for r in rows if r["o"]["big_c"] < a.big_sol]
+    print("== BASE (ride % = net / size)")
+    print("  all                 %s  SL hit %3.0f%%" % (stats([y(r) for r in rows]),
+                                                       100 * sum(r["o"]["sl_hit"] for r in rows) / len(rows)))
+    print("  no big buy in mig slot %s   <- the class our ride gets (we complete, no rival bundle)" % stats(
+        [y(r) for r in nobig]))
+    print("  big buy >= %g SOL       %s" % (a.big_sol, stats([y(r) for r in big])))
+    print("  hold only (no SL)   %s" % stats([r["o"]["hold_net"] / a.size * 100 for r in rows]))
+    print("  sold at the opening %s" % stats([r["o"]["open_net"] / a.size * 100 for r in rows]))
+    for m in (30, 120, 300):
+        v = [r["o"]["net_%d" % m] for r in rows if r["o"].get("net_%d" % m) is not None]
+        print("  plain hold +%3d s   %s" % (m, stats(v)))
+    pumps = sum(1 for r in rows if y(r) >= 20)
+    fades = sum(1 for r in rows if r["o"]["sl_hit"] or y(r) <= -20)
+    print("  pumps (ride >= +20%%) %d (%.0f%%), fades (SL or <= -20%%) %d (%.0f%%)\n" % (
+        pumps, 100 * pumps / len(rows), fades, 100 * fades / len(rows)))
+
+    base = rows if not a.no_big_only else nobig
+    if a.no_big_only:
+        print("--no-big-only: features and rules on the %d no-big-buy pools\n" % len(base))
+    half = len(base) // 2
+    h1, h2 = base[:half], base[half:]
+    i1 = {id(r) for r in h1}
+    print("== EACH FEATURE in fifths (ride %: mean / median / win, pumps %, fades %; both time halves)")
+    for f in FEATS:
+        vals = [r["f"].get(f) for r in base if r["f"].get(f) is not None]
+        if len(vals) < 25:
+            continue
+        cuts = quantile_cuts(vals, 5)
+        edges = [-float("inf")] + cuts + [float("inf")]
+        print("  %s (n %d)" % (f, len(vals)))
+        for i in range(len(edges) - 1):
+            lo, hi = edges[i], edges[i + 1]
+            sel = [r for r in base if r["f"].get(f) is not None and lo <= r["f"][f] < hi] if i < len(edges) - 2 \
+                else [r for r in base if r["f"].get(f) is not None and r["f"][f] >= lo]
+            if not sel:
+                continue
+            s1 = [y(r) for r in sel if id(r) in i1]
+            s2 = [y(r) for r in sel if id(r) not in i1]
+            pu = 100 * sum(1 for r in sel if y(r) >= 20) / len(sel)
+            fa = 100 * sum(1 for r in sel if r["o"]["sl_hit"] or y(r) <= -20) / len(sel)
+            print("    %10s..%-10s n %4d mean %+6.1f med %+6.1f win %3.0f%%  pump %3.0f%% fade %3.0f%%  "
+                  "h1 %+6.1f h2 %+6.1f" % (
+                      "%.4g" % lo if lo != -float("inf") else "min", "%.4g" % hi if hi != float("inf") else "max",
+                      len(sel), statistics.mean(y(r) for r in sel), statistics.median(y(r) for r in sel),
+                      100 * sum(1 for r in sel if y(r) > 0) / len(sel), pu, fa,
+                      statistics.mean(s1) if s1 else float("nan"), statistics.mean(s2) if s2 else float("nan")))
+
+    min_n = max(a.min_n, int(len(h1) * 0.1))
+    print("\n== RULES picked on one half (best mean ride %%, n >= %d), scored on the other" % min_n)
+    for name, tr, te in (("early -> late", h1, h2), ("late -> early", h2, h1)):
+        best, pairs = pick_and_score(tr, te, min_n)
+        print("  %s   (train base %s | test base %s)" % (name, stats([y(r) for r in tr]), stats([y(r) for r in te])))
+        for label, lst in (("single", best), ("pair", pairs)):
+            for rule, m_in, n_in in lst:
+                h = pair_hits(te, *rule) if label == "pair" else rule_hits(te, *rule)
+                print("    %-6s %-70s train %+6.1f%% n %3d | TEST %s" % (label, fmt_rule(rule)[:70], m_in, n_in,
+                                                                         stats([y(r) for r in h])))
+    print("\n== SHUFFLED CONTROL: same picking on half 1 with the outcomes shuffled (%d runs): best train mean "
+          "shows how much a rule gains from picking alone" % a.shuffles)
+    rng = random.Random(7)
+    best_in = []
+    for _ in range(a.shuffles):
+        ys = [y(r) for r in h1]
+        rng.shuffle(ys)
+        fake = [{"f": r["f"], "o": dict(r["o"], ride_pct=v)} for r, v in zip(h1, ys)]
+        s = single_rules(fake, min_n)
+        best_in.append(s[0][1] if s else float("nan"))
+    print("  best single rule on shuffled half 1: median %+.1f%%, max %+.1f%% (real half-1 base %+.1f%%)" % (
+        statistics.median(best_in), max(best_in), statistics.mean(y(r) for r in h1)))
+    if a.dump:
+        print("\n== ROWS (time order)")
+        for r in base:
+            f, o = r["f"], r["o"]
+            print("  %s %s ride %+6.1f%% sl %d best %+6.1f big_c %6.1f age %s buyers %s top10 %s dev %s t_80 %s" % (
+                time.strftime("%m-%d %H:%M", time.gmtime(r["bt"])), r["mint"][:8], o["ride_pct"], o["sl_hit"],
+                o["best_pct"], o["big_c"], f.get("age_s"), f.get("uniq_buyers"), _r(f.get("top10")),
+                _r(f.get("dev_share")), f.get("t_80")))
+
+
+def _r(v):
+    return None if v is None else round(v, 3)
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("cmd", choices=("events", "fetch", "report"))
+    ap.add_argument("--dir", default="gradfilter")
+    ap.add_argument("--days", type=float, default=10.0)
+    ap.add_argument("--authority", help="pump withdraw authority (default: read from pump Global byte 113)")
+    ap.add_argument("--rps", type=float, default=8.0)
+    ap.add_argument("--max-credits", type=int, default=300_000)
+    ap.add_argument("--probe", type=int, default=0, help="fetch only the first N pools (cost / sanity check)")
+    ap.add_argument("--curve-pages", type=int, default=40, help="curve history pages of 100 (10 credits each)")
+    ap.add_argument("--seed-lo", type=float, default=50.0)
+    ap.add_argument("--seed-hi", type=float, default=100.0)
+    ap.add_argument("--tok-lo", type=float, default=1.9e8)
+    ap.add_argument("--tok-hi", type=float, default=2.2e8)
+    ap.add_argument("--size", type=float, default=1.0, help="ride buy SOL (the last S SOL of the curve)")
+    ap.add_argument("--cap", type=float, default=1.0, help="sniper fires with <= cap SOL left (GRAD_COMPLETE_MAX_SOL)")
+    ap.add_argument("--hold", type=int, default=60, choices=MARKS)
+    ap.add_argument("--sl", type=float, default=20.0, help="stop loss %% under cost, 0 = off")
+    ap.add_argument("--fee-bps", type=float, default=125.0)
+    ap.add_argument("--fixed", type=float, default=0.004, help="tips + tx fees per round trip, SOL")
+    ap.add_argument("--big-sol", type=float, default=5.0)
+    ap.add_argument("--min-n", type=int, default=30)
+    ap.add_argument("--shuffles", type=int, default=20)
+    ap.add_argument("--reachable-only", action="store_true")
+    ap.add_argument("--no-big-only", action="store_true", help="features/rules on pools without a big buy in the "
+                                                                "migration slot only")
+    ap.add_argument("--dump", action="store_true")
+    a = ap.parse_args(argv)
+    {"events": cmd_events, "fetch": cmd_fetch, "report": cmd_report}[a.cmd](a)
+
+
+if __name__ == "__main__":
+    main()
