@@ -965,8 +965,25 @@ def cmd_sizing(a) -> None:
           "no-big class, filter round_trip_share <= %.2f%s. %d pools over %.1f d; half = before / after %s UTC.\n" % (
               a.hold, a.sl, a.rts, "" if a.rts < 1 else " (off)", len(raw), days,
               time.strftime("%m-%d %H:%M", time.gmtime(mid_bt))))
-    print("  %5s %5s %6s %6s %8s %8s %5s %9s %8s %8s %8s %7s %8s" % (
-        "cap", "n", "/day", "size", "mean%", "med%", "win", "SOL/tr", "SOL/day", "h1/day", "h2/day", "worst", "dSOL/d"))
+    print("  wallet = cap x 1.0125 + 0.05 SOL; Sharpe = mean / stdev of DAILY SOL P&L (UTC days, days with no trade "
+          "count as 0) x sqrt(365); %/day = SOL/day / wallet.")
+    print("  %5s %6s %5s %6s %6s %8s %8s %5s %9s %8s %8s %8s %7s %8s %6s %6s %6s %7s" % (
+        "cap", "wallet", "n", "/day", "size", "mean%", "med%", "win", "SOL/tr", "SOL/day", "h1/day", "h2/day", "worst",
+        "dSOL/d", "Sharpe", "Sh h1", "Sh h2", "%/day"))
+    day0 = int(raw[0]["mig_bt"] // 86400)
+    nday = int(raw[-1]["mig_bt"] // 86400) - day0 + 1
+    mid_day = int(mid_bt // 86400) - day0
+
+    def sharpe(sel_, d_lo, d_hi):
+        daily = [0.0] * nday
+        for p_, S_, o_ in sel_:
+            daily[int(p_["mig_bt"] // 86400) - day0] += o_["ride_net"]
+        part = daily[d_lo:d_hi]
+        if len(part) < 3:
+            return float("nan")
+        sd = statistics.pstdev(part)
+        return statistics.mean(part) / sd * 365 ** 0.5 if sd > 0 else float("nan")
+    best_sh = None
     prev = None
     best = None
     rows_by_cap = {}
@@ -995,13 +1012,21 @@ def cmd_sizing(a) -> None:
         prev = (X, perday)
         if best is None or perday > best[1]:
             best = (X, perday)
-        print("  %5.1f %5d %6.1f %6.2f %+8.1f %+8.1f %4.0f%% %+9.4f %+8.2f %+8.2f %+8.2f %+7.2f %+8.2f" % (
-            X, len(sel), len(sel) / days, statistics.mean(S for _, S, _o in sel), statistics.mean(pct),
-            statistics.median(pct), 100 * sum(1 for v in pct if v > 0) / len(pct), statistics.mean(sol), perday,
-            h1, h2, min(sol), marg))
+        wallet = X * 1.0125 + 0.05
+        sh, sh1, sh2 = sharpe(sel, 0, nday), sharpe(sel, 0, mid_day), sharpe(sel, mid_day, nday)
+        if sh == sh and (best_sh is None or sh > best_sh[1]):
+            best_sh = (X, sh, wallet)
+        print("  %5.1f %6.2f %5d %6.1f %6.2f %+8.1f %+8.1f %4.0f%% %+9.4f %+8.2f %+8.2f %+8.2f %+7.2f %+8.2f %6.2f "
+              "%6.2f %6.2f %+6.2f%%" % (
+                  X, wallet, len(sel), len(sel) / days, statistics.mean(S for _, S, _o in sel), statistics.mean(pct),
+                  statistics.median(pct), 100 * sum(1 for v in pct if v > 0) / len(pct), statistics.mean(sol), perday,
+                  h1, h2, min(sol), marg, sh, sh1, sh2, 100 * perday / wallet))
     if best:
         print("\n  SOL/day peaks at cap %.1f (%+.2f SOL/day). dSOL/d = extra SOL/day per extra SOL of cap; when it drops "
               "towards 0 the extra size adds little." % best)
+    if best_sh:
+        print("  Sharpe peaks at cap %.1f (Sharpe %.2f, wallet %.2f SOL). Sharpe on %d days only: treat differences "
+              "under ~0.5 as noise." % (best_sh[0], best_sh[1], best_sh[2], nday))
     big = rows_by_cap.get(caps[-1]) or []
     if len(big) >= 10:
         xs = [S for _, S, _o in big]
