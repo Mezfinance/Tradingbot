@@ -38,6 +38,9 @@ Env: GRAD_MODES complete,race | GRAD_COMPLETE_MAX_SOL 0.5 | GRAD_COMPLETE_SLIP_B
 GRAD_SLIP_BPS 2000 | GRAD_MIN_CURVE_SOL 60 (skip near-empty curves) | GRAD_ARM_SEED_SOL 85 / GRAD_SEED_TOK 2.069e8 (min_out price, calibrate from the dry sims) |
 GRAD_PRIORITY_MICRO 2000000 | GRAD_CU_COMPLETE 600000 | GRAD_CU_CRANK 450000 | GRAD_HOLD_S 300 | GRAD_MAX_TRADES 3 |
 GRAD_MAX_LOSS_SOL 0.05 | GRAD_RESERVE_SOL 0.01 | GRAD_ROUTES jito,sender,staked | GRAD_TIP_JITO_SOL / _SENDER_SOL.
+12-19 ride filter: GRAD_RTS 1 (page each watched curve's whole history, grad_rts.py) | GRAD_RIDE_MAX_RTS 0 (log only;
+e.g. 0.30 = skip ride fires whose round_trip_share is above it) | GRAD_RIDE_RTS_UNKNOWN skip|fire (history not done) |
+GRAD_RTS_THREADS 6 / _CHUNKS 6 / _LIMIT 250 / _TAIL_S 3 / _TAIL_SOL 3 / _DIR. CLI: grad_arm.py rts MINT.
 GRAD_SPLIT 1 (12-17 default: ONE Jito bundle, race = crank tx + buy tx, complete = curve tx + crank tx + buy tx;
 one tx overflowed the 64-entry instruction trace; non-bundle routes skipped; 0 = old single tx) |
 GRAD_CU_BUY 200000 | GRAD_CU_CURVE 200000 (GRAD_CU_CRANK = the crank tx in bundle mode).
@@ -75,11 +78,13 @@ try:  # box-flat
     import grad_crank as gc  # type: ignore
     import grad_curve as gcv  # type: ignore
     import grad_probe as gp  # type: ignore
+    import grad_rts as grts  # type: ignore
 except ImportError:  # pragma: no cover - repo
     from tradingbot import creation_probe as cp  # type: ignore
     from tradingbot import grad_crank as gc  # type: ignore
     from tradingbot import grad_curve as gcv  # type: ignore
     from tradingbot import grad_probe as gp  # type: ignore
+    from tradingbot import grad_rts as grts  # type: ignore
 try:  # 12-17 local mainnet fork (LiteSVM): curve tx then crank tx, sequentially
     import grad_fork as gfork  # type: ignore
 except ImportError:  # pragma: no cover - repo
@@ -179,6 +184,24 @@ def decide(c, fired, modes, complete_max_sol, curve, min_curve_sol=0.0):
         if m in modes and 0 < rem <= complete_max_sol and (curve, m) not in fired:
             return m
     return None
+
+
+CURVE_VT_END = 1_073_000_000.0 - 793_100_000.0      # standard pump curve at completion (tokens, ui)
+CURVE_VQ_END = 1_073_000_000.0 * 30.0 / CURVE_VT_END  # ~115.0 virtual SOL
+
+
+def window_sol(nb):
+    """SOL (fee incl.) to finish a standard curve with real_token just under the WS filter edge nb x 2^40 raw."""
+    x = nb * 2 ** 40 / 1e6
+    return CURVE_VQ_END * (1 - CURVE_VT_END / (CURVE_VT_END + x)) * (1 + CURVE_FEE_BPS / 1e4)
+
+
+def near_byte29_for(sol):
+    """Smallest GRAD_NEAR_BYTE29 whose WS window covers `sol` SOL from completion."""
+    nb = 1
+    while window_sol(nb) < sol and nb < 255:
+        nb += 1
+    return nb
 
 
 def predict_after_buy(c, kind, a0, fee_bps=CURVE_FEE_BPS):
@@ -546,6 +569,9 @@ class Arm(gp.GradProbe):
         self.ride_sl_pct = RIDE_SL_PCT
         self.ride_bag_wait_s = RIDE_BAG_WAIT_S
         self.ride_min_sol = RIDE_MIN_SOL
+        self.rts = None                  # 12-19 grad_rts.Tracker (ride mode): live round_trip_share per curve
+        self.ride_max_rts = 0.0          # GRAD_RIDE_MAX_RTS: 0 = log only; > 0 = skip ride fires with rts above it
+        self.rts_unknown = "skip"        # GRAD_RIDE_RTS_UNKNOWN: gate on and rts not ready -> skip | fire
         return self
 
     # websocket thread: queue only (+ remember the curve's state for the shred trigger, queue a prep-ahead)
@@ -558,6 +584,9 @@ class Arm(gp.GradProbe):
             if old is None or slot >= old[0]:   # an out-of-order (older) push never replaces a newer one
                 self.cstate[curve] = (slot, c, t, raw)
             rem = gc.complete_cost(c, CURVE_FEE_BPS)["with_fee"] / 1e9 if not c["complete"] else 0.0
+            if (self.rts is not None and not c["complete"]
+                    and c["real_quote"] / 1e9 + rem >= self.min_curve_sol):
+                self.rts.watch(curve, rem)      # 12-19: page the curve's whole history in the background
             if (not c["complete"] and curve not in self.curves and curve not in self.prep_pending
                     and rem <= self.prep_sol and c["real_quote"] / 1e9 + rem >= self.min_curve_sol):
                 self.prep_pending.add(curve)
@@ -810,14 +839,8 @@ class Arm(gp.GradProbe):
             return None
         return info
 
-    def _prep(self, curve, raw):
-        """mint + token program (curve's token account), creator, MigrateV2 accounts and pool swap state."""
-        c = gc.parse_curve(raw) or {}
-        info = {"curve": curve, "creator": c.get("creator"), "quote_mint": c.get("quote_mint", gc.WSOL),
-                "mayhem": c.get("is_mayhem"), "cashback": c.get("is_cashback")}
-        # The curve owns several token accounts (its base ATA, its WSOL quote ATA, and any ATA anyone opened for it,
-        # e.g. USDC): the real mint is the one whose bonding-curve PDA IS this curve (12-17: the first account
-        # returned was often the wrong mint -> MigrateV2 on another curve 6006 / curve buy 3012 in the dry run).
+    def find_mint(self, curve):
+        """(mint, token program, mints seen): the curve's own mint = the one whose bonding-curve PDA IS this curve."""
         seen = []
         for prog in (gc.TOKEN, gc.TOKEN_2022):
             r = self.rpc("getTokenAccountsByOwner", [curve, {"programId": prog}, {"encoding": "jsonParsed"}]) or {}
@@ -826,10 +849,20 @@ class Arm(gp.GradProbe):
                 if m:
                     seen.append(m)
                     if curve_of(m) == curve:
-                        info.update(mint=m, prog=prog)
-                        break
-            if info.get("mint"):
-                break
+                        return m, prog, seen
+        return None, None, seen
+
+    def _prep(self, curve, raw):
+        """mint + token program (curve's token account), creator, MigrateV2 accounts and pool swap state."""
+        c = gc.parse_curve(raw) or {}
+        info = {"curve": curve, "creator": c.get("creator"), "quote_mint": c.get("quote_mint", gc.WSOL),
+                "mayhem": c.get("is_mayhem"), "cashback": c.get("is_cashback")}
+        # The curve owns several token accounts (its base ATA, its WSOL quote ATA, and any ATA anyone opened for it,
+        # e.g. USDC): the real mint is the one whose bonding-curve PDA IS this curve (12-17: the first account
+        # returned was often the wrong mint -> MigrateV2 on another curve 6006 / curve buy 3012 in the dry run).
+        m, prog, seen = self.find_mint(curve)
+        if m:
+            info.update(mint=m, prog=prog)
         if not info.get("mint"):
             info["mints_seen"] = seen[:6]
         if info.get("mint") and info["quote_mint"] == gc.WSOL and info["creator"]:
@@ -881,10 +914,31 @@ class Arm(gp.GradProbe):
                 if old:
                     rec.update(old)
                     return self._skip(rec, "pool migrated long ago (tx %d slots before push)" % old["pool_age_slots"])
+            if mode == "ride":
+                why = self.rts_gate(ev["curve"], rec)
+                if why:
+                    return self._skip(rec, why)
             self._fire(mode, c, info, rec, t0)
         except Exception as e:     # noqa: BLE001
             rec["error"] = repr(e)[:300]
             self.write(rec)
+
+    def rts_gate(self, curve, rec):
+        """12-19 (gradfilter lead: no-big-buy rides with round_trip_share <= ~0.30 made +11..15%): rts fields on the
+        row; a skip reason when GRAD_RIDE_MAX_RTS > 0 and rts is above it (or unknown, GRAD_RIDE_RTS_UNKNOWN skip)."""
+        if self.rts is None:
+            return None
+        rec.update(self.rts.value(curve))
+        rec["rts_cut"] = self.ride_max_rts or None
+        if self.ride_max_rts <= 0:
+            return None
+        if rec.get("rts") is None:
+            if self.rts_unknown == "fire":
+                return None
+            return "rts unknown (history %s, chunks %s)" % (rec.get("rts_state"), rec.get("rts_chunks"))
+        if rec["rts"] > self.ride_max_rts:
+            return "rts %.3f > GRAD_RIDE_MAX_RTS %.3f" % (rec["rts"], self.ride_max_rts)
+        return None
 
     def build(self, mode, c, info, tip):
         """Instruction list for one route (nonce first when the wallet has one)."""
@@ -2109,6 +2163,17 @@ class Arm(gp.GradProbe):
         p.ride_min_sol = _env("GRAD_RIDE_MIN_SOL", RIDE_MIN_SOL, float)
         p.ride_sell_max_s = _env("GRAD_RIDE_SELL_MAX_S", RIDE_SELL_MAX_S, float)
         p.ride_crank_max_s = _env("GRAD_RIDE_CRANK_MAX_S", RIDE_CRANK_MAX_S, float)
+        p.ride_max_rts = _env("GRAD_RIDE_MAX_RTS", 0.0, float)
+        p.rts_unknown = _env("GRAD_RIDE_RTS_UNKNOWN", "skip")
+        if "ride" in p.modes and _env("GRAD_RTS", 1, int) == 1:
+            p.rts = grts.Tracker(cp.Http(timeout=90.0).post, p.rpc_url, lambda c: p.find_mint(c)[0], log=log,
+                                 threads=_env("GRAD_RTS_THREADS", grts.THREADS, int),
+                                 chunks=_env("GRAD_RTS_CHUNKS", grts.CHUNKS, int),
+                                 limit=_env("GRAD_RTS_LIMIT", grts.LIMIT, int),
+                                 tail_s=_env("GRAD_RTS_TAIL_S", grts.TAIL_S, float),
+                                 tail_sol=max(_env("GRAD_RTS_TAIL_SOL", grts.TAIL_SOL, float), p.complete_max_sol + 1),
+                                 path=os.environ.get("GRAD_RTS_DIR", grts.DIR),
+                                 active=lambda c: c in p.cstate and not p.cstate[c][1]["complete"])
         p.start()
         log("[garm] %s | modes %s | complete at <= %.3f SOL left (%s) | lookup table %s (%d addresses) | pool migration "
             "fee %.4f SOL | hold %.0f s | min_out seed %.1f SOL, slip %d bps | skip curves < %.0f SOL" % (
@@ -2124,6 +2189,12 @@ class Arm(gp.GradProbe):
                     ("+%.0f%% vs buy cost" % p.ride_tp_pct) if p.ride_tp_pct > 0 and p.ride_hold_s > 0 else "off",
                     ("-%.0f%% vs buy cost" % p.ride_sl_pct) if p.ride_sl_pct > 0 and p.ride_hold_s > 0 else "off",
                     p.ride_tp_poll_s, p.ride_min_sol))
+        if p.rts is not None:
+            log("[garm] RTS (round_trip_share from the curve's whole history): %s | %d threads, %d chunks/curve, "
+                "%d txs/page, tail every %.1f s within %.1f SOL | checkpoints %s" % (
+                    ("SKIP ride fires with rts > %.3f (unknown -> %s)" % (p.ride_max_rts, p.rts_unknown))
+                    if p.ride_max_rts > 0 else "LOG ONLY (GRAD_RIDE_MAX_RTS 0)",
+                    p.rts.threads, p.rts.nchunks, p.rts.limit, p.rts.tail_s, p.rts.tail_sol, p.rts.path))
         log("[garm] mayhem reserved recipients: pump %d, amm %d | pump user_volume_accumulator %s" % (
             len(pump_g["reserved_recipients"]), len(amm_reserved),
             "exists" if pump_g["uva_exists"] else "missing (complete txs init it)"))
@@ -2145,15 +2216,21 @@ def run(fire, out, log=print, stop=None):  # pragma: no cover - box I/O
     url = dip_feed.ws_url_from_env()
     nb = _env("GRAD_NEAR_BYTE29", NEAR_BYTE29, int)
     wfile = os.environ.get("GRAD_WATCH_FILE", WATCH_FILE)
+    win = window_sol(nb)
     log("[garm] watch window: curves < ~%.1f SOL from completion (byte29 < %d) | prep-ahead <= %.1f SOL | CPI touch "
-        "race <= %.2f SOL left | watched list %s" % (nb * 0.45, nb, p.prep_sol, p.touch_race_sol, wfile or "OFF"))
+        "race <= %.2f SOL left | watched list %s" % (win, nb, p.prep_sol, p.touch_race_sol, wfile or "OFF"))
+    if p.complete_max_sol + 0.5 > win:
+        log("[garm] WARNING: GRAD_COMPLETE_MAX_SOL %.2f is outside the WS window (~%.1f SOL): raise GRAD_NEAR_BYTE29 "
+            "to >= %d" % (p.complete_max_sol, win, near_byte29_for(p.complete_max_sol + 1.0)))
+    if p.rts is not None:
+        p.rts.start()
     n, t_sum, t_w = 0, time.time(), 0.0
     while not (stop and stop.is_set()):
         try:
             ws = dip_feed.ws_connect(url)
             for f in gcv.subscribe_frames(nb):
                 ws.send(json.dumps(f))
-            log("[garm] subscribed %d filters (curves < ~%.1f SOL from completion)" % (nb, nb * 0.45))
+            log("[garm] subscribed %d filters (curves < ~%.1f SOL from completion)" % (nb, win))
             while not (stop and stop.is_set()):
                 txt = ws.recv(5.0)
                 if txt is not None:
@@ -2180,6 +2257,10 @@ def run(fire, out, log=print, stop=None):  # pragma: no cover - box I/O
                             len(p.shred_fired), p.trades, p.q.qsize(), p.sn["recv"], p.sn["cb"], p.sn["cb_watched"],
                             p.sn["covers"], p.sn["mig"], p.sn["bad"], p.sn.get("touch", 0),
                             p.sn.get("touch_watched", 0), len(p._w_last or [])))
+                    if p.rts is not None:
+                        log("[garm] rts history: %s | credits %d calls %d errors %d" % (
+                            " ".join("%s %d" % kv for kv in sorted(p.rts.stats().items())) or "none",
+                            p.rts.credits, p.rts.calls, p.rts.errors))
                     t_sum = time.time()
         except Exception as e:      # noqa: BLE001
             log("[garm] ws dropped: %r; reconnect in 3 s" % (e,))
@@ -2393,6 +2474,13 @@ def ride_summary(rides, trig, out, med):
     sk = Counter(r.get("skip") for r in trig if r.get("skip"))
     if sk:
         out("   skipped: " + ", ".join("%s %d" % kv for kv in sk.most_common(5)))
+    rt = [r for r in trig if "rts_state" in r]
+    if rt:      # 12-19 live round_trip_share (gradfilter lead <= ~0.30)
+        ready = [r["rts"] for r in rt if r.get("rts") is not None]
+        out("   rts (round_trip_share at the trigger): ready %d of %d | median %s | <= 0.30: %d | history time "
+            "median %s s | states %s" % (len(ready), len(rt), round(med(ready), 3) if ready else None,
+                                         sum(1 for x in ready if x <= 0.30), med([r.get("rts_hist_s") for r in rt]),
+                                         dict(Counter(r.get("rts_state") for r in rt))))
     mig = [r for r in rides if r.get("migrated")]
     out("   migration came within %.0f s: %d of %d | seen by %s" % (
         max([r.get("watch_s") or 0 for r in rides] or [0]), len(mig), len(rides),
@@ -2802,6 +2890,36 @@ def sellbag_cli(mint, apply=False, log=print):  # pragma: no cover - box I/O
                 where=where, tokens=qty, left=left, tries=len(sell.get("tries") or []), sold_by=sell.get("sold_by"))
 
 
+def rts_cli(mint, log=print):  # pragma: no cover - box I/O
+    """12-19: page a curve's whole history with the live tracker (same threads / chunks / page size as the sniper,
+    GRAD_RTS_* env), print progress, time, credits and rts. Checkpoints in GRAD_RTS_DIR like the sniper's."""
+    k = os.environ.get("HELIUS_MAIN_KEY")
+    if not k:
+        log("HELIUS_MAIN_KEY missing (source ~/.shredenv first)")
+        return 1
+    curve = curve_of(mint)
+    t = grts.Tracker(cp.Http(timeout=90.0).post, "https://mainnet.helius-rpc.com/?api-key=" + k, lambda c: mint,
+                     log=log, threads=_env("GRAD_RTS_THREADS", grts.THREADS, int),
+                     chunks=_env("GRAD_RTS_CHUNKS", grts.CHUNKS, int), limit=_env("GRAD_RTS_LIMIT", grts.LIMIT, int),
+                     path=os.environ.get("GRAD_RTS_DIR", grts.DIR))
+    stop = threading.Event()
+    for i in range(t.threads):
+        threading.Thread(target=t.worker, args=(stop,), daemon=True).start()
+    t0 = time.time()
+    t.watch(curve, 0.0)
+    while True:
+        time.sleep(2.0)
+        v = t.value(curve)
+        log("%5.0f s | %s chunks %s pages %d trades %d wallets %d both %d | credits %d" % (
+            time.time() - t0, v.get("rts_state"), v.get("rts_chunks"), v.get("rts_pages") or 0,
+            v.get("rts_trades") or 0, v.get("rts_wallets") or 0, v.get("rts_both") or 0, t.credits))
+        if v.get("rts_state") in ("ready", "error"):
+            break
+    stop.set()
+    log(json.dumps(dict(v, mint=mint, curve=curve, secs=round(time.time() - t0, 1), credits=t.credits)))
+    return 0 if v.get("rts_state") == "ready" else 2
+
+
 def main(argv=None):
     a = list(sys.argv[1:] if argv is None else argv)
     if not a:
@@ -2829,6 +2947,11 @@ def main(argv=None):
             print("usage: grad_arm.py sellbag MINT [--apply]")
             return 1
         return sellbag_cli(a[1], apply="--apply" in a)
+    if a[0] == "rts":             # 12-19: page one curve's history now (speed / credits check), print rts
+        if len(a) < 2:
+            print("usage: grad_arm.py rts MINT")
+            return 1
+        return rts_cli(a[1])
     if a[0] == "summary":
         path = a[1] if len(a) > 1 and not a[1].startswith("--") else os.path.join(HERE, "grad-arm.jsonl")
         summarize(path)

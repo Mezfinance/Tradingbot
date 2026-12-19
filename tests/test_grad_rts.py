@@ -1,0 +1,156 @@
+"""grad_rts: live round_trip_share from paged curve history (12-19)."""
+from __future__ import annotations
+
+import importlib.util
+import os
+import types
+
+from tradingbot import grad_rts as grts
+from tradingbot import grad_arm as ga
+
+CURVE, MINT = "Curve1111111111111111111111111111111111111", "Mint11111111111111111111111111111111111pump"
+
+
+def _tx(slot, sig, wallet, buy, ata_before, size=1_000_000.0):
+    """jsonParsed-shaped curve trade: a buy moves `size` tokens curve -> wallet and SOL in; a sell the reverse."""
+    d = -size if buy else size
+    sol = 1_000_000 if buy else -1_000_000
+    return {"slot": slot, "blockTime": 1_700_000_000 + slot,
+            "transaction": {"signatures": [sig], "message": {"accountKeys": [{"pubkey": wallet}, {"pubkey": CURVE}],
+                                                             "instructions": []}},
+            "meta": {"err": None, "preBalances": [10 ** 10, 10 ** 9], "postBalances": [10 ** 10 - sol, 10 ** 9 + sol],
+                     "innerInstructions": [],
+                     "preTokenBalances": [
+                         {"owner": CURVE, "mint": MINT, "uiTokenAmount": {"amount": str(int(ata_before * 1e6)), "decimals": 6}},
+                         {"owner": wallet, "mint": MINT, "uiTokenAmount": {"amount": str(int(5e6 * 1e6)), "decimals": 6}}],
+                     "postTokenBalances": [
+                         {"owner": CURVE, "mint": MINT, "uiTokenAmount": {"amount": str(int((ata_before + d) * 1e6)), "decimals": 6}},
+                         {"owner": wallet, "mint": MINT, "uiTokenAmount": {"amount": str(int((5e6 - d) * 1e6)), "decimals": 6}}]}}
+
+
+def _history():
+    # wallets A..F; A, B round-trip, C buys twice, D sells only (bought before? no: sell only), E/F buy
+    plan = [("A", 1), ("B", 1), ("C", 1), ("A", 0), ("D", 0), ("E", 1), ("B", 0), ("C", 1), ("F", 1), ("A", 1)]
+    txs, ata = [], 700e6
+    for i, (w, b) in enumerate(plan):
+        txs.append(_tx(100 + i * 10, "sig%d" % i, "W" + w * 30, b, ata))
+        ata += -1e6 if b else 1e6
+    return txs
+
+
+class FakeRPC:
+    def __init__(self, txs, now):
+        self.txs, self.now, self.calls = txs, now, []
+
+    def post(self, url, payload):
+        m, params = payload["method"], payload["params"]
+        self.calls.append(m)
+        if m == "getSlot":
+            return {"result": self.now}
+        o = params[1]
+        f = (o.get("filters") or {}).get("slot") or {}
+        rows = [t for t in self.txs if t["slot"] >= f.get("gte", -1) and t["slot"] < f.get("lt", 10 ** 12)
+                and t["slot"] <= self.now]
+        start = int(o.get("paginationToken") or 0)
+        lim = o.get("limit", 1000)
+        page = rows[start:start + lim]
+        tok = str(start + lim) if start + lim < len(rows) else None
+        if o.get("transactionDetails") == "signatures":
+            page = [{"slot": t["slot"], "signature": t["transaction"]["signatures"][0]} for t in page]
+        return {"result": {"data": page, "paginationToken": tok}}
+
+
+def _tracker(tmp_path, rpc, **kw):
+    return grts.Tracker(rpc.post, "https://rpc", lambda c: MINT, log=lambda *a: None, path=str(tmp_path),
+                        sleep=lambda s: None, **kw)
+
+
+def _drain(t):
+    while t.heap:
+        _, _, curve, step = __import__("heapq").heappop(t.heap)
+        t.step(t.h[curve], step)
+
+
+def _study_rts(txs):
+    spec = importlib.util.spec_from_file_location(
+        "gradfilter", os.path.join(os.path.dirname(__file__), "..", "research", "gradfilter", "gradfilter.py"))
+    gf = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(gf)
+    rows = []
+    for tx in txs:
+        t = gf.curve_trade(tx, CURVE, MINT)
+        if t:
+            rows.append([tx["blockTime"], tx["slot"]] + list(t))
+    buys = {r[2] for r in rows if r[3] > 0}
+    sells = {r[2] for r in rows if r[3] < 0}
+    return len(buys & sells) / len({r[2] for r in rows})
+
+
+def test_history_in_chunks_matches_study_definition(tmp_path):
+    txs = _history()
+    rpc = FakeRPC(txs, now=1000)
+    t = _tracker(tmp_path, rpc, chunks=3, limit=2)
+    t.watch(CURVE, 4.0)
+    _drain(t)
+    v = t.value(CURVE)
+    assert v["rts_state"] == "ready"
+    assert v["rts_trades"] == 10 and v["rts_wallets"] == 6 and v["rts_both"] == 2
+    assert abs(v["rts"] - _study_rts(txs)) < 1e-3 and abs(v["rts"] - 2 / 6) < 1e-3
+
+
+def test_not_ready_until_all_chunks_and_tail_adds_new_trades(tmp_path):
+    txs = _history()
+    rpc = FakeRPC(txs[:6], now=160)
+    t = _tracker(tmp_path, rpc, chunks=2, limit=1)
+    t.watch(CURVE, 2.0)
+    _, _, c, step = __import__("heapq").heappop(t.heap)
+    t.step(t.h[c], step)            # init only
+    assert t.value(CURVE)["rts"] is None and t.value(CURVE)["rts_state"] == "hist"
+    _drain(t)
+    assert t.value(CURVE)["rts_trades"] == 6
+    rpc.txs, rpc.now = txs, 1000     # 4 more trades after start_slot 160
+    t.tail(t.h[CURVE])
+    t.tail(t.h[CURVE])               # second read must not double count
+    v = t.value(CURVE)
+    assert v["rts_trades"] == 10 and abs(v["rts"] - 2 / 6) < 1e-3 and v["rts_age_s"] is not None
+
+
+def test_checkpoint_resume(tmp_path):
+    txs = _history()
+    rpc = FakeRPC(txs, now=1000)
+    t = _tracker(tmp_path, rpc, chunks=2, limit=1)
+    t.watch(CURVE, 1.0)
+    for _ in range(4):
+        _, _, c, step = __import__("heapq").heappop(t.heap)
+        t.step(t.h[c], step)
+    t2 = _tracker(tmp_path, rpc, chunks=2, limit=1)   # restart: same dir
+    t2.watch(CURVE, 1.0)
+    assert t2.h[CURVE].state == "hist" and t2.h[CURVE].trades > 0
+    _drain(t2)
+    v = t2.value(CURVE)
+    assert v["rts_trades"] == 10 and v["rts_state"] == "ready"
+
+
+def test_rts_gate():
+    class R:
+        def __init__(self, v):
+            self.v = v
+
+        def value(self, c):
+            return dict(self.v)
+    p = types.SimpleNamespace(rts=R({"rts": 0.42, "rts_state": "ready"}), ride_max_rts=0.0, rts_unknown="skip")
+    rec = {}
+    assert ga.Arm.rts_gate(p, CURVE, rec) is None and rec["rts"] == 0.42     # off: log only
+    p.ride_max_rts = 0.30
+    assert "rts 0.420 > GRAD_RIDE_MAX_RTS 0.300" == ga.Arm.rts_gate(p, CURVE, {})
+    p.rts = R({"rts": 0.25, "rts_state": "ready"})
+    assert ga.Arm.rts_gate(p, CURVE, {}) is None
+    p.rts = R({"rts": None, "rts_state": "hist", "rts_chunks": "2/6"})
+    assert ga.Arm.rts_gate(p, CURVE, {}).startswith("rts unknown")
+    p.rts_unknown = "fire"
+    assert ga.Arm.rts_gate(p, CURVE, {}) is None
+
+
+def test_window_covers_cap():
+    assert 9.5 < ga.window_sol(24) < 10.5
+    assert ga.window_sol(ga.near_byte29_for(11.0)) >= 11.0
