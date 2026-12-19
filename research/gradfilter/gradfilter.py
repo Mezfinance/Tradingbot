@@ -11,7 +11,7 @@ HELIUS_API_KEY, else HELIUS_MAIN_KEY, else the api-key in RPC). Checkpoints ever
     python3 -u gradfilter.py events --dir D --days 10          every successful pump.fun migrate_v2 (chain, unbiased)
     python3 -u gradfilter.py fetch  --dir D --max-credits 300000 [--probe 20]
                                                                 per real migration (seed 50-100 SOL): curve history
-                                                                to the migration + pool reads to +600 s (14 marks)
+                                                                to the migration + pool reads to +3600 s (19 marks)
     python3 -u gradfilter.py report --dir D [--hold 60] [--sl 20] [--size 1] [--cap 1] > report.txt
 
 Universe = the pump withdraw authority's successful txs that carry a migrate_v2 (top level or CPI): every
@@ -55,7 +55,7 @@ K = VT0 * VQ0
 VQ_END = K / VT_END                     # ~115.0 virtual SOL at completion
 REAL_END = VQ_END - VQ0                 # ~85.0 real SOL
 ATA_TO_VT = VT_END - (1_000_000_000.0 - RT0)   # curve token account + this = virtual tokens (~73.0M)
-MARKS = (5, 10, 15, 20, 30, 45, 60, 90, 120, 180, 240, 300, 420, 600)
+MARKS = (5, 10, 15, 20, 30, 45, 60, 90, 120, 180, 240, 300, 420, 600, 900, 1200, 1800, 2700, 3600)
 SUPPLY = 1_000_000_000.0
 
 
@@ -603,7 +603,7 @@ def outcome(p: dict, S: float, hold: int, sl: float, fee_bps: float, fixed: floa
     out["ride_pct"] = out["ride_net"] / S * 100
     out["sl_hit"] = sl_hit
     out["best_pct"] = max((val(q, b) for t, q, b in seq if t <= p["mig_bt"] + hold), default=v_hold) / S * 100 - 100
-    for m in (30, 120, 300, 600):
+    for m in (30, 120, 300, 600, 1800, 3600):
         v = mark_val(m)
         out["net_%d" % m] = (v - S - fixed) / S * 100 if v is not None and (p.get("marks") or {}).get(str(m)) \
             else None
@@ -739,9 +739,9 @@ def cmd_report(a) -> None:
     print("  big buy >= %g SOL       %s" % (a.big_sol, stats([y(r) for r in big])))
     print("  hold only (no SL)   %s" % stats([r["o"]["hold_net"] / a.size * 100 for r in rows]))
     print("  sold at the opening %s" % stats([r["o"]["open_net"] / a.size * 100 for r in rows]))
-    for m in (30, 120, 300, 600):
+    for m in (30, 120, 300, 600, 1800, 3600):
         v = [r["o"]["net_%d" % m] for r in rows if r["o"].get("net_%d" % m) is not None]
-        print("  plain hold +%3d s   %s" % (m, stats(v)))
+        print("  plain hold +%4d s   %s" % (m, stats(v)))
     pumps = sum(1 for r in rows if y(r) >= 20)
     fades = sum(1 for r in rows if r["o"]["sl_hit"] or y(r) <= -20)
     print("  pumps (ride >= +20%%) %d (%.0f%%), fades (SL or <= -20%%) %d (%.0f%%)\n" % (
