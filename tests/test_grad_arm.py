@@ -1127,3 +1127,16 @@ def test_ride_trail_not_armed_below_cost(tmp_path, monkeypatch):
     """Peak never above cost -> no trail exit (SL 15 or hold end decide)."""
     t = _ride_trail_run(tmp_path, monkeypatch, [22 * 10 ** 8, 20 * 10 ** 8, 19 * 10 ** 8])
     assert t["tp"]["best_pct"] <= 0 and t["exit"] != "trail"
+
+
+
+def test_ride_poll_check_rows(tmp_path, monkeypatch):
+    """12-19 Jerome ('as long as it polls every 0.15 seconds'): the hold row carries read gaps, RPC ms, lag vs the
+    newest shred slot and the read path; pollcheck prints them."""
+    t = _ride_trail_run(tmp_path, monkeypatch, [26 * 10 ** 8, 40 * 10 ** 8, 38 * 10 ** 8, 33 * 10 ** 8])
+    tp = t["tp"]
+    assert tp["gap_s"]["n"] >= 2 and tp["gap_s"]["p50"] == 1.0 and tp["rpc_ms"]["n"] == tp["reads"]
+    assert len(tp["path"]) == tp["reads"]
+    lines = []
+    ga.pollcheck_cli(str(tmp_path / "a.jsonl"), out=lines.append)
+    assert lines[0].startswith("POLL CHECK: 1") and "gap p95" in lines[1]

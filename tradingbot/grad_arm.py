@@ -574,6 +574,7 @@ class Arm(gp.GradProbe):
         self.ride_tp_pct, self.ride_tp_poll_s = RIDE_TP_PCT, RIDE_TP_POLL_S
         self.ride_sl_pct = RIDE_SL_PCT
         self.ride_trail_pct = RIDE_TRAIL_PCT
+        self.shred_slot_hi = 0           # 12-19 highest slot in any forwarded shred message (measures RPC read lag)
         self.ride_bag_wait_s = RIDE_BAG_WAIT_S
         self.ride_min_sol = RIDE_MIN_SOL
         self.rts = None                  # 12-19 grad_rts.Tracker (ride mode): live round_trip_share per curve
@@ -626,6 +627,9 @@ class Arm(gp.GradProbe):
         except (ValueError, TypeError):
             self.sn["bad"] += 1
             return
+        s_ = m.get("s")
+        if isinstance(s_, int) and s_ > self.shred_slot_hi:
+            self.shred_slot_hi = s_
         if m.get("k") == "cb":
             self.sn["cb"] += 1
             if m.get("curve") not in self.cstate:
@@ -2017,22 +2021,36 @@ class Arm(gp.GradProbe):
                 "quote": token_amount(raw[1]), "vq": gc_pool_virtual_quote(raw[2]) or 0}
 
     def _ride_tp_watch(self, info, rec, tokens, cost_lam, limit_s):
-        """12-18 Jerome TP / SL: poll the pool until the bag is worth >= cost x (1 + TP) (TP > 0) or
-        <= cost x (1 - SL) (SL > 0), or limit_s passes. Returns the row (hit True/False, which 'tp'/'sl',
-        best / worst / last %, reads, s_to_hit)."""
+        """12-18 Jerome TP / SL (12-19 trail): poll the pool every GRAD_RIDE_TP_POLL_S until the bag is worth >= cost x
+        (1 + TP) (TP > 0), <= cost x (1 - SL) (SL > 0), TRAIL % under the peak of earlier reads (armed above cost), or
+        limit_s passes. Returns the row (hit, which, best / worst / last %, reads, s_to_hit) + 12-19 poll check
+        (Jerome: 'as long as it polls every 0.15 seconds'): path (t, slot, %) of every read, gap_s between read
+        starts, rpc_ms per read, lag_slots = newest forwarded shred slot - read slot (stats p50 / p95 / max)."""
         t0, tp, sl, tr = self.clock(), self.ride_tp_pct, self.ride_sl_pct, getattr(self, "ride_trail_pct", 0.0)
         fee = info["st"]["fee_bps"]
         peak = None      # highest % of EARLIER reads (trail checks against it, then it updates: gradfilter.exit_rule)
         out = {"tp_pct": tp, "sl_pct": sl, "trail_pct": tr, "cost_sol": round(cost_lam / 1e9, 6), "hit": False, "reads": 0,
-               "errors": 0, "best_pct": None, "worst_pct": None, "last_pct": None}
+               "errors": 0, "best_pct": None, "worst_pct": None, "last_pct": None, "poll_s": self.ride_tp_poll_s,
+               "path": [], "gap_s": [], "rpc_ms": [], "lag_slots": []}
+        prev = None
         while True:
             el = self.clock() - t0
+            r0 = self.clock()
+            if prev is not None:
+                out["gap_s"].append(round(r0 - prev, 4))
+            prev = r0
             try:
                 st = self._ride_tp_read(info)
+                out["rpc_ms"].append(round(1000 * (self.clock() - r0), 1))
+                hi = getattr(self, "shred_slot_hi", 0)
+                if hi and st.get("slot"):
+                    out["lag_slots"].append(hi - st["slot"])
                 val, pct = tp_value(tokens, st["base"], st["quote"], st["vq"], fee, cost_lam)
                 out["reads"] += 1
                 if pct is not None:
                     out["last_pct"] = round(pct, 2)
+                    if len(out["path"]) < 2000:
+                        out["path"].append([round(el, 3), st.get("slot"), round(pct, 2)])
                     trail_hit = bool(tr > 0 and peak is not None and peak > 0
                                      and (1 + pct / 100.0) <= (1 + peak / 100.0) * (1 - tr / 100.0))
                     peak = pct if peak is None else max(peak, pct)
@@ -2046,13 +2064,22 @@ class Arm(gp.GradProbe):
                         out.update(hit=True, which=which, s_to_hit=round(el, 3), hit_slot=st["slot"], hit_val_sol=round(val / 1e9, 6),
                                    hit_pct=round(pct, 2), hit_quote_sol=round(st["quote"] / 1e9, 4),
                                    hit_boost_sol=round(st["vq"] / 1e9, 4))
-                        return out
+                        return self._tp_close(out)
             except Exception as e:  # noqa: BLE001
                 out["errors"] += 1
                 out["last_error"] = repr(e)[:120]
             if el >= limit_s:
-                return out
+                return self._tp_close(out)
             self.sleep(self.ride_tp_poll_s)
+
+    @staticmethod
+    def _tp_close(out):
+        """Lists -> stats {n, p50, p95, max} (the path stays for the poll check)."""
+        for k in ("gap_s", "rpc_ms", "lag_slots"):
+            xs = sorted(out.pop(k, None) or [])
+            if xs:
+                out[k] = {"n": len(xs), "p50": xs[len(xs) // 2], "p95": xs[int(0.95 * (len(xs) - 1))], "max": xs[-1]}
+        return out
 
     def _ride_hold_and_sell(self, info, rec, tok_acct, t_land):
         """Curve complete (holders frozen): wait for a bot's migration and sell at once, else crank + sell ourselves."""
@@ -2078,9 +2105,9 @@ class Arm(gp.GradProbe):
                     rec["tp"] = tpr
                     if tpr["hit"]:
                         rec["exit"] = tpr["which"]
-                        self.log("[garm] RIDE %s HIT %s %+.1f%% at +%.1f s (slot %s, value %.4f SOL): selling" % (
-                            tpr["which"].upper(), m8, tpr["hit_pct"], tpr["s_to_hit"], tpr.get("hit_slot"),
-                            tpr["hit_val_sol"]))
+                        self.log("[garm] RIDE %s HIT %s %+.1f%% at +%.1f s (slot %s, value %s SOL): selling" % (
+                            tpr["which"].upper(), m8, tpr["hit_pct"], tpr["s_to_hit"],
+                            tpr.get("hit_slot"), tpr.get("hit_val_sol")))
                     else:
                         rec["exit"] = "hold_backstop"
                         self.log("[garm] RIDE HOLD END %s (best %s%% at %s s, worst %s%% at %s s, last %s%%, %d reads):"
@@ -2106,6 +2133,20 @@ class Arm(gp.GradProbe):
             out.update(self.ride_states(info, rec.get("tokens") or 0, 0.0, 0.0))
             if out.get("mig_slot") and out.get("sell_slot"):
                 out["sell_after_mig_slots"] = out["sell_slot"] - out["mig_slot"]
+            # 12-19 coordinator (trade as the study): the study's universe = no big (>= 5 SOL) buy in the migration
+            # slot. A rival's Jito bundle that reverted because we completed first leaves NO trace on chain (Jito
+            # drops failed bundles); what is visible: rivals' FAILED curve txs between our landing and the migration.
+            out["study_class"] = "big" if out.get("big_buy_rode") else "no_big"
+            try:
+                lo, hi = rec.get("landed_slot"), out.get("mig_slot")
+                sigs = self.rpc("getSignaturesForAddress", [info["curve"], {"limit": 100, "commitment": "confirmed"}]) or []
+                if lo:
+                    fails = [x for x in sigs if x.get("err") and x.get("slot") is not None and x["slot"] >= lo
+                             and (hi is None or x["slot"] <= hi + 2)]
+                    out["rival_fails"] = len(fails)
+                    out["rival_fail_slots"] = sorted({x["slot"] - lo for x in fails})[:10]
+            except Exception as e:      # noqa: BLE001
+                out["rival_fails_error"] = repr(e)[:120]
             self.write(out)
         except Exception as e:      # noqa: BLE001
             self.write({"kind": "garm_ride_after", "curve": info["curve"], "error": repr(e)[:200]})
@@ -2945,6 +2986,34 @@ def rts_cli(mint, log=print):  # pragma: no cover - box I/O
     return 0 if v.get("rts_state") == "ready" else 2
 
 
+def pollcheck_cli(path, out=print):
+    """12-19 Jerome ('as long as it polls every 0.15 seconds and that holds then we're good'): per armed ride hold,
+    the real time between pool reads (p50 / p95 / max), RPC call ms, read slot behind the newest shred slot, and the
+    study class (no_big = no >= 5 SOL buy in the migration slot) with rivals' failed curve txs."""
+    rows = [json.loads(x) for x in open(path) if x.strip()]
+    after = {r.get("curve"): r for r in rows if r.get("kind") == "garm_ride_after"}
+    tr = [r for r in rows if r.get("kind") == "garm_trade" and isinstance(r.get("tp"), dict)
+          and isinstance(r["tp"].get("gap_s"), dict)]
+    out("POLL CHECK: %d ride holds with read timing (target = poll column, seconds)" % len(tr))
+    out("%-9s %5s %5s %7s %7s %7s %7s %7s %9s %13s %6s %7s %7s" % (
+        "mint", "poll", "reads", "gap p50", "gap p95", "gap max", "rpc p50", "rpc max", "lag p50/mx", "exit",
+        "class", "rival_f", "net %"))
+    p95s = []
+    for r in tr:
+        tp = r["tp"]
+        g, m, lg = tp["gap_s"], tp.get("rpc_ms") or {}, tp.get("lag_slots") or {}
+        p95s.append(g["p95"])
+        af = after.get(r.get("curve")) or {}
+        net = (100.0 * r["true_net_sol"] / tp["cost_sol"]) if r.get("true_net_sol") is not None and tp.get("cost_sol") \
+            else None
+        out("%-9s %5s %5s %7.3f %7.3f %7.3f %7s %7s %9s %13s %6s %7s %7s" % (
+            (r.get("mint") or "")[:8], tp.get("poll_s"), tp.get("reads"), g["p50"], g["p95"], g["max"],
+            m.get("p50", "-"), m.get("max", "-"), "%s/%s" % (lg.get("p50", "-"), lg.get("max", "-")), r.get("exit"),
+            af.get("study_class", "?"), af.get("rival_fails", "-"), "-" if net is None else "%+.1f" % net))
+    if p95s:
+        out("  holds with read-gap p95 > 0.25 s: %d of %d" % (sum(1 for x in p95s if x > 0.25), len(p95s)))
+
+
 def main(argv=None):
     a = list(sys.argv[1:] if argv is None else argv)
     if not a:
@@ -2977,6 +3046,9 @@ def main(argv=None):
             print("usage: grad_arm.py rts MINT")
             return 1
         return rts_cli(a[1])
+    if a[0] == "pollcheck":       # 12-19: real hold read interval + lag vs shreds + study class per trade
+        pollcheck_cli(a[1] if len(a) > 1 and not a[1].startswith("--") else os.path.join(HERE, "grad-arm.jsonl"))
+        return 0
     if a[0] == "summary":
         path = a[1] if len(a) > 1 and not a[1].startswith("--") else os.path.join(HERE, "grad-arm.jsonl")
         summarize(path)

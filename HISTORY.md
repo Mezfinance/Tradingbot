@@ -2,6 +2,14 @@
 
 Full dated status history of this repo, moved verbatim out of CLAUDE.md on 2026-11-28 to keep CLAUDE.md small. Newest entries first. Add detailed entries here; keep only a short summary in CLAUDE.md "Current state".
 
+## 2026-12-19 ~04:45 UTC: ride study-vs-live audit, poll check (grad_arm md5 07d90f00)
+
+Jerome: 'So how do we trade exactly as the study live?' Audit of grad_arm ride vs research/gradfilter (exits / window_rows / outcome / features):
+- Matched: entry = first time the curve has <= cap SOL left, buy the whole remainder; hold clock from the migration (study mig blockTime, live shred-seen migration); SL / trail / TP order and trail armed above cost (exit_rule); bag priced on vaults + boost.
+- Can't match (live is the truth): study assumes we always complete (next curve trade <= 1 s in 94-97% of windows, so live loses many races); study fills AT the tripping read, live sells after it (slgap); study reads = pool txs (intra-slot states) + coarse marks, live = processed reads every 0.15 s; study pool fee flat 125 bps, live the pool's real fee; study cost S + 0.004 fixed, live wallet SOL out minus rent; study universe = pools a bot migrated (no 180 s wait / self-crank case, no bail case); study rts needs full history, live skips unknown / capped / budget; dust floor study 0.005 vs live GRAD_RIDE_MIN_SOL 0.05.
+- Study class: the study's no-big universe excludes a >= 5 SOL buy in the migration slot. Live garm_ride_after now writes study_class from big_buy_rode + rival_fails (failed curve txs between our landing and the migration). A rival Jito bundle that reverted because we completed is not visible on chain (Jito drops failed bundles).
+- Shred-driven stops: built (grad_watch forwarding pool swaps, each shred sell priced alone vs the last RPC read, log-only comparison) and dropped before push at Jerome's word ('no need for shreds and it will just introduce uncertainty'). Kept: RPC stops, plus measurement: tp.path, gap_s / rpc_ms / lag_slots stats (lag = newest forwarded shred slot - read slot, from the curve-buy forwards already flowing), `grad_arm.py pollcheck`.
+
 ## 2026-12-19 ~05:20 UTC: gradfilter drawdown (md5 8db1d80c)
 
 Jerome: 'all of the amounts in between too' + 'the drawdown report to see how much sol we should be loading for each cap'. `drawdown --grid 1:20:0.5 --rts 0.30 --hold 30 --sl 15 --trail 10` prints per cap at that exit: live trades/day (sample scaled by real migrations / fetched pools), mean / median, SOL/trade, SOL/day, halves, the sample's own max drawdown + worst losing streak, a 30-day reshuffle (2,000 sims) p50/p95/p99 max drawdown + p95 streak, and WALLET = biggest buy + 0.05 reserve + 1.5 x p99 drawdown. Trades taken as independent, one at a time. The exits grid runs the same caps with `--show 30/15/0/10`. Results pending.
