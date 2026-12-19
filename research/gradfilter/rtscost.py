@@ -53,7 +53,7 @@ def main(argv=None):
     ap.add_argument("--big-sol", type=float, default=5.0)
     ap.add_argument("--rate", type=float, default=340.0, help="credits loaded per second (H7Y2: 10,280 in 30 s)")
     ap.add_argument("--starts", default="10,5,3,2.5")
-    ap.add_argument("--caps", default="200,500,1000,2000,3000,5000,0", help="per-curve credit caps, 0 = none")
+    ap.add_argument("--caps", default="1000,3000,6000,12000,25000,0", help="per-curve credit caps, 0 = none")
     a = ap.parse_args(argv)
     ga = types.SimpleNamespace(fee_bps=a.fee_bps, hold=a.hold, sl=a.sl, fixed=a.fixed, size=a.cap)
     raw = [p for p in gf.latest_rows(gf.read_jsonl(os.path.join(a.dir, "pools.jsonl"))).values()
@@ -70,7 +70,7 @@ def main(argv=None):
     print("  credits per curve (creation -> migration): median %d  p75 %d  p90 %d  p99 %d  max %d  mean %.0f" % (
         q(.5), q(.75), q(.9), q(.99), cr[-1], sum(cr) / len(cr)))
     print("  everything loaded, no cap: %.0f credits/day = %.1fM / 30 d\n" % (sum(cr) / days, sum(cr) / days * 30 / 1e6))
-    rows = []
+    rows, pcts = [], {}
     for p in raw:
         w = gf.window_rows(p, a.cap, ga)
         trade = None
@@ -78,10 +78,31 @@ def main(argv=None):
             r = w[0].get("round_trip_share")
             if r is not None and r <= a.rts:
                 trade = w[1][1]["ride_net"]
+                pcts[id(p)] = w[1][1]["ride_pct"]
         rows.append((p, trade))
     nt = sum(1 for _, t in rows if t is not None)
     print("trade set: COMPLETE ride at <= %g SOL, hold %d s, SL %g%%, no-big, rts <= %.2f: %d trades (%.2f/day), "
           "%+.3f SOL total\n" % (a.cap, a.hold, a.sl, a.rts, nt, nt / days, sum(t for _, t in rows if t is not None)))
+    # 12-19 (Jerome: 'busy curves, aren't they the ones we want?'): the trade set split by the curve's history size
+    # (txs creation -> migration), credits at the LIVE price (a full page of 250 txs bills 30 credits = 12 per 100)
+    # and load seconds at --rate. Shows what each per-curve cap gives up.
+    print("BY HISTORY SIZE (whole curve history, live price 12 credits / 100 txs, load at %g credits/s):" % a.rate)
+    print("%14s %7s %7s %8s %9s %10s %10s %9s" % ("txs", "curves", "trades", "mean %", "median %", "SOL total",
+                                                  "credits", "load s"))
+    edges = [0, 5000, 10000, 25000, 50000, 100000, 10 ** 12]
+    for lo, hi in zip(edges, edges[1:]):
+        grp = [(p, t) for p, t in rows if lo <= p["curve_pages"] * 100 < hi]
+        if not grp:
+            continue
+        tt = [t for _, t in grp if t is not None]
+        pct = sorted(pcts[id(p)] for p, t in grp if t is not None)
+        crs = sorted(p["curve_pages"] * 100 * 0.12 for p, _ in grp)
+        med_c = crs[len(crs) // 2]
+        lab = "%dk-%s" % (lo // 1000, "%dk" % (hi // 1000) if hi < 10 ** 12 else "up")
+        print("%14s %7d %7d %+8.1f %+9.1f %+10.3f %10.0f %9.1f" % (
+            lab, len(grp), len(tt), sum(pct) / len(pct) if pct else 0, pct[len(pct) // 2] if pct else 0,
+            sum(tt), med_c, med_c / a.rate))
+    print("  credits / load s = median per curve in the band; trades = the set above (rts <= %.2f, no-big)\n" % a.rts)
     caps = [int(c) for c in a.caps.split(",")]
     print("%6s %7s %7s %10s %8s %9s %7s %8s %10s %8s %10s" % (
         "start", "cap", "/day", "credits/d", "M/30d", "tail/d", "capped", "kept", "kept SOL", "lost cap", "lost late"))
@@ -95,11 +116,11 @@ def main(argv=None):
                 if r0 is None:
                     continue
                 n += 1
-                full = p["curve_pages"] * 10
+                full = p["curve_pages"] * 12      # live price: 30 credits per 250-tx page
                 frac = sum(1 for r in tr if r[0] <= r0[0]) / len(tr)     # history up to START (by trades)
                 c = full * frac
                 is_capped = C and c > C
-                txs = c * 10                                            # full txs (10 credits per 100)
+                txs = c / 0.12                                          # full txs (12 credits per 100)
                 if C:      # live init counts txs first: signatures calls of 1,000 at 10 credits each
                     cred += 10 * (int(min(txs, C * 10) // 1000) + 1) + (0 if is_capped else c)
                 else:

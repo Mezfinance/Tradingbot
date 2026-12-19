@@ -2,6 +2,14 @@
 
 Full dated status history of this repo, moved verbatim out of CLAUDE.md on 2026-11-28 to keep CLAUDE.md small. Newest entries first. Add detailed entries here; keep only a short summary in CLAUDE.md "Current state".
 
+## 2026-12-19 ~06:30 UTC: rtscost busy-curve split (md5 fc802237)
+
+Jerome on the 92b0f737 cap: 'why would we want to allow busy curves to not get an rts, aren't they the ones we want?'. The cap only
+guards credits; whether busy curves carry the rts <= 0.30 trades is a data question. rtscost.py now prints BY HISTORY SIZE: the study's
+trade set (COMPLETE ride at --cap, no-big, rts <= --rts) split by the curve's whole-history tx count (0-5k ... 100k+), with trades,
+mean / median ride %, SOL total, median credits per curve at the live price (12 per 100 txs) and load seconds at --rate (340/s, H7Y2).
+The cap table now uses the live price too; default caps 1000,3000,6000,12000,25000,none. Synthetic smoke test only; real numbers pending.
+
 ## 2026-12-19 ~06:25 UTC: grad_rts credit pre-check (md5 92b0f737)
 
 Jerome's [grts] tail: 9tjdTi51 'history capped at 3010 credits (1162 trades, 375 wallets so far)'. Not a counting bug in the
