@@ -591,7 +591,7 @@ class Arm(gp.GradProbe):
         self.rts_start_sol = 99.0         # GRAD_RTS_START_SOL: history load starts at <= this many SOL left
         self.rts_unknown = "skip"        # GRAD_RIDE_RTS_UNKNOWN: gate on and rts not ready -> skip | fire
         self.sweep_max, self.sweep_max_curve_sol, self.sweep_last = SWEEP_MAX, MAX_CURVE_SOL, None
-        self.sweep_max_pages = 50             # GRAD_SWEEP_MAX_PAGES per byte29 filter
+        self.sweep_max_pages = 20000             # GRAD_SWEEP_MAX_PAGES safety cap per scan
         return self
 
     # websocket thread: queue only (+ remember the curve's state for the shred trigger, queue a prep-ahead)
@@ -651,49 +651,61 @@ class Arm(gp.GradProbe):
         return "new" if old is None else "refresh"
 
     def sweep_once(self, nb, post=None, url=None, rts_sol=None):
-        """getProgramAccounts with the WS filters (byte29 0..nb-1); seed open SOL curves. -> stats dict."""
+        """ONE paged getProgramAccountsV2 scan of open curves with real_token < 2^48 raw (bytes 30-31 zero, complete
+        byte 48 zero, first 115 bytes), kept locally if byte29 < nb (the WS window). -> stats dict.
+        12-19 ~13:20: the first version ran 24 scans (one per byte29) capped at 50 pages each; Helius pages over its
+        index and returns few or no accounts per page until paginationKey is null, so every scan stopped at the cap
+        (1,200 calls, 1 curve found). Now one scan to the end (GRAD_SWEEP_MAX_PAGES safety cap, default 20000);
+        after a scan that reached the end, later sweeps ask changedSinceSlot = that scan's slot - 300 only."""
         post = post or self.http.post
         url = url or self.rpc_url
         t0 = self.clock()
-        disc = cp.b58encode(gcv.CURVE_DISC)
-        got, calls, errors = [], 0, 0
-        for i in range(int(nb)):
-            # byte29 0 alone also matches every COMPLETED curve (real_token 0, millions; Helius refuses the call):
-            # complete == 0 (byte 48) keeps it small; getProgramAccountsV2 pages of up to 10,000.
-            filt = [{"memcmp": {"offset": 0, "bytes": disc}},
-                    {"memcmp": {"offset": 29, "bytes": cp.b58encode(bytes([i, 0, 0]))}},
-                    {"memcmp": {"offset": 48, "bytes": cp.b58encode(bytes([0]))}}]
-            pkey, pages = None, 0
-            while True:
-                cfg = {"encoding": "base64", "filters": filt, "withContext": True, "commitment": "processed",
-                       "limit": 10000}
-                if pkey:
-                    cfg["paginationKey"] = pkey
-                calls += 1
-                pages += 1
+        filt = [{"memcmp": {"offset": 0, "bytes": cp.b58encode(gcv.CURVE_DISC)}},
+                {"memcmp": {"offset": 30, "bytes": cp.b58encode(bytes([0, 0]))}},
+                {"memcmp": {"offset": 48, "bytes": cp.b58encode(bytes([0]))}}]
+        since = getattr(self, "sweep_since", None)
+        got, calls, errors, scanned, pkey, done, slot0 = [], 0, 0, 0, None, False, None
+        while True:
+            cfg = {"encoding": "base64", "filters": filt, "withContext": True, "commitment": "processed",
+                   "limit": 10000, "dataSlice": {"offset": 0, "length": 115}}
+            if since:
+                cfg["changedSinceSlot"] = int(since)
+            if pkey:
+                cfg["paginationKey"] = pkey
+            calls += 1
+            try:
+                r = post(url, {"jsonrpc": "2.0", "id": 1, "method": "getProgramAccountsV2", "params": [gc.PUMP, cfg]})
+            except Exception as e:     # noqa: BLE001
+                errors += 1
+                self.log("[garm] sweep page %d failed: %r" % (calls, e))
+                break
+            if not isinstance(r, dict) or "error" in r:
+                errors += 1
+                self.log("[garm] sweep page %d error: %s" % (
+                    calls, str(r.get("error") if isinstance(r, dict) else r)[:200]))
+                break
+            res = r.get("result") or {}
+            slot = (res.get("context") or {}).get("slot")
+            if slot0 is None:
+                slot0 = slot
+            val = res.get("value") if "value" in res else res
+            for a in (val or {}).get("accounts") or []:
                 try:
-                    r = post(url, {"jsonrpc": "2.0", "id": 1, "method": "getProgramAccountsV2", "params": [gc.PUMP, cfg]})
-                except Exception as e:     # noqa: BLE001
-                    errors += 1
-                    self.log("[garm] sweep byte29 %d failed: %r" % (i, e))
-                    break
-                if not isinstance(r, dict) or "error" in r:
-                    errors += 1
-                    self.log("[garm] sweep byte29 %d error: %s" % (
-                        i, str(r.get("error") if isinstance(r, dict) else r)[:200]))
-                    break
-                res = r.get("result") or {}
-                slot = (res.get("context") or {}).get("slot")
-                val = res.get("value") if "value" in res else res
-                for a in (val or {}).get("accounts") or []:
-                    try:
-                        d = a["account"]["data"]
-                        got.append((slot, a["pubkey"], base64.b64decode(d[0] if isinstance(d, list) else d)))
-                    except (KeyError, TypeError, ValueError):
-                        pass
-                pkey = (val or {}).get("paginationKey")
-                if not pkey or pages >= self.sweep_max_pages:
-                    break
+                    d = a["account"]["data"]
+                    raw = base64.b64decode(d[0] if isinstance(d, list) else d)
+                except (KeyError, TypeError, ValueError):
+                    continue
+                scanned += 1
+                if len(raw) > 31 and raw[29] < int(nb) and raw[30] == 0 and raw[31] == 0:
+                    got.append((slot, a["pubkey"], raw))
+            pkey = (val or {}).get("paginationKey")
+            if not pkey:
+                done = True
+                break
+            if calls >= self.sweep_max_pages:
+                break
+        if done and slot0:
+            self.sweep_since = max(0, int(slot0) - 300)
 
         def rem_of(raw):
             c = gc.parse_curve(raw)
@@ -708,7 +720,8 @@ class Arm(gp.GradProbe):
                 st["over GRAD_SWEEP_MAX"] += 1
                 continue
             st[self.seed_curve(slot, curve, raw, t=t, rts_sol=rts_sol)] += 1
-        out = {"in_window": len(got), "calls": calls, "errors": errors, "s": round(self.clock() - t0, 1)}
+        out = {"in_window": len(got), "calls": calls, "errors": errors, "s": round(self.clock() - t0, 1),
+               "scanned": scanned, "reached_end": done, "since": since}
         out.update(st)
         return out
 
@@ -719,11 +732,14 @@ class Arm(gp.GradProbe):
                 r = self.sweep_once(nb, rts_sol=rts_sol)
                 self.sweep_last = r
                 self.log("[garm] sweep%s: %d curves in window | seeded new %d (idle, never pushed) refreshed %d | "
-                         "skipped %s | %d calls %d errors %.1f s" % (
+                         "skipped %s | %d calls %d errors %.1f s | open curves read %d | scan %s%s" % (
                              " (start)" if first else "", r["in_window"], r.get("new", 0), r.get("refresh", 0),
                              ", ".join("%s %d" % (k, v) for k, v in sorted(r.items())
-                                       if k not in ("in_window", "calls", "errors", "s", "new", "refresh")) or "none",
-                             r["calls"], r["errors"], r["s"]))
+                                       if k not in ("in_window", "calls", "errors", "s", "new", "refresh", "scanned",
+                                                    "reached_end", "since")) or "none",
+                             r["calls"], r["errors"], r["s"], r.get("scanned", 0),
+                             "complete" if r.get("reached_end") else "CUT at GRAD_SWEEP_MAX_PAGES / error",
+                             " (changed since slot %s)" % r["since"] if r.get("since") else " (full)"))
             except Exception as e:     # noqa: BLE001
                 self.log("[garm] sweep failed: %r" % (e,))
             first = False
@@ -2421,7 +2437,7 @@ def run(fire, out, log=print, stop=None):  # pragma: no cover - box I/O
     sweep_s = _env("GRAD_SWEEP_S", SWEEP_S, float)
     p.sweep_max = _env("GRAD_SWEEP_MAX", SWEEP_MAX, int)
     p.sweep_max_curve_sol = _env("GRAD_SWEEP_MAX_CURVE_SOL", MAX_CURVE_SOL, float)
-    p.sweep_max_pages = _env("GRAD_SWEEP_MAX_PAGES", 50, int)
+    p.sweep_max_pages = _env("GRAD_SWEEP_MAX_PAGES", 20000, int)
     sweep_rts = _env("GRAD_SWEEP_RTS_SOL", p.rts_start_sol, float)
     if sweep_s > 0:
         log("[garm] SWEEP: every curve in the window read at start + every %.0f s (idle curves never get a WS push) | "

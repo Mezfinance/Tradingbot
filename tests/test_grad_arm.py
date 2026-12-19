@@ -1149,33 +1149,42 @@ def test_sweep_seeds_idle_curves_without_a_decide(tmp_path, monkeypatch):
     seen = []
     p.rts = types.SimpleNamespace(watch=lambda c, r: seen.append(c))
     p.rts_start_sol = 3.0
-    near, far, small, done, pushed = (http.new_curve() for _ in range(5))
+    near, far, small, done, pushed, outside = (http.new_curve() for _ in range(6))
     accs = {near: _curve_raw(10 ** 11, 84 * 10 ** 9), far: _curve_raw(2 * 10 ** 13, 70 * 10 ** 9),
             small: _curve_raw(10 ** 11, 10 * 10 ** 9), done: _curve_raw(0, 85 * 10 ** 9, complete=True),
-            pushed: _curve_raw(10 ** 12, 83 * 10 ** 9)}
+            pushed: _curve_raw(10 ** 12, 83 * 10 ** 9), outside: _curve_raw(30 * 2 ** 40, 40 * 10 ** 9)}
     p.on_curve(500, pushed, _curve_raw(10 ** 11, 84 * 10 ** 9))      # newer push than the sweep's slot 400
     while not p.q.empty():
         p.q.get_nowait()
     calls = []
+    order = [k for k, v in accs.items() if v[30:32] == bytes(2) and v[48] == 0]
 
     def post(url, payload, headers=None):
         assert payload["method"] == "getProgramAccountsV2"
         calls.append(payload)
-        f = payload["params"][1]["filters"]
-        b29 = f[1]["memcmp"]["bytes"]
+        cfg = payload["params"][1]
+        f = cfg["filters"]
+        assert f[1]["memcmp"] == {"offset": 30, "bytes": cp.b58encode(bytes([0, 0]))}
         assert f[2]["memcmp"] == {"offset": 48, "bytes": cp.b58encode(bytes([0]))}
-        val = [{"pubkey": k, "account": {"data": [base64.b64encode(v).decode(), "base64"]}}
-               for k, v in accs.items() if cp.b58encode(v[29:32]) == b29 and v[48] == 0]
-        page = payload["params"][1].get("paginationKey")
-        if b29 == "111" and page is None:          # byte29 0: two pages
-            return {"result": {"context": {"slot": 400}, "value": {"accounts": val[:1], "paginationKey": "p2"}}}
+        assert cfg["dataSlice"] == {"offset": 0, "length": 115}
+        acc = lambda k: {"pubkey": k, "account": {"data": [base64.b64encode(accs[k][:115]).decode(), "base64"]}}  # noqa: E731
+        page = cfg.get("paginationKey")
+        # Helius pages over its index: empty pages with a key until the end
+        if page is None:
+            return {"result": {"context": {"slot": 400}, "value": {"accounts": [acc(order[0])], "paginationKey": "p2"}}}
         if page == "p2":
-            val = val[1:]
-        return {"result": {"context": {"slot": 400}, "value": {"accounts": val, "paginationKey": None}}}
+            return {"result": {"context": {"slot": 401}, "value": {"accounts": [], "paginationKey": "p3"}}}
+        return {"result": {"context": {"slot": 402}, "value": {"accounts": [acc(k) for k in order[1:]],
+                                                               "paginationKey": None}}}
     p.min_curve_sol = 60.0
     r = p.sweep_once(24, post=post, url="x")
-    assert len(calls) == 25 and r["in_window"] == 4 and r["errors"] == 0
+    assert len(calls) == 3 and r["in_window"] == 4 and r["errors"] == 0 and r["reached_end"]
+    assert r["scanned"] == 5 and outside not in p.cstate                # read, but byte29 30 >= 24
     assert r["new"] == 2 and r["refresh"] == 1 and r["small"] == 1
+    assert p.sweep_since == 100 and "changedSinceSlot" not in calls[0]["params"][1]
+    calls.clear()
+    p.sweep_once(24, post=post, url="x")
+    assert calls[0]["params"][1]["changedSinceSlot"] == 100           # later sweeps: changed since last full scan
     assert near in p.cstate and far in p.cstate and small not in p.cstate and done not in p.cstate
     assert p.cstate[pushed][0] == 500 and p.cstate[pushed][1]["real_token"] == 10 ** 11   # push kept
     assert near in seen and pushed in seen and far not in seen      # rts only within GRAD_SWEEP_RTS_SOL

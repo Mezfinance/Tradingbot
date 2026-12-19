@@ -4,7 +4,7 @@ watching? (12-19, Jerome: DexScreener shows curves at 99% progress that are miss
 grad_arm only learns about a curve from a WS push, and Helius pushes an account only when it CHANGES. A curve that
 sat untraded inside the window since grad_arm started never gets pushed, and grad_arm drops a curve after 30 min
 with no update. This sweep reads every curve in the window once (getProgramAccounts, the same memcmp filters as the
-WS subscription plus complete == 0, getProgramAccountsV2 pages, 41-byte dataSlice), then splits them by SOL left and by whether they are in grad-watched.txt. READ-ONLY, GRAD_NEAR_BYTE29 calls (24 by default).
+WS subscription plus complete == 0, getProgramAccountsV2 pages, 41-byte dataSlice), then splits them by SOL left and by whether they are in grad-watched.txt. READ-ONLY, one paged scan.
 
     cd /root/ls/prev2 && set -a; . ~/.shredenv; set +a; ~/sv/bin/python -u gradsweep.py
 
@@ -15,13 +15,14 @@ import collections
 import json
 import os
 import sys
+import time
 import urllib.request
 
 PUMP = "6EF8rrecthR5Dkzon8Nwu78hRvfCKubJ14M5uBEwF6P"
 DISC = bytes([23, 183, 248, 55, 96, 216, 172, 96])
 NEAR_BYTE29 = int(os.environ.get("GRAD_NEAR_BYTE29", "24"))
 FEE = 0.0125
-MAX_PAGES = int(os.environ.get("SWEEP_MAX_PAGES", "50"))
+MAX_PAGES = int(os.environ.get("SWEEP_MAX_PAGES", "20000"))
 B58 = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz"
 
 
@@ -57,34 +58,40 @@ def main():
         watched = set(open(os.path.join(HERE, "grad-watched.txt")).read().split())
     except OSError:
         watched = set()
-    rows, calls = [], 0
-    for i in range(NEAR_BYTE29):
-        # 12-19: byte29 0 also matches every COMPLETED curve (real_token 0): millions of accounts, Helius refused the
-        # call ('Too many accounts requested'). Filter complete == 0 (byte 48) and page with getProgramAccountsV2.
-        filt = [{"memcmp": {"offset": 0, "bytes": b58(DISC)}},
-                {"memcmp": {"offset": 29, "bytes": b58(bytes([i, 0, 0]))}},
-                {"memcmp": {"offset": 48, "bytes": b58(bytes([0]))}}]
-        key_, pages = None, 0
-        while True:
-            cfg = {"encoding": "base64", "filters": filt, "dataSlice": {"offset": 8, "length": 41}, "limit": 10000}
-            if key_:
-                cfg["paginationKey"] = key_
-            r = rpc(url, "getProgramAccountsV2", [PUMP, cfg])
-            calls += 1
-            pages += 1
-            if "error" in r:
-                sys.exit("rpc error at byte29=%d page %d: %s" % (i, pages, r["error"]))
-            res = r.get("result") or {}
-            for a in res.get("accounts") or []:
-                raw = base64.b64decode(a["account"]["data"][0])
-                u = lambda o: int.from_bytes(raw[o:o + 8], "little")  # noqa: E731
-                vt, vq, rt, rq, done = u(0), u(8), u(16), u(24), bool(raw[40])
-                rows.append((a["pubkey"], vt, vq, rt, rq, done))
-            key_ = res.get("paginationKey")
-            if not key_ or pages >= MAX_PAGES:
-                break
-        print("byte29 %2d: %d pages, %d curves so far%s" % (
-            i, pages, len(rows), " (STOPPED at --max-pages)" if key_ else ""), flush=True)
+    rows, calls, scanned, outside = [], 0, 0, 0
+    # 12-19 ~13:20: ONE scan of open curves with real_token < 2^48 raw (bytes 30-31 zero, complete byte 48 zero),
+    # byte29 < NEAR_BYTE29 kept locally. The first version ran 24 scans capped at 50 pages: Helius pages over its
+    # index and returns few or no accounts per page until paginationKey is null, so every scan hit the cap.
+    filt = [{"memcmp": {"offset": 0, "bytes": b58(DISC)}},
+            {"memcmp": {"offset": 30, "bytes": b58(bytes([0, 0]))}},
+            {"memcmp": {"offset": 48, "bytes": b58(bytes([0]))}}]
+    key_, t0 = None, time.time()
+    while True:
+        cfg = {"encoding": "base64", "filters": filt, "dataSlice": {"offset": 8, "length": 41}, "limit": 10000}
+        if key_:
+            cfg["paginationKey"] = key_
+        r = rpc(url, "getProgramAccountsV2", [PUMP, cfg])
+        calls += 1
+        if "error" in r:
+            sys.exit("rpc error at page %d: %s" % (calls, r["error"]))
+        res = r.get("result") or {}
+        for a in res.get("accounts") or []:
+            raw = base64.b64decode(a["account"]["data"][0])
+            scanned += 1
+            u = lambda o: int.from_bytes(raw[o:o + 8], "little")  # noqa: E731
+            vt, vq, rt, rq, done = u(0), u(8), u(16), u(24), bool(raw[40])
+            if raw[21] >= NEAR_BYTE29:      # byte 29 of the account
+                outside += 1
+                continue
+            rows.append((a["pubkey"], vt, vq, rt, rq, done))
+        key_ = res.get("paginationKey")
+        if calls % 100 == 0:
+            print("  page %d: open curves read %d, in window %d, %.0f s" % (calls, scanned, len(rows), time.time() - t0),
+                  flush=True)
+        if not key_ or calls >= MAX_PAGES:
+            break
+    print("scan %s: %d pages, %.0f s | open curves read %d (real_token < 2^48 raw) | in window %d | outside %d" % (
+        "COMPLETE" if not key_ else "CUT at SWEEP_MAX_PAGES", calls, time.time() - t0, scanned, len(rows), outside))
     print("calls %d" % calls)
     open_ = [r for r in rows if not r[5] and r[3] > 0]
     print("\ncurves matching the WS filter: %d (complete %d, empty %d, open %d)" % (

@@ -2,6 +2,12 @@
 
 Full dated status history of this repo, moved verbatim out of CLAUDE.md on 2026-11-28 to keep CLAUDE.md small. Newest entries first. Add detailed entries here; keep only a short summary in CLAUDE.md "Current state".
 
+## 2026-12-19 ~13:25 UTC: sweep fix (one scan to the end); Grotlings curve already complete on chain
+
+Jerome's box read (df36f8c6): sweep (start) '1 curves in window ... skipped quote not SOL 1 | 1200 calls'. 1,200 = 24 byte29 filters x the 50-page cap: Helius getProgramAccountsV2 pages over its index and returns few or no accounts per page until paginationKey is null (docs: 'may return fewer accounts than your limit due to filtering', continue until null), so every scan was cut short and found almost nothing. Grotlings (3jzwnKwR...pump) gradwhy: curve 2WSBhjDv... complete True, real SOL 0, real tokens 0 = the curve's SOL has been withdrawn (what migration does); DexScreener's 99.1% / $22k does not match the chain; not a sweep bug. The earlier '> 200 SOL' read was a misunderstanding (gradwhy said < 60 because real SOL is 0).
+- grad_arm md5 38ab53eb: `sweep_once` = ONE paged scan, filters disc + bytes 30-31 == 0 (real_token < 2^48 raw) + complete == 0, dataSlice first 115 bytes, byte29 < GRAD_NEAR_BYTE29 kept locally; pages until paginationKey is null (GRAD_SWEEP_MAX_PAGES safety cap, default 20000); after a scan that reached the end, later sweeps send changedSinceSlot = that scan's slot - 300; log line adds 'open curves read N | scan complete / CUT'. Credit cost per getProgramAccountsV2 call not on Helius' page (unverified).
+- gradsweep md5 59ab05b0: same single scan, progress every 100 pages, 'scan COMPLETE / CUT' line.
+
 ## 2026-12-19 ~13:15 UTC: Grotlings skipped as '> 200 SOL at completion' (suspected misread)
 
 Jerome: Grotlings (3jzwnKwR...pump, ~1,200 txs, SOL pool, 99.1%, $22k mcap at SOL $56.28 = ~390 SOL mcap, which is a standard curve near completion) was not picked up by the sweep (Rattle was); gradwhy said > 200 SOL at completion. A standard curve ends at ~85 SOL, so our at-completion estimate (real_quote + constant-product remainder) is likely a misread for this curve; cause unconfirmed (sandbox can't reach Solana RPC).
