@@ -2,6 +2,15 @@
 
 Full dated status history of this repo, moved verbatim out of CLAUDE.md on 2026-11-28 to keep CLAUDE.md small. Newest entries first. Add detailed entries here; keep only a short summary in CLAUDE.md "Current state".
 
+
+## 2026-12-19 ~23:30 UTC: grad sniper SL armed 2 s into the hold
+
+- Jerome ran `gradfilter.py exits --sl-delays 0,1,2,5,10,15` (md5 a47cbb48, 77 live-class trades, cap 1.5, rts <= 0.30, hold 30, trail 10): plain SL 15 trips in 26 of 77 (17 by +2 s). SL off +7.2% (halves 5.5 / 9.6); SL 15 D 0 +6.6%; SL 15 D 2 +7.9% (5.5 / 11.2, 5 SL exits); SL 30 D 0 +7.4%; D 5-15 ~ +7.2%. Jerome approved D 2 s ('yeah let's do it').
+- grad_arm md5 823cd768: `GRAD_RIDE_SL_DELAY_S` (RIDE_SL_DELAY_S 0 = off): in `_ride_tp_watch` the SL fires only when el >= delay; el counts from when the hold starts (our sight of the bot's migration, ~0.4-1 s after it on chain), so live D 2 is ~2.4-3 s after the migration vs the study's 2 s. TP / trail unchanged. Row tp.sl_delay_s; start banner + RIDE HOLD line print 'from +2s'. Test `test_ride_sl_delay_skips_early_dump`. Includes a1f1fe12 (rival_fails not counted without mig_slot).
+- Re-arm settings (Jerome): cap 1.5, hold 30, SL 15 from +2 s, trail 10, rts <= 0.30, GRAD_RTS_START_SOL 20, GRAD_NEAR_BYTE29 55, MAX_TRADES 200, MAX_LOSS_SOL 3.
+- Shred feed outage: `pgrep run_localshred` empty, grad-ride.log 'shred msgs 77610' frozen; measure-only `start_dip10.sh --grad 1 --dip-trade-age 240` sent (arming the dip book stays Jerome's call). SANTANA YgFGcGhA (23:05:59, -0.4665 SOL, card 'after -0 s') happened during the outage; row dump requested, not diagnosed.
+- Note: test_shred_complete_fires_when_buy_leaves_little is flaky (~1 in 3, background re-sim thread vs the test reading the jsonl); fails on the previous commit too.
+
 ## 2026-12-19 ~22:50 UTC: SL on the first reads (AspeYeNt / 3is7YNTe) + SL delay cell
 
 - Jerome: AspeYeNt (22:29 UTC, cost 0.135 SOL) sold -32.9% (exit sl, one read at -23.2%, vault 57.7 SOL = ~10 SOL already sold out of the 67.4 seed), then the pool ran +14.5% at +15 s and +43.7% at +60 s; 3is7YNTe the same shape at -17.9%.

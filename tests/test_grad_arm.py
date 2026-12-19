@@ -1192,3 +1192,37 @@ def test_sweep_seeds_idle_curves_without_a_decide(tmp_path, monkeypatch):
     assert p.q.empty()                                              # no decide from a sweep
     p.write_watched(str(tmp_path / "w.txt"))
     assert set(open(tmp_path / "w.txt").read().split()) == {near, far, pushed}
+
+
+def test_ride_sl_delay_skips_early_dump():
+    """12-19 Jerome: SL armed only GRAD_RIDE_SL_DELAY_S into the hold (gradfilter sldelay D 2 s)."""
+    import types
+    from tradingbot import grad_arm as ga
+
+    clock = [0.0]
+    # pct by read: -25% at t 0 (early dump), then +5%, then hold ends
+    quotes = iter([75, 105, 105, 105, 105, 105, 105, 105])
+
+    class F:
+        ride_tp_pct, ride_sl_pct, ride_trail_pct, ride_tp_poll_s, ride_sl_delay_s = 0.0, 15.0, 0.0, 1.0, 2.0
+        def clock(self):
+            return clock[0]
+        def sleep(self, s):
+            clock[0] += s
+        def _ride_tp_read(self, info):
+            return {"slot": 1, "base": 1, "quote": next(quotes), "vq": 0}
+    orig = ga.tp_value
+    ga.tp_value = lambda tok, b, q, vq, fee, cost: (q, q - 100.0)
+    try:
+        f = F()
+        f._tp_close = ga.Arm._tp_close
+        out = ga.Arm._ride_tp_watch(f, {"st": {"fee_bps": 0}}, {}, 1, 100, 4.0)
+        assert not out["hit"] and out["sl_delay_s"] == 2.0 and out["last_pct"] == 5.0
+        clock[0] = 0.0
+        quotes = iter([75, 105])
+        f.ride_sl_delay_s = 0.0
+        F._ride_tp_read = lambda self, info: {"slot": 1, "base": 1, "quote": next(quotes), "vq": 0}
+        out = ga.Arm._ride_tp_watch(f, {"st": {"fee_bps": 0}}, {}, 1, 100, 4.0)
+        assert out["hit"] and out["which"] == "sl"
+    finally:
+        ga.tp_value = orig
