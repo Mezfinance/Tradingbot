@@ -2,6 +2,10 @@
 
 Full dated status history of this repo, moved verbatim out of CLAUDE.md on 2026-11-28 to keep CLAUDE.md small. Newest entries first. Add detailed entries here; keep only a short summary in CLAUDE.md "Current state".
 
+## 2026-12-19 ~04:10 UTC: ride trailing stop (grad_arm md5 6c2daf66)
+
+Jerome picked the gradfilter exits2 best robust cell (hold 30 s, SL 15, trail 10). New GRAD_RIDE_TRAIL_PCT (default 0 = off) in `_ride_tp_watch`: each pool read (every 0.15 s, vaults + boost, pool fee) is compared with the peak of EARLIER reads; once that peak is above buy cost, a read at or below peak x (1 - trail) sells through the fan-out (exit 'trail'). SL is checked first, then TP, then trail, the same order as gradfilter.exit_rule. Start banner and RIDE HOLD log line print TRAIL. Tests: trail trips off the peak above cost; no trail when the peak never clears cost.
+
 ## 2026-12-19 ~04:55 UTC: rtscost fix (md5 c63341ae)
 
 Jerome's first `rtscost.py` run on the box crashed (`gradfilter` has no `window_rows`): the box keeps the old gradfilter.py while the fetch runs, the new one is `gradfilter.new`. rtscost now loads `gradfilter.new` from its own dir when the imported gradfilter lacks `window_rows`. Header that printed: 848 real migrations with full curve history over 10.0 d (85/day in the sample), credits per curve median 160 / p75 640 / p90 1,270 / p99 3,970 / max 9,430 / mean 493, uncapped 41,930/day. Scaled to all real migrations (~395/day from the events step) that is ~195k/day (~5.8M / 30 d) before the cap, start-SOL and push-only tail cuts, plus curves that reach the start and stall. The 3,000-credit per-curve cap trims only ~1-2% of curves (p99 3,970); coordinator set GRAD_RTS_DAY_CREDITS 100000 for the arm, which will likely bind late in each UTC day (rts unknown -> skip). Lower per-curve cap (~1,000-1,300 = p90) is the lever; rtscost's 'lost cap' column says what it costs in filter trades.

@@ -1091,3 +1091,39 @@ def test_rts_history_starts_only_near_completion(tmp_path, monkeypatch):
     assert not seen
     p.on_curve(10, curve, _curve_raw(10 ** 11, 84 * 10 ** 9))         # near completion
     assert len(seen) == 1 and seen[0] <= 3.0
+
+
+def _ride_trail_run(tmp_path, monkeypatch, quotes):
+    p, http, routes, mint, bal = _ride_armed(tmp_path, monkeypatch)
+    assert ga.RIDE_TRAIL_PCT == 0
+    p.ride_hold_s, p.ride_tp_pct, p.ride_sl_pct, p.ride_trail_pct, p.ride_tp_poll_s = 30.0, 0.0, 15.0, 10.0, 0.0
+    p._ride_cost = lambda bal0, acct: 1_000_000_000
+    reads = {"n": 0}
+
+    def rd(info):
+        q = quotes[min(reads["n"], len(quotes) - 1)]
+        reads["n"] += 1
+        return {"slot": 40 + reads["n"], "base": 10 ** 7, "quote": q, "vq": 0}
+    p._ride_tp_read = rd
+    clock = {"t": 0.0}
+    p.clock = lambda: clock["t"]
+    p.sleep = lambda s: clock.__setitem__("t", clock["t"] + 1.0)
+    curve = ga.curve_of(mint)
+    p.migs[curve] = {"t": 0.0, "slot": 11, "pos": 3, "payer": "B", "ms": 5, "by": "shred"}
+    p.handle({"slot": 9, "curve": curve, "raw": _curve_raw(10 ** 11, 84 * 10 ** 9)}, None)
+    return _rows(tmp_path, "garm_trade")[-1]
+
+
+def test_ride_trail_sells_off_the_peak(tmp_path, monkeypatch):
+    """12-19 Jerome: 10% trailing stop, armed once the bag is above cost, sells at the read that trips it."""
+    t = _ride_trail_run(tmp_path, monkeypatch, [26 * 10 ** 8, 40 * 10 ** 8, 38 * 10 ** 8, 33 * 10 ** 8, 33 * 10 ** 8])
+    tp = t["tp"]
+    assert t["exit"] == "trail" and tp["which"] == "trail" and tp["trail_pct"] == 10.0
+    assert tp["best_pct"] > 0 and (1 + tp["hit_pct"] / 100) <= (1 + tp["best_pct"] / 100) * 0.9
+    assert tp["hit_pct"] > -15
+
+
+def test_ride_trail_not_armed_below_cost(tmp_path, monkeypatch):
+    """Peak never above cost -> no trail exit (SL 15 or hold end decide)."""
+    t = _ride_trail_run(tmp_path, monkeypatch, [22 * 10 ** 8, 20 * 10 ** 8, 19 * 10 ** 8])
+    assert t["tp"]["best_pct"] <= 0 and t["exit"] != "trail"
