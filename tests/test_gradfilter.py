@@ -168,3 +168,20 @@ def test_fetch_pool_fake_rpc(tmp_path):
     assert f["dev_buy_sol"] > 0 and f["holders"] >= 7
     o = gf.outcome(rec, 1.0, 60, 20, 125, 0.004)
     assert o is not None and o["best_pct"] >= o["ride_pct"]
+
+
+def test_fetch_refetches_cut_off_history(tmp_path, monkeypatch):
+    rpc = FakeRPC()
+    d = tmp_path / "gf"
+    d.mkdir()
+    ev = {"curve": CURVE, "mint": MINT, "pool": POOL, "bt": rpc.mig_bt, "sig": "m", "slot": 9000, "seed_sol": 67.4,
+          "seed_tok": 2.069e8, "quote": gf.WSOL}
+    (d / "events.jsonl").write_text(json.dumps(ev) + "\n")
+    (d / "pools.jsonl").write_text(json.dumps({"pool": POOL, "reached_start": False, "curve_pages": 40}) + "\n")
+    monkeypatch.setattr(gf, "RPC", lambda *a, **k: rpc)
+    gf.main(["fetch", "--dir", str(d), "--partial-only", "--rps", "1000"])
+    rows = [json.loads(x) for x in (d / "pools.jsonl").read_text().splitlines()]
+    assert len(rows) == 2 and rows[-1]["reached_start"]
+    assert gf.latest_rows(rows)[POOL]["reached_start"]
+    gf.main(["fetch", "--dir", str(d), "--rps", "1000"])          # nothing left to fetch
+    assert len((d / "pools.jsonl").read_text().splitlines()) == 2

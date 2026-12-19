@@ -426,22 +426,26 @@ def cmd_fetch(a) -> None:
         # several successful migrate_v2 txs per pool (later ones are 'already migrated' no-ops): keep the OLDEST
         if is_real(r, a) and (r["pool"] not in evs or r["slot"] < evs[r["pool"]]["slot"]):
             evs[r["pool"]] = r
-    done = {r.get("pool") for r in read_jsonl(out)}
+    # a pool whose saved curve history stopped at a lower page cap is fetched again (the newest row wins)
+    last = latest_rows(read_jsonl(out))
+    done = {p for p, r in last.items() if r.get("reached_start") or (r.get("curve_pages") or 0) >= a.curve_pages}
+    partial = {p for p, r in last.items() if p not in done}
     bad_path = os.path.join(a.dir, "fetch_errors.jsonl")
     bad = {}
     for r in read_jsonl(bad_path):
         bad[r["pool"]] = bad.get(r["pool"], 0) + 1
     todo = [e for p, e in sorted(evs.items(), key=lambda kv: order_key(kv[0]))
-            if p not in done and bad.get(p, 0) < 3]
+            if p not in done and bad.get(p, 0) < 3 and (not a.partial_only or p in partial)]
     if a.probe:
         todo = todo[:a.probe]
-    print("real migrations %d, fetched %d, to fetch now %d, cap %d credits" % (len(evs), len(done), len(todo),
-                                                                                 a.max_credits), flush=True)
+    print("real migrations %d, fetched %d (+%d with cut-off curve history, refetched), to fetch now %d, cap %d "
+          "credits, curve pages <= %d" % (len(evs), len(done), len(partial), len(todo), a.max_credits, a.curve_pages),
+          flush=True)
     rpc = RPC(a.rps, a.max_credits)
     t0, n = time.time(), 0
     with open(out, "a") as fh, open(bad_path, "a") as fb:
         for ev in todo:
-            if rpc.credits + a.curve_pages * 10 + 150 > a.max_credits:
+            if rpc.credits + 600 > a.max_credits:
                 print("credit cap reached; rerun with a higher --max-credits to continue", flush=True)
                 break
             try:
@@ -613,9 +617,17 @@ def outcome(p: dict, S: float, hold: int, sl: float, fee_bps: float, fixed: floa
     return out
 
 
+def latest_rows(rows) -> dict:
+    out = {}
+    for r in rows:
+        if r.get("pool"):
+            out[r["pool"]] = r
+    return out
+
+
 def load(a):
     pools = []
-    for p in read_jsonl(os.path.join(a.dir, "pools.jsonl")):
+    for p in latest_rows(read_jsonl(os.path.join(a.dir, "pools.jsonl"))).values():
         f = features(p, a.cap)
         if f is None:
             continue
@@ -709,7 +721,7 @@ def fmt_rule(rule):
 
 def cmd_report(a) -> None:
     rows = load(a)
-    raw = list(read_jsonl(os.path.join(a.dir, "pools.jsonl")))
+    raw = list(latest_rows(read_jsonl(os.path.join(a.dir, "pools.jsonl"))).values())
     print("pump.fun graduations, pumps vs fades (gradfilter.py). Ride trade: last %g SOL of the curve, sell at "
           "+%d s after the migration or SL %g%% on reads; pool fee %g bps, fixed %.4f SOL" % (
               a.size, a.hold, a.sl, a.fee_bps, a.fixed))
@@ -823,7 +835,9 @@ def main(argv=None):
     ap.add_argument("--rps", type=float, default=8.0)
     ap.add_argument("--max-credits", type=int, default=300_000)
     ap.add_argument("--probe", type=int, default=0, help="fetch only the first N pools (cost / sanity check)")
-    ap.add_argument("--curve-pages", type=int, default=40, help="curve history pages of 100 (10 credits each)")
+    ap.add_argument("--curve-pages", type=int, default=1000,
+                    help="curve history pages of 100 (10 credits each); 1000 = full history in practice")
+    ap.add_argument("--partial-only", action="store_true", help="fetch only pools whose saved history was cut off")
     ap.add_argument("--seed-lo", type=float, default=50.0)
     ap.add_argument("--seed-hi", type=float, default=100.0)
     ap.add_argument("--tok-lo", type=float, default=1.9e8)

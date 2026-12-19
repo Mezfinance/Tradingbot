@@ -2,6 +2,11 @@
 
 Full dated status history of this repo, moved verbatim out of CLAUDE.md on 2026-11-28 to keep CLAUDE.md small. Newest entries first. Add detailed entries here; keep only a short summary in CLAUDE.md "Current state".
 
+## 2026-12-19 ~01:05 UTC: gradfilter full curve history (md5 17301d5a)
+
+- Probe 2 (382ff70a, 20 pools): 394 credits/pool, 6.7 s/pool, marks 19/19 on all; 8/20 busy curves still hit the 40-page cap (626-3,191 trades in 4,000 succeeded txs).
+- Jerome: 'let's not allow that, I want full history'. --curve-pages default 1000 (100k txs, a safety stop only), fetch refetches pools whose saved row was cut off at a lower cap (newest row per pool wins in fetch and report), `--partial-only` fetches only those (used first on the 8 probe pools to price the uncapped cost).
+
 ## 2026-12-19 ~01:00 UTC: gradfilter fixes after events + first probe pools (md5 382ff70a)
 
 - events (10 d): 12,515 migrate_v2 rows, 6,122 'real' but only 3,949 unique pools: successful later migrate_v2 calls on an already-migrated curve are no-ops (logged 'already migrated') and still list the withdraw authority; seed read from the pool's post balances passes the real filter. fetch kept the FIRST row per pool = the newest (file is desc), so a probe pool could carry a no-op's time; now keeps the lowest slot. ~395 real migrations/day.
