@@ -212,12 +212,22 @@ def test_window_covers_cap():
 def test_curve_credit_cap_and_day_budget(tmp_path):
     txs = _history()
     rpc = FakeRPC(txs, now=1000)
-    t = _tracker(tmp_path / "a", rpc, chunks=1, limit=1, max_credits=30)     # 3 pages of 10 credits, then stop
+    # 12-19: the count + estimate refuse a curve the cap can't finish BEFORE any full page (9tjdTi51 capped at
+    # 3,010 credits mid-load): est = count 10 + (10 pages + 1 partial per chunk) x 10 + 10 = 130
+    t = _tracker(tmp_path / "a", rpc, chunks=1, limit=1, max_credits=129)
     t.watch(CURVE, 1.0)
     _drain(t)
     v = t.value(CURVE)
-    assert v["rts_state"] == "capped" and v["rts"] is None and v["rts_credits"] == 30 and v["rts_trades"] == 2
+    assert v["rts_state"] == "capped" and v["rts"] is None and v["rts_pages"] == 0 and v["rts_credits"] == 10
     assert v["rts_txs"] == 10                                                 # counted first (10 credits)
+    ta = _tracker(tmp_path / "a2", FakeRPC(txs, now=1000), chunks=1, limit=1, max_credits=130)
+    ta.watch(CURVE, 1.0)
+    _drain(ta)
+    va = ta.value(CURVE)
+    assert va["rts_state"] == "ready" and va["rts_credits"] <= 130
+    # a full page of 250 bills 30 credits: the cap pays for 250 txs per 30, not 10 per credit
+    tb = _tracker(tmp_path / "a3", FakeRPC(txs, now=1000), chunks=1, limit=250, max_credits=3000)
+    assert (3000 * tb.limit) // (10 * -(-tb.limit // 100)) == 25000
     busy = [dict(tx, slot=tx["slot"] + k * 1000) for k in range(3) for tx in txs]   # 30 txs > 1 credit x 10
     rpc3 = FakeRPC(busy, now=10 ** 6)
     t3 = _tracker(tmp_path / "c", rpc3, chunks=1, limit=1, max_credits=1)

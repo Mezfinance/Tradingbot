@@ -391,7 +391,12 @@ class Tracker:
                 raise RuntimeError("no mint maps to this curve")
         # signatures only (10 credits per call of up to 1,000): the first slot, and with a per-curve cap the curve's
         # tx count first, so a curve too busy for the cap costs ~1% of its full history instead of the cap
-        allow = self.max_credits * 10 if self.max_credits else 0      # full txs the cap pays for (10 per 100)
+        # 12-19 (9tjdTi51 capped at 3,010 credits mid-load): the old bound was 10 full txs per credit, but a full page
+        # of LIMIT (250) txs bills 10 x ceil(250 / 100) = 30 credits (0.12 per tx; H7Y2 10,280 credits / ~85k txs),
+        # and the count calls + one partial last page per chunk come on top. A curve near the cap passed the count
+        # and then hit the cap with no rts. Now: txs the cap really pays for, and a full estimate before loading.
+        per_page = 10 * -(-self.limit // 100)
+        allow = max(1, (self.max_credits * self.limit) // per_page) if self.max_credits else 0
         d, n, tok = [], 0, None
         while True:
             o = {"transactionDetails": "signatures", "limit": 1000 if allow else 1, "filters": {"status": "succeeded"}}
@@ -414,6 +419,15 @@ class Tracker:
             if not allow or not page or not tok:
                 break
         h.txs = n if allow else None
+        if allow:
+            est = h.credits + (-(-n // self.limit) + self.nchunks) * per_page + 10
+            if est > self.max_credits:
+                with self.lock:
+                    h.state = "capped"
+                self.log("[grts] %s too busy: %d txs, est %d credits > cap %d, history not loaded" % (
+                    h.curve[:8], n, est, self.max_credits))
+                self.save(h)
+                return
         now = self.call("getSlot", [{"commitment": "processed"}])
         if not d or now is None:
             raise RuntimeError("no curve history")

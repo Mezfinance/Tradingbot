@@ -2,6 +2,18 @@
 
 Full dated status history of this repo, moved verbatim out of CLAUDE.md on 2026-11-28 to keep CLAUDE.md small. Newest entries first. Add detailed entries here; keep only a short summary in CLAUDE.md "Current state".
 
+## 2026-12-19 ~06:25 UTC: grad_rts credit pre-check (md5 92b0f737)
+
+Jerome's [grts] tail: 9tjdTi51 'history capped at 3010 credits (1162 trades, 375 wallets so far)'. Not a counting bug in the
+cap itself: a full getTransactionsForAddress page of LIMIT 250 txs bills 10 x ceil(250/100) = 30 credits (0.12 per tx, matches
+H7Y2 10,280 credits / ~85k txs), but the init count allowed max_credits x 10 = 30,000 txs, and the count calls plus one partial
+last page per chunk also land on the curve's credits. A curve with ~25-30k txs passed the count, spent the whole cap and ended
+with no rts. Now `_init` allows max(1, cap x limit / (10 x ceil(limit/100))) txs (25,000 at cap 3000) and, after the count,
+refuses a curve whose estimate (credits so far + (ceil(n/limit) + chunks) x per-page + 10) passes the cap before any full page.
+The mid-load cap stays as a backstop. Same tail also showed 'chunk failed: FileNotFoundError' lines; the log has no timestamps,
+so whether they predate the 18cfa6c1 restart is being checked on the box (18cfa6c1's save uses a per-pid/thread temp name, so it
+can't raise that error by itself). Tests: test_curve_credit_cap_and_day_budget updated.
+
 ## 2026-12-19 ~06:15 UTC: grad_rts save race (md5 18cfa6c1)
 - SCLAUDE rts_err = FileNotFoundError after 8 pages / 15.4 s, chunks 0/6; no ride row this session had rts_state ready. Cause: the 6 chunk workers saved the same curve's checkpoint through one shared '<curve>.json.tmp'; when two saved at once, the first os.replace moved the file and the second raised. Fix: snapshot under an RLock, one writer at a time, a temp name per thread; test with 6 threads x 200 saves (failed before the fix). Includes the 06:10 retry fix.
 
