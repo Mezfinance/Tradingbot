@@ -208,3 +208,17 @@ def test_windows_complete_vs_early(tmp_path, capsys):
     n1 = int(out.split("== X = 1 SOL: reachable ")[1].split()[0])
     n5 = int(out.split("== X = 5 SOL: reachable ")[1].split()[0])
     assert n5 >= n1
+
+
+def test_sizing(tmp_path, capsys):
+    rng = random.Random(5)
+    d = tmp_path / "gf"
+    d.mkdir()
+    with open(d / "pools.jsonl", "w") as fh:
+        for i in range(60):
+            fh.write(json.dumps(synth_pool(i, rng, i % 2 == 0)) + "\n")
+    gf.main(["sizing", "--dir", str(d), "--grid", "1:5:1", "--rts", "1"])
+    out = capsys.readouterr().out
+    assert "SOL/day peaks at cap" in out and "REGRESSION" in out
+    a, b, se = gf._ols([1, 2, 3, 4], [2, 4, 6, 8])
+    assert abs(a) < 1e-9 and abs(b - 2) < 1e-9

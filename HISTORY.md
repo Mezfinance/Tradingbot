@@ -2,6 +2,10 @@
 
 Full dated status history of this repo, moved verbatim out of CLAUDE.md on 2026-11-28 to keep CLAUDE.md small. Newest entries first. Add detailed entries here; keep only a short summary in CLAUDE.md "Current state".
 
+## 2026-12-19 ~03:05 UTC: gradfilter windows read + `sizing` (md5 16a4d86e)
+
+windows1 (564 pools, 10 d): truly reachable 1 SOL ride (no-big) -2.8% mean / -15.6% median; round_trip_share <= 0.30 flips it: COMPLETE +13.9% (1 SOL, n 25), +8.3% (2), +8.4% (3), +7.4% / +10.4% median 70% win (5 SOL, n 80, halves +4.2 / +10.1), +5.4% (10 SOL, n 108); rts > 0.30 negative at every cap. SOL/day (rts <= 0.30) 0.21 / 0.48 / 0.81 / 1.74 / 2.76 at caps 1/2/3/5/10, still rising. Next curve trade within 1 s of entry in 94-97% (bursts: landing first is the live risk). EARLY rows survivor-biased (+16.9% for all pools at X 10). Jerome asked for a regression on how much SOL to load: `sizing` (cap grid, SOL/day by half, marginal SOL/day per extra SOL, worst trade, OLS of ride % on size).
+
 ## 2026-12-19 ~03:00 UTC: gradfilter first look + `windows` (md5 07a0ddc8)
 
 First report (fetch ~1/3 done, 537 pools): all pools +11.3% mean at 60 s / SL 20, but the 53 pools with a >= 5 SOL buy in the migration slot carry it (+82%); our class (no big buy) +2.3% mean / +4.9% median. Hold: +5 min about the same, +10 min median -6..-13%, +30/+60 min -91/-94%. Within the no-big class (`--no-big-only`): round_trip_share (share of curve wallets that both bought and sold) <= ~0.24-0.30 = lowest fifth +11.9% / +12.7% median, both halves, rules tested out of sample +13.6..15.1% (early->late, base +4.3) and +11.4% (late->early, base +0.3); dev bought >= 15 SOL second; buyers_300 199-371 fades (-12% mean both halves). Shuffled control +10..14 pts on train. 323 of 470 completions: the final buy jumped past the 1 SOL window (unreachable for the ride).
