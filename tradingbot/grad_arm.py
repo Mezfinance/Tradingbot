@@ -157,6 +157,15 @@ RIDE_MIN_SOL = 0.05           # 12-17: skip dust ride completions (fees > any ga
 RIDE_SENDER_TIP = 5_000        # lamports, Helius Sender swqos_only minimum
 RIDE_BUY_RESEND_S = 3.0        # ride curve buy resent to staked + Sender every 50 ms until it lands or this long
 WATCH_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "grad-watched.txt")
+# 12-19 Jerome (DexScreener 99% curves missing from our card): Helius pushes a curve only when it CHANGES, so a curve
+# idle inside the window since grad_arm started was never seen (and rts never loaded before its wake-up buy). The
+# sweep reads every curve in the window with getProgramAccounts (same filters as the WS) at start and every
+# GRAD_SWEEP_S, seeds cstate / grad-watched.txt / prep / rts for open SOL curves; it never queues a decide (a trade
+# still needs a real push), so a swept curve fires only on its next trade, with rts already loaded. getProgramAccountsV2
+# (paged) with complete == 0 added: byte29 0 alone matches every completed curve (Helius refused plain gPA, 10M+).
+SWEEP_S = 300.0               # GRAD_SWEEP_S (0 = off)
+SWEEP_MAX = 2000              # GRAD_SWEEP_MAX: seed at most this many curves per sweep, closest to completion first
+MAX_CURVE_SOL = 200.0         # GRAD_SWEEP_MAX_CURVE_SOL: > this SOL at completion = non-standard curve, not seeded
 
 
 BUNDLE_TX_NAMES = {2: ("crank", "buy"), 3: ("curve", "crank", "buy")}
@@ -581,6 +590,8 @@ class Arm(gp.GradProbe):
         self.ride_max_rts = 0.0          # GRAD_RIDE_MAX_RTS: 0 = log only; > 0 = skip ride fires with rts above it
         self.rts_start_sol = 99.0         # GRAD_RTS_START_SOL: history load starts at <= this many SOL left
         self.rts_unknown = "skip"        # GRAD_RIDE_RTS_UNKNOWN: gate on and rts not ready -> skip | fire
+        self.sweep_max, self.sweep_max_curve_sol, self.sweep_last = SWEEP_MAX, MAX_CURVE_SOL, None
+        self.sweep_max_pages = 50             # GRAD_SWEEP_MAX_PAGES per byte29 filter
         return self
 
     # websocket thread: queue only (+ remember the curve's state for the shred trigger, queue a prep-ahead)
@@ -601,6 +612,124 @@ class Arm(gp.GradProbe):
                 self.prep_pending.add(curve)
                 self.prep_q.put((curve, raw))
         self.q.put((t, {"slot": slot, "curve": curve, "raw": raw}))
+
+    # -- 12-19 sweep: curves idle inside the window (never pushed) ---------------------------------------------
+    def seed_curve(self, slot, curve, raw, t=None, rts_sol=None):
+        """One swept curve: -> 'new' (first time in cstate) | 'refresh' | a skip reason. Never queues a decide."""
+        t = self.clock() if t is None else t
+        c = gc.parse_curve(raw)
+        if not c:
+            return "unparsed"
+        if c["complete"]:
+            return "complete"
+        if c["real_token"] <= 0:
+            return "empty"
+        if c.get("quote_mint", gc.WSOL) != gc.WSOL:
+            return "quote not SOL"
+        rem = gc.complete_cost(c, CURVE_FEE_BPS)["with_fee"] / 1e9
+        total = c["real_quote"] / 1e9 + rem
+        if total < self.min_curve_sol:
+            return "small"
+        if total > self.sweep_max_curve_sol:
+            return "non-standard"
+        old = self.cstate.get(curve)
+        if old is None or (slot or 0) >= (old[0] or 0):
+            self.cstate[curve] = (slot, c, t, raw)
+        else:            # a newer WS push is already held: keep it, only mark the curve as still in the window
+            self.cstate[curve] = (old[0], old[1], t, old[3])
+            c = old[1]
+            if c["complete"]:
+                return "refresh"
+            rem = gc.complete_cost(c, CURVE_FEE_BPS)["with_fee"] / 1e9
+        self.first_seen.setdefault(curve, slot)
+        rts_sol = self.rts_start_sol if rts_sol is None else rts_sol
+        if self.rts is not None and rem <= rts_sol:
+            self.rts.watch(curve, rem)
+        if (curve not in self.curves and curve not in self.prep_pending and rem <= self.prep_sol):
+            self.prep_pending.add(curve)
+            self.prep_q.put((curve, raw))
+        return "new" if old is None else "refresh"
+
+    def sweep_once(self, nb, post=None, url=None, rts_sol=None):
+        """getProgramAccounts with the WS filters (byte29 0..nb-1); seed open SOL curves. -> stats dict."""
+        post = post or self.http.post
+        url = url or self.rpc_url
+        t0 = self.clock()
+        disc = cp.b58encode(gcv.CURVE_DISC)
+        got, calls, errors = [], 0, 0
+        for i in range(int(nb)):
+            # byte29 0 alone also matches every COMPLETED curve (real_token 0, millions; Helius refuses the call):
+            # complete == 0 (byte 48) keeps it small; getProgramAccountsV2 pages of up to 10,000.
+            filt = [{"memcmp": {"offset": 0, "bytes": disc}},
+                    {"memcmp": {"offset": 29, "bytes": cp.b58encode(bytes([i, 0, 0]))}},
+                    {"memcmp": {"offset": 48, "bytes": cp.b58encode(bytes([0]))}}]
+            pkey, pages = None, 0
+            while True:
+                cfg = {"encoding": "base64", "filters": filt, "withContext": True, "commitment": "processed",
+                       "limit": 10000}
+                if pkey:
+                    cfg["paginationKey"] = pkey
+                calls += 1
+                pages += 1
+                try:
+                    r = post(url, {"jsonrpc": "2.0", "id": 1, "method": "getProgramAccountsV2", "params": [gc.PUMP, cfg]})
+                except Exception as e:     # noqa: BLE001
+                    errors += 1
+                    self.log("[garm] sweep byte29 %d failed: %r" % (i, e))
+                    break
+                if not isinstance(r, dict) or "error" in r:
+                    errors += 1
+                    self.log("[garm] sweep byte29 %d error: %s" % (
+                        i, str(r.get("error") if isinstance(r, dict) else r)[:200]))
+                    break
+                res = r.get("result") or {}
+                slot = (res.get("context") or {}).get("slot")
+                val = res.get("value") if "value" in res else res
+                for a in (val or {}).get("accounts") or []:
+                    try:
+                        d = a["account"]["data"]
+                        got.append((slot, a["pubkey"], base64.b64decode(d[0] if isinstance(d, list) else d)))
+                    except (KeyError, TypeError, ValueError):
+                        pass
+                pkey = (val or {}).get("paginationKey")
+                if not pkey or pages >= self.sweep_max_pages:
+                    break
+
+        def rem_of(raw):
+            c = gc.parse_curve(raw)
+            if not c or c["complete"] or c["real_token"] <= 0:
+                return 1e9
+            return gc.complete_cost(c, CURVE_FEE_BPS)["with_fee"] / 1e9
+        got.sort(key=lambda g: rem_of(g[2]))
+        st = Counter()
+        t = self.clock()
+        for n, (slot, curve, raw) in enumerate(got):
+            if n >= self.sweep_max:
+                st["over GRAD_SWEEP_MAX"] += 1
+                continue
+            st[self.seed_curve(slot, curve, raw, t=t, rts_sol=rts_sol)] += 1
+        out = {"in_window": len(got), "calls": calls, "errors": errors, "s": round(self.clock() - t0, 1)}
+        out.update(st)
+        return out
+
+    def sweep_loop(self, nb, every, stop=None, rts_sol=None):  # pragma: no cover - box I/O
+        first = True
+        while stop is None or not stop.is_set():
+            try:
+                r = self.sweep_once(nb, rts_sol=rts_sol)
+                self.sweep_last = r
+                self.log("[garm] sweep%s: %d curves in window | seeded new %d (idle, never pushed) refreshed %d | "
+                         "skipped %s | %d calls %d errors %.1f s" % (
+                             " (start)" if first else "", r["in_window"], r.get("new", 0), r.get("refresh", 0),
+                             ", ".join("%s %d" % (k, v) for k, v in sorted(r.items())
+                                       if k not in ("in_window", "calls", "errors", "s", "new", "refresh")) or "none",
+                             r["calls"], r["errors"], r["s"]))
+            except Exception as e:     # noqa: BLE001
+                self.log("[garm] sweep failed: %r" % (e,))
+            first = False
+            t_end = time.time() + every
+            while time.time() < t_end and not (stop and stop.is_set()):
+                time.sleep(1.0)
 
     # -- shred trigger ------------------------------------------------------------------------------------------
     def prep_worker(self, stop=None):
@@ -2289,6 +2418,19 @@ def run(fire, out, log=print, stop=None):  # pragma: no cover - box I/O
             "to >= %d" % (p.complete_max_sol, win, near_byte29_for(p.complete_max_sol + 1.0)))
     if p.rts is not None:
         p.rts.start()
+    sweep_s = _env("GRAD_SWEEP_S", SWEEP_S, float)
+    p.sweep_max = _env("GRAD_SWEEP_MAX", SWEEP_MAX, int)
+    p.sweep_max_curve_sol = _env("GRAD_SWEEP_MAX_CURVE_SOL", MAX_CURVE_SOL, float)
+    p.sweep_max_pages = _env("GRAD_SWEEP_MAX_PAGES", 50, int)
+    sweep_rts = _env("GRAD_SWEEP_RTS_SOL", p.rts_start_sol, float)
+    if sweep_s > 0:
+        log("[garm] SWEEP: every curve in the window read at start + every %.0f s (idle curves never get a WS push) | "
+            "seed max %d | rts preload <= %.1f SOL left (GRAD_SWEEP_RTS_SOL) | no trade without a real push" % (
+                sweep_s, p.sweep_max, sweep_rts))
+        threading.Thread(target=p.sweep_loop, args=(nb, sweep_s, stop, sweep_rts), daemon=True,
+                         name="garm-sweep").start()
+    else:
+        log("[garm] sweep OFF (GRAD_SWEEP_S=0): idle curves are seen only on their next trade")
     n, t_sum, t_w = 0, time.time(), 0.0
     while not (stop and stop.is_set()):
         try:

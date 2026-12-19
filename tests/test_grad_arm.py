@@ -1140,3 +1140,46 @@ def test_ride_poll_check_rows(tmp_path, monkeypatch):
     lines = []
     ga.pollcheck_cli(str(tmp_path / "a.jsonl"), out=lines.append)
     assert lines[0].startswith("POLL CHECK: 1") and "gap p95" in lines[1]
+
+
+def test_sweep_seeds_idle_curves_without_a_decide(tmp_path, monkeypatch):
+    """12-19 Jerome: curves idle inside the window never get a WS push; the sweep seeds cstate / watched / rts / prep
+    from getProgramAccounts, keeps a newer push, skips junk, and never queues a decide (no trade without a push)."""
+    p, http, routes, mint = _arm_split(tmp_path, monkeypatch)
+    seen = []
+    p.rts = types.SimpleNamespace(watch=lambda c, r: seen.append(c))
+    p.rts_start_sol = 3.0
+    near, far, small, done, pushed = (http.new_curve() for _ in range(5))
+    accs = {near: _curve_raw(10 ** 11, 84 * 10 ** 9), far: _curve_raw(2 * 10 ** 13, 70 * 10 ** 9),
+            small: _curve_raw(10 ** 11, 10 * 10 ** 9), done: _curve_raw(0, 85 * 10 ** 9, complete=True),
+            pushed: _curve_raw(10 ** 12, 83 * 10 ** 9)}
+    p.on_curve(500, pushed, _curve_raw(10 ** 11, 84 * 10 ** 9))      # newer push than the sweep's slot 400
+    while not p.q.empty():
+        p.q.get_nowait()
+    calls = []
+
+    def post(url, payload, headers=None):
+        assert payload["method"] == "getProgramAccountsV2"
+        calls.append(payload)
+        f = payload["params"][1]["filters"]
+        b29 = f[1]["memcmp"]["bytes"]
+        assert f[2]["memcmp"] == {"offset": 48, "bytes": cp.b58encode(bytes([0]))}
+        val = [{"pubkey": k, "account": {"data": [base64.b64encode(v).decode(), "base64"]}}
+               for k, v in accs.items() if cp.b58encode(v[29:32]) == b29 and v[48] == 0]
+        page = payload["params"][1].get("paginationKey")
+        if b29 == "111" and page is None:          # byte29 0: two pages
+            return {"result": {"context": {"slot": 400}, "value": {"accounts": val[:1], "paginationKey": "p2"}}}
+        if page == "p2":
+            val = val[1:]
+        return {"result": {"context": {"slot": 400}, "value": {"accounts": val, "paginationKey": None}}}
+    p.min_curve_sol = 60.0
+    r = p.sweep_once(24, post=post, url="x")
+    assert len(calls) == 25 and r["in_window"] == 4 and r["errors"] == 0
+    assert r["new"] == 2 and r["refresh"] == 1 and r["small"] == 1
+    assert near in p.cstate and far in p.cstate and small not in p.cstate and done not in p.cstate
+    assert p.cstate[pushed][0] == 500 and p.cstate[pushed][1]["real_token"] == 10 ** 11   # push kept
+    assert near in seen and pushed in seen and far not in seen      # rts only within GRAD_SWEEP_RTS_SOL
+    assert near in p.prep_pending and far not in p.prep_pending
+    assert p.q.empty()                                              # no decide from a sweep
+    p.write_watched(str(tmp_path / "w.txt"))
+    assert set(open(tmp_path / "w.txt").read().split()) == {near, far, pushed}

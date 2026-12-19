@@ -2,6 +2,12 @@
 
 Full dated status history of this repo, moved verbatim out of CLAUDE.md on 2026-11-28 to keep CLAUDE.md small. Newest entries first. Add detailed entries here; keep only a short summary in CLAUDE.md "Current state".
 
+## 2026-12-19 ~09:00 UTC: grad_arm sweeps idle curves in the window
+
+Jerome approved the sweep ('that's the way, as there may be one that's about to tip over the edge on load'). His gradsweep run (0dfadebb) died at byte29 0: Helius 'Too many accounts requested (10000001 pubkeys), use getProgramAccountsV2'. Cause: byte29 0 = real_token < 2^40 also matches every COMPLETED curve (real_token 0), millions of accounts. Fix in both: filter complete == 0 (byte 48) and page with getProgramAccountsV2 (limit 10,000, paginationKey; page cap 50 per filter).
+- grad_arm md5 df36f8c6: `sweep_once(nb)` reads the window (24 filters, withContext slot), sorts by SOL left, `seed_curve` keeps open curves with SOL quote and 60..200 SOL at completion: new -> cstate (so grad-watched.txt / the card / shred handling see it), a newer WS push is kept (only its age refreshed, so idle-but-still-in-window curves are not dropped after 30 min), rts.watch when <= GRAD_SWEEP_RTS_SOL (default = rts start, max(GRAD_RTS_START_SOL, cap + 0.5)), prep-ahead when <= GRAD_PREP_SOL. A sweep NEVER queues a decide: a curve fires only on its next real push (its wake-up buy), with rts already loaded instead of 'unknown -> skip'. Env GRAD_SWEEP_S 300 (0 off), GRAD_SWEEP_MAX 2000, GRAD_SWEEP_MAX_CURVE_SOL 200, GRAD_SWEEP_MAX_PAGES 50. Log '[garm] SWEEP: ...' at start, '[garm] sweep (start): N curves in window | seeded new X ... skipped ...' per sweep. rts credits for preloaded idle curves count against GRAD_RTS_DAY_CREDITS (watch the minute line). Test test_sweep_seeds_idle_curves_without_a_decide.
+- gradsweep md5 3a6fc12f: same filters / paging, prints pages per filter and calls.
+
 ## 2026-12-19 ~08:45 UTC: why DexScreener's near-graduation curves aren't on the grad card
 
 - DexScreener sorted by progress (Trending 6H): Grotlings 99.17%, BAWK 98.89%, LMBO 95.27% (OGDOGE quote), Forklift 92.56%, KURO 90.49%, BAWKPAD 90.38%, Quinn 89.35%, QED 87.07% ... Our card: 2 new curves at 0.5-0.8%.
