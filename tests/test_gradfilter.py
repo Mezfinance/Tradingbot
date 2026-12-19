@@ -300,12 +300,18 @@ def test_copycat(tmp_path, capsys):
             fe.write(json.dumps({"pool": "X" + p["pool"], "mint": "X" + p["mint"], "slot": 1, "bt": p["mig_bt"] + 300,
                                  "quote": gf.WSOL, "seed_sol": 80.0, "seed_tok": 2.0e8}) + "\n")
             fn.write(json.dumps({"mint": "X" + p["mint"], "name": "santana", "symbol": "SANTA"}) + "\n")
+        # twins graduate 5 min AFTER ours: created 1 h before ours -> live twin; nothing in the past windows
+    with open(d / "created.jsonl", "w") as fc:
+        for p in pools[::10]:
+            fc.write(json.dumps({"mint": "X" + p["mint"], "created_bt": p["mig_bt"] - 3600}) + "\n")
     gf.main(["copycat", "--dir", str(d), "--caps", "3", "--rts", "1", "--hold", "30", "--sl", "15", "--sl-delay", "2",
              "--trail", "10", "--copy-windows", "1,10"])
     out = capsys.readouterr().out
-    assert "COPYCAT" in out and "+-10 min:" in out and "santana" in out
-    i1 = out.index("+-1 min:")
-    assert "copycat                n   0" in out[i1:out.index("+-10 min:")]
+    assert "COPYCAT" in out and "past-only 10 min:" in out and "santana" in out
+    i1 = out.index("past-only 1 min:")
+    assert "copycat                n   0" in out[i1:out.index("past 1 min OR live")]
+    il = out.index("live twin (open")
+    assert "copycat                n   0" not in out[il:out.index("past-only 1 min:")]
 
 
 def test_rtscost(tmp_path, capsys):

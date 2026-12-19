@@ -1548,6 +1548,47 @@ def cmd_names(a) -> None:
                 fh.write(json.dumps({"mint": m, "name": nm, "symbol": sy}) + "\n")
             fh.flush()
             print("  %d / %d mints, credits %d" % (min(i + 1000, len(mints)), len(mints), rpc.credits), flush=True)
+    print("names done, credits used %d" % rpc.credits, flush=True)
+    created_pass(a, rpc)
+
+
+def twin_keys(names: dict, mint: str) -> set:
+    nm, sy = names.get(mint, ("", ""))
+    return {k for k in {("n", nm), ("s", sy)} if k[1]}
+
+
+def created_pass(a, rpc) -> None:
+    """Curve creation time of every real-migration mint sharing a name or ticker with a fetched pool (the copycat
+    'live twin' test needs it) -> d/created.jsonl, one getTransactionsForAddress (mint, oldest first, 1 sig) per
+    mint, counted as 10 credits. Fetched pools carry created_bt already. Resumable."""
+    names = {r["mint"]: (norm_name(r.get("name")), norm_name(r.get("symbol"))) for r in
+             read_jsonl(os.path.join(a.dir, "names.jsonl"))}
+    out = os.path.join(a.dir, "created.jsonl")
+    have = {r["mint"] for r in read_jsonl(out)}
+    fetched = {p["mint"]: p for p in latest_rows(read_jsonl(os.path.join(a.dir, "pools.jsonl"))).values()}
+    keys = set()
+    for m in fetched:
+        keys |= twin_keys(names, m)
+    real = {r["mint"] for r in read_jsonl(os.path.join(a.dir, "events.jsonl")) if is_real(r, a)}
+    want = sorted(m for m in real if m not in have and not (fetched.get(m) or {}).get("created_bt")
+                  and twin_keys(names, m) & keys)
+    print("twin mints without a creation time: %d -> ~%d credits" % (len(want), len(want) * 10), flush=True)
+    with open(out, "a") as fh:
+        for i, m in enumerate(want):
+            try:
+                res = rpc.call("getTransactionsForAddress", [m, {"transactionDetails": "signatures", "limit": 1,
+                                                                  "sortOrder": "asc"}], 10)
+            except CapReached:
+                print("credit cap reached, rerun with a bigger --max-credits", flush=True)
+                break
+            if res is None:
+                continue
+            data = res.get("data") if isinstance(res, dict) else res
+            bt = (data or [{}])[0].get("blockTime") if data else None
+            fh.write(json.dumps({"mint": m, "created_bt": bt}) + "\n")
+            fh.flush()
+            if (i + 1) % 100 == 0:
+                print("  %d / %d, credits %d" % (i + 1, len(want), rpc.credits), flush=True)
     print("done, credits used %d" % rpc.credits)
 
 
@@ -1598,7 +1639,7 @@ def cmd_copycat(a) -> None:
     named = sum(1 for e in evs.values() if any(names.get(e["mint"], ("", ""))))
     print("COPYCAT: ride COMPLETE, no-big, rts <= %.2f, hold %d s, SL %s (from %g s), TP %s, trail %s. Look-up "
           "universe %d real migrations, %d with a name or ticker. Copycat = another mint with the same name OR ticker "
-          "graduated within +-X min.\n" % (a.rts, a.hold, a.sl or "off", a.sl_delay, a.tp or "off", a.trail or "off",
+          "graduated near ours.\n" % (a.rts, a.hold, a.sl or "off", a.sl_delay, a.tp or "off", a.trail or "off",
                                            len(evs), named))
 
     def stats(rows, label):
@@ -1612,33 +1653,66 @@ def cmd_copycat(a) -> None:
                 "(n %d)" % (label, len(rows), statistics.mean(pc), statistics.median(pc),
                             100 * sum(1 for v in pc if v > 0) / len(pc), statistics.mean(v for _p, _S, v in rows),
                             sum(v for _p, _S, v in rows), f(h1), len(h1), f(h2), len(h2)))
+    created = {r["mint"]: r.get("created_bt") for r in read_jsonl(os.path.join(a.dir, "created.jsonl"))}
+    for p in latest_rows(read_jsonl(os.path.join(a.dir, "pools.jsonl"))).values():
+        if p.get("created_bt"):
+            created[p["mint"]] = p["created_bt"]
     wins = [float(x) for x in a.copy_windows.split(",")]
+
+    def twins_of(p):
+        """-> (past twins by window, live twins, live twins with unknown creation). Reference time = our
+        migration (our buy is seconds before it). Past = graduated in the X min before; live = created before
+        and graduated after (still an open curve when we fire)."""
+        past = {X: set() for X in wins}
+        live, unk = set(), set()
+        t = p["mig_bt"]
+        for k in twin_keys(names, p["mint"]):
+            for bt, m in by_key.get(k, []):
+                if m == p["mint"]:
+                    continue
+                for X in wins:
+                    if t - X * 60 <= bt < t:
+                        past[X].add(m)
+                if bt > t:
+                    c = created.get(m)
+                    if c is None:
+                        unk.add(m)
+                    elif c < t:
+                        live.add(m)
+        return past, live, unk
+
+    print("Past = twin graduated in the X min BEFORE our migration (live can see it). Live twin = twin curve "
+          "created before our migration and graduated after it (open at fire time; twins that never graduated "
+          "are not in the data, so this undercounts). Creation times known for %d mints (run `names` to fill).\n"
+          % len(created))
     for cap in [float(x) for x in a.caps.split(",")]:
         rows = ride_trades(raw, cap, a)
-        print("== CAP %.1f SOL: %d trades (no name for %d)" % (
-            cap, len(rows), sum(1 for p, _S, _v in rows if not any(names.get(p["mint"], ("", ""))))))
+        tw = [(p, S, v, twins_of(p)) for p, S, v in rows]
+        print("== CAP %.1f SOL: %d trades (no name for %d, live-twin check missing a creation time for %d)" % (
+            cap, len(rows), sum(1 for p, _S, _v in rows if not any(names.get(p["mint"], ("", "")))),
+            sum(1 for *_x, t in tw if t[2])))
         print(stats(rows, "all"))
+        print("  live twin (open curve with the same name / ticker at fire time):")
+        print(stats([(p, S, v) for p, S, v, t in tw if t[1]], "copycat"))
+        print(stats([(p, S, v) for p, S, v, t in tw if not t[1]], "rest of book"))
         for X in wins:
-            cc, rest, detail = [], [], []
-            for p, S, v in rows:
+            print("  past-only %g min:" % X)
+            print(stats([(p, S, v) for p, S, v, t in tw if t[0][X]], "copycat"))
+            print(stats([(p, S, v) for p, S, v, t in tw if not t[0][X]], "rest of book"))
+            print("  past %g min OR live twin:" % X)
+            print(stats([(p, S, v) for p, S, v, t in tw if t[0][X] or t[1]], "copycat"))
+            print(stats([(p, S, v) for p, S, v, t in tw if not (t[0][X] or t[1])], "rest of book"))
+        X = wins[-1]
+        det = [(p, S, v, t) for p, S, v, t in tw if t[0][X] or t[1]]
+        if det:
+            print("  trades flagged (past %g min or live):" % X)
+            for p, S, v, t in sorted(det, key=lambda d: d[0]["mig_bt"]):
                 nm, sy = names.get(p["mint"], ("", ""))
-                twins = set()
-                for k in {("n", nm), ("s", sy)}:
-                    if k[1]:
-                        twins |= {m for bt, m in by_key.get(k, []) if m != p["mint"] and
-                                  abs(bt - p["mig_bt"]) <= X * 60}
-                (cc if twins else rest).append((p, S, v))
-                if twins:
-                    detail.append((p, S, v, len(twins), nm or sy))
-            print("  +-%g min:" % X)
-            print(stats(cc, "copycat"))
-            print(stats(rest, "rest of book"))
-            if X == wins[-1] and detail:
-                for p, S, v, k, nm in sorted(detail, key=lambda d: d[0]["mig_bt"]):
-                    print("      %s %s %-16s twins %d  %+6.1f%%" % (
-                        time.strftime("%m-%d %H:%M", time.gmtime(p["mig_bt"])), p["mint"][:8], nm[:16], k,
-                        v / S * 100))
+                print("      %s %s %-16s past %d live %d  %+6.1f%%" % (
+                    time.strftime("%m-%d %H:%M", time.gmtime(p["mig_bt"])), p["mint"][:8], (nm or sy)[:16],
+                    len(t[0][X]), len(t[1]), v / S * 100))
         print()
+
 
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
