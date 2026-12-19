@@ -200,7 +200,8 @@ class Tracker:
         self.threads, self.nchunks, self.limit, self.tail_s, self.tail_sol = threads, chunks, limit, tail_s, tail_sol
         self.path, self.active, self.clock, self.sleep = path, active or (lambda c: True), clock, sleep
         self.h: dict[str, Hist] = {}
-        self.lock = threading.Lock()
+        self.lock = threading.RLock()     # re-entrant: save() snapshots under it, also from code that holds it
+        self._save_lock = threading.Lock()
         self.cv = threading.Condition(self.lock)
         self.heap: list = []
         self.seq = itertools.count()
@@ -252,10 +253,16 @@ class Tracker:
         return os.path.join(self.path, curve + ".json")
 
     def save(self, h):
-        tmp = self._file(h.curve) + ".tmp"
-        with open(tmp, "w") as f:
-            json.dump(h.to_json(), f, separators=(",", ":"))
-        os.replace(tmp, self._file(h.curve))
+        """12-19 (SCLAUDE 'history error' FileNotFoundError): worker threads saved the same curve at once through ONE
+        .tmp name, so one os.replace moved the other's file away. Now: snapshot under the lock, one writer at a time,
+        a temp name per thread."""
+        with self.lock:
+            data = json.dumps(h.to_json(), separators=(",", ":"))
+        with self._save_lock:
+            tmp = "%s.%d.%d.tmp" % (self._file(h.curve), os.getpid(), threading.get_ident())
+            with open(tmp, "w") as f:
+                f.write(data)
+            os.replace(tmp, self._file(h.curve))
 
     # -- scheduling --------------------------------------------------------------------------------------------
     def _push(self, curve, step):

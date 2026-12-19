@@ -2,6 +2,9 @@
 
 Full dated status history of this repo, moved verbatim out of CLAUDE.md on 2026-11-28 to keep CLAUDE.md small. Newest entries first. Add detailed entries here; keep only a short summary in CLAUDE.md "Current state".
 
+## 2026-12-19 ~06:15 UTC: grad_rts save race (md5 18cfa6c1)
+- SCLAUDE rts_err = FileNotFoundError after 8 pages / 15.4 s, chunks 0/6; no ride row this session had rts_state ready. Cause: the 6 chunk workers saved the same curve's checkpoint through one shared '<curve>.json.tmp'; when two saved at once, the first os.replace moved the file and the second raised. Fix: snapshot under an RLock, one writer at a time, a temp name per thread; test with 6 threads x 200 saves (failed before the fix). Includes the 06:10 retry fix.
+
 ## 2026-12-19 ~06:10 UTC: two missed completions (grad_rts md5 e7ba43dd, grad_watch md5 88e38f5f)
 - DJkYXKvn (kling4.5, 05:55:20): not a miss. The curve's last successful txs were a 13.2 SOL Jupiter-routed buy + a 27.9 SOL BuyExactQuoteInV3 in slot 483293160, then 9C4n's MigrateV2 at 165: the final buys jumped past the 1.5 SOL window. But grad_watch verify called it 'pool_older': the pool's oldest signature was a 0.3 SOL pump v3 curve buy at 05:44:15 (program haqqqMGN router) that LISTS the not-yet-created pool address. Fix: the migration = the tx where the pool account's lamports go 0 -> > 0 (tried first at the observed slot, then oldest first, 12 tries); class create_unseen when not found. Needs a dip-runner restart to load (Jerome's call); gradmiss reads verify rows, so earlier rows keep the old class.
 - SCLAUDE (6gJUpPPr, 06:05:12): skip 'rts unknown (history error'. grad_rts never retried an errored history while the sniper ran. Now the next WS push >= 2 s later resumes it (up to 5 times); the root error itself is read from the row's rts_err (pending Jerome's output).

@@ -163,6 +163,27 @@ def test_errored_history_is_retried(tmp_path):
     assert v["rts_state"] == "ready" and v["rts_trades"] == 10 and abs(v["rts"] - 2 / 6) < 1e-3
 
 
+def test_concurrent_saves_do_not_collide(tmp_path):
+    """12-19 SCLAUDE: parallel chunk workers saving one curve raced on a shared .tmp -> FileNotFoundError."""
+    import threading
+    rpc = FakeRPC(_history(), now=1000)
+    t = _tracker(tmp_path, rpc)
+    h = grts.Hist(CURVE, MINT)
+    errs = []
+
+    def go():
+        for _ in range(200):
+            try:
+                t.save(h)
+            except Exception as e:   # noqa: BLE001
+                errs.append(e)
+    th = [threading.Thread(target=go) for _ in range(6)]
+    [x.start() for x in th]
+    [x.join() for x in th]
+    assert not errs and os.path.exists(os.path.join(str(tmp_path), CURVE + ".json"))
+    assert not [f for f in os.listdir(str(tmp_path)) if f.endswith(".tmp")]
+
+
 def test_rts_gate():
     class R:
         def __init__(self, v):
