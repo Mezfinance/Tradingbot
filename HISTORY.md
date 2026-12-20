@@ -3,6 +3,10 @@
 Full dated status history of this repo, moved verbatim out of CLAUDE.md on 2026-11-28 to keep CLAUDE.md small. Newest entries first. Add detailed entries here; keep only a short summary in CLAUDE.md "Current state".
 
 
+## 2026-12-20 ~20:45 UTC Grad sniper: no-bag replay
+
+Jerome asked what the no-bag ride fires (8 lost to 38nrHYJx, 2 to Jito bundles in diag1) would have made had we landed. `deploy/box-patches/gradlanded.py` (md5 9e68e7ec) reads each fire's curve from the fire time to the bot's migrate_v2, the pool's successful txs to +65 s and the pool boost, prices our bag the gradfilter way (bag = tokens the last rem_sol SOL of a standard curve buy, vault + boost, 125 bps pool fee) and walks the live exit (hold 30 s, SL 15% from +2 s, trail 10%, fixed 0.004 SOL); times are pool blockTimes from the migration tx (live sees the migration ~0.4-1 s later). Landed trades in the same window get the same model next to their real true_net_sol, so the model error is visible. Checkpointed per curve. Results pending.
+
 ## 2026-12-20 ~20:30 UTC Grad sniper: diag1 + shred signal with WS price
 
 Jerome (20:07 UTC): overnight 1 win, 4 losses, a curve not complete, 'a tonne of no bags'; 'diagnostic on everything'. diag1 (gradpm + gradnobag --slot + gradsellers, 9 h, cap 4.0 WS-only):
