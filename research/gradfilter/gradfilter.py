@@ -1737,9 +1737,168 @@ def cmd_copycat(a) -> None:
         print()
 
 
+def rug_feats(p: dict, cap: float, watch: float):
+    """Jerome's 12-20 rug signs at the ride entry (first trade leaving <= cap SOL): the buy that brought the curve
+    into the watch window (from how far out, to how much left, SOL it took), holders, trades / buyers in the last
+    60 s, time since the previous trade."""
+    tr = p["trades"]
+    left = [REAL_END - real_sol_from_ata(r[5]) for r in tr]
+    i = next((k for k, v in enumerate(left) if v <= cap), None)
+    j = next((k for k, v in enumerate(left) if v <= watch), None)
+    if i is None or j is None:
+        return None
+    f = features(p, cap) or {}
+    frm = left[j - 1] if j > 0 else REAL_END
+    s_i = tr[i][1]
+    act = {w: len({r[1] for r in tr[:i + 1] if r[1] is not None and s_i is not None and s_i - w < r[1] <= s_i})
+           for w in (10, 25, 100)}                           # dip-runner style: slots with a trade in the last w
+    return {"act10": act[10], "act25": act[25], "act100": act[100],"jump_from": round(frm, 3), "jump_to": round(left[j], 3), "jump_sol": round(frm - left[j], 3),
+            "one_jump": int(frm > watch and left[j] <= cap + 1.0),
+            "holders": f.get("holders"), "tr_60": f.get("tr_60"), "buyers_60": f.get("buyers_60"),
+            "tr_300": f.get("tr_300"), "buyers_300": f.get("buyers_300"), "uniq_buyers": f.get("uniq_buyers"),
+            "n_trades": f.get("n_trades"),
+            "top10": f.get("top10"), "top1": f.get("top1"), "age_s": f.get("age_s"),
+            "gap_prev_s": tr[i][0] - tr[i - 1][0] if i > 0 else None, "win_s": tr[i][0] - tr[j][0]}
+
+
+def cmd_rugsign(a) -> None:
+    """12-20 Jerome after a -58% rug at cap 3.2: the curve came from outside the watch list to ~4 SOL left in one
+    buy, ~8 holders, ~1 tx in the last minute. Score skip gates on those signs against the live ride set (COMPLETE,
+    no-big, rts, live exit rule): what each removes, what it costs, both time halves, a pick-on-one-half check and a
+    shuffle control (same number of trades removed at random)."""
+    import random
+    raw = [p for p in latest_rows(read_jsonl(os.path.join(a.dir, "pools.jsonl"))).values() if p.get("trades")]
+    raw.sort(key=lambda p: p["mig_bt"])
+    if not raw:
+        print("no pools")
+        return
+    evs = {r["pool"] for r in read_jsonl(os.path.join(a.dir, "events.jsonl")) if is_real(r, a)}
+    scale = max(len(evs) / len(raw), 1.0) if evs else 1.0
+    days = max((raw[-1]["mig_bt"] - raw[0]["mig_bt"]) / 86400, 1e-9)
+    mid_bt = raw[len(raw) // 2]["mig_bt"]
+    rng = random.Random(a.seed)
+    print("RUGSIGN: ride COMPLETE, no-big, rts <= %.2f, hold %d s, SL %s (from %g s), TP %s, trail %s, watch window "
+          "%g SOL left. Sample %d pools over %.1f d (x%.2f to live). Rug = net <= -%g%%. Gate = SKIP the trade when "
+          "it matches. dSOL/d = live SOL per day the skip adds (+ = filter pays). p = share of %d random skips of the "
+          "same size that do as well or better (low = real).\n" % (
+              a.rts, a.hold, a.sl or "off", a.sl_delay, a.tp or "off", a.trail or "off", a.watch, len(raw), days,
+              scale, a.rug_pct, a.sims))
+
+    def line(rows, label):
+        if not rows:
+            return "   %-30s n   0" % label
+        pc = [v / S * 100 for _p, S, v, _f in rows]
+        h = [[v / S * 100 for p, S, v, _f in rows if (p["mig_bt"] >= mid_bt) == k] for k in (0, 1)]
+        m = lambda xs: "%+6.1f" % statistics.mean(xs) if xs else "   n/a"
+        return ("   %-30s n %3d mean %+6.1f%% med %+6.1f%% rugs %2d SOL %+7.3f | h1 %s (n %d) h2 %s (n %d)" % (
+            label, len(rows), statistics.mean(pc), statistics.median(pc),
+            sum(1 for v in pc if v <= -a.rug_pct), sum(v for _p, _S, v, _f in rows), m(h[0]), len(h[0]),
+            m(h[1]), len(h[1])))
+
+    for cap in [float(x) for x in a.caps.split(",")]:
+        rows = []
+        for p, S, v in ride_trades(raw, cap, a):
+            f = rug_feats(p, cap, a.watch)
+            if f is not None:
+                rows.append((p, S, v, f))
+        print("== CAP %.1f SOL: %d trades" % (cap, len(rows)))
+        if not rows:
+            continue
+        print(line(rows, "all"))
+        rugs = [r for r in rows if r[2] / r[1] * 100 <= -a.rug_pct]
+        print("  rugs vs rest, feature medians (holders / top10 need full history: missing for %d trades):" % sum(
+            1 for r in rows if r[3]["holders"] is None))
+        for k in ("jump_from", "jump_to", "jump_sol", "one_jump", "holders", "tr_60", "buyers_60", "tr_300",
+                  "buyers_300", "uniq_buyers", "n_trades", "act10", "act25", "act100", "top10", "top1",
+                  "gap_prev_s", "win_s", "age_s"):
+            md = lambda rr: (lambda xs: "%10.3f" % statistics.median(xs) if xs else "       n/a")(
+                [r[3][k] for r in rr if r[3][k] is not None])
+            print("      %-11s rugs %s   rest %s" % (k, md(rugs), md([r for r in rows if r not in rugs])))
+        if rugs:
+            print("  the rugs:")
+            for p, S, v, f in sorted(rugs, key=lambda r: r[2] / r[1])[:30]:
+                print("      %s %s %+6.1f%%  from %5.1f -> %4.2f left (%5.2f SOL buy)  holders %s  tr_60 %s  buyers_60 %s"
+                      "  gap %ss" % (time.strftime("%m-%d %H:%M", time.gmtime(p["mig_bt"])), p["mint"][:8],
+                                     v / S * 100, f["jump_from"], f["jump_to"], f["jump_sol"], f["holders"],
+                                     f["tr_60"], f["buyers_60"], f["gap_prev_s"]))
+        tot = [r[2] for r in rows]
+
+        def shuffle_p(n_skip, kept_sum):
+            if n_skip == 0 or n_skip >= len(rows):
+                return None
+            better = 0
+            for _ in range(a.sims):
+                idx = set(rng.sample(range(len(rows)), n_skip))
+                if sum(v for k, v in enumerate(tot) if k not in idx) >= kept_sum - 1e-12:
+                    better += 1
+            return better / a.sims
+
+        gates = []
+        def mn(k, c):         # minimum-count gate: skip when the count is at or under c (missing = not skipped)
+            return ("%s <= %d" % (k, c), lambda f, k=k, c=c: f[k] is not None and f[k] <= c)
+        for c in (5, 8, 10, 15, 20, 30, 50, 75):
+            gates.append(mn("holders", c))
+        for c in (20, 40, 75, 100, 150):
+            gates.append(mn("uniq_buyers", c))
+        for c in (50, 100, 200, 400):
+            gates.append(mn("n_trades", c))
+        for k, cs in (("act10", (1, 2, 3)), ("act25", (1, 2, 4, 6)), ("act100", (2, 5, 10, 20))):
+            for c in cs:
+                gates.append(mn(k, c))
+        for c in (3, 5, 10, 20, 40):
+            gates.append(mn("tr_300", c))
+            gates.append(mn("buyers_300", c))
+        for c in (0, 1, 2, 3, 5):
+            gates.append(("tr_60 <= %d" % c, lambda f, c=c: f["tr_60"] is not None and f["tr_60"] <= c))
+            gates.append(("buyers_60 <= %d" % c, lambda f, c=c: f["buyers_60"] is not None and f["buyers_60"] <= c))
+        for c in (2, 3, 5, 8):
+            gates.append(("jump_sol >= %g" % c, lambda f, c=c: f["jump_sol"] >= c))
+        gates.append(("one jump into cap+1", lambda f: f["one_jump"] == 1))
+        for c in (0.3, 0.5):
+            gates.append(("top10 >= %g" % c, lambda f, c=c: f["top10"] is not None and f["top10"] >= c))
+        for J in (3, 5):
+            for H in (10, 20, 30):
+                for T in (1, 3):
+                    gates.append(("jump>=%d & holders<=%d & tr_60<=%d" % (J, H, T),
+                                  lambda f, J=J, H=H, T=T: f["jump_sol"] >= J and f["holders"] is not None
+                                  and f["holders"] <= H and f["tr_60"] is not None and f["tr_60"] <= T))
+        for H in (10, 20):
+            for T in (1, 3):
+                gates.append(("2 of 3 (jump>=5, hold<=%d, tr60<=%d)" % (H, T),
+                              lambda f, H=H, T=T: (f["jump_sol"] >= 5) + (f["holders"] is not None and f["holders"] <= H)
+                              + (f["tr_60"] is not None and f["tr_60"] <= T) >= 2))
+        print("  gates (skip when true):")
+        print("      %-36s %4s %4s %8s %8s %7s %7s %7s %6s" % ("gate", "skip", "rugs", "skipSOL", "dSOL/d", "keptMn",
+                                                               "h1 d", "h2 d", "p"))
+        res = []
+        for name, g in gates:
+            sk = [r for r in rows if g(r[3])]
+            kept = [r for r in rows if not g(r[3])]
+            ks = sum(r[2] for r in kept)
+            hd = []
+            for k in (0, 1):
+                hd.append(-sum(r[2] for r in sk if (r[0]["mig_bt"] >= mid_bt) == k))
+            pv = shuffle_p(len(sk), ks)
+            kpc = statistics.mean(r[2] / r[1] * 100 for r in kept) if kept else 0.0
+            res.append((name, g, sk, hd))
+            print("      %-36s %4d %4d %+8.3f %+8.3f %+6.1f%% %+7.3f %+7.3f %6s" % (
+                name, len(sk), sum(1 for r in sk if r in rugs), sum(r[2] for r in sk),
+                -sum(r[2] for r in sk) / days * scale, kpc, hd[0], hd[1], "%.3f" % pv if pv is not None else "-"))
+        # pick on one half, score on the other
+        for tr_h, te_h in ((0, 1), (1, 0)):
+            cand = [r for r in res if len([x for x in r[2] if (x[0]["mig_bt"] >= mid_bt) == tr_h]) >= a.min_skip]
+            if not cand:
+                print("  pick on h%d: no gate skips >= %d trades there" % (tr_h + 1, a.min_skip))
+                continue
+            best = max(cand, key=lambda r: r[3][tr_h])
+            print("  pick on h%d -> '%s' (h%d dSOL %+.3f) scored on h%d: dSOL %+.3f" % (
+                tr_h + 1, best[0], tr_h + 1, best[3][tr_h], te_h + 1, best[3][te_h]))
+        print()
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("cmd", choices=("events", "fetch", "report", "windows", "sizing", "exits", "slgap", "drawdown", "names", "copycat"))
+    ap.add_argument("cmd", choices=("events", "fetch", "report", "windows", "sizing", "exits", "slgap", "drawdown", "names", "copycat", "rugsign"))
     ap.add_argument("--dir", default="gradfilter")
     ap.add_argument("--days", type=float, default=10.0)
     ap.add_argument("--authority", help="pump withdraw authority (default: read from pump Global byte 113)")
@@ -1791,9 +1950,13 @@ def main(argv=None):
                                                                  "after the migration")
     ap.add_argument("--rank-h", type=float, default=24.0, help="copycat: +-hours for the first-vs-later name rank")
     ap.add_argument("--copy-windows", default="10,30,60", help="copycat: +-minutes for a same-name graduation")
+    ap.add_argument("--watch", type=float, default=10.0, help="rugsign: live watch window, SOL left")
+    ap.add_argument("--rug-pct", type=float, default=40.0, help="rugsign: a trade at or below -this %% counts as a rug")
+    ap.add_argument("--min-skip", type=int, default=3, help="rugsign: half-pick needs a gate skipping >= this many")
     a = ap.parse_args(argv)
     {"events": cmd_events, "fetch": cmd_fetch, "report": cmd_report, "windows": cmd_windows, "sizing": cmd_sizing,
-     "exits": cmd_exits, "slgap": cmd_slgap, "drawdown": cmd_drawdown, "names": cmd_names, "copycat": cmd_copycat}[a.cmd](a)
+     "exits": cmd_exits, "slgap": cmd_slgap, "drawdown": cmd_drawdown, "names": cmd_names, "copycat": cmd_copycat,
+     "rugsign": cmd_rugsign}[a.cmd](a)
 
 
 if __name__ == "__main__":

@@ -335,3 +335,16 @@ def test_rtscost(tmp_path, capsys):
     none = next(ln for ln in lines if ln[1] == "none")
     assert capped[6] == "10%" and none[6] == "0%"
     assert float(capped[3]) < float(none[3])
+
+
+def test_rugsign(tmp_path, capsys):
+    rng = random.Random(17)
+    d = tmp_path / "gf"
+    d.mkdir()
+    with open(d / "pools.jsonl", "w") as fh:
+        for i in range(200):
+            fh.write(json.dumps(synth_pool(i, rng, i % 2 == 0)) + "\n")
+    gf.main(["rugsign", "--dir", str(d), "--caps", "3.2", "--rts", "1", "--hold", "30", "--sl", "30", "--sl-delay",
+             "2", "--trail", "10", "--sims", "50", "--rug-pct", "5"])
+    out = capsys.readouterr().out
+    assert "RUGSIGN" in out and "== CAP 3.2 SOL" in out and "holders <= 10" in out and "pick on h1" in out
