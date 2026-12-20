@@ -76,6 +76,8 @@ JITO_TIPS = {"96gYZGLnJYVFmbjzopPSU6QiEV5fGqZNyN9nmNhvrZU5", "HFqU5x63VTqvQss8hp
              "DfXygSm4jCyNCybVYYK6DwvWqjKee8pbDmJGcLWNDXjh", "ADuUkR4vqLUMWXxW9gh6D6L8pMSawimctcNZ5pGwDcEt",
              "DttWaMuVvTiduZRnguLF7jNxTgiMBZ1hyAumKUiL2KRL", "3AVi9Tg9Uo68tJfuvoKvqKNWKkC5wPdSSdeBnizKZ6jT"}
 CB_PROG = "ComputeBudget111111111111111111111111111111"
+WSOL_MINT = "So11111111111111111111111111111111111111112"
+CURVE_LINE_RAW = 206_900_000 * 10**6   # curve token account at completion (1,000M supply - 793.1M sold), 6 dp
 B58 = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz"
 _BLOCKS, _TXS = {}, {}
 
@@ -138,22 +140,44 @@ def tx_info(sig, sender_tips=(), curve=None):
         i = keys.index(curve)
         if i < len(post) and i < len(pre):
             curve_dl = post[i] - pre[i]
+    # 12-20: curve's own token account (owner == curve, not WSOL): tokens left = balance - 206.9M (completion line)
+    left_pre = left_post = None
+    for tag, bals in (("pre", meta.get("preTokenBalances")), ("post", meta.get("postTokenBalances"))):
+        for bb in bals or []:
+            if curve and bb.get("owner") == curve and bb.get("mint") != WSOL_MINT:
+                v = int((bb.get("uiTokenAmount") or {}).get("amount") or 0) - CURVE_LINE_RAW
+                if tag == "pre":
+                    left_pre = v
+                else:
+                    left_post = v
     logs = " ".join(meta.get("logMessages") or [])
     kind = "MIGRATE" if "Instruction: Migrate" in logs else ("buy" if "Instruction: Buy" in logs else
                                                             ("sell" if "Instruction: Sell" in logs else "other"))
     prio = (price or 0) * (limit if limit is not None else 200_000 * max(1, len(msg.get("instructions") or []))) // 10**6
     return {"sig": sig, "payer": keys[0] if keys else None, "cu_price": price, "cu_limit": limit,
             "cu_used": meta.get("computeUnitsConsumed"), "prio_lam": prio, "fee_lam": meta.get("fee"),
-            "jito_lam": jito, "sender_lam": sender, "kind": kind, "err": meta.get("err"), "curve_dl": curve_dl}
+            "jito_lam": jito, "sender_lam": sender, "kind": kind, "err": meta.get("err"), "curve_dl": curve_dl,
+            "left_pre": left_pre, "left_post": left_post}
 
 
 def fmt_tx(t):
     if t.get("missing"):
         return "tx unreadable"
     cs = (" curve %+.3f SOL" % (t["curve_dl"] / 1e9)) if t.get("curve_dl") is not None else ""
+    if t.get("left_post") is not None:
+        cs += " left %s->%s" % (_tok(t.get("left_pre")), _tok(t["left_post"]))
     return ("%-7s" + cs + " payer %s | CU price %s uL x limit %s (used %s) = prio %.6f SOL, fee %.6f | jito %.6f sender %.6f") % (
         t["kind"], (t["payer"] or "?")[:8], t["cu_price"], t["cu_limit"], t["cu_used"], (t["prio_lam"] or 0) / 1e9,
         (t["fee_lam"] or 0) / 1e9, t["jito_lam"] / 1e9, t["sender_lam"] / 1e9)
+
+
+def _tok(raw):
+    """raw token units (6 decimals) -> short text: '0' when the curve is at/over the line."""
+    if raw is None:
+        return "?"
+    if raw <= 0:
+        return "0" if raw == 0 else "0(%+.0f)" % (raw / 1e6)
+    return "%.0f" % (raw / 1e6)
 
 
 def neighbour_jito(slot, idx, payer_):
@@ -181,12 +205,17 @@ def slot_view(r, rows, ours, lag_row, sender_tips, notcomplete=False):
     for s in rows:
         b = block_sigs(s["slot"])
         seq.append((s["slot"], b.index(s["signature"]) if s["signature"] in b else 10**6, s["signature"], len(b)))
+    seq.sort(key=lambda x: (x[0], x[1]))     # 12-20: block order (getSignatures pages come newest first)
     lb = block_sigs(land)
     li = lb.index(lsig) if lsig in lb else None
     before = [x for x in seq if x[0] < land or (x[0] == land and li is not None and x[1] < li)]
     after = [x for x in seq if x not in before]
     infos = {x[2]: tx_info(x[2], sender_tips, curve) for x in seq[:12]}
-    comp = next((x for x in reversed(before) if x[2] in infos and infos[x[2]].get("kind") != "MIGRATE"), None)
+    # 12-20: the completer = first tx whose curve token account ends at/under the line; else last non-migrate rival
+    comp = next((x for x in before if x[2] in infos and infos[x[2]].get("kind") != "MIGRATE"
+                 and infos[x[2]].get("left_post") is not None and infos[x[2]]["left_post"] <= 0), None)
+    if comp is None:
+        comp = next((x for x in reversed(before) if x[2] in infos and infos[x[2]].get("kind") != "MIGRATE"), None)
     label = "LAST RIVAL TX BEFORE OURS" if notcomplete else "COMPLETED THE CURVE"
     if notcomplete:
         sells = [x for x in before if infos.get(x[2], {}).get("kind") == "sell"]
@@ -199,6 +228,10 @@ def slot_view(r, rows, ours, lag_row, sender_tips, notcomplete=False):
         tag = (" <= " + label) if comp and x[2] == comp[2] else ""
         print("        slot %s idx %4s/%-4s %s%s" % (x[0], x[1] if x[1] < 10**6 else "?", x[3], fmt_tx(infos[x[2]]), tag))
     mine = tx_info(lsig, sender_tips, curve)
+    # 12-20 (3pku6G1X / C2mJP1L1: tokens left after a full ask): what the WS push said vs the chain before our buy
+    print("      [left] push said %s tokens left (rt) | chain right before our buy %s | our ask %s | after ours %s" % (
+        _tok(r.get("rt")), _tok(mine.get("left_pre")), _tok(r.get("ask_tokens") or r.get("exp_tokens")),
+        _tok(mine.get("left_post"))))
     print("        slot %s idx %4s/%-4s %s <= OURS (route %s)" % (land, li if li is not None else "?", len(lb),
                                                                  fmt_tx(mine), r.get("landed_route")))
     if comp:
@@ -227,9 +260,10 @@ def slot_view(r, rows, ours, lag_row, sender_tips, notcomplete=False):
         u = lag_row.get("unwatched_cb")
         print("      [shred] ws_slot %s, first_push_slot %s, shred buys seen on this curve %s%s" % (
             lag_row.get("ws_slot"), lag_row.get("first_push_slot"), lag_row.get("shred_buys_seen"),
-            ("; completing buy SEEN in shreds: slot %s pos %s %s ms into slot, %s ms before the WS push" % (
+            ("; last top-level shred buy seen BEFORE the curve was watched (not necessarily the completer): "
+             "slot %s pos %s %s ms into slot, %s ms before the first WS push" % (
                 u.get("slot"), u.get("pos"), u.get("ms"), u.get("ms_before_push"))) if u else
-            "; completing buy not seen top-level in shreds (CPI / router or shreds down)"))
+            "; no top-level shred buy before the curve was watched"))
     else:
         print("      [shred] no garm_ws_lag row for this curve (shred feed down or curve below min SOL)")
 

@@ -155,6 +155,9 @@ RIDE_SELL_MAX_S = 20.0         # fan-out sell: resend 50 ms, fresh tx + Jito eac
 RIDE_CRANK_MAX_S = 30.0        # self-crank bundle resent each slot for this long, then plain fan-out sells
 RIDE_JITO_GAP_S = 1.0          # Jito default rate limit ~1 req/s per IP
 RIDE_MIN_SOL = 0.05           # 12-17: skip dust ride completions (fees > any gain); GRAD_RIDE_MIN_SOL
+RIDE_HEADROOM_PCT = 10.0      # 12-20 Jerome: ask this % more tokens than the remainder (partial_fill fills what is
+                               # left), max_sol_cost = cost of that bigger ask, so a stale push can't leave tokens
+RIDE_SHRED = 1                 # 12-20 Jerome ('firing earlier should be enough'): ride buys also fire from shreds
 RIDE_SENDER_TIP = 5_000        # lamports, Helius Sender swqos_only minimum
 RIDE_BUY_RESEND_S = 3.0        # ride curve buy resent to staked + Sender every 50 ms until it lands or this long
 WATCH_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "grad-watched.txt")
@@ -237,6 +240,22 @@ def predict_after_buy(c, kind, a0, fee_bps=CURVE_FEE_BPS):
     if out["real_token"] <= 0:
         out["complete"] = True
     return out
+
+
+def ride_ask(c, headroom_pct, slip_bps, fee_bps=CURVE_FEE_BPS):
+    """12-20 Jerome (no-bag / curve-not-complete ride buys): (amount, max_sol_cost, headroom_tokens) for the ride's
+    completing buy_v2. headroom = real_token x (1 + H%) priced on the same virtual reserves (constant product) + fee
+    + slip; amount = the larger of that and req_token (a shred fire asks the PRE-buy remainder). buy_v2 is sent with
+    partial_fill on, so an ask above what is left should fill only the remainder (IDL arg; semantics checked with
+    `grad_arm.py overbuy`). H = 0 gives exactly the old ask (real_token, complete_cost)."""
+    vt, vq, rt = c["virtual_token"], c["virtual_quote"], c["real_token"]
+    hr = rt * (10_000 + int(round(headroom_pct * 100))) // 10_000
+    hr = min(hr, vt - 1) if vt > 1 else hr
+    if rt <= 0 or hr <= 0:
+        return c.get("req_token", rt), 0, 0
+    lam = vq * hr // (vt - hr) + 1
+    max_cost = lam * (10_000 + fee_bps) // 10_000 * (10_000 + slip_bps) // 10_000
+    return max(int(c.get("req_token", rt)), hr), max_cost, hr
 
 
 def sim_view(v, me_pre, tok_dec=6):
@@ -587,6 +606,8 @@ class Arm(gp.GradProbe):
         self.shred_slot_hi = 0           # 12-19 highest slot in any forwarded shred message (measures RPC read lag)
         self.ride_bag_wait_s = RIDE_BAG_WAIT_S
         self.ride_min_sol = RIDE_MIN_SOL
+        self.ride_headroom_pct = 0.0     # GRAD_RIDE_HEADROOM_PCT (env default RIDE_HEADROOM_PCT)
+        self.ride_shred = False          # GRAD_RIDE_SHRED (env default RIDE_SHRED)
         self.rts = None                  # 12-19 grad_rts.Tracker (ride mode): live round_trip_share per curve
         self.ride_max_rts = 0.0          # GRAD_RIDE_MAX_RTS: 0 = log only; > 0 = skip ride fires with rts above it
         self.rts_start_sol = 99.0         # GRAD_RTS_START_SOL: history load starts at <= this many SOL left
@@ -860,9 +881,10 @@ class Arm(gp.GradProbe):
             mode = decide(c_new, self.fired, self.modes, self.complete_max_sol, curve, self.min_curve_sol)
             if mode not in ("complete", "ride"):
                 return
-            if mode == "ride":
+            if mode == "ride" and not self.ride_shred:
                 # Jerome 12-17: ride doesn't race to complete, so its buy fires on the WS curve state only (shred
-                # fires on a predicted buy gave 6002 when that buy hadn't landed first); shreds still drive the sell
+                # fires on a predicted buy gave 6002 when that buy hadn't landed first); shreds still drive the sell.
+                # 12-20 Jerome (no-bag misses: rivals complete in the push slot): GRAD_RIDE_SHRED 1 fires from shreds
                 self.sn["ride_shred_skip"] = self.sn.get("ride_shred_skip", 0) + 1
                 return
             return self._shred_fire(mode, c_new, st, m, t0, t_q)
@@ -915,6 +937,17 @@ class Arm(gp.GradProbe):
             info = self._info(curve, None, rec)
             if info is None:
                 return
+            if mode == "ride":
+                why = self.rts_gate(curve, rec)
+                if why:
+                    # not fired: let the WS push (or a later shred buy) try again once rts is known
+                    self.fired.pop((curve, key or mode), None)
+                    self.sn["ride_shred_rts_skip"] = self.sn.get("ride_shred_rts_skip", 0) + 1
+                    seen = self.__dict__.setdefault("_shred_rts_logged", set())
+                    if curve in seen:       # one skip row per curve (every later shred buy would write another)
+                        return None
+                    seen.add(curve)
+                    return self._skip(rec, why)
             self._fire(mode, c, info, rec, t0)
         except Exception as e:     # noqa: BLE001
             rec["error"] = repr(e)[:300]
@@ -1126,7 +1159,7 @@ class Arm(gp.GradProbe):
         rs = (self.pump_g or {}).get("buyback_recipients") or []
         return cp._pick(rs, info["curve"]) if rs else None
 
-    def build_bundle(self, mode, c, info, tip, builder=None, init_uva=None):
+    def build_bundle(self, mode, c, info, tip, builder=None, init_uva=None, ask=None):
         """12-17 bundle split: list of instruction lists (complete: curve, crank, buy; race: crank, buy).
         builder / init_uva: the dry run's stand-in payer (copy of the builder with another `me`)."""
         b = builder or self.b
@@ -1139,7 +1172,15 @@ class Arm(gp.GradProbe):
         if mode in ("complete", "ride"):
             cost = gc.complete_cost(c, CURVE_FEE_BPS)
             max_cost = cost["with_fee"] * (10_000 + self.complete_slip_bps) // 10_000
-            complete = {"creator": info["creator"], "amount": c.get("req_token", c["real_token"]), "max_cost": max_cost,
+            amount = c.get("req_token", c["real_token"])
+            if mode == "ride" and ask is not None:
+                amount, max_cost = ask
+            elif mode == "ride" and self.ride_headroom_pct > 0:
+                amount, max_cost, hr = ride_ask(c, self.ride_headroom_pct, self.complete_slip_bps)
+                meta["headroom_tokens"] = hr
+            if mode == "ride":
+                meta.update(ask_tokens=amount, headroom_pct=self.ride_headroom_pct)
+            complete = {"creator": info["creator"], "amount": amount, "max_cost": max_cost,
                         "fee_recipient": info.get("fee_recipient") or self.pump_g["fee_recipient"],
                         "init_uva": (not self.pump_g.get("uva_exists", True)) if init_uva is None else init_uva,
                         "cu": self.cu_curve, "buyback_recipient": self._buyback(info)}
@@ -2085,6 +2126,11 @@ class Arm(gp.GradProbe):
                 # on hadn't landed ahead of ours; ~0.0005 SOL) don't use up GRAD_MAX_TRADES (the loss cap counts them)
                 self.trades -= 1
                 rec["trade_counted"] = False
+                if rec.get("trigger") == "shred":
+                    # 12-20: a shred fire whose predicted buy didn't land ahead of ours fails (6002, fee only):
+                    # release the key so the real completion (WS push or a later shred buy) can still fire
+                    self.fired.pop((info["curve"], "ride"), None)
+                    rec["fired_key_released"] = True
             if tokens:
                 t_land = self.clock()
                 rec["cost_lam"] = self._ride_cost(bal0, tok_acct)
@@ -2375,6 +2421,8 @@ class Arm(gp.GradProbe):
         p.ride_sl_delay_s = _env("GRAD_RIDE_SL_DELAY_S", RIDE_SL_DELAY_S, float)
         p.ride_bag_wait_s = _env("GRAD_RIDE_BAG_WAIT_S", RIDE_BAG_WAIT_S, float)
         p.ride_min_sol = _env("GRAD_RIDE_MIN_SOL", RIDE_MIN_SOL, float)
+        p.ride_headroom_pct = _env("GRAD_RIDE_HEADROOM_PCT", RIDE_HEADROOM_PCT, float)
+        p.ride_shred = _env("GRAD_RIDE_SHRED", RIDE_SHRED, int) == 1
         p.ride_sell_max_s = _env("GRAD_RIDE_SELL_MAX_S", RIDE_SELL_MAX_S, float)
         p.ride_crank_max_s = _env("GRAD_RIDE_CRANK_MAX_S", RIDE_CRANK_MAX_S, float)
         p.ride_max_rts = _env("GRAD_RIDE_MAX_RTS", 0.0, float)
@@ -3068,26 +3116,17 @@ def summarize(path, out=print):
             sum(1 for r in trades if (r.get("crank") or {}).get("won")), sum(r.get("true_net_sol") or 0 for r in trades)))
 
 
-def sellbag_cli(mint, apply=False, log=print):  # pragma: no cover - box I/O
-    """12-18 Jerome (H7Y2KbTN bag left unsold): sell the sniper wallet's WHOLE balance of MINT now through the ride
-    sell path (pool sell if the curve is complete, else pump sell_v2 back on the curve; min_out 1 = any price;
-    fan-out staked + Sender (+ Jito on the pool sell), resent until it lands or GRAD_RIDE_SELL_MAX_S).
-    Dry unless --apply AND CONFIRM=1. Last stdout line is JSON {ok, sig, sol_out, where, ...}. Safe beside a
-    running grad_arm (own process, same wallet; reads the balance fresh)."""
-    def done(**kw):
-        print(json.dumps(kw, default=str), flush=True)
-        return 0 if kw.get("ok") else 2
-    fire = bool(apply) and os.environ.get("CONFIRM") == "1"
-    p = Arm.from_env_arm(fire=fire, out=os.path.join(HERE, "grad-sellbag.jsonl"), log=log)
+def mint_info(p, mint):
+    """(curve dict, info dict, error) for MINT: the same info _prep builds (acc, st, fee recipient incl. mayhem)."""
     curve = curve_of(mint)
     raw = p.account(curve, "confirmed")
     c = gc.parse_curve(raw) if raw else None
     if not c:
-        return done(ok=False, error="bonding curve unreadable for this mint", mint=mint)
+        return None, None, "bonding curve unreadable for this mint"
     mi = (p.rpc("getAccountInfo", [mint, {"encoding": "base64", "commitment": "confirmed"}]) or {}).get("value") or {}
     prog = mi.get("owner")
     if prog not in (gc.TOKEN, gc.TOKEN_2022):
-        return done(ok=False, error="mint account unreadable / not a token mint", mint=mint)
+        return c, None, "mint account unreadable / not a token mint"
     info = {"curve": curve, "mint": mint, "prog": prog, "creator": c.get("creator"),
             "quote_mint": c.get("quote_mint", gc.WSOL), "mayhem": c.get("is_mayhem"), "cashback": c.get("is_cashback")}
     info["acc"] = gc.derive(mint, p.b.me, p.pump_g["withdraw_authority"], base_prog=prog)
@@ -3099,6 +3138,86 @@ def sellbag_cli(mint, apply=False, log=print):  # pragma: no cover - box I/O
         if p.pump_g.get("reserved_recipients"):
             info["fee_recipient"] = cp._pick(p.pump_g["reserved_recipients"], curve)
     info["st"] = gp.state_for(gc.event_for(info["acc"]), glob, info["creator"], prog, p.seed_sol_lam, p.seed_tok_raw)
+    return c, info, None
+
+
+def overbuy_cli(mint, x=1.2, log=print):  # pragma: no cover - box I/O
+    """12-20 Jerome ('will they revert if we overcorrect?'): simulate (never send) our ride buy_v2 on MINT's open
+    curve asking x times the tokens left, as a funded stand-in payer (sigVerify off, unsigned):
+      A  amount = left x X, max_sol_cost = cost of what is LEFT (+fee +slip): passes only if pump checks
+         max_sol_cost against what it actually FILLS (partial_fill),
+      B  amount = left x X, max_sol_cost = cost of the whole ask (what GRAD_RIDE_HEADROOM_PCT sends),
+      C  amount = left, max_sol_cost = cost of left (today's ask, the control).
+    Each line: error, tokens we got vs left, SOL spent, curve complete after. Pick a curve near completion
+    (card / grad-watched.txt) so the stand-in can pay for it."""
+    p = Arm.from_env_arm(fire=False, out=os.path.join(HERE, "grad-overbuy.jsonl"), log=log)
+    c, info, err = mint_info(p, mint)
+    if err:
+        print(json.dumps({"ok": False, "error": err}))
+        return 2
+    if c.get("complete") or c["real_token"] <= 0:
+        print(json.dumps({"ok": False, "error": "curve already complete: pick an open curve"}))
+        return 2
+    import copy
+    rt = c["real_token"]
+    slip = p.complete_slip_bps
+    left_cost = gc.complete_cost(c, CURVE_FEE_BPS)["with_fee"] * (10_000 + slip) // 10_000
+    amt_x, cost_x, _ = ride_ask(c, (x - 1) * 100, slip)
+    sp = p.sim_payer(cost_x + 200_000_000, exclude={info["fee_recipient"], p._buyback(info)})
+    if not sp:
+        print(json.dumps({"ok": False, "error": "no funded stand-in (set GRAD_SIM_PAYER)"}))
+        return 2
+    addr, lam0 = sp
+    b = copy.copy(p.b)
+    b.me, b.nonce_pub = addr, None
+    uva = cp.pda([b"user_volume_accumulator", cp.key(addr)], gc.PUMP)
+    init_uva = p.account(uva, "processed") is None
+    bh = p.recent_bh or (p.rpc("getLatestBlockhash", [{"commitment": "confirmed"}]) or {}).get("value", {}).get("blockhash")
+    tok_ata = cp.ata(addr, info["prog"], mint)
+    log("[overbuy] %s curve left %d raw tokens (%.4f SOL incl fee) | stand-in %s (%.1f SOL) | x %.2f | SIM ONLY" % (
+        mint, rt, left_cost / 1e9, addr, lam0 / 1e9, x))
+    out = {"mint": mint, "left": rt, "x": x}
+    for name, ask in (("A over-ask, cap = cost of left", (amt_x, left_cost)),
+                      ("B over-ask, cap = cost of ask", (amt_x, cost_x)),
+                      ("C ask = left (control)", (rt, left_cost))):
+        txs, _ = p.build_bundle("ride", c, info, None, builder=b, init_uva=init_uva, ask=ask)
+        raw = gc.unsigned_tx(addr, txs[0], bh, [p.alt] if p.alt else [])
+        sim = p.rpc("simulateTransaction", [raw, {
+            "encoding": "base64", "sigVerify": False, "replaceRecentBlockhash": True, "commitment": "processed",
+            "accounts": {"encoding": "base64", "addresses": [addr, tok_ata, info["curve"]]}}]) or {}
+        val = sim.get("value") or {}
+        sv = sim_view(val, lam0)
+        accs = val.get("accounts") or []
+        post = gc.parse_curve(base64.b64decode(accs[2]["data"][0])) if len(accs) > 2 and accs[2] else None
+        row = {"ask_tokens": ask[0], "max_sol": round(ask[1] / 1e9, 6), "err": sv["err"], "tokens": sv["tokens"],
+               "sol_spent": sv["sol_spent"], "complete_after": post.get("complete") if post else None,
+               "left_after": post.get("real_token") if post else None, "logs": sv["logs"]}
+        out[name[0]] = row
+        log("[overbuy] %s: ask %d max %.4f SOL -> err %s | got %s of %d left | spent %s SOL | complete after %s (left %s)" % (
+            name, ask[0], ask[1] / 1e9, sv["err"], sv["tokens"], rt, sv["sol_spent"], row["complete_after"],
+            row["left_after"]))
+        if sv["err"]:
+            log("           logs: %s" % " | ".join(sv["logs"][-3:]))
+    p.write(dict(out, kind="garm_overbuy", t=time.time()))
+    print(json.dumps(out, default=str))
+    return 0
+
+
+def sellbag_cli(mint, apply=False, log=print):  # pragma: no cover - box I/O
+    """12-18 Jerome (H7Y2KbTN bag left unsold): sell the sniper wallet's WHOLE balance of MINT now through the ride
+    sell path (pool sell if the curve is complete, else pump sell_v2 back on the curve; min_out 1 = any price;
+    fan-out staked + Sender (+ Jito on the pool sell), resent until it lands or GRAD_RIDE_SELL_MAX_S).
+    Dry unless --apply AND CONFIRM=1. Last stdout line is JSON {ok, sig, sol_out, where, ...}. Safe beside a
+    running grad_arm (own process, same wallet; reads the balance fresh)."""
+    def done(**kw):
+        print(json.dumps(kw, default=str), flush=True)
+        return 0 if kw.get("ok") else 2
+    fire = bool(apply) and os.environ.get("CONFIRM") == "1"
+    p = Arm.from_env_arm(fire=fire, out=os.path.join(HERE, "grad-sellbag.jsonl"), log=log)
+    c, info, err = mint_info(p, mint)
+    if err:
+        return done(ok=False, error=err, mint=mint)
+    curve, prog = info["curve"], info["prog"]
     tok_acct = cp.ata(p.b.me, prog, mint)
     qty = p._token_balance(tok_acct)
     pool_live = p.account(info["acc"]["pool"], "confirmed") is not None
@@ -3214,6 +3333,11 @@ def main(argv=None):
             print("usage: grad_arm.py sellbag MINT [--apply]")
             return 1
         return sellbag_cli(a[1], apply="--apply" in a)
+    if a[0] == "overbuy":         # 12-20: sim only: does an over-ask fill just the remainder (partial_fill)?
+        if len(a) < 2:
+            print("usage: grad_arm.py overbuy MINT [--x 1.2]")
+            return 1
+        return overbuy_cli(a[1], float(opt("--x", "1.2")))
     if a[0] == "rts":             # 12-19: page one curve's history now (speed / credits check), print rts
         if len(a) < 2:
             print("usage: grad_arm.py rts MINT")
