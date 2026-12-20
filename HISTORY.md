@@ -3,6 +3,10 @@
 Full dated status history of this repo, moved verbatim out of CLAUDE.md on 2026-11-28 to keep CLAUDE.md small. Newest entries first. Add detailed entries here; keep only a short summary in CLAUDE.md "Current state".
 
 
+## 2026-12-20 ~14:40 UTC Grad sniper: are we missing the good ones?
+
+Jerome after OUINON (dust skip) and Akame (skip 'top10 unknown (history hist, ...)' at 14:29:29 UTC, pump.fun showed ~3,000 buys, i.e. a busy curve whose history was still loading): 'we seem to be missing the good ones and hitting the bad ones'. Selection-effect test: gradfilter md5 3ec9eed0 `speed` splits the live ride set (same gates as drawdown/rugsign) by seconds from the first curve trade with <= 20 / 40 SOL left to our trigger, by the SOL left before the trade that entered the cap window, and by top10 known vs unknown (study ride_trades KEEPS top10-unknown rows; live skips them), plus LIVE REACHABLE vs missed under a load model (--load-base-s 1.5, --txs-per-trade 23, --load-rate 3500; OUINON 4,530 txs / 199 trades in 1.3 s). If the edge sits in the fast / unknown group, the fix is loading earlier (GRAD_RTS_START_SOL 40 + credit cost), gates unchanged.
+
 ## 2026-12-20 ~14:15 UTC Grad sniper: OUINON miss
 
 Jerome missed OUINON (a7JAhDDP, curve BzLcUoea, completed 14:05:41 UTC, ran to ~$55k mc). Box row: rts 0.172, top10 0.4908 (both pass), rem_sol 0.00052 on the only WS push, skip 'completion costs < GRAD_RIDE_MIN_SOL (dust)'; migration by EnQe2f6C same slot. So the final buy jumped from outside our view to complete. `deploy/box-patches/gradlastbuys.py CURVE [--n 12]` (md5 1e965bb8) prints the curve's last successful txs with curve SOL change, so the completing buy size (= cap needed) is read directly.

@@ -2091,9 +2091,95 @@ def cmd_completer(a) -> None:
         print()
 
 
+def speed_feats(p: dict, cap: float, starts):
+    """12-20 (Jerome: 'missing the good ones, hitting the bad ones'; Akame / OUINON came in fast and were skipped
+    because the live history wasn't loaded): per ride trade, seconds from the first curve trade with <= X SOL left
+    (X = live GRAD_RTS_START_SOL candidates) to the first trade inside the cap window (= our trigger), the SOL left
+    just before that, and the curve's successful trades up to the trigger (history size)."""
+    tr = p["trades"]
+    lefts = [REAL_END - real_sol_from_ata(r[5]) for r in tr]
+    i = next((k for k, v in enumerate(lefts) if v <= cap), None)
+    if i is None:
+        return None
+    out = {"t_cap": tr[i][0], "n_hist": i + 1, "jump_from": lefts[i - 1] if i > 0 else REAL_END}
+    for X in starts:
+        j = next((k for k, v in enumerate(lefts) if v <= X), None)
+        out["dt%g" % X] = (tr[i][0] - tr[j][0]) if j is not None else None
+    return out
+
+
+def cmd_speed(a) -> None:
+    """Split the live ride set by how fast the curve ran from X SOL left into the cap window, and score the subset
+    the live sniper could have reached (history loaded before the trigger) vs the one it skips."""
+    raw = [p for p in latest_rows(read_jsonl(os.path.join(a.dir, "pools.jsonl"))).values() if p.get("trades")]
+    raw.sort(key=lambda p: p["mig_bt"])
+    if not raw:
+        print("no pools")
+        return
+    mid_bt = raw[len(raw) // 2]["mig_bt"]
+    starts = [float(x) for x in a.starts.split(",")]
+    print("SPEED: ride COMPLETE, no-big, rts <= %.2f, top10 < %s, hold %d s, SL %s from %g s, trail %s. dtX = s from "
+          "the first curve trade with <= X SOL left to our trigger (first trade inside the cap). Live loads history "
+          "from the first WS push <= GRAD_RTS_START_SOL; load model = %.1f s + successful trades x %.0f txs / %.0f "
+          "txs/s (12-20 OUINON: 4,530 txs / 199 trades in 1.3 s). blockTime is whole seconds.\n" % (
+              a.rts, a.max_top10 or "off", a.hold, a.sl or "off", a.sl_delay, a.trail or "off",
+              a.load_base_s, a.txs_per_trade, a.load_rate))
+
+    def line(rows, label):
+        if not rows:
+            return "   %-40s n   0" % label
+        pc = [v / S * 100 for _p, S, v, _f in rows]
+        h = [[v / S * 100 for p, S, v, _f in rows if (p["mig_bt"] >= mid_bt) == k] for k in (0, 1)]
+        m = lambda xs: "%+6.1f" % statistics.mean(xs) if xs else "   n/a"
+        return ("   %-40s n %3d mean %+6.1f%% med %+6.1f%% win %3.0f%% SOL %+7.3f | h1 %s (n %d) h2 %s (n %d)" % (
+            label, len(rows), statistics.mean(pc), statistics.median(pc), 100 * sum(1 for v in pc if v > 0) / len(pc),
+            sum(v for _p, _S, v, _f in rows), m(h[0]), len(h[0]), m(h[1]), len(h[1])))
+
+    a2 = argparse.Namespace(**vars(a))
+    a2.max_top10 = 0.0                      # top10 applied below, so its unknown rows can be shown apart
+    for cap in [float(x) for x in a.caps.split(",")]:
+        rows = []
+        for p, S, v in ride_trades(raw, cap, a2):
+            w = window_rows(p, cap, a)
+            f = speed_feats(p, cap, starts)
+            if w is None or f is None:
+                continue
+            f["top10"] = w[0].get("top10")
+            rows.append((p, S, v, f))
+        cut10 = a.max_top10 or 0
+        unk = [r for r in rows if cut10 and r[3]["top10"] is None]
+        rows = [r for r in rows if not (cut10 and r[3]["top10"] is not None and r[3]["top10"] >= cut10)]
+        known = [r for r in rows if r not in unk]
+        print("== CAP %.1f SOL: %d trades after the gates (%d with top10 unknown in the study = page-capped history; "
+              "live skips those)" % (cap, len(rows), len(unk)))
+        print(line(rows, "all (study keeps top10-unknown)"))
+        print(line(known, "top10 known only"))
+        print(line(unk, "top10 unknown only (live skips)"))
+        for X in starts:
+            k = "dt%g" % X
+            print("  by s from <= %g SOL left to the trigger:" % X)
+            for lo, hi in ((-1, 1), (1, 3), (3, 10), (10, 30), (30, 120), (120, 1e9)):
+                sel = [r for r in rows if r[3][k] is not None and lo < r[3][k] <= hi]
+                print(line(sel, "%s s" % ("<= 1" if lo < 0 else ("> %g" % lo if hi > 1e8 else "%g..%g" % (lo, hi)))))
+            print(line([r for r in rows if r[3][k] is None], "never seen at <= %g (jumped)" % X))
+            print("  LIVE REACHABLE at GRAD_RTS_START_SOL %g (load done before the trigger, top10 known):" % X)
+            ok, miss = [], []
+            for r in rows:
+                f = r[3]
+                load = a.load_base_s + f["n_hist"] * a.txs_per_trade / a.load_rate
+                (ok if f[k] is not None and f[k] >= load and f["top10"] is not None else miss).append(r)
+            print(line(ok, "reachable"))
+            print(line(miss, "missed (fast / jumped / capped)"))
+        print("  SOL left just before the trade that entered the cap window:")
+        for lo, hi in ((0, 10), (10, 20), (20, 40), (40, 1e9)):
+            sel = [r for r in rows if lo <= r[3]["jump_from"] < hi]
+            print(line(sel, "from %g..%g SOL" % (lo, hi) if hi < 1e8 else "from >= %g SOL" % lo))
+        print()
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("cmd", choices=("events", "fetch", "report", "windows", "sizing", "exits", "slgap", "drawdown", "names", "copycat", "rugsign", "completer"))
+    ap.add_argument("cmd", choices=("events", "fetch", "report", "windows", "sizing", "exits", "slgap", "drawdown", "names", "copycat", "rugsign", "completer", "speed"))
     ap.add_argument("--dir", default="gradfilter")
     ap.add_argument("--days", type=float, default=10.0)
     ap.add_argument("--authority", help="pump withdraw authority (default: read from pump Global byte 113)")
@@ -2126,6 +2212,10 @@ def main(argv=None):
     ap.add_argument("--rts", type=float, default=0.30, help="windows / sizing: round_trip_share cut (1 = off)")
     ap.add_argument("--grid", default="0.5:10:0.5", help="sizing: cap grid lo:hi:step SOL")
     ap.add_argument("--caps", default="1.5,3", help="exits: caps to grid (each its own trade set)")
+    ap.add_argument("--starts", default="20,40", help="speed: GRAD_RTS_START_SOL candidates (SOL left)")
+    ap.add_argument("--load-base-s", type=float, default=1.5, help="speed: fixed history load time (s)")
+    ap.add_argument("--txs-per-trade", type=float, default=23.0, help="speed: curve txs per successful trade")
+    ap.add_argument("--load-rate", type=float, default=3500.0, help="speed: history load txs per second")
     ap.add_argument("--holds", default="15,30,60,120,300,600", help="exits: holds, s after the migration")
     ap.add_argument("--sls", default="0,10,15,20,30", help="exits: stop loss %% (0 = off)")
     ap.add_argument("--tps", default="0,10,20,30,50", help="exits: take profit %% (0 = off)")
@@ -2155,7 +2245,7 @@ def main(argv=None):
     a = ap.parse_args(argv)
     {"events": cmd_events, "fetch": cmd_fetch, "report": cmd_report, "windows": cmd_windows, "sizing": cmd_sizing,
      "exits": cmd_exits, "slgap": cmd_slgap, "drawdown": cmd_drawdown, "names": cmd_names, "copycat": cmd_copycat,
-     "rugsign": cmd_rugsign, "completer": cmd_completer}[a.cmd](a)
+     "rugsign": cmd_rugsign, "completer": cmd_completer, "speed": cmd_speed}[a.cmd](a)
 
 
 if __name__ == "__main__":

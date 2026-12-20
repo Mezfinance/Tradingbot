@@ -399,3 +399,16 @@ def test_completer(tmp_path, capsys):
     assert "new (not on curve)" in out and "LOSERS" in out
     f = gf.comp_feats(p, 30)
     assert f["covered"] and f["new_in"] == 2.5 and f["holder_out"] >= 1.2
+
+
+def test_speed(tmp_path, capsys):
+    rng = random.Random(7)
+    d = tmp_path / "gf"
+    d.mkdir()
+    with open(d / "pools.jsonl", "w") as fh:
+        for i in range(120):
+            fh.write(json.dumps(synth_pool(i, rng, i % 2 == 0)) + "\n")
+    gf.main(["speed", "--dir", str(d), "--caps", "4", "--rts", "1", "--hold", "30", "--sl", "30",
+             "--sl-delay", "2", "--trail", "10", "--max-top10", "0.5"])
+    out = capsys.readouterr().out
+    assert "SPEED" in out and "LIVE REACHABLE" in out and "top10 unknown only" in out and "by s from <= 40" in out
