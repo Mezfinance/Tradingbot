@@ -3,6 +3,13 @@
 Full dated status history of this repo, moved verbatim out of CLAUDE.md on 2026-11-28 to keep CLAUDE.md small. Newest entries first. Add detailed entries here; keep only a short summary in CLAUDE.md "Current state".
 
 
+
+## 2026-12-20 ~03:05 UTC: why ride fires end 'no bag'
+
+- Jerome (cap 1.5, SL 30 from 2 s per coordinator): many in-window completions end 'no bag'. In grad_arm a no-bag trade = our curve buy never landed (resends stop at RIDE_BUY_RESEND_S 3 s) or landed with an error (tokens 0); with partial_fill on, a rival's partial buy only shrinks our fill, so the expected error is 6005 BondingCurveComplete (a rival completed first) or 6002 TooMuchSolRequired.
+- `deploy/box-patches/gradnobag.py` md5 787ebfb7 (read-only): outcome counts, ride skips by reason, per no-bag push slot / landing slot / error + the curve's successful txs from push to landing (first rival slot + payer + Solscan). `--hours`, `--n`, `--no-chain`.
+- Suspected cause, unverified: ride fires on the WS push only (shred-fired ride buys skipped since 12-17 22:35, Jerome), and WS pushes trail shreds by about a slot, so at 1.5 SOL left a rival's buy often completes first. Fix depends on the read.
+
 ## 2026-12-19 ~23:30 UTC: grad sniper SL armed 2 s into the hold
 
 - Jerome ran `gradfilter.py exits --sl-delays 0,1,2,5,10,15` (md5 a47cbb48, 77 live-class trades, cap 1.5, rts <= 0.30, hold 30, trail 10): plain SL 15 trips in 26 of 77 (17 by +2 s). SL off +7.2% (halves 5.5 / 9.6); SL 15 D 0 +6.6%; SL 15 D 2 +7.9% (5.5 / 11.2, 5 SL exits); SL 30 D 0 +7.4%; D 5-15 ~ +7.2%. Jerome approved D 2 s ('yeah let's do it').
