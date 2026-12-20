@@ -3,6 +3,10 @@
 Full dated status history of this repo, moved verbatim out of CLAUDE.md on 2026-11-28 to keep CLAUDE.md small. Newest entries first. Add detailed entries here; keep only a short summary in CLAUDE.md "Current state".
 
 
+## 2026-12-20 ~21:00 UTC gradlanded read + gradrival
+
+gradlanded 431d5119 (Jerome's run, 14 h, 914 credits): NO BAG 11 of 11 would have won if landed: +5.30 SOL, mean +0.48, median +0.42 (all 6005, open -0.2..-3.4%, peaks +15..+31%; 8GwG and 2mra trail-exited +10.7/+16.4% before -72% dumps). LANDED 6 priced: model -1.49 vs real -2.11 SOL (647p SL model -0.92 vs real -1.52 = the gap; others within ~0.06); DCZ5 no path. 5 shred-era 6002 fires at 4.9-5.9 SOL left out (not in window). Pool source: garm_shred_mig 14, mint PDA 1, cached 3. Reading: the curves the rival completes ahead of us pump, the ones left to us mostly dump. gradrival md5 136135f7 tests whether 38nrHYJx declined our landed curves.
+
 ## 2026-12-20 ~20:55 UTC gradlanded: pool source fix (Jerome: 'this is wrong')
 
 Second run priced only 1 of 16 no-bags and 2 of 7 landed trades: the migration lookup paged the curve asc from the fire time 50 x 6 and busy curves never reached the migrate_v2. gradlanded md5 431d5119: pool from the sniper's own rows (garm_shred_mig / garm_ride / garm_ride_after carry it), else derived from the mint (pump_amm PDA ['pool', u16 0, pool-authority, mint, WSOL], checked equal to grad_crank.derive), migration = the pool's first successful txs (asc from creation, one call), curve paging only as a last resort. Cache keeps only rows with a migration (failed reads retry). Fires whose push remainder is above --cap (default 4.0) were never inside the window (shred-mode 6002 on a predicted buy, 4.9-5.9 SOL) and are listed apart, out of the sums (Jerome 20:48). First two runs spent ~1,313 credits; landed model vs real on the 2 priced trades -0.255 vs -0.226 SOL.
