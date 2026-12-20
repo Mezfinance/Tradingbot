@@ -4,6 +4,14 @@ Full dated status history of this repo, moved verbatim out of CLAUDE.md on 2026-
 
 
 
+
+## 2026-12-20 ~03:15 UTC: gradnobag --slot (intra-slot view of lost ride races)
+
+- Jerome's first gradnobag read (12 h): 8 ride fires, 5 BAG, 3 no bag, all landed with 6005 BondingCurveComplete; the rival's first curve tx sat in our landing slot or 1 slot before (DFLYT8hY rem 0.25, EhN12aqg 0.394, 7XgNHU2h 0.457). 62 skips, 14 'rts unknown (history capped)' = correct per Jerome.
+- Jerome: 'we need an intra-slot view' + 'also look at the ones where the curve didn't complete, these could also be fixed by getting in before a sale'.
+- gradnobag md5 162d63ea `--slot`: also classes 'BAG but curve NOT complete after our buy' (exit curve_not_complete). For each no-bag / not-complete trade: every successful curve tx from push to our landing in block order (getBlock signatures index), kind (buy / sell / MIGRATE from logs), curve SOL delta, payer, ComputeBudget CU price and limit, priority SOL, fee, Jito + Sender tips inside the tx, Jito tips paid by txs at idx +-2 (same signer flagged); our tx's index and landed route; the completer (or last rival) with CU price ratio vs ours; our ms_queue / ms_prep / ms_signed / send_results; garm_ws_lag shred view (shred buys seen, completing buy seen top-level in shreds before the WS push). Tested on a mocked RPC. ~1 getBlock per slot + 4-8 getTransaction per trade.
+- What the read decides: rival in an earlier slot -> speed (shred-fired ride buys); same slot, rival far ahead with a higher CU price or Jito tip -> fee / tip / Jito route (Jerome's call, 12-17 he said no Jito on the buy); completing buy seen in shreds before the push -> shred trigger would have fired earlier.
+
 ## 2026-12-20 ~03:05 UTC: why ride fires end 'no bag'
 
 - Jerome (cap 1.5, SL 30 from 2 s per coordinator): many in-window completions end 'no bag'. In grad_arm a no-bag trade = our curve buy never landed (resends stop at RIDE_BUY_RESEND_S 3 s) or landed with an error (tokens 0); with partial_fill on, a rival's partial buy only shrinks our fill, so the expected error is 6005 BondingCurveComplete (a rival completed first) or 6002 TooMuchSolRequired.
