@@ -1300,3 +1300,42 @@ def test_shred_cap_ask_covers_both_outcomes():
     cost_pre = (vq * tok // (vt - tok) + 1) * (10_000 + ga.CURVE_FEE_BPS) // 10_000
     assert cost_pre <= mx <= 4.0e9 * 1.06                  # affordable on the pre-buy state, about the cap
     assert gc.complete_cost(post, ga.CURVE_FEE_BPS)["with_fee"] <= mx
+
+
+def test_ride_rts_loading_skip_retries_next_push(tmp_path, monkeypatch):
+    """12-20 Akame: a ride skip because history is still loading releases the key; the next WS push re-gates and
+    fires once history is ready (one skip row while waiting). A top10 over the cut stays final."""
+    p, http, routes, mint, bal = _ride_armed(tmp_path, monkeypatch)
+    p.ride_hold_s, p.ride_tp_pct, p.ride_sl_pct, p.ride_trail_pct, p.ride_tp_poll_s = 0.0, 0.0, 0.0, 0.0, 0.0
+    p._ride_cost = lambda bal0, acct: 1_000_000_000
+    st = {"v": {"rts": None, "top10": None, "rts_state": "hist", "rts_chunks": "0/6"}}
+    p.rts = types.SimpleNamespace(watch=lambda c, r: None, value=lambda c: dict(st["v"]))
+    p.ride_max_top10, p.ride_max_rts = 0.5, 0.30
+    curve = ga.curve_of(mint)
+    p.migs[curve] = {"t": 0.0, "slot": 11, "pos": 3, "payer": "B", "ms": 5, "by": "shred"}
+    raw = _curve_raw(10 ** 11, 84 * 10 ** 9)
+    p.handle({"slot": 9, "curve": curve, "raw": raw}, None)
+    p.handle({"slot": 10, "curve": curve, "raw": raw}, None)
+    skips = [r for r in _rows(tmp_path, "garm") if r.get("skip") or r.get("reason")]
+    assert len(skips) == 1 and skips[0].get("rts_retry") is True
+    assert not _rows(tmp_path, "garm_trade")
+    st["v"] = {"rts": 0.2, "top10": 0.3, "rts_state": "ready", "rts_chunks": "6/6"}
+    p.handle({"slot": 11, "curve": curve, "raw": raw}, None)
+    _rows(tmp_path, "garm_trade", wait=5.0)
+    rows = _rows(tmp_path)
+    fired = [r for r in rows if r.get("rts_wait_pushes")]
+    assert fired and fired[-1]["rts_wait_pushes"] == 2
+    assert p.sn["ride_rts_wait"] == 2
+
+
+def test_ride_top10_over_cut_stays_final(tmp_path, monkeypatch):
+    p, http, routes, mint, bal = _ride_armed(tmp_path, monkeypatch)
+    p.rts = types.SimpleNamespace(watch=lambda c, r: None,
+                                  value=lambda c: {"rts": 0.2, "top10": 0.7, "rts_state": "ready"})
+    p.ride_max_top10, p.ride_max_rts = 0.5, 0.30
+    curve = ga.curve_of(mint)
+    raw = _curve_raw(10 ** 11, 84 * 10 ** 9)
+    p.handle({"slot": 9, "curve": curve, "raw": raw}, None)
+    p.handle({"slot": 10, "curve": curve, "raw": raw}, None)
+    assert (curve, "ride") in p.fired
+    assert len([r for r in _rows(tmp_path, "garm") if "top10" in str(r.get("skip") or r.get("reason") or "")]) == 1

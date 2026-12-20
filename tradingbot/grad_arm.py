@@ -1176,11 +1176,37 @@ class Arm(gp.GradProbe):
             if mode == "ride":
                 why = self.rts_gate(ev["curve"], rec)
                 if why:
-                    return self._skip(rec, why)
+                    return self._rts_skip_ws(ev["curve"], mode, rec, why)
+                w = self.__dict__.get("_rts_wait", {}).pop(ev["curve"], None)
+                if w:
+                    rec["rts_wait_s"] = round(t0 - w["t"], 2)
+                    rec["rts_wait_pushes"] = w["n"]
             self._fire(mode, c, info, rec, t0)
         except Exception as e:     # noqa: BLE001
             rec["error"] = repr(e)[:300]
             self.write(rec)
+
+    RTS_RETRY_STATES = ("new", "hist", "error", "untracked")
+
+    def _rts_skip_ws(self, curve, mode, rec, why):
+        """12-20 Akame (GizwzhTj): its only WS trigger came with history 0.2 s into loading ('top10 unknown (history
+        hist, chunks 0/6)'), the fired key stayed set, and the curve sat inside the cap ~18 min until a bot completed
+        it without us. Now a skip because history is still LOADING (rts_state new / hist / error-with-retry /
+        untracked) releases the key, so the next WS push re-runs the gate once history is ready. Capped / budget /
+        rts or top10 over the cut stay final. One skip row per curve while waiting (count on the fired row as
+        rts_wait_pushes / rts_wait_s). GRAD_RIDE_RTS_RETRY=0 = old behaviour."""
+        if getattr(self, "rts_retry", True) and rec.get("rts_state") in self.RTS_RETRY_STATES \
+                and ("unknown" in why):
+            self.fired.pop((curve, mode), None)
+            waits = self.__dict__.setdefault("_rts_wait", {})
+            w = waits.get(curve)
+            self.sn["ride_rts_wait"] = self.sn.get("ride_rts_wait", 0) + 1
+            if w is not None:
+                w["n"] += 1
+                return None
+            waits[curve] = {"t": rec.get("t") or self.clock(), "n": 1}
+            rec["rts_retry"] = True
+        return self._skip(rec, why)
 
     def rts_gate(self, curve, rec):
         """12-19 (gradfilter lead: no-big-buy rides with round_trip_share <= ~0.30 made +11..15%): rts fields on the
@@ -2541,6 +2567,7 @@ class Arm(gp.GradProbe):
                                  max_credits=_env("GRAD_RTS_MAX_CREDITS", grts.MAX_CREDITS, int),
                                  day_credits=_env("GRAD_RTS_DAY_CREDITS", grts.DAY_CREDITS, int))
             p.rts_start_sol = max(_env("GRAD_RTS_START_SOL", 3.0, float), p.complete_max_sol + 0.5)
+            p.rts_retry = bool(_env("GRAD_RIDE_RTS_RETRY", 1, int))
         p.start()
         log("[garm] %s | modes %s | complete at <= %.3f SOL left (%s) | lookup table %s (%d addresses) | pool migration "
             "fee %.4f SOL | hold %.0f s | min_out seed %.1f SOL, slip %d bps | skip curves < %.0f SOL" % (
