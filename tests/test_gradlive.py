@@ -195,3 +195,32 @@ def test_gradlive_hides_junk_curves_and_caps_top_holder(tmp_path, monkeypatch):
     assert [r["curve"] for r in s["curves"]] == [curve]
     assert s["hidden"] == {"< 60 SOL at completion": 1}
     assert s["curves"][0]["top1_pct"] == 10.0          # 50M of the mint's real 500M supply (curve field says 1B)
+
+
+def test_sol_usd_falls_back_and_clears_errors(tmp_path, monkeypatch):
+    """12-20: Coinbase v2 spot answered 404 from the box: the next source fills the price, no error kept."""
+    import io
+    import urllib.error
+    gl = _load()
+    live = gl.Live(lambda *a, **k: None, str(tmp_path), wallet=None, now=lambda: 1000.0)
+    live.errors.append("SOL/USD: old")
+    live.errors.append("mint: other")
+
+    def fake(req, timeout=5):
+        url = req.full_url
+        if "exchange.coinbase" in url:
+            raise urllib.error.HTTPError(url, 404, "Not Found", None, None)
+        if "binance" in url:
+            return io.BytesIO(json.dumps({"price": "123.45"}).encode())
+        raise AssertionError(url)
+    monkeypatch.setattr(gl.urllib.request, "urlopen", fake)
+    live._usd(1000.0)
+    assert live.sol_usd == 123.45 and live.sol_usd_src == "binance"
+    assert list(live.errors) == ["mint: other"]
+
+    def dead(req, timeout=5):
+        raise urllib.error.HTTPError(req.full_url, 404, "Not Found", None, None)
+    monkeypatch.setattr(gl.urllib.request, "urlopen", dead)
+    live._usd(5000.0)
+    assert live.sol_usd == 123.45
+    assert live.errors[-1].startswith("SOL/USD: every source failed")

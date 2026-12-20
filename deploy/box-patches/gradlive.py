@@ -112,6 +112,20 @@ def price_sol(c):
     return (c["virtual_quote"] / 1e9) / (c["virtual_token"] / 1e6) if c.get("virtual_token") else None
 
 
+# SOL/USD sources tried in order each USD_S refresh (12-20: Coinbase's v2 spot price
+# answered 404 from the box; the exchange ticker and Binance / Kraken back it up).
+USD_SOURCES = (
+    ("coinbase-exchange", "https://api.exchange.coinbase.com/products/SOL-USD/ticker",
+     lambda j: j["price"]),
+    ("binance", "https://api.binance.com/api/v3/ticker/price?symbol=SOLUSDT",
+     lambda j: j["price"]),
+    ("kraken", "https://api.kraken.com/0/public/Ticker?pair=SOLUSD",
+     lambda j: list(j["result"].values())[0]["c"][0]),
+    ("coinbase-v2", "https://api.coinbase.com/v2/prices/SOL-USD/spot",
+     lambda j: j["data"]["amount"]),
+)
+
+
 class Hist:
     """Per-curve reserve history from 1 s reads: trades = real_quote changes between reads (approximate)."""
 
@@ -365,6 +379,7 @@ class Live:
         self.comps = collections.OrderedDict()   # curve -> completion row
         self.open = {}            # mint -> open-trade state
         self.sol_usd, self._usd_t = None, 0.0
+        self.sol_usd_src, self.sol_usd_t = None, None
         self._wallet_t, self._wallet_bags, self._hot = 0.0, {}, False
         self.errors = collections.deque(maxlen=5)
         self.pool_fee = pool_fee_from_marks(os.path.join(d, MARKS_FILE))
@@ -465,13 +480,22 @@ class Live:
         if t - self._usd_t < USD_S:
             return
         self._usd_t = t
-        try:
-            req = urllib.request.Request("https://api.coinbase.com/v2/prices/SOL-USD/spot",
-                                         headers={"User-Agent": "gradlive/1"})
-            with urllib.request.urlopen(req, timeout=5) as r:
-                self.sol_usd = float(json.load(r)["data"]["amount"])
-        except Exception as e:  # noqa: BLE001
-            self.errors.append("SOL/USD: %r" % (e,))
+        fails = []
+        for name, url, pick in USD_SOURCES:
+            try:
+                req = urllib.request.Request(url, headers={"User-Agent": "gradlive/1"})
+                with urllib.request.urlopen(req, timeout=5) as r:
+                    px = float(pick(json.load(r)))
+                if px > 0:
+                    self.sol_usd, self.sol_usd_src, self.sol_usd_t = px, name, t
+                    # a source answered: drop older SOL/USD errors so the card only shows live faults
+                    keep = [e for e in self.errors if not e.startswith("SOL/USD")]
+                    self.errors.clear()
+                    self.errors.extend(keep)
+                    return
+            except Exception as e:  # noqa: BLE001
+                fails.append("%s %r" % (name, e))
+        self.errors.append("SOL/USD: every source failed (%s); price shown is the last good read" % "; ".join(fails))
 
     def _wallet(self, t):
         """{mint: (raw amount, token account, program)} of pump tokens in the sniper wallet."""
@@ -599,7 +623,8 @@ class Live:
         for curve, r in list(self.comps.items())[-30:][::-1]:
             comps.append(dict(r, curve=curve))
         calls = dict(self.rpc.calls)
-        return {"v": 1, "box_ts": t, "tick_s": TICK_S, "sol_usd": self.sol_usd, "cfg": cfg,
+        return {"v": 1, "box_ts": t, "tick_s": TICK_S, "sol_usd": self.sol_usd, "sol_usd_src": self.sol_usd_src,
+                "sol_usd_age_s": round(t - self.sol_usd_t, 1) if self.sol_usd_t is not None else None, "cfg": cfg,
                 "sniper": {"pid": ps["pid"], "fire": ps["fire"]} if ps else None, "wallet": self.wallet,
                 "curves": rows, "hidden": dict(hidden), "open": opens, "completions": comps, "pool_fee": self.pool_fee[1],
                 "calls_total": dict(self.rpc.total), "calls": calls, "errors": list(self.errors)}
