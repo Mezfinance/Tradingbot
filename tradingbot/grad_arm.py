@@ -631,6 +631,8 @@ class Arm(gp.GradProbe):
         self.ride_headroom_pct = 0.0     # GRAD_RIDE_HEADROOM_PCT (env default RIDE_HEADROOM_PCT)
         self.ride_shred = False          # GRAD_RIDE_SHRED (env default RIDE_SHRED)
         self.ride_shred_cap = False      # GRAD_RIDE_SHRED_CAP: shred ride buys ask the cap's worth (shred_cap_ask)
+        self.ride_shred_ws = False       # GRAD_RIDE_SHRED_WS: shred signal, buy the whole LAST WS remainder (12-20)
+        self.ride_shred_over_sol = 0.5   # GRAD_RIDE_SHRED_OVER_SOL: WS remainder may be at most cap + this
         self.shred_off = set()           # curves where a cap-sized shred buy bailed: WS fires only
         self.ride_open_wait_s = 0.0      # GRAD_RIDE_OPEN_WAIT_S: our buy left the curve open -> wait for completion
         self.rts = None                  # 12-19 grad_rts.Tracker (ride mode): live round_trip_share per curve
@@ -944,6 +946,21 @@ class Arm(gp.GradProbe):
             if mode == "ride" and curve in self.shred_off:
                 self.sn["ride_shred_off"] = self.sn.get("ride_shred_off", 0) + 1
                 return
+            if mode == "ride" and self.ride_shred_ws:
+                # 12-20 Jerome after diag1 (8 of 10 no-bags lost to 38nrHYJx, which reacts INSIDE the slot to the
+                # same small buy that takes the curve under the cap; our WS push comes after that slot executed):
+                # shreds give the signal, the LAST WS state the price. Ask the whole WS remainder (+headroom) priced
+                # on that state: if the shred buy landed first, partial_fill takes only what is left (< cap); if it
+                # didn't, we buy the WS remainder ourselves and still complete. Guard: WS remainder <= cap + OVER
+                # (the 5 old shred 6002s had 4.9-5.9 SOL left on the WS state).
+                ws_rem = gc.complete_cost(c, CURVE_FEE_BPS)["with_fee"] / 1e9
+                if ws_rem > self.complete_max_sol + self.ride_shred_over_sol:
+                    self.sn["ride_shred_ws_over"] = self.sn.get("ride_shred_ws_over", 0) + 1
+                    return
+                amt, mx, _ = ride_ask(c, self.ride_headroom_pct, self.complete_slip_bps)
+                c_new["cap_ask"] = (max(int(amt), int(c["real_token"])), mx)
+                c_new["ws_ask"] = True
+                return self._shred_fire(mode, c_new, st, m, t0, t_q)
             if mode == "ride" and self.ride_shred_cap:
                 c_new["cap_ask"] = shred_cap_ask(c, c_new, self.complete_max_sol, self.ride_headroom_pct,
                                                  self.complete_slip_bps)
@@ -1277,7 +1294,7 @@ class Arm(gp.GradProbe):
                 amount, max_cost = ask
             elif mode == "ride" and c.get("cap_ask"):
                 amount, max_cost = c["cap_ask"]
-                meta["shred_cap_ask"] = True
+                meta["shred_ws_ask" if c.get("ws_ask") else "shred_cap_ask"] = True
             elif mode == "ride" and self.ride_headroom_pct > 0:
                 amount, max_cost, hr = ride_ask(c, self.ride_headroom_pct, self.complete_slip_bps)
                 meta["headroom_tokens"] = hr
@@ -2549,6 +2566,8 @@ class Arm(gp.GradProbe):
         p.ride_headroom_pct = _env("GRAD_RIDE_HEADROOM_PCT", RIDE_HEADROOM_PCT, float)
         p.ride_shred = _env("GRAD_RIDE_SHRED", RIDE_SHRED, int) == 1
         p.ride_shred_cap = _env("GRAD_RIDE_SHRED_CAP", 0, int) == 1
+        p.ride_shred_ws = _env("GRAD_RIDE_SHRED_WS", 0, int) == 1
+        p.ride_shred_over_sol = _env("GRAD_RIDE_SHRED_OVER_SOL", 0.5, float)
         p.ride_open_wait_s = _env("GRAD_RIDE_OPEN_WAIT_S", 0.0, float)
         p.ride_sell_max_s = _env("GRAD_RIDE_SELL_MAX_S", RIDE_SELL_MAX_S, float)
         p.ride_crank_max_s = _env("GRAD_RIDE_CRANK_MAX_S", RIDE_CRANK_MAX_S, float)
@@ -2575,7 +2594,12 @@ class Arm(gp.GradProbe):
                 p.complete_max_sol, "curve + crank, no pool buy" if not p.complete_pool_buy else "curve + crank + pool buy",
                 "ok" if alt else "NONE", n_alt, pump_g["pool_migration_fee"] / 1e9, p.hold_s,
                 p.seed_sol_lam / 1e9, p.slip_bps, p.min_curve_sol))
-        if "ride" in p.modes and p.ride_shred:
+        if "ride" in p.modes and p.ride_shred_ws:
+            log("[garm] RIDE SHRED+WS FIRE (GRAD_RIDE_SHRED_WS 1): a shred buy that takes the curve under %.2f SOL "
+                "fires the buy for the whole LAST WS remainder (+%.0f%% headroom, priced on that state) when that "
+                "remainder is <= %.2f SOL: completes whether or not the shred buy landed first" % (
+                    p.complete_max_sol, p.ride_headroom_pct, p.complete_max_sol + p.ride_shred_over_sol))
+        elif "ride" in p.modes and p.ride_shred:
             log("[garm] RIDE SHRED FIRE: %s | curve left open by our buy -> %s" % (
                 ("buy asks the tokens %.2f SOL buys on the last WS state (GRAD_RIDE_SHRED_CAP 1): lands even if the "
                  "shred buy didn't" % p.complete_max_sol) if p.ride_shred_cap else

@@ -1339,3 +1339,53 @@ def test_ride_top10_over_cut_stays_final(tmp_path, monkeypatch):
     p.handle({"slot": 10, "curve": curve, "raw": raw}, None)
     assert (curve, "ride") in p.fired
     assert len([r for r in _rows(tmp_path, "garm") if "top10" in str(r.get("skip") or r.get("reason") or "")]) == 1
+
+
+def _ride_shred_ws_setup(tmp_path, monkeypatch, rem_sol_target):
+    p, http, routes, mint = _arm_split(tmp_path, monkeypatch)
+    p.modes = ("ride",)
+    p.ride_shred, p.ride_shred_ws, p.ride_headroom_pct, p.ride_min_sol = False, True, 10.0, 0.0
+    p.complete_max_sol, p.ride_shred_over_sol = 4.0, 0.5
+    curve = ga.curve_of(mint)
+    rq = 80 * 10 ** 9
+    rt = 10 ** 12
+    while gc.complete_cost(gc.parse_curve(_curve_raw(rt, rq)), ga.CURVE_FEE_BPS)["with_fee"] / 1e9 < rem_sol_target:
+        rt += 10 ** 11
+    return p, curve, rt, rq
+
+
+def test_ride_shred_ws_asks_whole_ws_remainder(tmp_path, monkeypatch):
+    """12-20 diag1 (38nrHYJx reacts inside the slot to the buy that takes the curve under the cap): a shred buy that
+    takes the curve under the cap fires the ride buy for the whole LAST WS remainder (+headroom) priced on that
+    state, so it completes whether or not the shred buy landed first."""
+    p, curve, rt, rq = _ride_shred_ws_setup(tmp_path, monkeypatch, 4.2)
+    p.on_curve(9, curve, _curve_raw(rt, rq))
+    _drain(p)
+    pre = gc.parse_curve(_curve_raw(rt, rq))
+    assert gc.complete_cost(pre, ga.CURVE_FEE_BPS)["with_fee"] / 1e9 > 4.0
+    p.on_shred_msg(json.dumps({"k": "cb", "curve": curve, "kind": "sol", "a0": int(0.35e9), "s": 10, "n": 3,
+                               "ms": 90.0, "w": time.time()}))
+    for t_q, ev in _drain(p):
+        p.handle(ev, t_q)
+    rows = [x for x in _rows(tmp_path, "garm") if x.get("mode") == "ride" and x.get("trigger") == "shred"]
+    assert rows, _rows(tmp_path, "garm")
+    r = rows[-1]
+    amt, mx, hr = ga.ride_ask(pre, 10.0, p.complete_slip_bps)
+    assert r.get("shred_ws_ask") is True and r["ask_tokens"] == amt and amt > rt
+    assert abs(r["curve_max_cost"] - mx / 1e9) < 1e-9
+    assert mx / 1e9 > gc.complete_cost(pre, ga.CURVE_FEE_BPS)["with_fee"] / 1e9    # affords the whole WS remainder
+    assert not p.sn.get("ride_shred_skip")
+
+
+def test_ride_shred_ws_skips_ws_remainder_over_guard(tmp_path, monkeypatch):
+    # the 5 old shred 6002s: WS state still had 4.9-5.9 SOL left -> no fire (WS push still fires later)
+    p, curve, rt, rq = _ride_shred_ws_setup(tmp_path, monkeypatch, 5.2)
+    p.on_curve(9, curve, _curve_raw(rt, rq))
+    _drain(p)
+    p.on_shred_msg(json.dumps({"k": "cb", "curve": curve, "kind": "sol", "a0": int(1.6e9), "s": 10, "n": 3,
+                               "ms": 90.0, "w": time.time()}))
+    for t_q, ev in _drain(p):
+        p.handle(ev, t_q)
+    rows = [x for x in _rows(tmp_path, "garm") if x.get("mode") == "ride" and x.get("trigger") == "shred"]
+    assert not rows and p.sn.get("ride_shred_ws_over") == 1
+    assert (curve, "ride") not in p.fired

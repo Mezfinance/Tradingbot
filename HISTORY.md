@@ -3,6 +3,15 @@
 Full dated status history of this repo, moved verbatim out of CLAUDE.md on 2026-11-28 to keep CLAUDE.md small. Newest entries first. Add detailed entries here; keep only a short summary in CLAUDE.md "Current state".
 
 
+## 2026-12-20 ~20:30 UTC Grad sniper: diag1 + shred signal with WS price
+
+Jerome (20:07 UTC): overnight 1 win, 4 losses, a curve not complete, 'a tonne of no bags'; 'diagnostic on everything'. diag1 (gradpm + gradnobag --slot + gradsellers, 9 h, cap 4.0 WS-only):
+- 17 ride fires: 7 bags, 10 no-bags (all 6005, fee ~0.0004 SOL each). 8 of 10 completed by wallet 38nrHYJx: exact remainder at 3.70-3.93 SOL left, fee 0.002005, a 0.002 SOL Jito tip by another payer next to it in 4. It lands 25-340 block positions after the small buy that took the curve under 4 SOL, usually in the same slot (we landed in that slot 3 times, 35-125 positions behind it; 5 times one slot later). 2 others were Jito bundles (buys + completion + migration back to back).
+- Landed 7, net -2.23 SOL: C5q6 +0.47, 7pW3 +0.27 (trail in profit); U9bG / kSGH / BEpx trail ~-0.4 each (one 7-12% drop between reads; gradsellers: 2-3 'NOT ON CURVE' wallets (tokens by transfer, label unverified) selling 3-3.5 SOL each in 1-2 s, top-10 curve holders sold 0%); 647p SL -1.52 (-5% -> -24% in one read, stuck ~-21% above SL 30, then -40%); DCZ5 curve_not_complete -0.12 (no other curve tx between push and landing; cause unknown).
+- Scorer: 66 triggers, 19 history capped, rts credits 56,500 in 9 h (near the 150k day budget).
+- Jerome 20:15: SL back to 15 (GRAD_RIDE_SL_PCT=15). Asked: what did the bot beat us by, would shred identification + WS reserves help?
+- Built grad_arm md5 e86d2814 GRAD_RIDE_SHRED_WS (default 0) + GRAD_RIDE_SHRED_OVER_SOL 0.5: on a shred buy predicted to take the curve under the cap, ask the whole last-WS remainder (+headroom) priced on that state; only if that remainder <= cap + 0.5. Tests test_ride_shred_ws_*. Not armed.
+
 ## 2026-12-20 ~14:45 UTC Grad sniper: ride skips while history loads now retry (Akame)
 
 Akame (GizwzhTj): one garm row at 14:11:37 UTC, rem 3.89 SOL, rts_state hist, chunks 0/6, 6,703 txs, history 0.2 s old -> skip 'top10 unknown'. Migration 14:29:28 UTC (garm_shred_mig), ~18 min later, with no further trigger. Cause (code): the WS path in grad_arm.handle sets fired[(curve, 'ride')] before the gate and never released it on a gate skip (the shred path already did). Fix, grad_arm md5 77ab8380: `_rts_skip_ws` releases the key when the skip is an 'unknown' reason and rts_state is new / hist / error / untracked, writes the skip row once per curve (rts_retry true), later pushes only count (sn ride_rts_wait); the fire row gets rts_wait_s and rts_wait_pushes. Capped, budget, rts > cut and top10 >= cut stay final. Env GRAD_RIDE_RTS_RETRY (default 1). Note: a retried fire buys at the remainder of that later push (still <= cap). Tests test_ride_rts_loading_skip_retries_next_push, test_ride_top10_over_cut_stays_final.
