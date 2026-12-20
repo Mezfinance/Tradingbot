@@ -8,6 +8,7 @@ Yahoo monthly closes for the S&P 500 and Nasdaq 100 (12-20, Jerome: share market
 book in the 5 worst coin months. Writes ~/deck_btc.json (atomic) so a rerun is not needed to reread.
 
   python3 research/listings/deck_btc.py
+  python3 research/listings/deck_btc.py --only rates   # rerun the FRED rate lines only, merged into ~/deck_btc.json
 """
 import json, os, statistics as st, urllib.parse, urllib.request
 
@@ -58,7 +59,16 @@ def fred(sid):
     """Monthly change in a FRED rate series, percentage points (12-20, Jerome: US and global rates)."""
     import csv, io
     u = f"https://fred.stlouisfed.org/graph/fredgraph.csv?id={sid}&cosd=2022-06-01"
-    txt = urllib.request.urlopen(urllib.request.Request(u, headers=UA), timeout=30).read().decode()
+    import time
+    for i in range(4):  # FRED can be slow: 90 s timeout, 4 tries (12-20 fed funds timed out at 30 s)
+        try:
+            txt = urllib.request.urlopen(urllib.request.Request(u, headers=UA), timeout=90).read().decode()
+            break
+        except Exception as e:
+            print(f"  {sid} try {i + 1} failed: {e}", flush=True)
+            if i == 3:
+                raise
+            time.sleep(5 * (i + 1))
     lv = {}
     for row in csv.reader(io.StringIO(txt)):
         if len(row) < 2 or not row[0][:4].isdigit() or row[1] in ("", "."):
@@ -85,13 +95,20 @@ def corr(a, b):
     return cov / (st.stdev(a) * st.stdev(b)), cov / st.variance(b)
 
 
+import sys
+p = os.path.expanduser("~/deck_btc.json")
 res = {}
+ONLY = sys.argv[sys.argv.index("--only") + 1] if "--only" in sys.argv else ""  # e.g. --only rates
+if ONLY and os.path.exists(p):
+    res = json.load(open(p))  # keep the earlier series, replace only the rerun ones
 SERIES = [("BTC", lambda: monthly("BTCUSDT")), ("ETH", lambda: monthly("ETHUSDT")),
           ("ALT20 equal-weight", alt_index), ("S&P 500", lambda: yahoo("^GSPC")), ("Nasdaq 100", lambda: yahoo("^NDX")),
           ("US fed funds (chg pp)", lambda: fred("FEDFUNDS")), ("US 2y yield (chg pp)", lambda: fred("DGS2")),
           ("US 10y yield (chg pp)", lambda: fred("DGS10")), ("Germany 10y (chg pp)", lambda: fred("IRLTLT01DEM156N")),
           ("UK 10y (chg pp)", lambda: fred("IRLTLT01GBM156N")), ("Japan 10y (chg pp)", lambda: fred("IRLTLT01JPM156N"))]
 for name, fn in SERIES:
+    if ONLY == "rates" and "(chg pp)" not in name:
+        continue
     try:
         m = fn()
     except Exception as e:
@@ -113,7 +130,6 @@ for name, fn in SERIES:
         res[f"{name} {tag}"] = r
         print(name, tag, json.dumps(r))
     res[f"{name} monthly"] = {k: round(m[k], 2) for k in keys}
-p = os.path.expanduser("~/deck_btc.json")
 with open(p + ".tmp", "w") as f:
     json.dump(res, f)
 os.replace(p + ".tmp", p)
