@@ -96,6 +96,8 @@ except ImportError:  # pragma: no cover - repo
         gfork = None
 
 _env = cp._env
+TRANSFER_MIN_SOL = 0.05         # 12-20: wallet change between trades >= this = a transfer, not P&L
+TRANSFER_S = 5.0               # how often the armed sniper reads the wallet between trades
 CURVE_FEE_BPS = 125            # estimate (protocol + creator); the tx caps the spend with max_sol_cost
 NOT_COMPLETE = '"Custom": 6006'   # pump BondingCurveNotComplete in a simulateTransaction err
 RESIM_WAITS = (0.4, 0.8, 2.0)    # seconds between diagnostic re-sims (cumulative 0.4 / 1.2 / 3.2 s)
@@ -256,6 +258,25 @@ def ride_ask(c, headroom_pct, slip_bps, fee_bps=CURVE_FEE_BPS):
     lam = vq * hr // (vt - hr) + 1
     max_cost = lam * (10_000 + fee_bps) // 10_000 * (10_000 + slip_bps) // 10_000
     return max(int(c.get("req_token", rt)), hr), max_cost, hr
+
+
+def shred_cap_ask(c_pre, c_post, cap_sol, headroom_pct, slip_bps, fee_bps=CURVE_FEE_BPS):
+    """12-20 (5 of 5 shred ride fires since the 4.0 cap re-arm failed 6002: the shred buy we predicted on never
+    landed ahead of ours, the curve still held 4.9-5.9 SOL and our ask, priced on the post-buy prediction, cost more
+    than its cap; Jerome: 'good idea, we knew the shreds would be unreliable on reserves'). (amount, max_sol_cost):
+    ask the tokens GRAD_COMPLETE_MAX_SOL buys on the LAST WS state (pre-buy), capped at what is left, max cost = their
+    price + fee + slip. If the shred buy landed first, what is left costs <= cap and the ask covers it (partial_fill
+    fills only the remainder, verified 12-20 overbuy sim); if it didn't, our buy still lands for <= cap and leaves the
+    curve open (ride then bails or waits, GRAD_RIDE_OPEN_WAIT_S)."""
+    vt, vq, rt = c_pre["virtual_token"], c_pre["virtual_quote"], c_pre["real_token"]
+    net = int(cap_sol * 1e9) * 10_000 // (10_000 + fee_bps)
+    tok = min(rt, vt - (vt * vq) // (vq + net)) if vq + net > 0 else rt
+    if tok <= 0 or vt <= tok:
+        return rt, 0
+    lam = vq * tok // (vt - tok) + 1
+    max_cost = lam * (10_000 + fee_bps) // 10_000 * (10_000 + slip_bps) // 10_000
+    a2, m2, _ = ride_ask(c_post, headroom_pct, slip_bps, fee_bps)
+    return max(tok, int(a2)), max(max_cost, int(m2))
 
 
 def sim_view(v, me_pre, tok_dec=6):
@@ -582,6 +603,7 @@ class Arm(gp.GradProbe):
         self.curves: dict[str, dict] = {}
         self.fired: dict[tuple, float] = {}
         self.busy = threading.Lock()
+        self._bal_epoch = 0              # bumped at every trade start / end (check_transfer)
         # 12-17 shred trigger state: last WS view per curve, shred-fired curves, WS-lag rows written, counters
         self.cstate: dict[str, tuple] = {}
         self.shred_fired: dict[str, dict] = {}
@@ -608,6 +630,9 @@ class Arm(gp.GradProbe):
         self.ride_min_sol = RIDE_MIN_SOL
         self.ride_headroom_pct = 0.0     # GRAD_RIDE_HEADROOM_PCT (env default RIDE_HEADROOM_PCT)
         self.ride_shred = False          # GRAD_RIDE_SHRED (env default RIDE_SHRED)
+        self.ride_shred_cap = False      # GRAD_RIDE_SHRED_CAP: shred ride buys ask the cap's worth (shred_cap_ask)
+        self.shred_off = set()           # curves where a cap-sized shred buy bailed: WS fires only
+        self.ride_open_wait_s = 0.0      # GRAD_RIDE_OPEN_WAIT_S: our buy left the curve open -> wait for completion
         self.rts = None                  # 12-19 grad_rts.Tracker (ride mode): live round_trip_share per curve
         self.ride_max_rts = 0.0          # GRAD_RIDE_MAX_RTS: 0 = log only; > 0 = skip ride fires with rts above it
         self.rts_start_sol = 99.0         # GRAD_RTS_START_SOL: history load starts at <= this many SOL left
@@ -748,6 +773,40 @@ class Arm(gp.GradProbe):
         out.update(st)
         return out
 
+    def check_transfer(self, min_sol=TRANSFER_MIN_SOL):
+        """12-20 (25WKKkk7 showed +2.9985 SOL net with no bag = Jerome's ~3 SOL wallet top-up): bal0 of a trade was
+        the balance after the PREVIOUS trade, so SOL moved in or out between trades landed in the next trade's
+        true_net_sol and moved the MAX_LOSS_SOL base. Read the wallet while no trade is open; a change of >= min_sol
+        is a transfer: row garm_transfer, start_bal shifted by the same amount (loss cap counts trading only),
+        _last_bal refreshed. Smaller changes only refresh _last_bal (late fees stay in the loss count). Returns the
+        delta in lamports applied as a transfer, else 0. Never takes the trade lock (a fire is never blocked)."""
+        if not self.fire or self.busy.locked() or self._last_bal is None:
+            return 0
+        ep = self._bal_epoch
+        bal = self.balance()
+        if self.busy.locked() or ep != self._bal_epoch or bal is None:
+            return 0          # a trade started or ended during the read: try again next time
+        d = int(bal) - int(self._last_bal)
+        if d == 0:
+            return 0
+        if abs(d) < min_sol * 1e9:
+            self._last_bal = int(bal)
+            return 0
+        self.start_bal = int(self.start_bal or 0) + d
+        self.write({"kind": "garm_transfer", "t": round(time.time(), 3), "delta_sol": round(d / 1e9, 6),
+                    "bal_before": self._last_bal, "bal_after": int(bal), "start_bal": self.start_bal})
+        self.log("[garm] TRANSFER %+.4f SOL into the sniper wallet (not trading P&L; loss cap base moved)" % (d / 1e9))
+        self._last_bal = int(bal)
+        return d
+
+    def transfer_loop(self, every=TRANSFER_S, stop=None):  # pragma: no cover - box I/O
+        while not (stop and stop.is_set()):
+            time.sleep(every)
+            try:
+                self.check_transfer()
+            except Exception as e:      # noqa: BLE001
+                self.log("[garm] transfer check failed: %r" % (e,))
+
     def sweep_loop(self, nb, every, stop=None, rts_sol=None):  # pragma: no cover - box I/O
         first = True
         while stop is None or not stop.is_set():
@@ -882,6 +941,12 @@ class Arm(gp.GradProbe):
             mode = decide(c_new, self.fired, self.modes, self.complete_max_sol, curve, self.min_curve_sol)
             if mode not in ("complete", "ride"):
                 return
+            if mode == "ride" and curve in self.shred_off:
+                self.sn["ride_shred_off"] = self.sn.get("ride_shred_off", 0) + 1
+                return
+            if mode == "ride" and self.ride_shred_cap:
+                c_new["cap_ask"] = shred_cap_ask(c, c_new, self.complete_max_sol, self.ride_headroom_pct,
+                                                 self.complete_slip_bps)
             if mode == "ride" and not self.ride_shred:
                 # Jerome 12-17: ride doesn't race to complete, so its buy fires on the WS curve state only (shred
                 # fires on a predicted buy gave 6002 when that buy hadn't landed first); shreds still drive the sell.
@@ -1184,6 +1249,9 @@ class Arm(gp.GradProbe):
             amount = c.get("req_token", c["real_token"])
             if mode == "ride" and ask is not None:
                 amount, max_cost = ask
+            elif mode == "ride" and c.get("cap_ask"):
+                amount, max_cost = c["cap_ask"]
+                meta["shred_cap_ask"] = True
             elif mode == "ride" and self.ride_headroom_pct > 0:
                 amount, max_cost, hr = ride_ask(c, self.ride_headroom_pct, self.complete_slip_bps)
                 meta["headroom_tokens"] = hr
@@ -1851,6 +1919,7 @@ class Arm(gp.GradProbe):
 
     def _trade(self, mode, info, rec, variants):
         try:
+            self._bal_epoch += 1
             bal0 = self._last_bal
             sent = []
             t_send = self.clock()
@@ -1912,6 +1981,7 @@ class Arm(gp.GradProbe):
             rec["error"] = repr(e)[:300]
             self.write(rec)
         finally:
+            self._bal_epoch += 1
             self.busy.release()
 
     # -- ride (armed) -------------------------------------------------------------------------------------------
@@ -2103,6 +2173,7 @@ class Arm(gp.GradProbe):
         """12-17 Jerome armed ride: our curve tx (completing buy + Jito tip) as a Jito bundle; once it lands holders
         are frozen; sell the moment a bot migrates; no migration within GRAD_RIDE_WAIT_S -> crank + sell bundle."""
         try:
+            self._bal_epoch += 1
             bal0 = self._last_bal
             sent = []
             t_send = self.clock()
@@ -2145,12 +2216,30 @@ class Arm(gp.GradProbe):
                 rec["cost_lam"] = self._ride_cost(bal0, tok_acct)
                 cab = self._ride_curve_after(info, rec.get("landed_slot"))
                 rec["curve_after_buy"] = cab
+                if cab.get("complete") is False and self.ride_open_wait_s > 0:
+                    # 12-20 GRAD_RIDE_OPEN_WAIT_S: a cap-sized shred buy can leave the curve open when the shred buy
+                    # it fired on never landed: wait that long for someone to complete it before bailing
+                    t_w = self.clock()
+                    while self.clock() - t_w < self.ride_open_wait_s:
+                        self.sleep(0.4)
+                        c2 = self._ride_curve_after(info, None)
+                        if c2.get("complete"):
+                            cab = dict(c2, completed_after_wait_s=round(self.clock() - t_w, 2))
+                            rec["curve_after_buy"] = cab
+                            break
+                    rec["open_wait_s"] = round(self.clock() - t_w, 2)
                 if cab.get("complete") is False:
                     # Jerome 12-17: our buy landed but did not complete the curve -> bail at once, sell back into it
                     rec["exit"] = "curve_not_complete"
                     self.log("[garm] RIDE %s curve NOT complete after our buy (%s tokens left): selling back on the curve" % (
                         (info.get("mint") or "")[:8], cab.get("rt")))
                     rec["sell"] = self._ride_sell(info, tok_acct, on_curve=True)
+                    if rec.get("trigger") == "shred" and rec.get("exit") == "curve_not_complete":
+                        # 12-20: the shred buy we fired on never landed and we bailed: no more shred fires on this
+                        # curve (FDNzW9nZ fired twice in 40 s), but the WS push can still fire the real completion
+                        self.shred_off.add(info["curve"])
+                        self.fired.pop((info["curve"], "ride"), None)
+                        rec["fired_key_released"] = "ws_only"
                     if self._token_balance(tok_acct) and self._ride_curve_after(info, None).get("complete"):
                         # someone completed the curve before our curve sell landed: holders frozen -> ride on
                         rec["curve_completed_meanwhile"] = True
@@ -2177,6 +2266,7 @@ class Arm(gp.GradProbe):
             rec["error"] = repr(e)[:300]
             self.write(rec)
         finally:
+            self._bal_epoch += 1
             self.busy.release()
 
     def _ride_curve_after(self, info, landed_slot):
@@ -2432,6 +2522,8 @@ class Arm(gp.GradProbe):
         p.ride_min_sol = _env("GRAD_RIDE_MIN_SOL", RIDE_MIN_SOL, float)
         p.ride_headroom_pct = _env("GRAD_RIDE_HEADROOM_PCT", RIDE_HEADROOM_PCT, float)
         p.ride_shred = _env("GRAD_RIDE_SHRED", RIDE_SHRED, int) == 1
+        p.ride_shred_cap = _env("GRAD_RIDE_SHRED_CAP", 0, int) == 1
+        p.ride_open_wait_s = _env("GRAD_RIDE_OPEN_WAIT_S", 0.0, float)
         p.ride_sell_max_s = _env("GRAD_RIDE_SELL_MAX_S", RIDE_SELL_MAX_S, float)
         p.ride_crank_max_s = _env("GRAD_RIDE_CRANK_MAX_S", RIDE_CRANK_MAX_S, float)
         p.ride_max_rts = _env("GRAD_RIDE_MAX_RTS", 0.0, float)
@@ -2456,6 +2548,13 @@ class Arm(gp.GradProbe):
                 p.complete_max_sol, "curve + crank, no pool buy" if not p.complete_pool_buy else "curve + crank + pool buy",
                 "ok" if alt else "NONE", n_alt, pump_g["pool_migration_fee"] / 1e9, p.hold_s,
                 p.seed_sol_lam / 1e9, p.slip_bps, p.min_curve_sol))
+        if "ride" in p.modes and p.ride_shred:
+            log("[garm] RIDE SHRED FIRE: %s | curve left open by our buy -> %s" % (
+                ("buy asks the tokens %.2f SOL buys on the last WS state (GRAD_RIDE_SHRED_CAP 1): lands even if the "
+                 "shred buy didn't" % p.complete_max_sol) if p.ride_shred_cap else
+                "buy priced on the predicted post-buy curve: fails 6002 (fee only) if the shred buy didn't land first",
+                ("wait up to %.0f s for a completion, then sell back on the curve" % p.ride_open_wait_s)
+                if p.ride_open_wait_s > 0 else "sell back on the curve at once"))
         if "ride" in p.modes:      # 12-17 Jerome read the gprobe banner's 'landed+N slots' as the ride hold
             log("[garm] RIDE: wait up to %.0f s for a bot migration | HOLD %.0f s after a bot's migration before the "
                 "sell (GRAD_RIDE_HOLD_S; self-crank sells at once) | TP %s | STOP LOSS %s | TRAIL %s | pool read every %.2f s | dust "
@@ -2512,6 +2611,10 @@ def run(fire, out, log=print, stop=None):  # pragma: no cover - box I/O
     p.sweep_max_curve_sol = _env("GRAD_SWEEP_MAX_CURVE_SOL", MAX_CURVE_SOL, float)
     p.sweep_max_pages = _env("GRAD_SWEEP_MAX_PAGES", 20000, int)
     sweep_rts = _env("GRAD_SWEEP_RTS_SOL", p.rts_start_sol, float)
+    if p.fire:
+        threading.Thread(target=p.transfer_loop, args=(TRANSFER_S, stop), daemon=True, name="garm-transfer").start()
+        log("[garm] wallet watch: every %.0f s between trades; a change >= %.2f SOL is booked as a transfer "
+            "(garm_transfer), not P&L, and moves the loss cap base" % (TRANSFER_S, TRANSFER_MIN_SOL))
     if _env("GRAD_SWEEP", 1, int):
         log("[garm] SWEEP: every open curve in the window read at start%s (idle curves never get a WS push; "
             "one scan ~3,500 pages) | seed max %d | rts preload <= %.1f SOL left (GRAD_SWEEP_RTS_SOL) | "

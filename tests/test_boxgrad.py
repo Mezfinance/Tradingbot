@@ -218,3 +218,13 @@ def test_net_pct_uses_real_cost():
     assert v["cost_sol"] == 0.114092615 and v["net_pct"] == round(100 * -0.028 / 0.114092615, 2)
     v = boxgrad._trade_view({"kind": "garm_trade", "curve_max_cost": 0.5, "true_net_sol": 0.05, "tokens": 5}, None, None)
     assert v["cost_sol"] is None and v["net_pct"] == 10.0
+
+
+def test_trade_view_nobag_gain_is_wallet_move():
+    # 12-20 25WKKkk7: no bag but +2.9985 SOL = a wallet top-up, not P&L
+    v = boxgrad._trade_view({"kind": "garm_trade", "ride": True, "tokens": 0, "true_net_sol": 2.9985}, None, None)
+    assert v["net_sol"] is None and "outside the trade" in v["wallet_note"]
+    st = boxgrad._stats([v])
+    assert st["no_bag_sol"] == 0.0
+    v2 = boxgrad._trade_view({"kind": "garm_trade", "ride": True, "tokens": 0, "true_net_sol": -0.0005}, None, None)
+    assert v2["net_sol"] == -0.0005 and v2["wallet_note"] is None

@@ -1264,3 +1264,39 @@ def test_ride_fires_from_shred_buys_with_headroom(tmp_path, monkeypatch):
     _, cost, hr = ga.ride_ask(c_new, 10, p.complete_slip_bps)
     assert r["headroom_tokens"] == hr and abs(r["curve_max_cost"] - cost / 1e9) < 1e-9
     assert not p.sn.get("ride_shred_skip")
+
+
+def test_check_transfer_books_topup_outside_pnl(tmp_path, monkeypatch):
+    # 12-20 25WKKkk7: a ~3 SOL top-up between trades was booked as the next no-bag trade's +2.9985 SOL net
+    p, http, routes, mint = _arm(tmp_path, monkeypatch, fire=True, confirm="1")
+    bal = {"v": 100_000_000 + 3_000_000_000}
+    p.balance = lambda: bal["v"]
+    assert p.check_transfer() == 3_000_000_000
+    assert p._last_bal == bal["v"] and p.start_bal == bal["v"]       # loss cap base moved with the deposit
+    (row,) = _rows(tmp_path, "garm_transfer")
+    assert abs(row["delta_sol"] - 3.0) < 1e-9
+    bal["v"] -= 1_000_000                                             # small change (late fee): no transfer
+    assert p.check_transfer() == 0 and p._last_bal == bal["v"] and p.start_bal == bal["v"] + 1_000_000
+    p.busy.acquire()                                                  # trade open: never read / never blocks
+    bal["v"] += 5_000_000_000
+    assert p.check_transfer() == 0 and p._last_bal != bal["v"]
+    p.busy.release()
+    p.fire = False                                                    # dry run: nothing
+    assert p.check_transfer() == 0
+
+
+def test_shred_cap_ask_covers_both_outcomes():
+    # 12-20: 5 of 5 shred ride fires 6002 (shred buy never landed, 4.9-5.9 SOL left vs cap 4.0)
+    pre = ga.gc.parse_curve(_curve_raw(18 * 10 ** 12, 64 * 10 ** 9))
+    rem_pre = gc.complete_cost(pre, ga.CURVE_FEE_BPS)["with_fee"] / 1e9
+    assert rem_pre > 4.0
+    post = ga.predict_after_buy(pre, "sol", int(2.5e9))
+    assert gc.complete_cost(post, ga.CURVE_FEE_BPS)["with_fee"] / 1e9 <= 4.0
+    amt, mx = ga.shred_cap_ask(pre, post, 4.0, 10.0, 500)
+    assert amt >= post["real_token"]                       # rival landed: the ask covers what is left
+    assert amt < pre["real_token"]                         # rival didn't: buys the cap's worth, curve stays open
+    vt, vq = pre["virtual_token"], pre["virtual_quote"]
+    tok = min(amt, pre["real_token"])
+    cost_pre = (vq * tok // (vt - tok) + 1) * (10_000 + ga.CURVE_FEE_BPS) // 10_000
+    assert cost_pre <= mx <= 4.0e9 * 1.06                  # affordable on the pre-buy state, about the cap
+    assert gc.complete_cost(post, ga.CURVE_FEE_BPS)["with_fee"] <= mx
