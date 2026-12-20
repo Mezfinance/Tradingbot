@@ -2,6 +2,10 @@
 
 Full dated status history of this repo, moved verbatim out of CLAUDE.md on 2026-11-28 to keep CLAUDE.md small. Newest entries first. Add detailed entries here; keep only a short summary in CLAUDE.md "Current state".
 
+## 2026-12-20 hedge-fund investor deck (thread "Build shortbook investor deck")
+
+Jerome has 3 investors in mind and asked for a quant-hedge-fund-level deck. New slides on the existing artifact: monthly returns grid (expected case after fees, 0.25%/mo + 40% of month-end gain over HWM; +30.1%/yr vs exact +30%), risk/return table (CAGR +59/+30, vol 27.9/20.2%, Sharpe 1.65/1.22 at rf 4%, Sortino 5.41/2.78, month-end DD -16.2/-19.3%, hourly DD -27.2% gross, Calmar 3.57/1.56, 76% months positive, best +26.8/+19.9, worst -10.9/-11.1, skew +1.23/+0.77, longest under water 14/17 months), drawdown + histogram, method, structure, disclaimer. `research/listings/deck_btc.py` added for the BTC/ETH correlation slide (sandbox cannot reach exchanges). Trades as of 18 Dec: paper closed 8 (PREDICT -24.8% net), paper NAV $1.17M (+17.3%, DD -5.2%); live closed MON +22.21, STABLE +45.46, STRK +46.85, PREDICT -21.64 (Gate exit 0.741958, 18 Dec 10:00) = +$92.88; open BNB (hand-opened 15 Dec after halt) and NOT (17 Dec); live NAV $1,119.
+
 ## 2026-12-20 ~06:55 UTC: top-10 holder gate for the ride sniper
 
 Jerome after a -58% rug at cap 3.2 (5cZZfU7Y: 1.5 h old quiet curve, 10 holders, one wallet 77%): gradfilter `rugsign --caps 3.2 --check grad-ride.jsonl` on 146 live-rule rides (no-big, rts <= 0.30, hold 30, SL 15, trail 10): all +6.1% mean / +5.5% med, 9 rugs, +21.9 SOL. Rugs vs rest medians: top10 0.76 vs 0.40, top1 0.75 vs 0.17, holders 5 vs 132. Gate top10 >= 0.5: skip 71 (8 of 9 rugs), skipped -10.7 SOL, +3.27 SOL/day live, kept +15.9% mean, halves +5.02 / +5.68 SOL, shuffle p 0.000, BLOCKs the rug; pick-on-h2 (top10 >= 0.5) scored on h1 +5.02. top10 >= 0.3 is h2 negative. act25 <= 6 second (+0.73 SOL/d, p 0.011, halves +). Holder minimums, tx counts, tr_60, jump size: halves disagree. Jerome: 'that's exactly my intuition on top holders'.
