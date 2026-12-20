@@ -244,8 +244,9 @@ def main(a):
             continue
         if r.get("kind") != "garm_trade" or not r.get("ride"):
             continue
-        t = r.get("t_wall") or 0
-        if t and t >= t_min and r.get("curve") and r.get("rem_sol"):
+        t = r.get("t_wall") or r.get("ts") or r.get("t") or 0   # grad_arm rows carry wall time in "t"
+        if t and t >= t_min and r.get("curve") and r.get("rem_sol") is not None:
+            r["_t"] = t
             trades.append(r)
     print("== ride fires in the last %.0f h: %d   rule: hold %gs, SL %g%% from +%gs, trail %g%%, fixed %.4f SOL, "
           "pool fee %g bps (times = pool blockTime from the migration tx)" % (hours, len(trades), hold, sl, sl_delay,
@@ -256,7 +257,7 @@ def main(a):
         landed_bag = bool(r.get("tokens"))
         p = cache.get(curve)
         if p is None:
-            mig, why = migration(curve, (r.get("t_wall") or time.time()) - 15, max_pages)
+            mig, why = migration(curve, r["_t"] - 15, max_pages)
             p = {"curve": curve, "why": why}
             if mig:
                 p.update(mig)
@@ -290,7 +291,7 @@ def main(a):
             r, p, S = x["r"], x["p"], x["S"]
             lag = (p["mig_slot"] - (r.get("slot") or 0)) if p.get("mig_slot") and r.get("slot") else None
             err = err_code(r.get("landed_err")) if r.get("landed_slot") else ("never" if not r.get("tokens") else "")
-            head = "   %s %-8s %7.3f  %-6s %4s" % (time.strftime("%m-%d %H:%M:%S", time.gmtime(r.get("t_wall") or 0)),
+            head = "   %s %-8s %7.3f  %-6s %4s" % (time.strftime("%m-%d %H:%M:%S", time.gmtime(r["_t"])),
                                                  (r.get("mint") or "")[:8], S, str(err or ""), lag if lag is not None else "-")
             if x.get("net") is None:
                 print(head + "  no path: %s" % (p.get("why") or "pool reads empty"))
