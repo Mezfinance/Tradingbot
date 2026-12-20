@@ -3,7 +3,8 @@
 Runs on the Mac (stdlib). Embedded = the 4-year expected-case (3/4 edge, 2x margin, $300k Bybit+Gate)
 monthly returns from deck4y.json (before fees 'g', after fees approx 'n', %). Fetches Bybit spot monthly
 closes for BTC, ETH and an equal-weight basket of 20 large alts (ALT20, current large caps: survivor-biased),
-and Yahoo monthly closes for the S&P 500 and Nasdaq 100 (12-20, Jerome: share markets too), and prints correlation, beta, the book in up / down months and the
+Yahoo monthly closes for the S&P 500 and Nasdaq 100 (12-20, Jerome: share markets too), and FRED rates
+(fed funds, US 2y/10y, Germany/UK/Japan 10y; month-on-month change in percentage points, 'up' = rates rose), and prints correlation, beta, the book in up / down months and the
 book in the 5 worst coin months. Writes ~/deck_btc.json (atomic) so a rerun is not needed to reread.
 
   python3 research/listings/deck_btc.py
@@ -53,6 +54,20 @@ def yahoo(sym):
     return pct(list(seen.values()))
 
 
+def fred(sid):
+    """Monthly change in a FRED rate series, percentage points (12-20, Jerome: US and global rates)."""
+    import csv, io
+    u = f"https://fred.stlouisfed.org/graph/fredgraph.csv?id={sid}&cosd=2022-06-01"
+    txt = urllib.request.urlopen(urllib.request.Request(u, headers=UA), timeout=30).read().decode()
+    lv = {}
+    for row in csv.reader(io.StringIO(txt)):
+        if len(row) < 2 or not row[0][:4].isdigit() or row[1] in ("", "."):
+            continue
+        lv[row[0][:7]] = float(row[1])  # daily series: last value of the month
+    ks = sorted(lv)
+    return {k: lv[k] - lv[p] for p, k in zip(ks, ks[1:])}
+
+
 def alt_index():
     per = {}
     for s in ALTS:
@@ -72,7 +87,10 @@ def corr(a, b):
 
 res = {}
 SERIES = [("BTC", lambda: monthly("BTCUSDT")), ("ETH", lambda: monthly("ETHUSDT")),
-          ("ALT20 equal-weight", alt_index), ("S&P 500", lambda: yahoo("^GSPC")), ("Nasdaq 100", lambda: yahoo("^NDX"))]
+          ("ALT20 equal-weight", alt_index), ("S&P 500", lambda: yahoo("^GSPC")), ("Nasdaq 100", lambda: yahoo("^NDX")),
+          ("US fed funds (chg pp)", lambda: fred("FEDFUNDS")), ("US 2y yield (chg pp)", lambda: fred("DGS2")),
+          ("US 10y yield (chg pp)", lambda: fred("DGS10")), ("Germany 10y (chg pp)", lambda: fred("IRLTLT01DEM156N")),
+          ("UK 10y (chg pp)", lambda: fred("IRLTLT01GBM156N")), ("Japan 10y (chg pp)", lambda: fred("IRLTLT01JPM156N"))]
 for name, fn in SERIES:
     try:
         m = fn()
