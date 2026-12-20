@@ -3,6 +3,10 @@
 Full dated status history of this repo, moved verbatim out of CLAUDE.md on 2026-11-28 to keep CLAUDE.md small. Newest entries first. Add detailed entries here; keep only a short summary in CLAUDE.md "Current state".
 
 
+## 2026-12-20 ~13:45 UTC Grad sniper post mortem script
+
+Jerome: WS-only ride buys at cap 4 landed 3 trades in ~1 h, all exited on the trail stop, about -10% / -0.4 SOL each; asked for a post mortem of the coins' paths and the scorer's state. Built `deploy/box-patches/gradpm.py` (md5 27bd82c5, read-only, no RPC): reads grad-ride.jsonl (+ grad-marks.jsonl) and prints per landed ride trade the entry (trigger, rem SOL, cost, rts, top10), migration (seen by, s after landing, study class, big buy, rival fails), the hold path at 0.5 s steps plus every new peak / low, the trail line at the exit, true net, hold-after and gradmarks; then the scorer block (ride triggers, skip reasons, rts states / values, top10 values, rts credits, outcomes, exits, transfers). Mechanics note: the trail (gradfilter.exit_rule) arms once any earlier read is above cost, so a small early positive read followed by a fade sells near peak - 10%. Results pending (Jerome runs it).
+
 ## 2026-12-20 ~10:10 UTC: grad sniper no-bag read (shred fires) + wallet top-up accounting
 
 - Jerome's Trades card: 5 ride fires since the cap 4.0 re-arm (07:25 25WKKkk7, 07:46 7dCMCME3, 08:47 3wkcJrgZ, 09:43 + 09:44 FDNzW9nZ), all no bag, 25WKKkk7 showing +2.9985 SOL.
