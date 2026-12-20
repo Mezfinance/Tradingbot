@@ -1689,7 +1689,7 @@ h1{margin:0;font-size:30px;line-height:1.05;font-weight:800;letter-spacing:-.02e
 .gl-bar{display:inline-block;width:56px;height:6px;background:var(--sunken);border:1px solid var(--rule-soft);vertical-align:middle;margin-right:4px}.gl-bar i{display:block;height:100%;background:var(--pos)}
 .gl-open{border:2px solid var(--rule);padding:14px;margin:0 0 14px}.gl-open .big{font-size:28px;font-weight:800;line-height:1.1}
 .gl-kv{display:grid;grid-template-columns:repeat(auto-fill,minmax(130px,1fr));gap:8px 14px;margin:10px 0;font-size:13px}.gl-kv b{display:block;font-size:15px}
-.gl-lk a{margin-right:6px;font-size:12px}.gl-spark{vertical-align:middle}
+.gl-cb{margin:0 4px 0 0;padding:3px 8px;border:1px solid var(--rule);background:var(--surface);color:inherit;font:inherit;cursor:pointer}.gl-cb:disabled{opacity:.35;cursor:default}.gl-colp{border:1px solid var(--rule);padding:10px;margin:0 0 10px;max-width:460px}.gl-crow{display:flex;align-items:center;gap:8px;padding:4px 2px;border-bottom:1px solid var(--rule-soft)}.gl-crow label{cursor:pointer}.gl-grip{cursor:grab;color:var(--muted,#888);user-select:none}.gl-lk a{margin-right:6px;font-size:12px}.gl-spark{vertical-align:middle}
 .exp{border:0;background:none;cursor:pointer;font:inherit;color:var(--ink);opacity:.5;padding:0 5px 0 0}
 .exp:hover{opacity:1}
 .pdetail td{padding:4px 10px 10px;border-top:0}
@@ -1818,7 +1818,7 @@ th.l,td.l{text-align:left}.stat .v.nm{font-size:26px;letter-spacing:-.02em}.tag.
 <div id="bg-note"></div>
 <section class="card" id="bg-live"><p class="label eyebrow">Live · every second from the box</p><h2>Open trades, curves, completions</h2><p class="sub" id="bg-lsub">Waiting for the box's gradlive.py.</p>
 <div id="bg-open"></div><div id="bg-closes"></div><p class="sub" id="bg-closemsg"></p>
-<h3 class="gl-h">Curves the sniper is watching</h3><p class="sub">Sorted by SOL left to complete (constant product + 1.25% fee est). Txns and volume come from reserve changes between 1 s reads, so trades inside the same second count as one. Holders / top 1 / top 10 / dev = % of supply without the curve's own account (top holders every 30 s, holder count every 2 min). Sniper = what grad_arm did with the curve in the last 24 h.</p><div class="scroll gl-sticky"><table id="bg-curves"></table></div>
+<h3 class="gl-h" style="display:flex;align-items:center;gap:10px">Curves the sniper is watching <button class="gl-cb" style="font-size:13px;font-weight:600" onclick="glColToggle()">Columns</button></h3><div id="bg-colpanel" class="gl-colp" hidden></div><p class="sub">Sorted by SOL left to complete (constant product + 1.25% fee est). Txns and volume come from reserve changes between 1 s reads, so trades inside the same second count as one. Holders / top 1 / top 10 / dev = % of supply without the curve's own account (top holders every 30 s, holder count every 2 min). Sniper = what grad_arm did with the curve in the last 24 h.</p><div class="scroll gl-sticky"><table id="bg-curves"></table></div>
 <h3 class="gl-h">Recent completions</h3><p class="sub">Watched curves seen completing, then the pump AMM pool appearing (= migrated; lag measured by 1 s reads). Newest first.</p><div class="scroll"><table id="bg-comps"></table></div></section>
 <div class="stats" id="bg-stats"></div>
 <section class="card"><p class="label eyebrow">Trades</p><h2>Trades</h2><p class="sub" id="bg-tsub">Newest first. Cost = SOL our curve buy really took (the stop loss base; the max allowed incl. slippage shows on hover); Net % is of that. Mig = seconds from our buy landing to the bot's migration; After mig = slots from the migration to our sell landing (slots ran ~0.22 s on 12-18, so a 60 s hold reads ~275). Hold-after = what the bag would have been worth that long after our sell vs what we sold it for (estimate, others' trades taken as they were).</p><div class="scroll"><table id="bg-trades"></table></div></section>
@@ -2277,6 +2277,51 @@ function glLinks(m){return m?`<span class="gl-lk"><a href="https://pump.fun/coin
 function glTok(r){return`<b>${esc(r.symbol||"?")}</b> <span class="muted">${esc((r.name||"").slice(0,18))}</span><br><span class="mono muted">${esc((r.mint||r.curve||"").slice(0,8))}</span> ${glLinks(r.mint)}`}
 function glSniper(c){const b=((S.boxgrad||{}).by_curve||{})[c];if(!b)return'<span class="muted">-</span>';
 return(b.fired.length?`<b>${esc(b.fired.join("+"))}</b>`:"")+(b.trade_net_sol!=null?` <span class="${cls(b.trade_net_sol)}">${sgn(b.trade_net_sol,4,"")}</span>`:"")+(b.skip?` <span class="muted" title="${esc(b.skip)}">skip: ${esc(b.skip.slice(0,28))}</span>`:"")}
+/* 12-20 watching table: columns chosen + ordered by the viewer (Jerome), saved in this browser (localStorage gl_cols) */
+const glW=x=>x?`<span class="pos">${x.buys}</span>/<span class="neg">${x.sells}</span>`:"-",glV=x=>x?`<span class="pos">${fmt(x.buy_sol,2)}</span>/<span class="neg">${fmt(x.sell_sol,2)}</span>`:"-",glP=x=>x&&x.chg_pct!=null?`<span class="${cls(x.chg_pct)}">${sgn(x.chg_pct,1)}</span>`:"-";
+const GL_COLS=[
+["token","Token",1,r=>glTok(r)],
+["status","Status",1,r=>esc(r.status),r=>/fire/.test(r.status)?"pos":/skip/.test(r.status)?"muted":""],
+["sol_left","SOL left",0,r=>`<b>${fmt(r.sol_left,3)}</b>`],
+["progress","Progress",1,r=>`<span class="gl-bar"><i style="width:${Math.min(100,Math.max(0,r.progress_pct))}%"></i></span>${fmt(r.progress_pct,1)}%`],
+["real_sol","Real SOL",0,r=>fmt(r.real_sol,2)],
+["at_done","At done",0,r=>fmt(r.sol_at_completion,1)],
+["mcap","MCap",0,r=>r.mcap_usd!=null?"$"+fmt(r.mcap_usd/1000,1)+"k":fmt(r.mcap_sol,0)+" SOL"],
+["chg1","1m",0,r=>glP(r.m1)],["chg5","5m",0,r=>glP(r.m5)],
+["tx1","Txns 1m",0,r=>glW(r.m1)],["vol1","Vol 1m",0,r=>glV(r.m1)],
+["tx5","Txns 5m",0,r=>glW(r.m5)],["vol5","Vol 5m",0,r=>glV(r.m5)],
+["last","Last trade",0,r=>r.last_trade_s==null?"-":fmt(r.last_trade_s,0)+" s"],
+["holders","Holders",0,r=>r.holders??"-"],
+["top1","Top 1",0,r=>r.top1_pct==null?"-":fmt(r.top1_pct,1,"%")],
+["top10","Top 10",0,r=>r.top10_pct==null?"-":fmt(r.top10_pct,1,"%")],
+["dev","Dev",0,r=>r.dev_pct==null?"-":fmt(r.dev_pct,1,"%")],
+["flags","Flags",1,r=>esc((r.flags||[]).join(" "))||"-"],
+["sniper","Sniper",1,r=>glSniper(r.curve)],
+["spark","Real SOL 10 min",1,r=>spk(r.spark,110,24)]];
+const GL_BY=Object.fromEntries(GL_COLS.map(c=>[c[0],c]));
+function glColCfg(){let a=[];try{a=JSON.parse(localStorage.getItem("gl_cols")||"[]")}catch(e){a=[]}
+a=(Array.isArray(a)?a:[]).filter(x=>x&&GL_BY[x.k]);const seen=new Set(a.map(x=>x.k));
+GL_COLS.forEach(c=>{if(!seen.has(c[0]))a.push({k:c[0],on:true})});return a}
+function glColSave(a){try{localStorage.setItem("gl_cols",JSON.stringify(a))}catch(e){}glColPanel();if(S.gradlive)glCurves(S.gradlive.curves||[])}
+function glColDo(op,k){let a=glColCfg();const i=a.findIndex(x=>x.k===k);
+if(op==="reset"){try{localStorage.removeItem("gl_cols")}catch(e){}a=glColCfg()}
+else if(op==="all"||op==="none")a.forEach(x=>x.on=op==="all"||x.k==="token");
+else if(i<0)return;else if(op==="tog")a[i].on=!a[i].on;
+else if(op==="up"&&i>0)[a[i-1],a[i]]=[a[i],a[i-1]];
+else if(op==="down"&&i<a.length-1)[a[i+1],a[i]]=[a[i],a[i+1]];
+else if(op==="top")a.unshift(a.splice(i,1)[0]);
+glColSave(a)}
+function glColMove(from,to){glDragT=0;const a=glColCfg(),i=a.findIndex(x=>x.k===from),j=a.findIndex(x=>x.k===to);if(i<0||j<0||i===j)return;a.splice(j,0,a.splice(i,1)[0]);glColSave(a)}
+function glColToggle(){const p=$("bg-colpanel");if(!p)return;p.hidden=!p.hidden;if(!p.hidden)glColPanel()}
+function glColPanel(){const p=$("bg-colpanel");if(!p||p.hidden)return;const a=glColCfg(),n=a.filter(x=>x.on).length;
+p.innerHTML=`<p class="muted" style="margin:0 0 6px;font-size:12px">${n} of ${a.length} shown. Tick to show or hide, use the arrows (or drag a row, or drag a column header in the table) to change the order. Saved in this browser.</p>
+<div style="margin-bottom:6px"><button class="gl-cb" onclick="glColDo('all')">Show all</button><button class="gl-cb" onclick="glColDo('none')">Hide all</button><button class="gl-cb" onclick="glColDo('reset')">Reset to default</button></div>`+
+a.map((x,i)=>`<div class="gl-crow" draggable="true" data-k="${x.k}" ondragstart="event.dataTransfer.setData('text/plain','${x.k}')" ondragover="event.preventDefault()" ondrop="event.preventDefault();glColMove(event.dataTransfer.getData('text/plain'),'${x.k}')"><span class="gl-grip" aria-hidden="true">⋮⋮</span><label><input type="checkbox" ${x.on?"checked":""} onchange="glColDo('tog','${x.k}')"> ${esc(GL_BY[x.k][1])}</label><span style="margin-left:auto"><button class="gl-cb" title="Move to the front" onclick="glColDo('top','${x.k}')" ${i?"":"disabled"}>⤒</button><button class="gl-cb" title="Move left" onclick="glColDo('up','${x.k}')" ${i?"":"disabled"}>↑</button><button class="gl-cb" title="Move right" onclick="glColDo('down','${x.k}')" ${i<a.length-1?"":"disabled"}>↓</button></span></div>`).join("")}
+let glDragT=0;function glDragOn(){glDragT=Date.now()}
+function glCurves(C){const t=$("bg-curves");if(!t)return;if(Date.now()-glDragT<15000)return;const cols=glColCfg().filter(x=>x.on).map(x=>GL_BY[x.k]);
+if(!cols.length){t.innerHTML='<tr><td class="muted">Every column is hidden: open Columns to pick some.</td></tr>';return}
+t.innerHTML=C.length?'<tr>'+cols.map(c=>`<th class="${c[2]?"l":""}" draggable="true" title="Drag onto another header to move this column" ondragstart="glDragOn();event.dataTransfer.setData('text/plain','${c[0]}')" ondragend="glDragT=0;if(S.gradlive)glCurves(S.gradlive.curves||[])" ondragover="event.preventDefault()" ondrop="event.preventDefault();glColMove(event.dataTransfer.getData('text/plain'),'${c[0]}')">${esc(c[1])}</th>`).join("")+'</tr>'+
+C.map(r=>'<tr>'+cols.map(c=>{const x=c[4]?c[4](r):"";return`<td class="${(c[2]?"l":"")+(x?" "+x:"")}">${c[3](r)}</td>`}).join("")+'</tr>').join(""):'<tr><td class="muted">No curves in the sniper\'s watch window right now.</td></tr>'}
 function renderGradLive(){const L=S.gradlive;if(!$("bg-live"))return;
 if(!L){$("bg-lsub").textContent="Waiting for the box's gradlive.py (start it on the box: it sends this card a snapshot every second).";["bg-open","bg-closes","bg-curves","bg-comps"].forEach(i=>$(i).innerHTML="");return}
 const age=Math.max(0,Date.now()/1000-(L.rx||0)),cf=L.cfg||{},sn=L.sniper;
@@ -2290,8 +2335,7 @@ ${(o.trades||[]).length?`<div class="scroll"><table><tr><th class="l">Pool trade
 ${(o.log||[]).length?`<pre style="white-space:pre-wrap;word-break:break-word;background:var(--sunken);padding:8px;font:500 11px/1.4 var(--mono);margin:8px 0 0">${esc(o.log.join("\n"))}</pre>`:""}
 <p class="muted" style="font-size:12px;margin:6px 0 0">Value = bag sold now: on the curve at its reserves (1.25% fee est), frozen = last curve price, pool = into the pool's reserves + boost at the pool fee shown. Cost = SOL the wallet paid in the tx that opened the token account (rent left out).</p></div>`}).join(""):'<p class="muted">No open trade.</p>';
 const K=L.closes||[];$("bg-closes").innerHTML=K.length?'<p class="label eyebrow" style="margin-top:10px">Close requests</p><div class="scroll"><table><tr><th class="l">Asked (UTC)</th><th class="l">Token</th><th class="l">State</th><th>SOL out</th><th class="l">Detail</th></tr>'+K.map(c=>`<tr><td class="l mono">${when(c.t)}</td><td class="l mono">${esc((c.mint||"").slice(0,8))} ${glLinks(c.mint)}</td><td class="l ${c.state==="done"?"pos":/failed|expired|refused/.test(c.state)?"neg":""}">${esc(c.state)}</td><td>${c.sol_out==null?"-":fmt(c.sol_out,4)}</td><td class="l" style="max-width:420px;white-space:normal;word-break:break-word">${c.sig?`<a href="https://solscan.io/tx/${esc(c.sig)}" target="_blank" rel="noopener">tx</a> `:""}${esc(c.msg||(c.out||"").slice(-300))}</td></tr>`).join("")+'</table></div>':"";
-const C=L.curves||[],w=x=>x?`<span class="pos">${x.buys}</span>/<span class="neg">${x.sells}</span>`:"-",vol=x=>x?`<span class="pos">${fmt(x.buy_sol,2)}</span>/<span class="neg">${fmt(x.sell_sol,2)}</span>`:"-",pc=x=>x&&x.chg_pct!=null?`<span class="${cls(x.chg_pct)}">${sgn(x.chg_pct,1)}</span>`:"-";
-$("bg-curves").innerHTML=C.length?'<tr><th class="l">Token</th><th class="l">Status</th><th>SOL left</th><th class="l">Progress</th><th>Real SOL</th><th>At done</th><th>MCap</th><th>1m</th><th>5m</th><th>Txns 1m</th><th>Vol 1m</th><th>Txns 5m</th><th>Vol 5m</th><th>Last trade</th><th>Holders</th><th>Top 1</th><th>Top 10</th><th>Dev</th><th class="l">Flags</th><th class="l">Sniper</th><th class="l">Real SOL 10 min</th></tr>'+C.map(r=>`<tr><td class="l">${glTok(r)}</td><td class="l${/fire/.test(r.status)?" pos":/skip/.test(r.status)?" muted":""}">${esc(r.status)}</td><td><b>${fmt(r.sol_left,3)}</b></td><td class="l"><span class="gl-bar"><i style="width:${Math.min(100,Math.max(0,r.progress_pct))}%"></i></span>${fmt(r.progress_pct,1)}%</td><td>${fmt(r.real_sol,2)}</td><td>${fmt(r.sol_at_completion,1)}</td><td>${r.mcap_usd!=null?"$"+fmt(r.mcap_usd/1000,1)+"k":fmt(r.mcap_sol,0)+" SOL"}</td><td>${pc(r.m1)}</td><td>${pc(r.m5)}</td><td>${w(r.m1)}</td><td>${vol(r.m1)}</td><td>${w(r.m5)}</td><td>${vol(r.m5)}</td><td>${r.last_trade_s==null?"-":fmt(r.last_trade_s,0)+" s"}</td><td>${r.holders??"-"}</td><td>${r.top1_pct==null?"-":fmt(r.top1_pct,1,"%")}</td><td>${r.top10_pct==null?"-":fmt(r.top10_pct,1,"%")}</td><td>${r.dev_pct==null?"-":fmt(r.dev_pct,1,"%")}</td><td class="l">${esc((r.flags||[]).join(" "))||"-"}</td><td class="l">${glSniper(r.curve)}</td><td class="l">${spk(r.spark,110,24)}</td></tr>`).join(""):'<tr><td class="muted">No curves in the sniper\'s watch window right now.</td></tr>';
+glCurves(L.curves||[]);
 const P=L.completions||[];$("bg-comps").innerHTML=P.length?'<tr><th class="l">Completed (UTC)</th><th class="l">Token</th><th>Real SOL</th><th class="l">Pool</th><th class="l">Sniper</th></tr>'+P.map(r=>`<tr><td class="l mono">${r.t_complete?when(r.t_complete):"-"}</td><td class="l mono">${esc(r.symbol||"")} ${esc((r.mint||r.curve||"").slice(0,8))} ${glLinks(r.mint)}</td><td>${r.real_sol==null?"-":fmt(r.real_sol,1)}</td><td class="l">${r.t_pool?`after ${fmt(r.lag_s,0)} s`:r.t_gave_up?'<span class="neg">no pool in 15 min</span>':'<span class="muted">waiting…</span>'}</td><td class="l">${glSniper(r.curve)}</td></tr>`).join(""):'<tr><td class="muted">No completions seen yet.</td></tr>'}
 function glClose(m,sym){const t=prompt(`Sell the WHOLE ${sym||m.slice(0,8)} bag now, at market, from the sniper wallet?\n\nThe box runs the sniper's own sell (grad_arm.py sellbag) once. This can't be undone.\n\nType CLOSE to confirm.`);if(t!=="CLOSE")return;
 const n=$("bg-closemsg");n.textContent="Sending…";fetch("api/boxgrad/close",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({mint:m,confirm:t})}).then(r=>r.json().then(d=>({ok:r.ok,d}))).then(({ok,d})=>{n.innerHTML=ok?esc(d.msg||"queued"):`<span class="neg">${esc(d.error||"refused")}</span>`}).catch(e=>{n.innerHTML=`<span class="neg">Could not reach the close endpoint: ${esc(String(e))}</span>`})}
