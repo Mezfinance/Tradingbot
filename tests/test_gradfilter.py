@@ -280,6 +280,10 @@ def test_drawdown(tmp_path, capsys):
              "--trail", "10", "--sims", "50"])
     out = capsys.readouterr().out
     assert "DRAWDOWN" in out and "WALLET" in out and "  3.0 " in out
+    gf.main(["drawdown", "--dir", str(d), "--grid", "1:3:1", "--rts", "1", "--hold", "30", "--sl", "15",
+             "--trail", "10", "--sims", "50", "--max-top10", "0.01"])
+    out = capsys.readouterr().out
+    assert "TOP10 GATE" in out
 
 
 def test_copycat(tmp_path, capsys):

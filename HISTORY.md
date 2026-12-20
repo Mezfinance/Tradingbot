@@ -2,6 +2,11 @@
 
 Full dated status history of this repo, moved verbatim out of CLAUDE.md on 2026-11-28 to keep CLAUDE.md small. Newest entries first. Add detailed entries here; keep only a short summary in CLAUDE.md "Current state".
 
+## 2026-12-20 ~06:55 UTC: top-10 holder gate for the ride sniper
+
+Jerome after a -58% rug at cap 3.2 (5cZZfU7Y: 1.5 h old quiet curve, 10 holders, one wallet 77%): gradfilter `rugsign --caps 3.2 --check grad-ride.jsonl` on 146 live-rule rides (no-big, rts <= 0.30, hold 30, SL 15, trail 10): all +6.1% mean / +5.5% med, 9 rugs, +21.9 SOL. Rugs vs rest medians: top10 0.76 vs 0.40, top1 0.75 vs 0.17, holders 5 vs 132. Gate top10 >= 0.5: skip 71 (8 of 9 rugs), skipped -10.7 SOL, +3.27 SOL/day live, kept +15.9% mean, halves +5.02 / +5.68 SOL, shuffle p 0.000, BLOCKs the rug; pick-on-h2 (top10 >= 0.5) scored on h1 +5.02. top10 >= 0.3 is h2 negative. act25 <= 6 second (+0.73 SOL/d, p 0.011, halves +). Holder minimums, tx counts, tr_60, jump size: halves disagree. Jerome: 'that's exactly my intuition on top holders'.
+Built: grad_rts md5 e274c527 keeps net curve tokens per wallet (Hist.pos, same paged history as rts, no extra calls; old checkpoints without pos reload) and value() returns top10 / top1 / holders (supply 1e9, wallets > 1 token, curve trades only = gradfilter.features). grad_arm md5 820a6402 GRAD_RIDE_MAX_TOP10 (0 log only; 0.5 skips 'top10 X >= ...'; unknown = history not ready -> GRAD_RIDE_RTS_UNKNOWN). gradfilter md5 63f80ace `--max-top10 X` (drawdown + every ride_trades user) to rerun the cap/drawdown table with the gate on (top10 missing = kept, as in rugsign). Tests test_top10_holders_match_study_definition, test_top10_gate, test_old_checkpoint_without_pos_reloads.
+
 ## 2026-12-20 ~03:40 UTC: ride fires from shreds + buy headroom; gradnobag block-order fix
 
 Jerome after the intra-slot read (8 fires / 24 h: 3 bag, 3 no-bag 6005, 2 curve-not-complete; rivals ahead of us in the push slot or the slot before, one completer at 5x our CU price): 'so we fire from shreds and slightly overcorrect our buys? will they revert if we overcorrect?', then 'I think firing earlier should be enough'. Coordinator: keep the fee.

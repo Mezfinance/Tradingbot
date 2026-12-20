@@ -261,3 +261,41 @@ def test_tail_only_after_a_push(tmp_path):
     t.tail_loop(stop)
     assert len(rpc.calls) > n and t.value(CURVE)["rts_trades"] == 10
 
+
+
+def test_top10_holders_match_study_definition(tmp_path):
+    txs = _history()
+    t = _tracker(tmp_path, FakeRPC(txs, now=1000), chunks=3, limit=2)
+    t.watch(CURVE, 4.0)
+    _drain(t)
+    v = t.value(CURVE)
+    # net tokens: A +1M, B 0, C +2M, D -1M, E +1M, F +1M -> holders (> 1 token) A C E F
+    assert v["holders"] == 4
+    assert abs(v["top10"] - 5e6 / grts.SUPPLY) < 1e-6 and abs(v["top1"] - 2e6 / grts.SUPPLY) < 1e-6
+    t2 = _tracker(tmp_path / "b", FakeRPC(txs, now=1000), chunks=3, limit=2)   # checkpoint keeps pos
+    t2.watch(CURVE, 4.0)
+    assert grts.holders_of({"x": 5.0}, ready=False)["top10"] is None
+
+
+def test_top10_gate():
+    class R:
+        def __init__(self, v):
+            self.v = v
+
+        def value(self, c):
+            return dict(self.v)
+    p = types.SimpleNamespace(rts=R({"rts": 0.2, "top10": 0.55, "rts_state": "ready"}), ride_max_rts=0.30,
+                              rts_unknown="skip", ride_max_top10=0.0)
+    rec = {}
+    assert ga.Arm.rts_gate(p, CURVE, rec) is None and rec["top10"] == 0.55      # off: log only
+    p.ride_max_top10 = 0.5
+    assert ga.Arm.rts_gate(p, CURVE, {}) == "top10 0.550 >= GRAD_RIDE_MAX_TOP10 0.500"
+    p.rts = R({"rts": 0.2, "top10": 0.49, "rts_state": "ready"})
+    assert ga.Arm.rts_gate(p, CURVE, {}) is None
+    p.rts = R({"rts": None, "top10": None, "rts_state": "hist", "rts_chunks": "1/6"})
+    assert ga.Arm.rts_gate(p, CURVE, {}).startswith("top10 unknown")
+
+
+def test_old_checkpoint_without_pos_reloads():
+    h = grts.Hist.from_json({"curve": CURVE, "mint": MINT, "state": "ready", "w": {"a": 1}, "trades": 3})
+    assert h.state == "new" and h.trades == 0

@@ -1446,6 +1446,9 @@ def cmd_drawdown(a) -> None:
         caps.append(round(c, 4))
         c += st
     rng = random.Random(a.seed)
+    if a.max_top10 > 0:
+        print("TOP10 GATE: rides skipped when the top 10 wallets hold >= %.2f of supply at entry (live "
+              "GRAD_RIDE_MAX_TOP10)" % a.max_top10)
     print("DRAWDOWN: COMPLETE ride, no-big, round_trip_share <= %.2f, exit hold %d s / SL %s / TP %s / trail %s, fee "
           "%g bps, fixed %.4f SOL. Sample %d pools over %.1f d = 1 in %.2f of the %d real migrations (fetch order is "
           "random), so live trades/day = sample x %.2f." % (
@@ -1472,6 +1475,8 @@ def cmd_drawdown(a) -> None:
                 continue
             r = w[0].get("round_trip_share")
             if r is None or r > a.rts:
+                continue
+            if a.max_top10 > 0 and w[0].get("top10") is not None and w[0]["top10"] >= a.max_top10:
                 continue
             S = w[1][0]
             path = ride_path(p, S, a.fee_bps)
@@ -1603,6 +1608,9 @@ def ride_trades(raw, cap, a):
             continue
         r = w[0].get("round_trip_share")
         if r is None or r > a.rts:
+            continue
+        cut10 = getattr(a, "max_top10", 0) or 0   # 12-20 live gate GRAD_RIDE_MAX_TOP10 (top10 None = full history missing: kept, as rugsign)
+        if cut10 > 0 and w[0].get("top10") is not None and w[0]["top10"] >= cut10:
             continue
         S = w[1][0]
         path = ride_path(p, S, a.fee_bps)
@@ -1965,6 +1973,8 @@ def main(argv=None):
                                                                 "migration slot only")
     ap.add_argument("--dump", action="store_true")
     ap.add_argument("--windows", default="1,2,3,5,10", help="windows: SOL-left caps")
+    ap.add_argument("--max-top10", type=float, default=0.0, help="ride set: skip when top 10 wallets hold >= this "
+                    "share of supply at entry (live GRAD_RIDE_MAX_TOP10; 0 = off)")
     ap.add_argument("--rts", type=float, default=0.30, help="windows / sizing: round_trip_share cut (1 = off)")
     ap.add_argument("--grid", default="0.5:10:0.5", help="sizing: cap grid lo:hi:step SOL")
     ap.add_argument("--caps", default="1.5,3", help="exits: caps to grid (each its own trade set)")

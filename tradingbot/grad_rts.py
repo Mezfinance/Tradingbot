@@ -142,6 +142,17 @@ def rts_of(w: dict):
     return (both / max(n, 1)), n, both
 
 
+def holders_of(pos: dict, ready: bool = True) -> dict:
+    """12-20 (gradfilter rugsign: top10 >= 0.5 skip, both halves +): holders / top1 / top10 of supply from net curve
+    tokens per wallet, same definition as gradfilter.features (wallets holding > 1 token, curve trades only, no
+    wallet-to-wallet transfers). None until the whole history is read."""
+    if not ready:
+        return {"top10": None, "top1": None, "holders": None}
+    v = sorted((x for x in pos.values() if x > 1.0), reverse=True)
+    return {"top10": round(sum(v[:10]) / SUPPLY, 4), "top1": round(v[0] / SUPPLY, 4) if v else 0.0,
+            "holders": len(v)}
+
+
 class Hist:
     """History state of one curve (checkpointed as JSON)."""
 
@@ -152,6 +163,7 @@ class Hist:
         self.tail_slot = None
         self.tail_seen: list = []             # signatures already counted at tail_slot
         self.w: dict[str, int] = {}
+        self.pos: dict[str, float] = {}       # 12-20 wallet -> net curve tokens (top10 / holders, as gradfilter features)
         self.trades = self.pages = self.credits = 0
         self.txs = None                       # succeeded curve txs at init (counted when a credit cap is set)
         self.err = None
@@ -161,12 +173,14 @@ class Hist:
 
     def to_json(self):
         return {k: getattr(self, k) for k in ("curve", "mint", "first_slot", "start_slot", "chunks", "tail_slot",
-                                              "tail_seen", "w", "trades", "pages", "credits", "txs", "err", "t_start",
+                                              "tail_seen", "w", "pos", "trades", "pages", "credits", "txs", "err", "t_start",
                                               "t_ready", "t_tail", "state")}
 
     @classmethod
     def from_json(cls, d):
         h = cls(d["curve"], d.get("mint"))
+        if "pos" not in d:      # 12-20: checkpoint from before top10 tracking -> read the history again
+            return h
         for k, v in d.items():
             if hasattr(h, k):
                 setattr(h, k, v)
@@ -179,6 +193,7 @@ class Hist:
         who, sol = t[0], t[1]
         if not who:
             return
+        self.pos[who] = self.pos.get(who, 0.0) + (t[2] or 0.0)
         b = self.w.get(who, 0)
         if sol > 0:
             b |= 1
@@ -514,6 +529,7 @@ class Tracker:
                    "rts_pages": h.pages, "rts_credits": h.credits, "rts_txs": h.txs, "rts_chunks": "%d/%d" % (done, len(h.chunks)),
                    "rts_hist_s": round((h.t_ready or self.clock()) - h.t_start, 1) if h.t_start else None,
                    "rts_age_s": round(self.clock() - h.t_tail, 2) if h.t_tail else None}
+            out.update(holders_of(h.pos, h.ready))
             if h.err:
                 out["rts_err"] = h.err
         return out
