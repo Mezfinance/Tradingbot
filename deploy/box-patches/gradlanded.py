@@ -4,8 +4,10 @@ have done with our strat if we'd landed them').
 
 Read-only, box. Reads grad-ride.jsonl (garm_trade ride rows) since --hours ago. For every ride fire (no-bag AND
 landed, the landed ones are the model check) it reads from chain:
-  1. the curve's txs from the fire time to the bot's migrate_v2 (Helius getTransactionsForAddress, asc, 50 per page)
-     -> pool, migration blockTime / slot, opening reserves;
+  1. the pool: from the sniper's own rows (garm_shred_mig / garm_ride carry it), else derived from the mint (pump_amm
+     canonical pool PDA, the one migrate_v2 creates; needs solders, on the box in ~/sv); then the pool's FIRST txs
+     (asc from its creation) -> the migrate_v2 tx = migration blockTime / slot, opening reserves. (12-20 fix: the first
+     copy paged the busy curve from the fire time and never reached the migration in 6 pages on 19 of 23 fires.)
   2. the pool's successful txs from the migration to +--to s (100 per page, stops past it) -> reserves after each tx;
   3. the pool account once -> boost (virtual quote, bytes 245..261).
 Then prices our bag on that path exactly as research/gradfilter (vault + boost, pool fee --fee-bps, bag = tokens the
@@ -20,7 +22,9 @@ gradlanded-cache.jsonl (per curve); a rerun skips curves already read (--refresh
 RPC from env RPC (set -a; . ~/.shredenv; set +a).
 
 usage: gradlanded.py [grad-ride.jsonl] [--hours 12] [--hold 30] [--sl 15] [--sl-delay 2] [--trail 10]
-                     [--fixed 0.004] [--fee-bps 125] [--to 65] [--max-pages 6] [--refresh]
+                     [--fixed 0.004] [--fee-bps 125] [--to 65] [--max-pages 6] [--cap 4.0] [--refresh]
+Fires whose remainder at the push was above --cap (12-20 shred-mode 6002 fires on a predicted buy: the curve was never
+inside our window) are listed apart and left out of the sums (Jerome).
 """
 import base64
 import json
@@ -31,6 +35,7 @@ import time
 import urllib.request
 
 PUMP = "6EF8rrecthR5Dkzon8Nwu78hRvfCKubJ14M5uBEwF6P"
+PUMP_AMM = "pAMMBay6oceH9fJKBRHGP5D4bD4sWpmSwMn52FMfXEA"
 WSOL = "So11111111111111111111111111111111111111112"
 MIGRATE_V2 = bytes.fromhex("bbcb121fceedfe29")
 I_MINT, I_CURVE, I_POOL = 2, 4, 10
@@ -115,6 +120,40 @@ def find_migrate(tx):
         except ValueError:
             continue
     return None
+
+
+def derive_pool(mint):
+    """pump_amm canonical pool of a pump mint (= grad_crank.derive): ["pool", u16 0, pool_authority, mint, WSOL]."""
+    try:
+        from solders.pubkey import Pubkey
+    except ImportError:
+        return None
+    k = Pubkey.from_string
+    auth, _ = Pubkey.find_program_address([b"pool-authority", bytes(k(mint))], k(PUMP))
+    pool, _ = Pubkey.find_program_address([b"pool", bytes(2), bytes(auth), bytes(k(mint)), bytes(k(WSOL))], k(PUMP_AMM))
+    return str(pool)
+
+
+def migration_from_pool(pool, mint):
+    """The pool's first successful txs (asc from creation): the migrate_v2 that created it -> dict or (None, why)."""
+    res = gtfa(pool, {"sortOrder": "asc", "limit": 20, "filters": {"status": "succeeded"}})
+    data = res.get("data") or []
+    if not data:
+        return None, "pool %s has no txs (not migrated / wrong pool)" % pool[:8]
+    first = None
+    for tx in data:
+        st = pool_state(tx, pool, mint)
+        if not st:
+            continue
+        acc = find_migrate(tx)
+        rec = {"pool": pool, "mint": mint, "mig_bt": tx.get("blockTime"), "mig_slot": tx.get("slot"),
+               "mig_sig": ((tx.get("transaction") or {}).get("signatures") or [None])[0],
+               "seed_sol": st[0], "seed_tok": st[1], "mig_src": "pool first txs"}
+        if acc and len(acc) > I_POOL and acc[I_POOL] == pool:
+            return rec, None
+        if first is None:
+            first = dict(rec, mig_src="pool first tx with reserves (no migrate_v2 ix seen)")
+    return (first, None) if first else (None, "no pool tx with both reserves in its first %d" % len(data))
 
 
 def migration(curve, t_from, max_pages):
@@ -225,23 +264,26 @@ def main(a):
         return type(d)(a[a.index(k) + 1]) if k in a else d
     hours, hold, sl, sl_delay = opt("--hours", 12.0), opt("--hold", 30.0), opt("--sl", 15.0), opt("--sl-delay", 2.0)
     trail, fixed, fee_bps = opt("--trail", 10.0), opt("--fixed", 0.004), opt("--fee-bps", 125.0)
-    to_s, max_pages = opt("--to", 65.0), opt("--max-pages", 6)
+    to_s, max_pages, cap = opt("--to", 65.0), opt("--max-pages", 6), opt("--cap", 4.0)
     cache_path = os.path.join(os.path.dirname(os.path.abspath(path)), "gradlanded-cache.jsonl")
     cache = {}
     if os.path.exists(cache_path) and "--refresh" not in a:
         for line in open(cache_path):
             try:
                 r = json.loads(line)
-                cache[r["curve"]] = r
+                if r.get("mig_bt"):          # failed reads are retried (the first copy cached 'no migrate_v2' rows)
+                    cache[r["curve"]] = r
             except Exception:  # noqa: BLE001
                 continue
     t_min = time.time() - hours * 3600
-    trades = []
+    trades, pools = [], {}
     for line in open(path):
         try:
             r = json.loads(line)
         except Exception:  # noqa: BLE001
             continue
+        if r.get("kind") in ("garm_shred_mig", "garm_ride", "garm_ride_after") and r.get("curve") and r.get("pool"):
+            pools.setdefault(r["curve"], (r["pool"], r.get("mint"), r["kind"]))
         if r.get("kind") != "garm_trade" or not r.get("ride"):
             continue
         t = r.get("t_wall") or r.get("ts") or r.get("t") or 0   # grad_arm rows carry wall time in "t"
@@ -252,13 +294,31 @@ def main(a):
           "pool fee %g bps (times = pool blockTime from the migration tx)" % (hours, len(trades), hold, sl, sl_delay,
                                                                               trail, fixed, fee_bps))
     groups = {"NO BAG (if we had landed)": [], "LANDED (model vs real)": []}
+    outside = []
+    src_n = {}
     for r in trades:
         curve, S = r["curve"], float(r["rem_sol"])
         landed_bag = bool(r.get("tokens"))
+        if S > cap and not landed_bag:
+            outside.append(r)
+            continue
         p = cache.get(curve)
         if p is None:
-            mig, why = migration(curve, r["_t"] - 15, max_pages)
-            p = {"curve": curve, "why": why}
+            pool, mint, src = pools.get(curve, (None, r.get("mint"), None))
+            mint = mint or r.get("mint")
+            if not pool and mint:
+                pool, src = derive_pool(mint), "derived from mint"
+            if pool and mint:
+                mig, why = migration_from_pool(pool, mint)
+            else:
+                mig, why = None, "no pool (no box row, no mint or no solders)"
+            if not mig:     # last resort: page the curve itself (the first copy's way)
+                mig2, why2 = migration(curve, r["_t"] - 15, max_pages)
+                if mig2:
+                    mig, why, src = mig2, None, "curve history"
+                else:
+                    why = "%s; curve: %s" % (why, why2)
+            p = {"curve": curve, "why": why, "pool_src": src}
             if mig:
                 p.update(mig)
                 p["reads"], p["covered"] = pool_reads(mig["pool"], mig["mint"], mig["mig_bt"], to_s, max_pages)
@@ -269,6 +329,7 @@ def main(a):
                     fh.write(json.dumps(x) + "\n")
             os.replace(tmp, cache_path)
             cache[curve] = p
+        src_n[p.get("pool_src") or "?"] = src_n.get(p.get("pool_src") or "?", 0) + 1
         tag = "LANDED (model vs real)" if landed_bag else "NO BAG (if we had landed)"
         row = {"r": r, "p": p, "S": S}
         if p.get("mig_bt"):
@@ -314,7 +375,15 @@ def main(a):
             if pair:
                 print("   model %.4f vs REAL %.4f SOL on the same %d trades (gap = model error incl. our late "
                       "migration sight)" % (sum(m for m, _ in pair), sum(t for _, t in pair), len(pair)))
-    print("\ncredits ~%d (cache %s)" % (CREDITS[0], cache_path))
+    if outside:
+        print("\n== NOT IN WINDOW (remainder at the push above the --cap %g SOL: shred-mode fires on a predicted buy, "
+              "left out of the sums): %d" % (cap, len(outside)))
+        for r in outside:
+            print("   %s %-8s %7.3f  trigger %s  err %s" % (time.strftime("%m-%d %H:%M:%S", time.gmtime(r["_t"])),
+                  (r.get("mint") or "")[:8], float(r["rem_sol"]), r.get("trigger"),
+                  err_code(r.get("landed_err")) if r.get("landed_slot") else "never"))
+    print("\npool source: %s" % ", ".join("%s %d" % kv for kv in sorted(src_n.items())))
+    print("credits ~%d this run (cache %s)" % (CREDITS[0], cache_path))
     return 0
 
 

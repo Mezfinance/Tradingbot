@@ -3,6 +3,10 @@
 Full dated status history of this repo, moved verbatim out of CLAUDE.md on 2026-11-28 to keep CLAUDE.md small. Newest entries first. Add detailed entries here; keep only a short summary in CLAUDE.md "Current state".
 
 
+## 2026-12-20 ~20:55 UTC gradlanded: pool source fix (Jerome: 'this is wrong')
+
+Second run priced only 1 of 16 no-bags and 2 of 7 landed trades: the migration lookup paged the curve asc from the fire time 50 x 6 and busy curves never reached the migrate_v2. gradlanded md5 431d5119: pool from the sniper's own rows (garm_shred_mig / garm_ride / garm_ride_after carry it), else derived from the mint (pump_amm PDA ['pool', u16 0, pool-authority, mint, WSOL], checked equal to grad_crank.derive), migration = the pool's first successful txs (asc from creation, one call), curve paging only as a last resort. Cache keeps only rows with a migration (failed reads retry). Fires whose push remainder is above --cap (default 4.0) were never inside the window (shred-mode 6002 on a predicted buy, 4.9-5.9 SOL) and are listed apart, out of the sums (Jerome 20:48). First two runs spent ~1,313 credits; landed model vs real on the 2 priced trades -0.255 vs -0.226 SOL.
+
 ## 2026-12-20 ~20:50 UTC gradlanded time-field fix
 
 Jerome's first gradlanded run read 0 fires in 14 h: grad_arm trade rows carry wall time in `t` (no `t_wall`), and the filter read only `t_wall`. md5 d18d617f reads t_wall / ts / t like gradnobag.
