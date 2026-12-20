@@ -913,6 +913,7 @@ def test_ride_never_fires_from_shred_buys(tmp_path, monkeypatch):
     """12-17 Jerome: ride buys fire on the WS curve state only (shred fires on predicted buys gave 6002)."""
     p, http, routes, mint = _arm_split(tmp_path, monkeypatch)
     p.modes = ("ride",)
+    p.ride_shred = False          # 12-20: GRAD_RIDE_SHRED=0 keeps the old WS-only behaviour
     curve = ga.curve_of(mint)
     rt, rq = 5 * 10 ** 12, 80 * 10 ** 9
     p.on_curve(9, curve, _curve_raw(rt, rq))
@@ -1226,3 +1227,40 @@ def test_ride_sl_delay_skips_early_dump():
         assert out["hit"] and out["which"] == "sl"
     finally:
         ga.tp_value = orig
+
+
+def test_ride_ask_headroom():
+    """12-20 Jerome: ask H% more tokens than left, max_sol_cost priced on that bigger ask; H 0 = old ask."""
+    c = gc.parse_curve(_curve_raw(5 * 10 ** 12, 80 * 10 ** 9))
+    amt0, cost0, hr0 = ga.ride_ask(c, 0, 500)
+    assert amt0 == c["real_token"] == hr0
+    assert cost0 == gc.complete_cost(c, ga.CURVE_FEE_BPS)["with_fee"] * 10_500 // 10_000
+    amt, cost, hr = ga.ride_ask(c, 10, 500)
+    assert hr == c["real_token"] * 11 // 10 and amt == hr and cost > cost0
+    # shred fire: asks the PRE-buy remainder when that is larger than the headroom ask
+    amt2, cost2, _ = ga.ride_ask(dict(c, req_token=10 ** 14), 10, 500)
+    assert amt2 == 10 ** 14 and cost2 == cost
+
+
+def test_ride_fires_from_shred_buys_with_headroom(tmp_path, monkeypatch):
+    """12-20 Jerome ('firing earlier should be enough'): GRAD_RIDE_SHRED fires the ride buy on a shred buy that
+    leaves <= cap; ask = pre-buy remainder, SOL cap = headroom ask on the predicted post-buy curve."""
+    p, http, routes, mint = _arm_split(tmp_path, monkeypatch)
+    p.modes = ("ride",)
+    p.ride_shred, p.ride_headroom_pct, p.ride_min_sol = True, 10.0, 0.0
+    curve = ga.curve_of(mint)
+    rt, rq = 5 * 10 ** 12, 80 * 10 ** 9
+    p.on_curve(9, curve, _curve_raw(rt, rq))
+    _drain(p)
+    p.on_shred_msg(json.dumps({"k": "cb", "curve": curve, "kind": "tok", "a0": rt - rt // 100, "a1": 10 ** 12,
+                               "s": 10, "n": 3, "ms": 90.0, "w": time.time()}))
+    for t_q, ev in _drain(p):
+        p.handle(ev, t_q)
+    rows = [x for x in _rows(tmp_path, "garm") if x.get("mode") == "ride" and x.get("trigger") == "shred"]
+    assert rows, _rows(tmp_path, "garm")
+    r = rows[-1]
+    assert r["ask_tokens"] == rt and r["headroom_pct"] == 10.0
+    c_new = ga.predict_after_buy(gc.parse_curve(_curve_raw(rt, rq)), "tok", rt - rt // 100)
+    _, cost, hr = ga.ride_ask(c_new, 10, p.complete_slip_bps)
+    assert r["headroom_tokens"] == hr and abs(r["curve_max_cost"] - cost / 1e9) < 1e-9
+    assert not p.sn.get("ride_shred_skip")
