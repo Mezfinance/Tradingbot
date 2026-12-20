@@ -133,9 +133,11 @@ def main(argv):
     # scorer state
     trig = [r for r in rows if r.get("kind") == "garm" and (r.get("t") or 0) >= t_lo]
     ride = [r for r in trig if r.get("mode") == "ride"] or trig
+    ride = ride + trades     # a fired trigger's row becomes the garm_trade row (kind changes), so add them back
     print("\n== SCORER (last %.1f h): %d ride triggers on %d curves" % (
         hours, len(ride), len({r.get("curve") for r in ride})))
-    sk = Counter((r.get("skip") or "FIRED")[:60] for r in ride)
+    sk = Counter((r.get("skip") or ("FIRED" if r.get("kind") == "garm_trade" else "no skip, not fired"))[:60]
+                 for r in ride)
     for k, v in sk.most_common(15):
         print("   %4d  %s" % (v, k))
     print("   rts states: %s" % dict(Counter(r.get("rts_state") for r in ride if "rts_state" in r)))
