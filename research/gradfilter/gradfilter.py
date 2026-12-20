@@ -1761,6 +1761,72 @@ def rug_feats(p: dict, cap: float, watch: float):
             "gap_prev_s": tr[i][0] - tr[i - 1][0] if i > 0 else None, "win_s": tr[i][0] - tr[j][0]}
 
 
+def rug_gates():
+    gates = []
+    def mn(k, c):         # minimum-count gate: skip when the count is at or under c (missing = not skipped)
+        return ("%s <= %d" % (k, c), lambda f, k=k, c=c: f[k] is not None and f[k] <= c)
+    for c in (5, 8, 10, 15, 20, 30, 50, 75):
+        gates.append(mn("holders", c))
+    for c in (20, 40, 75, 100, 150):
+        gates.append(mn("uniq_buyers", c))
+    for c in (50, 100, 200, 400):
+        gates.append(mn("n_trades", c))
+    for k, cs in (("act10", (1, 2, 3)), ("act25", (1, 2, 4, 6)), ("act100", (2, 5, 10, 20))):
+        for c in cs:
+            gates.append(mn(k, c))
+    for c in (3, 5, 10, 20, 40):
+        gates.append(mn("tr_300", c))
+        gates.append(mn("buyers_300", c))
+    for c in (0, 1, 2, 3, 5):
+        gates.append(("tr_60 <= %d" % c, lambda f, c=c: f["tr_60"] is not None and f["tr_60"] <= c))
+        gates.append(("buyers_60 <= %d" % c, lambda f, c=c: f["buyers_60"] is not None and f["buyers_60"] <= c))
+    for c in (2, 3, 5, 8):
+        gates.append(("jump_sol >= %g" % c, lambda f, c=c: f["jump_sol"] >= c))
+    gates.append(("one jump into cap+1", lambda f: f["one_jump"] == 1))
+    for c in (0.3, 0.5):
+        gates.append(("top10 >= %g" % c, lambda f, c=c: f["top10"] is not None and f["top10"] >= c))
+    for J in (3, 5):
+        for H in (10, 20, 30):
+            for T in (1, 3):
+                gates.append(("jump>=%d & holders<=%d & tr_60<=%d" % (J, H, T),
+                              lambda f, J=J, H=H, T=T: f["jump_sol"] >= J and f["holders"] is not None
+                              and f["holders"] <= H and f["tr_60"] is not None and f["tr_60"] <= T))
+    for H in (10, 20):
+        for T in (1, 3):
+            gates.append(("2 of 3 (jump>=5, hold<=%d, tr60<=%d)" % (H, T),
+                          lambda f, H=H, T=T: (f["jump_sol"] >= 5) + (f["holders"] is not None and f["holders"] <= H)
+                          + (f["tr_60"] is not None and f["tr_60"] <= T) >= 2))
+    return gates
+
+
+def rug_check_case(a, rpc_cls=None):
+    """Jerome's live rug: the newest losing trade (true_net_sol < 0, or --check-mint) in the sniper's
+    grad-ride.jsonl. Its curve history is fetched (main key, ~10 credits per 100 txs) and cut at each cap."""
+    rows = [r for r in read_jsonl(a.check) if r.get("mint") and r.get("curve")]
+    if a.check_mint:
+        rows = [r for r in rows if r["mint"].startswith(a.check_mint)]
+    else:
+        rows = [r for r in rows if (r.get("true_net_sol") or 0) < 0 or (r.get("net_pct") or 0) < 0]
+    if not rows:
+        print("check case: no matching row with mint + curve in %s" % a.check)
+        return None
+    r = rows[-1]
+    mint, curve = r["mint"], r["curve"]
+    rpc = (rpc_cls or RPC)(a.rps, a.max_credits)
+    trades, reached, creator, created, pages = fetch_curve(rpc, curve, mint, int(time.time()), a.curve_pages)
+    wallets, widx, out = [], {}, []
+    for t in trades:
+        if t[2] not in widx:
+            widx[t[2]] = len(wallets)
+            wallets.append(t[2])
+        out.append([t[0], t[1], widx[t[2]], t[3], t[4], t[5]])
+    print("CHECK CASE: %s kind %s exit %s true_net %s SOL, curve %s, %d curve trades, history %s, %d credits\n" % (
+        mint, r.get("kind"), r.get("exit"), r.get("true_net_sol"), curve[:8], len(out),
+        "complete" if reached else "CUT", rpc.credits))
+    return {"mint": mint, "trades": out, "wallets": wallets, "creator": creator, "created_bt": created,
+            "reached_start": reached, "curve_flags": None, "mig_bt": int(time.time())}
+
+
 def cmd_rugsign(a) -> None:
     """12-20 Jerome after a -58% rug at cap 3.2: the curve came from outside the watch list to ~4 SOL left in one
     buy, ~8 holders, ~1 tx in the last minute. Score skip gates on those signs against the live ride set (COMPLETE,
@@ -1783,6 +1849,7 @@ def cmd_rugsign(a) -> None:
           "same size that do as well or better (low = real).\n" % (
               a.rts, a.hold, a.sl or "off", a.sl_delay, a.tp or "off", a.trail or "off", a.watch, len(raw), days,
               scale, a.rug_pct, a.sims))
+    case = rug_check_case(a) if a.check else None
 
     def line(rows, label):
         if not rows:
@@ -1802,6 +1869,10 @@ def cmd_rugsign(a) -> None:
             if f is not None:
                 rows.append((p, S, v, f))
         print("== CAP %.1f SOL: %d trades" % (cap, len(rows)))
+        cf = rug_feats(case, cap, a.watch) if case else None
+        if case:
+            print("  check case at this cap: %s" % (" ".join("%s %s" % (k, v) for k, v in cf.items()) if cf else
+                                                     "never inside the cap before completion"))
         if not rows:
             continue
         print(line(rows, "all"))
@@ -1833,43 +1904,10 @@ def cmd_rugsign(a) -> None:
                     better += 1
             return better / a.sims
 
-        gates = []
-        def mn(k, c):         # minimum-count gate: skip when the count is at or under c (missing = not skipped)
-            return ("%s <= %d" % (k, c), lambda f, k=k, c=c: f[k] is not None and f[k] <= c)
-        for c in (5, 8, 10, 15, 20, 30, 50, 75):
-            gates.append(mn("holders", c))
-        for c in (20, 40, 75, 100, 150):
-            gates.append(mn("uniq_buyers", c))
-        for c in (50, 100, 200, 400):
-            gates.append(mn("n_trades", c))
-        for k, cs in (("act10", (1, 2, 3)), ("act25", (1, 2, 4, 6)), ("act100", (2, 5, 10, 20))):
-            for c in cs:
-                gates.append(mn(k, c))
-        for c in (3, 5, 10, 20, 40):
-            gates.append(mn("tr_300", c))
-            gates.append(mn("buyers_300", c))
-        for c in (0, 1, 2, 3, 5):
-            gates.append(("tr_60 <= %d" % c, lambda f, c=c: f["tr_60"] is not None and f["tr_60"] <= c))
-            gates.append(("buyers_60 <= %d" % c, lambda f, c=c: f["buyers_60"] is not None and f["buyers_60"] <= c))
-        for c in (2, 3, 5, 8):
-            gates.append(("jump_sol >= %g" % c, lambda f, c=c: f["jump_sol"] >= c))
-        gates.append(("one jump into cap+1", lambda f: f["one_jump"] == 1))
-        for c in (0.3, 0.5):
-            gates.append(("top10 >= %g" % c, lambda f, c=c: f["top10"] is not None and f["top10"] >= c))
-        for J in (3, 5):
-            for H in (10, 20, 30):
-                for T in (1, 3):
-                    gates.append(("jump>=%d & holders<=%d & tr_60<=%d" % (J, H, T),
-                                  lambda f, J=J, H=H, T=T: f["jump_sol"] >= J and f["holders"] is not None
-                                  and f["holders"] <= H and f["tr_60"] is not None and f["tr_60"] <= T))
-        for H in (10, 20):
-            for T in (1, 3):
-                gates.append(("2 of 3 (jump>=5, hold<=%d, tr60<=%d)" % (H, T),
-                              lambda f, H=H, T=T: (f["jump_sol"] >= 5) + (f["holders"] is not None and f["holders"] <= H)
-                              + (f["tr_60"] is not None and f["tr_60"] <= T) >= 2))
+        gates = rug_gates()
         print("  gates (skip when true):")
-        print("      %-36s %4s %4s %8s %8s %7s %7s %7s %6s" % ("gate", "skip", "rugs", "skipSOL", "dSOL/d", "keptMn",
-                                                               "h1 d", "h2 d", "p"))
+        print("      %-36s %4s %4s %8s %8s %7s %7s %7s %6s %5s" % ("gate", "skip", "rugs", "skipSOL", "dSOL/d",
+                                                                    "keptMn", "h1 d", "h2 d", "p", "case"))
         res = []
         for name, g in gates:
             sk = [r for r in rows if g(r[3])]
@@ -1881,9 +1919,10 @@ def cmd_rugsign(a) -> None:
             pv = shuffle_p(len(sk), ks)
             kpc = statistics.mean(r[2] / r[1] * 100 for r in kept) if kept else 0.0
             res.append((name, g, sk, hd))
-            print("      %-36s %4d %4d %+8.3f %+8.3f %+6.1f%% %+7.3f %+7.3f %6s" % (
+            print("      %-36s %4d %4d %+8.3f %+8.3f %+6.1f%% %+7.3f %+7.3f %6s %5s" % (
                 name, len(sk), sum(1 for r in sk if r in rugs), sum(r[2] for r in sk),
-                -sum(r[2] for r in sk) / days * scale, kpc, hd[0], hd[1], "%.3f" % pv if pv is not None else "-"))
+                -sum(r[2] for r in sk) / days * scale, kpc, hd[0], hd[1], "%.3f" % pv if pv is not None else "-",
+                ("BLOCK" if g(cf) else "pass") if cf else "-"))
         # pick on one half, score on the other
         for tr_h, te_h in ((0, 1), (1, 0)):
             cand = [r for r in res if len([x for x in r[2] if (x[0]["mig_bt"] >= mid_bt) == tr_h]) >= a.min_skip]
@@ -1952,6 +1991,8 @@ def main(argv=None):
     ap.add_argument("--copy-windows", default="10,30,60", help="copycat: +-minutes for a same-name graduation")
     ap.add_argument("--watch", type=float, default=10.0, help="rugsign: live watch window, SOL left")
     ap.add_argument("--rug-pct", type=float, default=40.0, help="rugsign: a trade at or below -this %% counts as a rug")
+    ap.add_argument("--check", help="rugsign: sniper grad-ride.jsonl; newest losing trade = check case (fetched)")
+    ap.add_argument("--check-mint", help="rugsign: mint prefix of the check case instead of the newest loser")
     ap.add_argument("--min-skip", type=int, default=3, help="rugsign: half-pick needs a gate skipping >= this many")
     a = ap.parse_args(argv)
     {"events": cmd_events, "fetch": cmd_fetch, "report": cmd_report, "windows": cmd_windows, "sizing": cmd_sizing,

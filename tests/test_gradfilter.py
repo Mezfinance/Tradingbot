@@ -348,3 +348,27 @@ def test_rugsign(tmp_path, capsys):
              "2", "--trail", "10", "--sims", "50", "--rug-pct", "5"])
     out = capsys.readouterr().out
     assert "RUGSIGN" in out and "== CAP 3.2 SOL" in out and "holders <= 10" in out and "pick on h1" in out
+
+
+def test_rugsign_check_case(tmp_path, capsys, monkeypatch):
+    rng = random.Random(17)
+    d = tmp_path / "gf"
+    d.mkdir()
+    pools = [synth_pool(i, rng, i % 2 == 0) for i in range(120)]
+    with open(d / "pools.jsonl", "w") as fh:
+        for p in pools:
+            fh.write(json.dumps(p) + "\n")
+    p0 = pools[3]
+    (d / "ride.jsonl").write_text(json.dumps({"kind": "garm_ride", "mint": "MINTX", "curve": "CURVEX",
+                                              "true_net_sol": -1.8}) + "\n")
+    monkeypatch.setattr(gf, "fetch_curve", lambda rpc, c, m, bt, pg: (
+        [[r[0], r[1], p0["wallets"][r[2]], r[3], r[4], r[5]] for r in p0["trades"]], True, None, None, 1))
+
+    class R:
+        def __init__(self, *a):
+            self.credits = 0
+    monkeypatch.setattr(gf, "RPC", R)
+    gf.main(["rugsign", "--dir", str(d), "--caps", "3.2", "--rts", "1", "--hold", "30", "--sl", "30", "--trail", "10",
+             "--sims", "20", "--check", str(d / "ride.jsonl")])
+    out = capsys.readouterr().out
+    assert "CHECK CASE: MINTX" in out and "check case at this cap" in out and ("BLOCK" in out or " pass" in out)
