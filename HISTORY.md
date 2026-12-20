@@ -3,6 +3,10 @@
 Full dated status history of this repo, moved verbatim out of CLAUDE.md on 2026-11-28 to keep CLAUDE.md small. Newest entries first. Add detailed entries here; keep only a short summary in CLAUDE.md "Current state".
 
 
+## 2026-12-20 ~14:15 UTC Grad sniper: OUINON miss
+
+Jerome missed OUINON (a7JAhDDP, curve BzLcUoea, completed 14:05:41 UTC, ran to ~$55k mc). Box row: rts 0.172, top10 0.4908 (both pass), rem_sol 0.00052 on the only WS push, skip 'completion costs < GRAD_RIDE_MIN_SOL (dust)'; migration by EnQe2f6C same slot. So the final buy jumped from outside our view to complete. `deploy/box-patches/gradlastbuys.py CURVE [--n 12]` (md5 1e965bb8) prints the curve's last successful txs with curve SOL change, so the completing buy size (= cap needed) is read directly.
+
 ## 2026-12-20 ~14:10 UTC Grad sniper: who sells into the dumps, who completes (gradsellers, gradfilter completer)
 
 Jerome (13:43-13:45 UTC) after the 3 trail stops (one 7-10% sell between two reads, 2-24 s after the migration): is it like handmade pools where outside money triggers the dump? His counter: we only replace the completion buy someone else would have made (and those made money), unless those completers were insiders. Built two reads, cheapest first:
