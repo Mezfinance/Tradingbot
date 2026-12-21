@@ -2,6 +2,17 @@
 
 Full dated status history of this repo, moved verbatim out of CLAUDE.md on 2026-11-28 to keep CLAUDE.md small. Newest entries first. Add detailed entries here; keep only a short summary in CLAUDE.md "Current state".
 
+## 2026-12-21 ~08:05 UTC: gradfilter `bundled` (post-migration buy on bundled completions)
+
+Jerome (07:47-07:55 UTC): crews (81miJpcp / AoYJAEAr / DnbG8GxY, fixed completing buys 2.986 / 3.484 / 3.583 / 4.777 SOL, e.g. Cheese 8dSCD9Mz, ABKq) complete their own curve in the migration's Jito bundle and then pump the pool. Proposal: a 1 SOL post-migration tester at their pools, hold 120 s, SL 15, trail 15. Before sizing: rerun the old 'loser after a bundled buy' result (12-16, E1 behind the big buy -3.5% median) with our two live filters.
+
+`research/gradfilter/gradfilter.py` md5 d29dd5bf, `bundled` on the saved pools.jsonl (no RPC):
+- universe: completing curve trade in the migration slot (`bund_info`); crew = completer or a buyer in that slot matches a prefix, or the completing buy is within 1.5% of a crew size;
+- entry (`post_mig_path`): pool state after the first pool tx in slot >= migration + `--bund-lag` 1 (bundled buys already in it), our buy priced constant product on vault + boost, later reads valued with our buy kept in the reserves; first ~100 pool txs then the +5..+3600 s marks;
+- gates: rts and top10 at the end of the slot before the completing slot (rts unknown skipped, top10 unknown kept); the whole-curve basis (incl. the completing buy) shown once;
+- output: main cell (1 SOL, hold 120, SL 15 from 0 and from +2 s, trail 15, TP off) by group (all bundled / crew / other / big buy in the migration slot / none / not bundled) x gate (unfiltered, rts <= 0.35, 0.30 with top10 < 0.5); size 0.25-2, hold 30-300, trail 10/15/20/off, SL, entry lag 1-3 sweeps; every bundled trade listed.
+Run on the box -> bundled1.txt. Results pending.
+
 ## 2026-12-21 ~07:05 UTC: reachable entry is the study default + `retune`
 
 reach1 (Jerome's paste): cap 6 ALL n 152 +13.2% / +94.8 SOL; gap 0 (state only inside the completing slot) n 70 +11.1% / +36.35 SOL (66 with completion in the migration slot); REACHABLE (gap >= 1) n 82 +15.0% mean / +15.7% med / 70% win / +58.4 SOL (+17.86/d live), halves +12.2 / +16.2; STRICT n 76 +15.9%. Cap 4: ALL n 89 +15.7% / +46.0; REACHABLE n 60 +18.0% / +35.1 SOL (+10.74/d), halves +17.4 / +18.4. Leaving gap 0 out raises the mean (+1.8 / +2.3 pts) but cuts total SOL ~38% / ~24%. Jerome: 'great idea' -> reachable-only default.

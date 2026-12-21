@@ -634,6 +634,223 @@ def latest_rows(rows) -> dict:
     return out
 
 
+# -- bundled completions: post-migration pool buy (12-21) ------------------------------------------------------------
+def bund_info(p: dict, crew_pfx, crew_sizes, tol: float = 0.015):
+    """Completion of a curve vs its migration. Returns None when no trade completed the curve in the saved history,
+    else dict: bundled (completing slot == migration slot), completer wallet, completing buy SOL, crew flags
+    (completer / any buyer in the completing slot matches a crew prefix; completing buy within tol of a crew size),
+    and the gate values (rts, top10) at two points: PRE = end of the slot before the completing slot (what the
+    sniper's rts tracker holds when the crew fires), ALL = whole curve incl. the completing slot."""
+    tr = p.get("trades") or []
+    k = next((j for j, r in enumerate(tr) if REAL_END - real_sol_from_ata(r[5]) <= 0.005), None)
+    if k is None:
+        return None
+    s_c = tr[k][1]
+    w = p.get("wallets") or []
+    wal = lambda r: w[r[2]] if r[2] < len(w) else ""
+    comp = wal(tr[k])
+    slot_buyers = {wal(r) for r in tr if r[1] == s_c and r[3] > 0}
+    crew_w = any(x.startswith(c) for x in slot_buyers | {comp} for c in crew_pfx)
+    crew_s = any(abs(tr[k][3] - c) <= tol * c for c in crew_sizes)
+    j0 = next((j for j, r in enumerate(tr) if r[1] == s_c), k)
+
+    def gates(rows):
+        if not p.get("reached_start") or not rows:
+            return None, None
+        buys = {r[2] for r in rows if r[3] > 0}
+        sells = {r[2] for r in rows if r[3] < 0}
+        uniq = {r[2] for r in rows}
+        hold = {}
+        for r in rows:
+            hold[r[2]] = hold.get(r[2], 0.0) + r[4]
+        pos = sorted((v for v in hold.values() if v > 1.0), reverse=True)
+        return len(buys & sells) / max(len(uniq), 1), sum(pos[:10]) / SUPPLY
+
+    pre = gates(tr[:j0])
+    alll = gates(tr[:k + 1])
+    return {"bundled": s_c == p.get("mig_slot"), "comp": comp, "comp_sol": tr[k][3], "crew": crew_w or crew_s,
+            "crew_w": crew_w, "crew_s": crew_s, "rts_pre": pre[0], "top10_pre": pre[1], "rts_all": alll[0],
+            "top10_all": alll[1], "comp_slot": s_c}
+
+
+def post_mig_path(p: dict, S: float, fee_bps: float, lag: int = 1):
+    """Our pool buy of S SOL right after the migration: priced on the state after the first pool tx in a slot >=
+    migration slot + lag (the next read; the migration slot's own bundled buys are already in it). Then every later
+    early read + the marks, each valued with our buy left in the reserves: (1-fee)*(q+Sn+boost)*tok/b, capped at
+    q+Sn. Returns (path [(s after entry, value)], entry source 'early'|'mark', entry bt) or None."""
+    ms = p.get("mig_slot")
+    if ms is None:
+        return None
+    boost = p.get("boost")
+    if boost is None or boost < 0 or boost > 60:
+        boost = max(0.0, REAL_END - p["seed_sol"])
+    fee = fee_bps / 1e4
+    early = [e for e in p.get("early") or [] if e[4] and e[5]]
+    marks = sorted((v for v in (p.get("marks") or {}).values() if v), key=lambda v: v[0])
+    seq = [(e[0], e[1], e[4], e[5]) for e in early] + [(v[0], v[1], v[2], v[3]) for v in marks
+                                                         if not early or v[0] > early[-1][0]]
+    i0 = next((i for i, x in enumerate(seq) if x[1] is not None and x[1] >= ms + lag), None)
+    if i0 is None:
+        return None
+    src = "early" if i0 < len(early) else "mark"
+    t0, _s0, q0, b0 = seq[i0]
+    sn = S * (1 - fee)
+    tok = b0 * sn / (q0 + boost + sn)
+    if tok <= 0:
+        return None
+    path = [(t - t0, min(q + sn, (1 - fee) * (q + sn + boost) * tok / b)) for t, _s, q, b in seq[i0:] if b > 0]
+    return path, src, t0
+
+
+def cmd_bundled(a) -> None:
+    """12-21 Jerome: the crews (81miJpcp / AoYJAEAr / DnbG8GxY, fixed buys 2.986 / 3.484 / 3.583 / 4.777 SOL) buy
+    their own curve into a migration and pump it, so fire a small POST-MIGRATION buy at their pools; 'the study
+    didn't have our two filters on when it was considered a loser after a bundled buy' -> re-run it with them.
+    Universe = curves whose completing trade sits in the migration slot (bundled). Entry = pool buy priced on the
+    first pool read in slot >= migration + --bund-lag (next-read), exit = hold / SL (from 0 and from +2 s) / trail /
+    TP off on the following reads (first ~100 pool txs, then the +5..+3600 s marks). Gates = rts / top10 at the end of
+    the slot before the completing slot (PRE; ALL = incl. the completing buy shown once). No new reads."""
+    raw = [p for p in latest_rows(read_jsonl(os.path.join(a.dir, "pools.jsonl"))).values() if p.get("trades")]
+    raw.sort(key=lambda p: p["mig_bt"])
+    if not raw:
+        print("no pools")
+        return
+    evs = {r["pool"] for r in read_jsonl(os.path.join(a.dir, "events.jsonl")) if is_real(r, a)}
+    scale = max(len(evs) / len(raw), 1.0) if evs else 1.0
+    days = max((raw[-1]["mig_bt"] - raw[0]["mig_bt"]) / 86400, 1e-9)
+    mid_bt = raw[len(raw) // 2]["mig_bt"]
+    flist = lambda s: [float(x) for x in s.split(",") if x.strip()]
+    crew_pfx = [c.strip() for c in a.crew.split(",") if c.strip()]
+    crew_sizes = flist(a.crew_sizes)
+    S0, H0, SL0, TR0 = a.bund_size, a.bund_hold, a.bund_sl, a.bund_trail
+    rts_list = flist(a.bund_rts)
+    G10 = a.bund_top10
+    info = []
+    n_nocomp = 0
+    for p in raw:
+        b = bund_info(p, crew_pfx, crew_sizes)
+        if b is None:
+            n_nocomp += 1
+            continue
+        info.append((p, b, int(p["mig_bt"] >= mid_bt)))
+    bund = [x for x in info if x[1]["bundled"]]
+    nonb = [x for x in info if not x[1]["bundled"]]
+    print("BUNDLED: post-migration pool buy on curves whose completing trade sits in the MIGRATION SLOT. %d pools over "
+          "%.1f d (x%.2f to live); %d with a completing trade in the history (%d none), %d bundled (%d crew: completer "
+          "/ completing-slot buyer prefix %s or completing buy within 1.5%% of %s SOL), %d not bundled. Half = before / "
+          "after %s UTC." % (len(raw), days, scale, len(info), n_nocomp, len(bund), sum(1 for x in bund if x[1]["crew"]),
+                             "/".join(crew_pfx), "/".join("%g" % c for c in crew_sizes), len(nonb),
+                             time.strftime("%m-%d %H:%M", time.gmtime(mid_bt))))
+    print("  Entry = pool state after the first pool tx in slot >= migration + %d (the migration slot's own bundled "
+          "buys are in it), buy priced constant product on vault + boost, pool fee %g bps, fixed %.4f SOL per round "
+          "trip; exits fill at the %s read. Gates (rts unknown skipped, top10 unknown kept) at the end of the slot BEFORE "
+          "the completing slot. Main cell: %g SOL, hold %d s, SL %g, trail %g, TP %s." % (
+              a.bund_lag, a.fee_bps, a.fixed, "NEXT" if a.fill == "next" else "tripping", S0, H0, SL0, TR0,
+              a.tp or "off"))
+    pc = lambda rr: [r[1] / r[0] * 100 for r in rr]
+
+    def nets(group, S=S0, hold=H0, sl=SL0, sl_delay=0.0, trail=TR0, rts=None, g10=None, basis="pre", lag=None):
+        out, n_mark, n_cov = [], 0, 0
+        for p, b, h in group:
+            if not (p.get("marks") or {}).get(str(hold)):
+                continue
+            if rts is not None:
+                r = b["rts_" + basis]
+                if r is None or r > rts:
+                    continue
+            if g10:
+                t = b["top10_" + basis]
+                if t is not None and t >= g10:
+                    continue
+            pp = post_mig_path(p, S, a.fee_bps, a.bund_lag if lag is None else lag)
+            if not pp:
+                continue
+            path, src, t0 = pp
+            n_mark += src == "mark"
+            early = p.get("early") or []
+            n_cov += bool(early) and early[-1][0] - t0 < hold
+            i, kind = _exit_walk(path, S, hold, sl, trail, sl_delay, a.tp)
+            if i is None:
+                continue
+            v = path[i][1]
+            if a.fill == "next" and kind != "hold" and i + 1 < len(path):
+                v = path[i + 1][1]
+            out.append((S, v - S - a.fixed, h, kind, p, b))
+        return out, n_mark, n_cov
+
+    def summ(res, label):
+        rr = res[0] if isinstance(res, tuple) else res
+        if not rr:
+            return "   %-34s n   0" % label
+        hh = [[r for r in rr if r[2] == k] for k in (0, 1)]
+        m = lambda q: "%+6.1f%%" % statistics.mean(pc(q)) if q else "    n/a"
+        kinds = {}
+        for r in rr:
+            kinds[r[3]] = kinds.get(r[3], 0) + 1
+        extra = ""
+        if isinstance(res, tuple):
+            extra = "  [exits %s; entry on a mark %d; hold past the first-100-tx reads %d]" % (
+                " ".join("%s %d" % kv for kv in sorted(kinds.items())), res[1], res[2])
+        return ("   %-34s n %3d (%5.1f/d live)  mean %+6.1f%%  med %+6.1f%%  win %3.0f%%  SOL/tr %+.3f  SOL %+7.3f "
+                "(%+6.2f/d live)  h1 %s SOL %+.3f | h2 %s SOL %+.3f%s" % (
+                    label, len(rr), len(rr) / days * scale, statistics.mean(pc(rr)), statistics.median(pc(rr)),
+                    100 * sum(1 for x in pc(rr) if x > 0) / len(rr), sum(r[1] for r in rr) / len(rr),
+                    sum(r[1] for r in rr), sum(r[1] for r in rr) / days * scale, m(hh[0]),
+                    sum(r[1] for r in hh[0]), m(hh[1]), sum(r[1] for r in hh[1]), extra))
+
+    crew = [x for x in bund if x[1]["crew"]]
+    other = [x for x in bund if not x[1]["crew"]]
+    bigc = lambda p: max((e[3] for e in p.get("early") or [] if e[1] == p.get("mig_slot") and e[3] and e[3] > 0),
+                         default=0.0)
+    groups = [("ALL BUNDLED", bund), ("  crew", crew), ("  other bundles", other),
+              ("  bundled, buy >= %g SOL in the migration slot" % a.big_sol, [x for x in bund if bigc(x[0]) >= a.big_sol]),
+              ("  bundled, no big buy in the migration slot", [x for x in bund if bigc(x[0]) < a.big_sol]),
+              ("NOT bundled (control)", nonb)]
+    gates = [("unfiltered", None, 0.0)] + [("rts<=%.2f top10<%g" % (r, G10), r, G10) for r in rts_list]
+    lab = lambda x: "off" if not x else "%g" % x
+
+    print("\n== MAIN CELL by group x gate, SL from 0 / from +2 s:")
+    for gname, grp in groups:
+        print("  " + gname.strip() + ":")
+        for glab, r, g in gates:
+            print(summ(nets(grp, rts=r, g10=g), glab + " SL from 0"))
+            print(summ(nets(grp, rts=r, g10=g, sl_delay=2.0), glab + " SL from +2s"))
+    r_main = rts_list[0] if rts_list else None
+    gm = "rts<=%.2f top10<%g" % (r_main, G10) if r_main is not None else "unfiltered"
+    print("\n== gates on the WHOLE curve incl. the completing buy (ALL basis), main cell, SL from 0:")
+    for gname, grp in groups[:5]:
+        print(summ(nets(grp, rts=r_main, g10=G10, basis="all"), gname.strip()[:20] + " " + gm))
+    for gname, grp in (("ALL BUNDLED", bund), ("crew", crew), ("other bundles", other)):
+        print("\n== %s, %s, SL from 0 (one knob at a time):" % (gname, gm))
+        print("  size sweep:")
+        for s in flist(a.bund_sizes):
+            print(summ(nets(grp, S=s, rts=r_main, g10=G10), "%g SOL" % s))
+        print("  hold sweep:")
+        for hd in [int(x) for x in flist(a.bund_holds)]:
+            print(summ(nets(grp, hold=hd, rts=r_main, g10=G10), "hold %d s" % hd))
+        print("  trail sweep:")
+        for t in flist(a.bund_trails):
+            print(summ(nets(grp, trail=t, rts=r_main, g10=G10), "trail " + lab(t)))
+        print("  SL sweep:")
+        for s in flist(a.sls):
+            print(summ(nets(grp, sl=s, rts=r_main, g10=G10), "SL " + lab(s)))
+        print("  entry lag (slots after the migration):")
+        for lg in (1, 2, 3):
+            print(summ(nets(grp, rts=r_main, g10=G10, lag=lg), "lag %d" % lg))
+        print(summ(nets(grp, sl=0, trail=0, rts=r_main, g10=G10), "no SL / trail (plain hold)"))
+    if a.bund_dump:
+        rr = nets(bund, rts=None, g10=0.0)[0]
+        print("\n== every bundled trade, main cell unfiltered (pool, mig UTC, completer, comp SOL, crew, rts pre, "
+              "top10 pre, exit, net %):")
+        for r in sorted(rr, key=lambda r: r[4]["mig_bt"]):
+            p, b = r[4], r[5]
+            print("   %s  %s  %s  %6.3f  %-4s  %s  %s  %-5s  %+6.1f%%" % (
+                p["pool"][:8], time.strftime("%m-%d %H:%M", time.gmtime(p["mig_bt"])), (b["comp"] or "?")[:8],
+                b["comp_sol"], "CREW" if b["crew"] else "-",
+                "%.2f" % b["rts_pre"] if b["rts_pre"] is not None else " n/a",
+                "%.2f" % b["top10_pre"] if b["top10_pre"] is not None else " n/a", r[3], r[1] / r[0] * 100))
+
+
 def load(a):
     pools = []
     for p in latest_rows(read_jsonl(os.path.join(a.dir, "pools.jsonl"))).values():
@@ -2918,7 +3135,7 @@ def cmd_speed(a) -> None:
 
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("cmd", choices=("events", "fetch", "report", "windows", "sizing", "exits", "slgap", "drawdown", "names", "copycat", "rugsign", "completer", "speed", "trails", "filters", "rtssweep", "clusters", "reach", "retune"))
+    ap.add_argument("cmd", choices=("events", "fetch", "report", "windows", "sizing", "exits", "slgap", "drawdown", "names", "copycat", "rugsign", "completer", "speed", "trails", "filters", "rtssweep", "clusters", "reach", "retune", "bundled"))
     ap.add_argument("--dir", default="gradfilter")
     ap.add_argument("--days", type=float, default=10.0)
     ap.add_argument("--authority", help="pump withdraw authority (default: read from pump Global byte 113)")
@@ -2999,11 +3216,24 @@ def main(argv=None):
     ap.add_argument("--top10-list", default="0.3,0.4,0.5,0.6,0", help="retune: top10 gate values (0 = off)")
     ap.add_argument("--cap-list", default="4,5,6,7,8", help="retune: caps for the cap sweep ('' = off)")
     ap.add_argument("--check-mints", default="7Fbis2Px,6vSin", help="clusters: mint prefixes printed as check cases")
+    ap.add_argument("--crew", default="81miJpcp,AoYJAEAr,DnbG8GxY", help="bundled: crew wallet prefixes")
+    ap.add_argument("--crew-sizes", default="2.986,3.484,3.583,4.777", help="bundled: crew fixed completing buys, SOL")
+    ap.add_argument("--bund-size", type=float, default=1.0, help="bundled: main post-migration buy, SOL")
+    ap.add_argument("--bund-hold", type=int, default=120, choices=MARKS, help="bundled: main hold, s")
+    ap.add_argument("--bund-sl", type=float, default=15.0)
+    ap.add_argument("--bund-trail", type=float, default=15.0)
+    ap.add_argument("--bund-rts", default="0.35,0.30", help="bundled: rts max values for the gate rows (first = sweeps)")
+    ap.add_argument("--bund-top10", type=float, default=0.5)
+    ap.add_argument("--bund-lag", type=int, default=1, help="bundled: entry = first pool read in slot >= migration + this")
+    ap.add_argument("--bund-sizes", default="0.25,0.5,1,2")
+    ap.add_argument("--bund-holds", default="30,60,120,300")
+    ap.add_argument("--bund-trails", default="10,15,20,0")
+    ap.add_argument("--bund-dump", type=int, default=1, help="bundled: list every bundled trade (0 = off)")
     a = ap.parse_args(argv)
     {"events": cmd_events, "fetch": cmd_fetch, "report": cmd_report, "windows": cmd_windows, "sizing": cmd_sizing,
      "exits": cmd_exits, "slgap": cmd_slgap, "drawdown": cmd_drawdown, "names": cmd_names, "copycat": cmd_copycat,
      "rugsign": cmd_rugsign, "completer": cmd_completer, "speed": cmd_speed, "trails": cmd_trails,
-     "filters": cmd_filters, "rtssweep": cmd_rtssweep, "clusters": cmd_clusters, "reach": cmd_reach, "retune": cmd_retune}[a.cmd](a)
+     "filters": cmd_filters, "rtssweep": cmd_rtssweep, "clusters": cmd_clusters, "reach": cmd_reach, "retune": cmd_retune, "bundled": cmd_bundled}[a.cmd](a)
 
 
 if __name__ == "__main__":

@@ -533,3 +533,32 @@ def test_retune(tmp_path, capsys):
     for k in ("RETUNE", "baseline at the live settings", "REACHABLE (new)", "old same-slot", "trail sweep",
               "TP sweep at trail 15", "SL sweep", "rts sweep", "top10 sweep", "CAP SWEEP"):
         assert k in out, k
+
+
+def test_bundled(tmp_path, capsys):
+    rng = random.Random(41)
+    d = tmp_path / "gf"
+    d.mkdir()
+    pools = []
+    for i in range(200):
+        p = synth_pool(i, rng, i % 2 == 0)
+        if i % 3 != 2:                                 # bundled: completing trade in the migration slot
+            p["trades"][-1][1] = p["mig_slot"]
+            if i % 3 == 0:
+                p["wallets"][p["trades"][-1][2]] = "81miJpcpXYZ"
+        p["early"].append([p["mig_bt"] + 1, p["mig_slot"] + 1, "y", 0.2, p["seed_sol"] + 0.7,
+                           p["seed_tok"] * p["seed_sol"] / (p["seed_sol"] + 0.7)])
+        pools.append(p)
+    with open(d / "pools.jsonl", "w") as fh:
+        for p in pools:
+            fh.write(json.dumps(p) + "\n")
+    b = gf.bund_info(pools[0], ["81miJpcp"], [2.986])
+    assert b["bundled"] and b["crew"] and b["rts_pre"] is not None and 0 <= b["top10_pre"] <= 1
+    assert not gf.bund_info(pools[2], ["81miJpcp"], [2.986])["bundled"]
+    path, src, _t0 = gf.post_mig_path(pools[0], 1.0, 125)
+    assert src == "early" and -0.05 < path[0][1] - 1.0 < 0       # bought then valued at once: fee + impact only
+    gf.main(["bundled", "--dir", str(d), "--bund-rts", "1,0.30"])
+    out = capsys.readouterr().out
+    for k in ("BUNDLED:", "MAIN CELL", "crew", "other bundles", "NOT bundled (control)", "size sweep", "hold sweep",
+              "trail sweep", "SL sweep", "entry lag", "plain hold", "every bundled trade", "SL from +2s"):
+        assert k in out, k
