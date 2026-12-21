@@ -311,3 +311,11 @@ def test_ride_mode_from_env_and_log():
     assert boxgrad.ride_mode(p({"CONFIRM": "1"}), [start, meas])["mode"] == "measure"
     assert boxgrad.ride_mode(p({"CONFIRM": "1"}), [start, meas, start])["mode"] == "armed"   # restarted without it
     assert "MEASURE ONLY" in dash.PAGE
+
+
+def test_open_trades_card_at_top_of_grad_tab():
+    from tradingbot import dashboard as d
+    p = d.PAGE
+    assert 'id="bg-opennow"' in p and 'function glOpenCols' in p
+    # the open-trades card sits above the live curves card
+    assert p.index('id="bg-opennow"') < p.index('id="bg-live"')

@@ -2,6 +2,10 @@
 
 Full dated status history of this repo, moved verbatim out of CLAUDE.md on 2026-11-28 to keep CLAUDE.md small. Newest entries first. Add detailed entries here; keep only a short summary in CLAUDE.md "Current state".
 
+## 2026-12-21 ~09:35 UTC Grad tab: open ride + bundle tester trades at the top
+
+Jerome (09:28 UTC): "can you put the open bundle trades and the open ride trades both at the top of the dashboard? that way i don't have to backwards and forwards to see if both have trades open". dashboard.py: new first card on #/grad, `#bg-opennow` "Open trades", built by `glOpenCols(L.open, L)`: column Ride (status from `boxgrad.ride_mode`: MEASURE ONLY / ARMED / dry run / stopped, open count, its wallet bags) and column Bundle tester (status from crew.settings GRAD_CREW / GRAD_CREW_FIRE, wallet bags whose mint matches a `crew.open` m8 via `glIsCrew`, plus log-only tester entries not in the wallet yet as small cards: buy SOL, migration slot, rts, top10). Card body extracted to `glOpenCard` (eyebrow "bundle tester" on tester bags, Close button unchanged). Close requests + messages moved to the new card; the live card heading is now "Curves and completions"; CSS `.gl-cols` (auto-fit 320 px columns). Test `test_open_trades_card_at_top_of_grad_tab`; JS node --check OK; headless render with fake data shows both columns. Needs a supermeme deploy only (no box change).
+
 ## 2026-12-21 ~09:25 UTC gradfilter `rival` + walletpull.py (who takes the curves, rival 38nrHYJx history)
 
 Jerome 09:12 UTC ('yeah let's do that') after gradtarget: rival 38nrHYJxR5JXG2gRReAaPLZvTEY4dacYUFt2SoG1anKG completed 27 filtered curves (model +12.5%, 26 winners) while the 15 curves we landed without it priced -15.2%. Then 09:15: '38nr wasn't getting curves ahead of us when we raised the cap to 6 anymore though?' (since 04:20 UTC the controls were bundle completions ABKq / CrhQDo7B / 8dSCD9Mz, all model winners). So the split is TAKEN by someone else first vs LEFT for us, 38nr broken out.
