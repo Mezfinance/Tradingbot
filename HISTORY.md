@@ -2,6 +2,10 @@
 
 Full dated status history of this repo, moved verbatim out of CLAUDE.md on 2026-11-28 to keep CLAUDE.md small. Newest entries first. Add detailed entries here; keep only a short summary in CLAUDE.md "Current state".
 
+## 2026-12-21 ~04:15 UTC: TP on top of trail 15
+
+Jerome pasted trails1 and switched live to trail 15 (SL 15 from +2 s). After 6vSin (peak +22.5%, then dumped to -63%): "the big dump that we caught would have been saved by a 20% TP. Can you just verify that a 20% TP actually cuts mean% and returns overall". gradfilter md5 0851f27f: `trails --tp-list 15,20,25,30,0 --trail 15` sweeps TP instead of the trail width (TP checked before the trail on each read, `_exit_walk(.., tp)`), adds exits by sl/tp/trail/hold, 'cut' = TP exits where the same rule without TP paid more, and SOL total per width. Results pending.
+
 ## 2026-12-21 ~04:10 UTC: trail width replay for the ride sniper
 
 Jerome (via coordinator, 12-21 03:57 UTC): "the trail replay is the leading candidate and since we have no live justification for 10%, if there's a better backtested number we go with that". Live trail 10 cut FCjH (+2% exit, +35% at +30 s) and 4VNF (+6.9% exit, +31% at +30 s).

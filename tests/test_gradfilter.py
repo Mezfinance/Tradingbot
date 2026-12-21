@@ -393,6 +393,11 @@ def test_trails(tmp_path, capsys):
     out = capsys.readouterr().out
     assert "TRAILS" in out and "no top10 gate" in out and "top10 < 0.01" in out
     assert "fill NEXT read" in out
+    assert gf._exit_walk([(0, 1.0), (2, 1.25), (4, 0.5)], 1.0, 30, 15, 15, 2, 20) == (1, "tp")
+    gf.main(["trails", "--dir", str(d), "--caps", "4", "--rts", "1", "--hold", "30", "--sl", "15", "--sl-delay", "2",
+             "--trail", "15", "--tp-list", "15,20,0", "--top10-also", "0"])
+    out = capsys.readouterr().out
+    assert "trail 15, TP swept" in out and "exits sl/tp/trail/hold" in out
 
 
 def test_completer(tmp_path, capsys):

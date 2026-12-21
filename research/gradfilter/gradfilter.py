@@ -1230,8 +1230,8 @@ def cmd_exits(a) -> None:
               "(next hold / SL / TP) also pass.\n" % (npass, len(cells), len(sel)))
 
 
-def _exit_walk(path, S, hold, sl, trail, sl_delay):
-    """exit_rule (TP off) returning (index of the read that trips, kind) or (index of the last read <= hold, 'hold')."""
+def _exit_walk(path, S, hold, sl, trail, sl_delay, tp=0.0):
+    """exit_rule returning (index of the read that trips, kind) or (index of the last read <= hold, 'hold')."""
     peak, last = None, None
     for i, (t, v) in enumerate(path):
         if t > hold:
@@ -1239,6 +1239,8 @@ def _exit_walk(path, S, hold, sl, trail, sl_delay):
         last = i
         if sl and t >= sl_delay and v <= S * (1 - sl / 100.0):
             return i, "sl"
+        if tp and v >= S * (1 + tp / 100.0):
+            return i, "tp"
         if trail and peak is not None and peak > S and v <= peak * (1 - trail / 100.0):
             return i, "trail"
         peak = v if peak is None else max(peak, v)
@@ -1256,17 +1258,21 @@ def cmd_trails(a) -> None:
     if not raw:
         print("no pools")
         return
-    widths = [float(x) for x in a.trail_list.split(",")]
+    tp_mode = bool(a.tp_list)   # 12-21 Jerome: does a TP on top of the chosen trail (a.trail) cut mean / total?
+    widths = [float(x) for x in (a.tp_list if tp_mode else a.trail_list).split(",")]
+    sweep = "TP" if tp_mode else "trail"
     H = a.hold
     mid_bt = raw[len(raw) // 2]["mig_bt"]
     days = max((raw[-1]["mig_bt"] - raw[0]["mig_bt"]) / 86400, 1e-9)
-    print("TRAILS: COMPLETE ride, no-big class, round_trip_share <= %.2f, hold %d s, SL %s from +%g s, TP off, pool fee "
+    print("TRAILS: COMPLETE ride, no-big class, round_trip_share <= %.2f, hold %d s, SL %s from +%g s, %s, pool fee "
           "%g bps, fixed %.4f SOL. %d pools over %.1f d; half = before / after %s UTC." % (
-              a.rts, H, "off" if not a.sl else "%g" % a.sl, a.sl_delay, a.fee_bps, a.fixed, len(raw), days,
+              a.rts, H, "off" if not a.sl else "%g" % a.sl, a.sl_delay,
+              ("trail %s, TP swept" % ("off" if not a.trail else "%g" % a.trail)) if tp_mode else "TP off, trail swept",
+              a.fee_bps, a.fixed, len(raw), days,
               time.strftime("%m-%d %H:%M", time.gmtime(mid_bt))))
     print("  Reads = opening reserves + the pool's first ~100 txs + marks. 'at read' fills at the read that trips "
           "(optimistic in a fast drop); 'next read' fills at the read after it (closer to live, which sells after "
-          "seeing the read). 'cut' = trail exits where holding to +%d s would have paid more.\n" % H)
+          "seeing the read). 'cut' = %s exits where the same rule without the %s paid more.\n" % (sweep, sweep))
     gates = [0.0] + ([a.top10_also] if a.top10_also > 0 else [])
     for cap in [float(x) for x in a.caps.split(",")]:
         for g in gates:
@@ -1292,13 +1298,14 @@ def cmd_trails(a) -> None:
             if len(sel) < 5:
                 print("   too few trades\n")
                 continue
-            print("   %-6s | %-58s | %-30s | exits sl/trail/hold  cut" % (
-                "trail", "fill AT read: mean  med   win   SOL/tr   h1 / h2", "fill NEXT read: mean  h1 / h2"))
+            print("   %-6s | %-58s | %-30s | exits sl/tp/trail/hold  cut  SOL total" % (
+                sweep, "fill AT read: mean  med   win   SOL/tr   h1 / h2", "fill NEXT read: mean  h1 / h2"))
             rows = []
             for tr in widths:
                 pct, nxt, sol, h1, h2, n1x, n2x, kinds, cut = [], [], [], [], [], [], [], {}, 0
+                tp_v, tr_v = (tr, a.trail) if tp_mode else (0.0, tr)
                 for p, S, path in sel:
-                    i, kind = _exit_walk(path, S, H, a.sl, tr, a.sl_delay)
+                    i, kind = _exit_walk(path, S, H, a.sl, tr_v, a.sl_delay, tp_v)
                     if i is None:
                         continue
                     v = path[i][1]
@@ -1311,26 +1318,28 @@ def cmd_trails(a) -> None:
                     (h1 if early else h2).append(pc)
                     (n1x if early else n2x).append(pn)
                     kinds[kind] = kinds.get(kind, 0) + 1
-                    if kind == "trail":
-                        j, _k = _exit_walk(path, S, H, a.sl, 0, a.sl_delay)
+                    if kind == ("tp" if tp_mode else "trail"):
+                        j, _k = (_exit_walk(path, S, H, a.sl, tr_v, a.sl_delay, 0) if tp_mode
+                                 else _exit_walk(path, S, H, a.sl, 0, a.sl_delay))
                         cut += j is not None and path[j][1] > v
                 if not h1 or not h2:
                     continue
                 m1, m2 = statistics.mean(h1), statistics.mean(h2)
                 c = {"tr": tr, "mean": statistics.mean(pct), "med": statistics.median(pct),
                      "win": 100 * sum(1 for x in pct if x > 0) / len(pct), "sol": statistics.mean(sol), "h1": m1,
-                     "h2": m2, "nmean": statistics.mean(nxt), "n1": statistics.mean(n1x), "n2": statistics.mean(n2x)}
+                     "h2": m2, "nmean": statistics.mean(nxt), "n1": statistics.mean(n1x), "n2": statistics.mean(n2x),
+                     "tot": sum(sol)}
                 rows.append(c)
                 print("   %-6s | %+6.1f%% %+6.1f%% %3.0f%% %+.4f  %+6.1f / %+6.1f %s | %+6.1f%%  %+6.1f / %+6.1f %s"
-                      " | %3d / %3d / %3d   %3d" % (
+                      " | %3d / %3d / %3d / %3d  %3d  %+.3f" % (
                           "off" if not tr else "%g" % tr, c["mean"], c["med"], c["win"], c["sol"], m1, m2,
                           "PASS" if min(m1, m2) > 0 else "    ", c["nmean"], c["n1"], c["n2"],
-                          "PASS" if min(c["n1"], c["n2"]) > 0 else "    ", kinds.get("sl", 0), kinds.get("trail", 0),
-                          kinds.get("hold", 0), cut))
+                          "PASS" if min(c["n1"], c["n2"]) > 0 else "    ", kinds.get("sl", 0), kinds.get("tp", 0),
+                          kinds.get("trail", 0), kinds.get("hold", 0), cut, c["tot"]))
             ok = [c for c in rows if min(c["h1"], c["h2"]) > 0 and min(c["n1"], c["n2"]) > 0]
             if ok:
                 b = max(ok, key=lambda c: min(c["n1"], c["n2"]))
-                print("   best by worse half (next-read fill, both fills positive both halves): trail %s (mean %+.1f%%,"
+                print("   best by worse half (next-read fill, both fills positive both halves): " + sweep + " %s (mean %+.1f%%,"
                       " next read %+.1f%%, h1 %+.1f / h2 %+.1f)" % ("off" if not b["tr"] else "%g" % b["tr"],
                                                                      b["mean"], b["nmean"], b["n1"], b["n2"]))
             else:
@@ -2335,6 +2344,7 @@ def main(argv=None):
     ap.add_argument("--ref-sl", type=float, default=20.0, help="exits: SL for the hold x TP matrix")
     ap.add_argument("--top", type=int, default=15)
     ap.add_argument("--trail-list", default="5,7.5,10,12.5,15,20,25,0", help="trails: trailing widths %% (0 = off)")
+    ap.add_argument("--tp-list", default="", help="trails: sweep TP %% instead (0 = off) on top of --trail")
     ap.add_argument("--top10-also", type=float, default=0.5, help="trails: second block with the top-10 gate (0 = no)")
     ap.add_argument("--tp", type=float, default=0.0, help="drawdown: take profit %% (0 = off)")
     ap.add_argument("--trail", type=float, default=0.0, help="drawdown: trailing stop %% off the peak (0 = off)")
