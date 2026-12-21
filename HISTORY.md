@@ -4,6 +4,10 @@ Full dated status history of this repo, moved verbatim out of CLAUDE.md on 2026-
 
 
 
+## 2026-12-21 ~19:45 UTC: gradcrewlat.py (tester latency, ms ahead of us)
+
+Jerome (after crewpm2 showed fee does not explain the order): "how many ms before us do they land?". `deploy/box-patches/gradcrewlat.py` (md5 c4e61184, read-only, imports gradcrewpm). Our side is measured from the rows (mig_ms, ms_signed, ms_prep, staked / Sender reply ms); forward runner->grad_arm is the median ms_fwd of curve-buy rows (estimate). Chain gives no ms, so the bots' times are estimated from block idx / N x 400 ms per slot (+400 per later slot), with the migration's idx vs its measured shred ms as a check. Code finding while building it: `_ride_buy_send` posts staked first and Sender only after the staked HTTP reply, so Sender starts one staked round trip late (the row's staked ms shows how much). Results pending.
+
 ## 2026-12-21 ~19:35 UTC: gradcrewpm fees of the txs ahead of us
 
 Jerome after crewpm1 (bots land ahead of every tester buy): 'let's see what priority fee the bots paid'. gradcrewpm.py md5 cd2db630 prints for the migration tx, every successful pool tx between the migration and our buy, and our buy: CU price (micro-lamports / CU), CU limit and used, priority fee and total fee in SOL, Jito and Sender tips paid inside the tx, and BUNDLE? = Jito tips paid by txs within 2 block positions (same signer = likely one bundle; `--no-neighbour` skips it). End table: per payer ahead of us, times ahead, median CU price / priority / fee, Jito tip count / median, bundled count, then OURS. Tested offline on a mocked RPC. Results pending.
