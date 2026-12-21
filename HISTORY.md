@@ -2,6 +2,24 @@
 
 Full dated status history of this repo, moved verbatim out of CLAUDE.md on 2026-11-28 to keep CLAUDE.md small. Newest entries first. Add detailed entries here; keep only a short summary in CLAUDE.md "Current state".
 
+
+## 2026-12-21 ~08:10 UTC: grad_arm bundle tester (bundled migrations, live gates, plain 300 s hold)
+
+gradfilter d29dd5bf `bundled` (bundled1.txt, run by Jerome): post-migration pool buy on curves whose completing trade sits
+in the migration slot, with the live gates: edge +4.9% at entry lag 1, +1.8% lag 2, +1.1% lag 3; a >= 5 SOL buy in the
+migration slot n18 -6.5% (2nd half -15%); SL / trail flat, plain hold a little better. Jerome: 0.5 SOL, 300 s, then
+'get rid of sl 15 and trail 15', 'let's get this rolling' (don't wait for the size study).
+
+grad_arm md5 c0e35b19: GRAD_CREW_RULE default `bundled` (a forwarded curve buy or CPI touch on the curve in the migration
+slot; CPI-routed completions not forwarded as a touch are missed); `_crew_gates` = rts <= GRAD_CREW_MAX_RTS 0.35 and
+top10 < GRAD_CREW_MAX_TOP10 0.5 from the ride's grad_rts tracker, unknown skips (only curves the sniper watched from
+~20 SOL out have history); `_crew_pool_check` = one pool read (vault quote + boost) before the buy: pool_in_sol = that
+- 85.005 (POOL_OPEN_SOL, standard migration opening incl. boost) >= GRAD_CREW_BIG_SOL 5 skips (net of everything up to the
+read slot, so a little stricter than the study's single-buy test), pool_read_lag > GRAD_CREW_MAX_LAG_SLOTS 2 skips;
+defaults hold 300 s, SL 0, trail 0, TP 0 (plain hold, armed = sleep then sell); paper rows only for matches that passed
+the gates + pool check, one read at +300 s; minute line adds gate / pool skips. Size GRAD_CREW_SOL 0.5, caps 10 trades /
+1 SOL. GRAD_CREW stays default 0.
+
 ## 2026-12-21 ~08:05 UTC: gradfilter `bundled` (post-migration buy on bundled completions)
 
 Jerome (07:47-07:55 UTC): crews (81miJpcp / AoYJAEAr / DnbG8GxY, fixed completing buys 2.986 / 3.484 / 3.583 / 4.777 SOL, e.g. Cheese 8dSCD9Mz, ABKq) complete their own curve in the migration's Jito bundle and then pump the pool. Proposal: a 1 SOL post-migration tester at their pools, hold 120 s, SL 15, trail 15. Before sizing: rerun the old 'loser after a bundled buy' result (12-16, E1 behind the big buy -3.5% median) with our two live filters.

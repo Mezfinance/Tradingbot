@@ -1427,6 +1427,8 @@ def _crew_setup(tmp_path, monkeypatch, **kw):
     p, http, routes, mint = _arm_split(tmp_path, monkeypatch, **kw)
     p.modes = ("ride",)
     p.crew_on, p.crew_paper = True, False
+    p.crew_max_rts = p.crew_max_top10 = 0.0      # gates tested apart (no rts tracker in the fake)
+    p._ride_tp_read = lambda info_: {"slot": 51, "base": 10 ** 15, "quote": int(80e9), "vq": int(6.005e9)}
     curve = ga.curve_of(mint)
     raw = _curve_raw(4 * 10 ** 13, 70 * 10 ** 9)
     p.on_curve(9, curve, raw)
@@ -1449,6 +1451,7 @@ def _crew_bundle(p, curve, mint, pool, slot=50, users=("81miJpcpAAA", "AoYJAEAr"
 def test_crew_match_rules(tmp_path, monkeypatch):
     """12-21 Jerome crew tester: crew wallet prefix OR >= 3 big buyers in the migration slot (either by default)."""
     p, http, routes, mint, curve, info = _crew_setup(tmp_path, monkeypatch)
+    p.crew_rule = "either"
     p._crew_note_buy(7, {"curve": curve, "user": "zzzzzzzz1", "kind": "sol", "a0": int(5e9)})
     p._crew_note_buy(7, {"curve": curve, "user": "81miJpcpX", "kind": "tok", "a1": int(0.5e9)})
     f, _ = p.crew_match(curve, 7)
@@ -1460,6 +1463,10 @@ def test_crew_match_rules(tmp_path, monkeypatch):
     f, _ = p.crew_match(curve, 7)
     assert f["match"] and f["big_buyers"] == 3
     assert not p.crew_match(curve, 8)[0]["match"] and not p.crew_match("other", 7)[0]["match"]
+    p.crew_rule = "bundled"                       # default (12-21): any curve buy / touch in the migration slot
+    assert p.crew_match(curve, 7)[0]["match"] and not p.crew_match(curve, 8)[0]["match"]
+    p._crew_note_buy(8, {"k": "touch", "curve": curve, "p": "rtr"})
+    assert p.crew_match(curve, 8)[0]["match"]
     for s_ in range(100, 120):                    # old slots are dropped
         p._crew_note_buy(s_, {"curve": curve, "user": "u", "kind": "sol", "a0": 1})
     assert 7 not in p.slot_cb and len(p.slot_cb) <= ga.CREW_SLOTS_KEPT + 4
@@ -1470,7 +1477,8 @@ def test_crew_dry_logs_match_and_non_match(tmp_path, monkeypatch):
     _crew_bundle(p, curve, mint, info["acc"]["pool"])
     r = [x for x in _rows(tmp_path, "garm_crew") if x["curve"] == curve][-1]
     assert r["match"] and r["skip"].startswith("dry") and r["buys_in_slot"] == 4 and r["big_buyers"] == 4
-    assert r["pool_match"] and r["min_out"] < r["exp_tokens"] and r["mig_payer_bought"]
+    assert r["pool_match"] and r["min_out"] < r["exp_tokens"] and r["mig_payer_bought"] and r["bundled"]
+    assert r["pool_in_sol"] == 1.0 and r["pool_read_lag"] == 1
     assert len(p.migs) == 1 and _rows(tmp_path, "garm_shred_mig")            # ride's migration view still kept
     # a second migration message on the same curve (bots retry) is not checked again
     p.on_shred_msg(json.dumps({"k": "mig", "mint": mint, "pool": "P", "s": 51, "n": 2, "ms": 1.0, "p": "x"}))
@@ -1484,7 +1492,7 @@ def test_crew_dry_logs_match_and_non_match(tmp_path, monkeypatch):
     for t_q, ev in _drain(p):
         p.handle(ev, t_q)
     r2 = [x for x in _rows(tmp_path, "garm_crew") if x["curve"] == c2][-1]
-    assert not r2["match"] and r2["skip"] == "no crew pattern" and not r2["watched"]
+    assert not r2["match"] and r2["skip"].startswith("not bundled") and not r2["watched"]
     assert not any(rt_.bundles for rt_ in routes) and "sendTransaction" not in http.calls
 
 
@@ -1521,9 +1529,48 @@ def test_crew_armed_buys_and_sells_with_ride_exit(tmp_path, monkeypatch):
     assert r["skip"] == "crew max trades 1 reached"
 
 
-def test_crew_uses_its_own_exit(tmp_path, monkeypatch):
-    """Jerome 12-21: crew trades run 120 s / SL 15 / trail 15, whatever the ride exit is set to."""
+def test_crew_gates_and_pool_checks(tmp_path, monkeypatch):
+    """bundled1 (12-21): rts <= 0.35 + top10 < 0.5 (unknown skips), skip >= 5 SOL into the pool, read <= +2 slots."""
     p, http, routes, mint, curve, info = _crew_setup(tmp_path, monkeypatch)
+    vals = {"rts": 0.2, "top10": 0.3, "rts_state": "ready"}
+
+    class R:
+        def value(self, c):
+            return dict(vals)
+    p.rts, p.crew_max_rts, p.crew_max_top10 = R(), 0.35, 0.5
+    assert p._crew_gates(curve, {}) is None
+    vals["rts"] = 0.4
+    assert p._crew_gates(curve, {}).startswith("rts 0.400 >")
+    vals.update(rts=0.3, top10=0.55)
+    assert p._crew_gates(curve, {}).startswith("top10 0.550 >=")
+    vals.update(rts=None, top10=None, rts_state="untracked")
+    assert p._crew_gates(curve, {}).startswith("rts unknown")
+    p.crew_big_sol, p.crew_max_lag = 5.0, 2
+    rec = {"slot": 50}
+    assert p._crew_pool_check(info, rec) is None and rec["pool_in_sol"] == 1.0
+    p._ride_tp_read = lambda info_: {"slot": 51, "base": 10 ** 15, "quote": int(86e9), "vq": int(5.005e9)}
+    assert p._crew_pool_check(info, {"slot": 50}).startswith("big buy: 6.00 SOL")
+    p._ride_tp_read = lambda info_: {"slot": 54, "base": 10 ** 15, "quote": int(80e9), "vq": int(5.005e9)}
+    assert p._crew_pool_check(info, {"slot": 50}).startswith("late: pool read 4 slots")
+    # end to end: a gated-out bundle is logged with its reason and never sent
+    vals.update(rts=0.5, top10=0.1, rts_state="ready")
+    _crew_bundle(p, curve, mint, info["acc"]["pool"])
+    r = [x for x in _rows(tmp_path, "garm_crew") if x["curve"] == curve][-1]
+    assert r["match"] and r["skip"].startswith("rts 0.500 >") and "sendTransaction" not in http.calls
+
+
+def test_crew_plain_hold_default():
+    """Jerome 12-21 08:04: no SL, no trail, plain 300 s hold, 0.5 SOL."""
+    p = ga.Arm.__new__(ga.Arm)
+    ga.Arm.setup(p)
+    assert p.crew_hold_s == 300.0 and p.crew_sl_pct == 0.0 and p.crew_trail_pct == 0.0 and p.crew_sol == 0.5
+    assert p.crew_rule == "bundled" and p.crew_max_rts == 0.35 and p.crew_max_top10 == 0.5 and p.crew_big_sol == 5.0
+
+
+def test_crew_uses_its_own_exit(tmp_path, monkeypatch):
+    """Crew trades use their own exit, whatever the ride exit is set to."""
+    p, http, routes, mint, curve, info = _crew_setup(tmp_path, monkeypatch)
+    p.crew_sl_pct, p.crew_trail_pct = 15.0, 15.0
     p.ride_sl_pct, p.ride_trail_pct, p.ride_tp_pct, p.ride_tp_poll_s = 0.0, 0.0, 0.0, 0.0
     p.crew_sl_delay_s = 0.0
     q = iter([10 ** 12, 4 * 10 ** 11] + [4 * 10 ** 11] * 50)

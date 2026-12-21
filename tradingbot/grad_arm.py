@@ -165,6 +165,7 @@ RIDE_SHRED = 1                 # 12-20 Jerome ('firing earlier should be enough'
 # one of their pools we missed pumped. Buy GRAD_CREW_SOL on the new pool right after the migration shred, ride exit.
 CREW_WALLETS = "81miJpcp,AoYJAEAr,DnbG8GxY"    # prefixes (8 chars) of the crew's completing-buy wallets
 CREW_SOL = 0.5
+POOL_OPEN_SOL = 85.005                          # pool quote + boost right after a standard migration (curve real SOL)
 CREW_SLOTS_KEPT = 6                            # slots of forwarded curve buys kept for the crew check
 RIDE_SENDER_TIP = 5_000        # lamports, Helius Sender swqos_only minimum
 RIDE_BUY_RESEND_S = 3.0        # ride curve buy resent to staked + Sender every 50 ms until it lands or this long
@@ -657,10 +658,13 @@ class Arm(gp.GradProbe):
         # 12-21 crew tester (GRAD_CREW*): shred curve buys per slot -> crew check on each shred migration
         self.crew_on, self.crew_fire, self.crew_paper = False, False, True
         self.crew_sol, self.crew_max_trades, self.crew_max_loss_sol = CREW_SOL, 10, 1.0
-        self.crew_rule, self.crew_min_buyers, self.crew_min_buy_sol = "either", 3, 2.0
+        self.crew_rule, self.crew_min_buyers, self.crew_min_buy_sol = "bundled", 3, 2.0
+        # 12-21 bundled1 (gradfilter d29dd5bf): every BUNDLED migration (curve buy in the migration slot), gated
+        # rts <= 0.35 / top10 < 0.5, skip a >= 5 SOL pool buy in the migration slot, enter the next slot
+        self.crew_max_rts, self.crew_max_top10, self.crew_big_sol, self.crew_max_lag = 0.35, 0.5, 5.0, 2
         self.crew_wallets = tuple(w for w in CREW_WALLETS.split(",") if w)
         self.crew_slip_bps = 3000
-        self.crew_hold_s, self.crew_sl_pct, self.crew_trail_pct, self.crew_tp_pct = 120.0, 15.0, 15.0, 0.0
+        self.crew_hold_s, self.crew_sl_pct, self.crew_trail_pct, self.crew_tp_pct = 300.0, 0.0, 0.0, 0.0
         self.crew_sl_delay_s = 2.0
         self.crew_trades, self.crew_net_sol = 0, 0.0
         self.slot_cb: dict[int, list] = {}
@@ -897,6 +901,8 @@ class Arm(gp.GradProbe):
             self.sn["cb_watched"] += 1
         elif m.get("k") == "touch":
             self.sn["touch"] = self.sn.get("touch", 0) + 1
+            if self.crew_on and isinstance(s_, int):
+                self._crew_note_buy(s_, m)
             if m.get("curve") not in self.cstate:
                 return
             self.sn["touch_watched"] = self.sn.get("touch_watched", 0) + 1
@@ -2388,7 +2394,9 @@ class Arm(gp.GradProbe):
     def _crew_note_buy(self, slot, m):
         """UDP thread: keep every forwarded curve buy of the last CREW_SLOTS_KEPT slots (curve, user, SOL)."""
         sol = (m.get("a0") if m.get("kind") == "sol" else m.get("a1")) or 0
-        self.slot_cb.setdefault(slot, []).append((m.get("curve"), m.get("user") or "", sol / 1e9))
+        if m.get("k") == "touch":
+            sol = 0
+        self.slot_cb.setdefault(slot, []).append((m.get("curve"), m.get("user") or m.get("p") or "", sol / 1e9))
         if len(self.slot_cb) > CREW_SLOTS_KEPT + 4:
             for k in sorted(self.slot_cb)[:-CREW_SLOTS_KEPT]:
                 self.slot_cb.pop(k, None)
@@ -2404,10 +2412,13 @@ class Arm(gp.GradProbe):
         big = [u for u, v in users.items() if v >= self.crew_min_buy_sol]
         hits = [u for u in users if any(u.startswith(w) for w in self.crew_wallets)]
         by_w, by_p = bool(hits), len(big) >= self.crew_min_buyers
-        match = {"wallets": by_w, "pattern": by_p, "both": by_w and by_p}.get(self.crew_rule, by_w or by_p)
+        by_b = bool(buys)     # 'bundled': a forwarded curve buy / touch on this curve in the migration slot
+        match = {"wallets": by_w, "pattern": by_p, "both": by_w and by_p, "bundled": by_b,
+                 "either": by_w or by_p}.get(self.crew_rule, by_b)
         top = sorted(users.items(), key=lambda kv: -kv[1])[:8]
         return {"buys_in_slot": len(buys), "buy_sol_in_slot": round(sum(users.values()), 3),
                 "big_buyers": len(big), "crew_hits": [h[:8] for h in hits], "by_wallets": by_w, "by_pattern": by_p,
+                "bundled": by_b,
                 "match": bool(match), "buyers": [[u[:8], round(v, 3)] for u, v in top]}, users
 
     def _crew_check(self, m, t):
@@ -2426,10 +2437,17 @@ class Arm(gp.GradProbe):
         rec["mig_payer_bought"] = (m.get("p") or "") in users
         self.sn["crew_mig"] = self.sn.get("crew_mig", 0) + 1
         if not rec["match"]:
-            rec["skip"] = "no crew pattern"
+            rec["skip"] = "not bundled (no curve buy in the migration slot)" if self.crew_rule == "bundled" \
+                else "no crew pattern"
             self.write(rec)
             return
         self.sn["crew_match"] = self.sn.get("crew_match", 0) + 1
+        why = self._crew_gates(curve, rec)
+        if why:
+            rec["skip"] = why
+            self.sn["crew_gate_skip"] = self.sn.get("crew_gate_skip", 0) + 1
+            self.write(rec)
+            return
         info = self.curves.get(curve)
         if info is None or "st" not in info:
             t_p = self.clock()
@@ -2440,6 +2458,13 @@ class Arm(gp.GradProbe):
             self.write(rec)
             return
         rec["pool_match"] = info["acc"]["pool"] == m.get("pool")
+        if rec["pool_match"]:
+            why = self._crew_pool_check(info, rec)
+            if why:
+                rec["skip"] = why
+                self.sn["crew_pool_skip"] = self.sn.get("crew_pool_skip", 0) + 1
+                self.write(rec)
+                return
         v, meta = self._crew_variant(info)
         rec.update(meta)
         rec["ms_signed"] = round(1000 * (self.clock() - t0), 1)
@@ -2455,9 +2480,11 @@ class Arm(gp.GradProbe):
             why = "pool mismatch (derived %s vs shred %s)" % (info["acc"]["pool"][:8], (m.get("pool") or "")[:8])
         else:
             why = self._armed_block(rec, meta["need_sol"] + meta["fee_sol"] + self.reserve_sol)
-        self.log("[garm] CREW %s %s slot %s: buys %d (%.2f SOL), big buyers %d, crew %s -> %s" % (
-            (m.get("mint") or "")[:8], "MATCH", slot, rec["buys_in_slot"], rec["buy_sol_in_slot"], rec["big_buyers"],
-            ",".join(rec["crew_hits"]) or "-", ("BUY %.3f SOL" % self.crew_sol) if not why else why))
+        self.log("[garm] CREW %s %s slot %s: curve buys %d (%.2f SOL), rts %s top10 %s, pool in %+.2f SOL, read "
+                 "+%s slots, crew %s -> %s" % (
+                     (m.get("mint") or "")[:8], "MATCH", slot, rec["buys_in_slot"], rec["buy_sol_in_slot"],
+                     rec.get("rts"), rec.get("top10"), rec.get("pool_in_sol") or 0.0, rec.get("pool_read_lag"),
+                     ",".join(rec["crew_hits"]) or "-", ("BUY %.3f SOL" % self.crew_sol) if not why else why))
         if why:
             rec["skip"] = why
             self.write(rec)
@@ -2466,6 +2493,50 @@ class Arm(gp.GradProbe):
             return
         rec["armed"] = True
         threading.Thread(target=self._trade_crew, args=(info, rec, v), daemon=True).start()
+
+    def _crew_gates(self, curve, rec):
+        """Live ride gates on the bundled curve (Jerome 12-21: rts <= 0.35, top10 < 0.5). Unknown = skip (the
+        curve was never watched / history not loaded): the study scored only curves with a known rts."""
+        if self.rts is None:
+            return "no rts tracker (GRAD_RTS off)" if (self.crew_max_rts > 0 or self.crew_max_top10 > 0) else None
+        v = self.rts.value(curve)
+        rec.update(v)
+        rec["crew_rts_cut"], rec["crew_top10_cut"] = self.crew_max_rts or None, self.crew_max_top10 or None
+        if self.crew_max_rts > 0:
+            if v.get("rts") is None:
+                return "rts unknown (history %s, chunks %s)" % (v.get("rts_state"), v.get("rts_chunks"))
+            if v["rts"] > self.crew_max_rts:
+                return "rts %.3f > GRAD_CREW_MAX_RTS %.3f" % (v["rts"], self.crew_max_rts)
+        if self.crew_max_top10 > 0:
+            if v.get("top10") is None:
+                return "top10 unknown (history %s)" % v.get("rts_state")
+            if v["top10"] >= self.crew_max_top10:
+                return "top10 %.3f >= GRAD_CREW_MAX_TOP10 %.3f" % (v["top10"], self.crew_max_top10)
+        return None
+
+    def _crew_pool_check(self, info, rec):
+        """One pool read before the buy: SOL already bought into the pool since it opened = vault quote + boost -
+        the curve's ~85 real SOL (a migration opens the pool at that, boost included). Skip at >= GRAD_CREW_BIG_SOL
+        (bundled1: a >= 5 SOL buy in the migration slot n18 -6.5%, 2nd half -15%) or when the read is already more
+        than GRAD_CREW_MAX_LAG_SLOTS past the migration (edge +4.9% at lag 1, +1.8% lag 2, +1.1% lag 3). Net of
+        sells and everything up to the read slot, so it is a little stricter than the study's single-buy test."""
+        try:
+            st = self._ride_tp_read(info)
+        except Exception as e:     # noqa: BLE001
+            return "pool not readable (%s)" % repr(e)[:80]
+        if not st.get("quote"):
+            return "pool not readable (empty vault)"
+        q = (int(st["quote"]) + int(st.get("vq") or 0)) / 1e9
+        rec.update(pool_read_slot=st.get("slot"), pool_q_sol=round(q, 4), pool_in_sol=round(q - POOL_OPEN_SOL, 4))
+        if rec.get("slot") and st.get("slot"):
+            rec["pool_read_lag"] = st["slot"] - rec["slot"]
+        if self.crew_big_sol > 0 and rec["pool_in_sol"] >= self.crew_big_sol:
+            return "big buy: %.2f SOL into the pool by slot +%s >= GRAD_CREW_BIG_SOL %.1f" % (
+                rec["pool_in_sol"], rec.get("pool_read_lag"), self.crew_big_sol)
+        if self.crew_max_lag > 0 and (rec.get("pool_read_lag") or 0) > self.crew_max_lag:
+            return "late: pool read %s slots after the migration > GRAD_CREW_MAX_LAG_SLOTS %d" % (
+                rec["pool_read_lag"], self.crew_max_lag)
+        return None
 
     def crew_exit(self):
         return {"tp": self.crew_tp_pct, "sl": self.crew_sl_pct, "trail": self.crew_trail_pct,
@@ -2588,10 +2659,15 @@ class Arm(gp.GradProbe):
                         "entry_quote_sol": round(st["quote"] / 1e9, 4), "entry_boost_sol": round(st["vq"] / 1e9, 4)})
             if rec.get("slot") and st.get("slot"):
                 out["entry_slots_after_mig"] = st["slot"] - rec["slot"]
-            tpr = self._ride_tp_watch(info, out, tokens, lam, self.crew_hold_s, ex=self.crew_exit())
+            ex = self.crew_exit()
+            if ex["tp"] > 0 or ex["sl"] > 0 or ex["trail"] > 0:
+                tpr = self._ride_tp_watch(info, out, tokens, lam, self.crew_hold_s, ex=ex)
+            else:     # plain hold (Jerome 12-21): one read at the end, no 0.15 s polling
+                self.sleep(self.crew_hold_s)
+                tpr = self._ride_tp_watch(info, out, tokens, lam, 0.0, ex=ex)
             tpr.pop("path", None)
             out["tp"] = tpr
-            out["exit"] = tpr["which"] if tpr.get("hit") else "hold_backstop"
+            out["exit"] = tpr["which"] if tpr.get("hit") else "hold_end"
             pct = tpr.get("hit_pct") if tpr.get("hit") else tpr.get("last_pct")
             out["paper_pct"] = pct
             out["paper_net_sol"] = round(lam / 1e9 * (pct or 0) / 100.0, 6) if pct is not None else None
@@ -2872,13 +2948,17 @@ class Arm(gp.GradProbe):
         p.crew_sol = _env("GRAD_CREW_SOL", CREW_SOL, float)
         p.crew_max_trades = _env("GRAD_CREW_MAX_TRADES", 10, int)
         p.crew_max_loss_sol = _env("GRAD_CREW_MAX_LOSS_SOL", 1.0, float)
-        p.crew_rule = _env("GRAD_CREW_RULE", "either")
+        p.crew_rule = _env("GRAD_CREW_RULE", "bundled")
+        p.crew_max_rts = _env("GRAD_CREW_MAX_RTS", 0.35, float)
+        p.crew_max_top10 = _env("GRAD_CREW_MAX_TOP10", 0.5, float)
+        p.crew_big_sol = _env("GRAD_CREW_BIG_SOL", 5.0, float)
+        p.crew_max_lag = _env("GRAD_CREW_MAX_LAG_SLOTS", 2, int)
         p.crew_min_buyers = _env("GRAD_CREW_MIN_BUYERS", 3, int)
         p.crew_min_buy_sol = _env("GRAD_CREW_MIN_BUY_SOL", 2.0, float)
         p.crew_slip_bps = _env("GRAD_CREW_SLIP_BPS", 3000, int)
-        p.crew_hold_s = _env("GRAD_CREW_HOLD_S", 120.0, float)
-        p.crew_sl_pct = _env("GRAD_CREW_SL_PCT", 15.0, float)
-        p.crew_trail_pct = _env("GRAD_CREW_TRAIL_PCT", 15.0, float)
+        p.crew_hold_s = _env("GRAD_CREW_HOLD_S", 300.0, float)
+        p.crew_sl_pct = _env("GRAD_CREW_SL_PCT", 0.0, float)
+        p.crew_trail_pct = _env("GRAD_CREW_TRAIL_PCT", 0.0, float)
         p.crew_tp_pct = _env("GRAD_CREW_TP_PCT", 0.0, float)
         p.crew_sl_delay_s = _env("GRAD_CREW_SL_DELAY_S", p.ride_sl_delay_s, float)
         p.crew_wallets = tuple(w.strip() for w in _env("GRAD_CREW_WALLETS", CREW_WALLETS).split(",") if w.strip())
@@ -2937,14 +3017,15 @@ class Arm(gp.GradProbe):
                     p.rts.max_credits or "no", p.rts.day_credits or "no",
                     p.rts.threads, p.rts.nchunks, p.rts.limit, p.rts.tail_sol, p.rts.tail_s, p.rts.path))
         if p.crew_on:
-            log("[garm] CREW tester: %s %.3f SOL on the pool after a crew migration (rule %s: wallets %s | >= %d "
-                "buyers of >= %.1f SOL in the migration slot), max %d trades / %.2f SOL loss, slip %d bps | exit: "
-                "hold %.0f s from landing, SL %.0f%% from +%gs, trail %.0f%%, TP %s | paper on untraded matches %s" % (
+            log("[garm] CREW tester: %s %.3f SOL on the pool after a migration (rule %s; gates rts <= %s, top10 < %s, "
+                "skip pool in >= %.1f SOL, read <= +%d slots), max %d trades / %.2f SOL loss, slip %d bps | exit: "
+                "hold %.0f s from landing, SL %s, trail %s, TP %s | paper on untraded matches %s" % (
                     "ARMED" if (p.fire and p.crew_fire) else "DRY (GRAD_CREW_FIRE=1 + --fire to arm)", p.crew_sol,
-                    p.crew_rule, ",".join(p.crew_wallets), p.crew_min_buyers, p.crew_min_buy_sol,
-                    p.crew_max_trades, p.crew_max_loss_sol, p.crew_slip_bps, p.crew_hold_s, p.crew_sl_pct,
-                    p.crew_sl_delay_s, p.crew_trail_pct, ("+%.0f%%" % p.crew_tp_pct) if p.crew_tp_pct > 0 else "off",
-                    "on" if p.crew_paper else "off"))
+                    p.crew_rule, p.crew_max_rts or "off", p.crew_max_top10 or "off", p.crew_big_sol, p.crew_max_lag,
+                    p.crew_max_trades, p.crew_max_loss_sol, p.crew_slip_bps, p.crew_hold_s,
+                    ("%.0f%% from +%gs" % (p.crew_sl_pct, p.crew_sl_delay_s)) if p.crew_sl_pct > 0 else "off",
+                    ("%.0f%%" % p.crew_trail_pct) if p.crew_trail_pct > 0 else "off",
+                    ("+%.0f%%" % p.crew_tp_pct) if p.crew_tp_pct > 0 else "off", "on" if p.crew_paper else "off"))
         log("[garm] mayhem reserved recipients: pump %d, amm %d | pump user_volume_accumulator %s" % (
             len(pump_g["reserved_recipients"]), len(amm_reserved),
             "exists" if pump_g["uva_exists"] else "missing (complete txs init it)"))
@@ -3027,8 +3108,11 @@ def run(fire, out, log=print, stop=None):  # pragma: no cover - box I/O
                             p.sn["covers"], p.sn["mig"], p.sn["bad"], p.sn.get("touch", 0),
                             p.sn.get("touch_watched", 0), len(p._w_last or [])))
                     if p.crew_on:
-                        log("[garm] crew: migrations checked %d, crew matches %d, trades %d, crew net %+.4f SOL" % (
-                            p.sn.get("crew_mig", 0), p.sn.get("crew_match", 0), p.crew_trades, p.crew_net_sol))
+                        log("[garm] crew: migrations checked %d, matches (%s) %d, gate skips %d, pool skips %d, "
+                            "trades %d, crew net %+.4f SOL" % (
+                                p.sn.get("crew_mig", 0), p.crew_rule, p.sn.get("crew_match", 0),
+                                p.sn.get("crew_gate_skip", 0), p.sn.get("crew_pool_skip", 0), p.crew_trades,
+                                p.crew_net_sol))
                     if p.rts is not None:
                         log("[garm] rts history: %s | credits %d (UTC day %d of %s) calls %d errors %d" % (
                             " ".join("%s %d" % kv for kv in sorted(p.rts.stats().items())) or "none",
