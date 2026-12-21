@@ -181,6 +181,127 @@ CREW_TX_WAIT_S = 20.0                           # crew ledger: getTransaction po
 CREW_SLOTS_KEPT = 6                            # slots of forwarded curve buys kept for the crew check
 RIDE_SENDER_TIP = 5_000        # lamports, Helius Sender swqos_only minimum
 RIDE_BUY_RESEND_S = 3.0        # ride curve buy resent to staked + Sender every 50 ms until it lands or this long
+# 12-21 Jerome (crewlat1: we sign ~2 ms after the migration shred but land ~145-545 ms later; bots ~90 ms ahead):
+# the buy went to staked, waited for its reply (~30 ms), only then to Sender; and the send thread's keep-alive
+# connection was never warmed (the keep-warm thread has its own). Sender also ran through beta.helius-rpc.com, not
+# a regional endpoint. Now: one long-lived lane thread per route, each with its own warm connection (staked getHealth
+# every GRAD_WARM_STAKED_S, Sender GET /ping every GRAD_WARM_SENDER_S; Helius: ping when idle > 5 s), a send is
+# queued on every lane at once. Sender default = Frankfurt regional HTTP endpoint (no API key in the URL: plain HTTP).
+SENDER_URL_DEFAULT = "http://fra-sender.helius-rpc.com/fast?swqos_only=true"
+SENDER_REGIONS = {"fra": "fra-sender", "ams": "ams-sender", "lon": "lon-sender", "ewr": "ewr-sender",
+                  "slc": "slc-sender", "sg": "sg-sender", "tyo": "tyo-sender"}
+WARM_STAKED_S = 15.0
+WARM_SENDER_S = 4.0
+_LANES_LOCK = threading.Lock()
+
+
+class Lane:
+    """One route: own thread, own persistent connection, FIFO of sendTransaction posts. Resends are dropped while
+    the lane is backlogged (a newer copy follows 50 ms later anyway); first sends never are."""
+
+    def __init__(self, name, url, warm_s, clock=time.time, timeout=4.0, poster=None):
+        """poster: tests only, post(url, payload) used inline (no thread, no warm)."""
+        import http.client
+        import urllib.parse
+        self._hc = http.client
+        self.name, self.url, self.warm_s, self.clock, self.timeout = name, url, warm_s, clock, timeout
+        u = urllib.parse.urlsplit(url)
+        self.scheme, self.netloc = u.scheme, u.netloc
+        self.path = (u.path or "/") + ("?" + u.query if u.query else "")
+        self.q = queue.Queue()
+        self.conn = None
+        self.last_use = 0.0
+        self.warms = self.warm_errs = self.sends = self.dropped = 0
+        self.last_warm_ms = None
+        self.poster = poster
+        if poster is None:
+            threading.Thread(target=self._run, daemon=True, name="lane-" + name).start()
+
+    def _req(self, method, path, body=None):
+        hdr = {"Content-Type": "application/json"} if body is not None else {}
+        for attempt in (0, 1):
+            if self.conn is None:
+                cls = self._hc.HTTPSConnection if self.scheme == "https" else self._hc.HTTPConnection
+                self.conn = cls(self.netloc, timeout=self.timeout)
+            try:
+                self.conn.request(method, path, body, hdr)
+                r = self.conn.getresponse()
+                data = r.read()
+                self.last_use = self.clock()
+                return r.status, data
+            except (self._hc.HTTPException, OSError):
+                try:
+                    self.conn.close()
+                except Exception:  # noqa: BLE001
+                    pass
+                self.conn = None
+                if attempt:
+                    raise
+
+    def warm(self):
+        t, self.last_warm_ms = self.clock(), None
+        try:
+            if self.name == "sender":
+                self._req("GET", "/ping")
+            else:
+                self._req("POST", self.path, json.dumps({"jsonrpc": "2.0", "id": 1, "method": "getHealth"}).encode())
+            self.warms += 1
+            self.last_warm_ms = round(1000 * (self.clock() - t), 1)
+        except Exception:  # noqa: BLE001
+            self.warm_errs += 1
+
+    def send(self, raw, done=None):
+        if self.poster is not None:
+            return self._post(raw, done, self.clock())
+        if done is None and self.q.qsize() > 0:
+            self.dropped += 1
+            return
+        self.q.put((raw, done, self.clock()))
+
+    def _post(self, raw, done, t_put):
+        t = self.clock()
+        out = {"route": self.name, "q_ms": round(1000 * (t - t_put), 1)}
+        try:
+            body = json.dumps({"jsonrpc": "2.0", "id": 1, "method": "sendTransaction",
+                               "params": [raw, {"encoding": "base64", "skipPreflight": True, "maxRetries": 0}]})
+            if self.poster is not None:
+                res = self.poster(self.url, json.loads(body))
+            else:
+                _, data = self._req("POST", self.path, body.encode())
+                res = json.loads(data) if data else {}
+            err = (res or {}).get("error")
+            out.update({"sig": (res or {}).get("result"),
+                        "error": err.get("message") if isinstance(err, dict) else err})
+        except Exception as e:  # noqa: BLE001
+            out["error"] = repr(e)[:160]
+        out["ms"] = round(1000 * (self.clock() - t), 1)
+        self.sends += 1
+        if done:
+            done(out)
+
+    def _run(self):
+        self.warm()
+        while True:
+            try:
+                raw, done, t_put = self.q.get(timeout=0.5)
+            except queue.Empty:
+                if self.warm_s and self.clock() - self.last_use >= self.warm_s:
+                    self.warm()
+                continue
+            self._post(raw, done, t_put)
+
+
+def sender_url_from_env():
+    v = os.environ.get("GRAD_SENDER_URL", "").strip()
+    if not v:
+        return SENDER_URL_DEFAULT
+    if v.lower() in ("off", "0", "none"):
+        return None
+    if v in SENDER_REGIONS:
+        return "http://%s.helius-rpc.com/fast?swqos_only=true" % SENDER_REGIONS[v]
+    return v
+
+
 WATCH_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "grad-watched.txt")
 # 12-19 Jerome (DexScreener 99% curves missing from our card): Helius pushes a curve only when it CHANGES, so a curve
 # idle inside the window since grad_arm started was never seen (and rts never loaded before its wake-up buy). The
@@ -2137,34 +2258,35 @@ class Arm(gp.GradProbe):
 
     # -- ride (armed) -------------------------------------------------------------------------------------------
     def _ride_buy_send(self, v, done, stop):
-        """Curve buy to staked RPC + Sender (no Jito: Jerome 12-17), resent every 50 ms until it lands or
-        RIDE_BUY_RESEND_S. done() gets each endpoint's first reply."""
-        urls = [("staked", self.rpc_url)] + ([("sender", self.sender_swqos_url)] if self.sender_swqos_url else [])
-
-        def post(name, url, first):
-            t = time.time()
-            try:
-                res = self.http.post(url, {"jsonrpc": "2.0", "id": 1, "method": "sendTransaction",
-                                           "params": [v["raw"], {"encoding": "base64", "skipPreflight": True,
-                                                                 "maxRetries": 0}]})
-                err = (res or {}).get("error")
-                out = {"route": name, "ms": round(1000 * (time.time() - t), 1), "sig": (res or {}).get("result"),
-                       "error": err.get("message") if isinstance(err, dict) else err}
-            except Exception as e:  # noqa: BLE001
-                out = {"route": name, "ms": round(1000 * (time.time() - t), 1), "error": repr(e)[:160]}
-            if first:
-                done(out)
-
-        for name, url in urls:
-            post(name, url, True)
+        """Curve / pool buy to staked RPC + Sender (no Jito: Jerome 12-17), queued on every route's lane AT ONCE
+        (12-21: was staked, wait for its reply, then Sender), resent every 50 ms until it lands or
+        RIDE_BUY_RESEND_S. done() gets each route's first reply (route, ms = HTTP round trip, q_ms = queue wait)."""
+        lanes = self._lanes()
+        for ln in lanes:
+            ln.send(v["raw"], done)
 
         def loop():
             t0 = self.clock()
             while not stop.is_set() and self.clock() - t0 < RIDE_BUY_RESEND_S:
                 self.sleep(0.05)
-                for name, url in urls:
-                    post(name, url, False)
+                for ln in lanes:
+                    ln.send(v["raw"])
         threading.Thread(target=loop, daemon=True).start()
+
+    def _lanes(self):
+        """Per-route send lanes (staked + Sender), made once."""
+        ls = getattr(self, "_send_lanes", None)
+        if ls is None:
+            with _LANES_LOCK:
+                ls = getattr(self, "_send_lanes", None)
+                if ls is None:
+                    fake = None if isinstance(self.http, cp.Http) else self.http.post    # tests: their fake Http
+                    ls = [Lane("staked", self.rpc_url, _env("GRAD_WARM_STAKED_S", WARM_STAKED_S, float), poster=fake)]
+                    if self.sender_swqos_url:
+                        ls.append(Lane("sender", self.sender_swqos_url, _env("GRAD_WARM_SENDER_S", WARM_SENDER_S, float),
+                                       poster=fake))
+                    self._send_lanes = ls
+        return ls
 
     def _jito_route(self):
         return next((r for r in self.routes if r.mode == "bundle"), None)
@@ -2266,13 +2388,8 @@ class Arm(gp.GradProbe):
                     out["_jito_t"] = self.clock()
                     out["jito_sends"] = out.get("jito_sends", 0) + 1
                 mult, last_slot = min(mult * 2, 8), slot
-            for url in [self.rpc_url] + ([self.sender_swqos_url] if self.sender_swqos_url else []):
-                try:
-                    self.http.post(url, {"jsonrpc": "2.0", "id": 1, "method": "sendTransaction",
-                                         "params": [cur["raw"], {"encoding": "base64", "skipPreflight": True,
-                                                                 "maxRetries": 0}]})
-                except Exception:  # noqa: BLE001
-                    pass
+            for ln in self._lanes():       # 12-21: all routes at once on their warm lanes
+                ln.send(cur["raw"])
             self.sleep(0.05)
             hit = self._ride_landed(out["tries"])
             if hit:
@@ -3102,6 +3219,7 @@ class Arm(gp.GradProbe):
         os.environ.setdefault("GRAD_PRIORITY_MICRO", "2000000")
         p = gp.GradProbe.from_env.__func__(cls, fire=fire, out=out, log=log, slot_now=lambda: int(time.time() / 0.4),
                                            start=False)
+        p.sender_swqos_url = sender_url_from_env()      # 12-21: regional Sender (fra default), GRAD_SENDER_URL
         pump_g = gc.parse_pump_global(p.account(gc.pump_global(), "confirmed"))
         if not pump_g:
             raise RuntimeError("pump global unreadable")
@@ -3188,6 +3306,12 @@ class Arm(gp.GradProbe):
             p.rts_start_sol = max(_env("GRAD_RTS_START_SOL", 3.0, float), p.complete_max_sol + 0.5)
             p.rts_retry = bool(_env("GRAD_RIDE_RTS_RETRY", 1, int))
         p.start()
+        if p.fire:
+            p._lanes()                                    # 12-21: warm send lanes from the start
+        log("[garm] SEND LANES: staked + %s in parallel, each on its own warm connection (staked getHealth every "
+            "%.0f s, Sender /ping every %.0f s)" % (
+                (p.sender_swqos_url or "no Sender").split("?")[0], _env("GRAD_WARM_STAKED_S", WARM_STAKED_S, float),
+                _env("GRAD_WARM_SENDER_S", WARM_SENDER_S, float)))
         log("[garm] %s | modes %s | complete at <= %.3f SOL left (%s) | lookup table %s (%d addresses) | pool migration "
             "fee %.4f SOL | hold %.0f s | min_out seed %.1f SOL, slip %d bps | skip curves < %.0f SOL" % (
                 "ARMED (REAL MONEY)" if p.fire else "DRY RUN (simulates, never sends)", ",".join(p.modes),
@@ -4094,6 +4218,30 @@ def pollcheck_cli(path, out=print):
         out("  holds with read-gap p95 > 0.25 s: %d of %d" % (sum(1 for x in p95s if x > 0.25), len(p95s)))
 
 
+def sendping_cli(n=10):
+    """Warm round trip (ms) from this box to every Helius Sender region (GET /ping) and the staked RPC
+    (getHealth): pick the lowest for GRAD_SENDER_URL. No key is sent to Sender (plain HTTP)."""
+    import statistics as st
+    rows = [(r, Lane("sender", "http://%s.helius-rpc.com/fast?swqos_only=true" % h, 0)) for r, h in SENDER_REGIONS.items()]
+    k = os.environ.get("HELIUS_MAIN_KEY") or os.environ.get("HELIUS_API_KEY")
+    if k:
+        rows.append(("staked", Lane("staked", "https://mainnet.helius-rpc.com/?api-key=" + k, 0)))
+    time.sleep(1.5)                       # each lane warms once on start (TLS / TCP setup)
+    print("route      median   min    max   (ms, %d warm pings each)" % n)
+    for r, ln in rows:
+        ms = []
+        for _ in range(n):
+            ln.warm()
+            if ln.last_warm_ms is not None:
+                ms.append(ln.last_warm_ms)
+            time.sleep(0.1)
+        cur = (sender_url_from_env() or "").split("//")[-1].split(".")[0]
+        mark = "  <- GRAD_SENDER_URL now" if r != "staked" and cur == SENDER_REGIONS[r] else ""
+        print("%-8s %7s %6s %6s%s" % (r, round(st.median(ms), 1) if ms else "ERR", min(ms) if ms else "-",
+                                       max(ms) if ms else "-", mark))
+    return 0
+
+
 def main(argv=None):
     a = list(sys.argv[1:] if argv is None else argv)
     if not a:
@@ -4134,6 +4282,8 @@ def main(argv=None):
     if a[0] == "pollcheck":       # 12-19: real hold read interval + lag vs shreds + study class per trade
         pollcheck_cli(a[1] if len(a) > 1 and not a[1].startswith("--") else os.path.join(HERE, "grad-arm.jsonl"))
         return 0
+    if a[0] == "sendping":        # 12-21: round trip to each Sender region + staked RPC from this box
+        return sendping_cli(int(opt("--n", "10")))
     if a[0] == "summary":
         path = a[1] if len(a) > 1 and not a[1].startswith("--") else os.path.join(HERE, "grad-arm.jsonl")
         summarize(path)

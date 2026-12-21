@@ -18,10 +18,17 @@ ESTIMATED (their side): chain has no ms, only slot + block index. getBlock gives
   Second anchor: the migration's own idx vs the measured mig_ms (shred time) prints how far the even-spread guess is
   off for that slot.
 
+LEADER (12-21, coordinator: split post-to-landing by EU vs far leaders): leader of the landing slot from
+  getSlotLeaders, its gossip IP from getClusterNodes, and the box's ping RTT to that IP (ICMP; many validators drop
+  ping -> 'no reply'). RTT < 20 ms ~ central Europe from Nuremberg. SUMMARY splits our post -> landing by RTT band.
+  12-21 send lanes (grad_arm parallel staked + Sender): rows with q_ms have Sender posted at signing + q_ms.
+
 Needs gradcrewpm.py beside it (RPC helpers). RPC from env (set -a; . ~/.shredenv; set +a).
   ~/sv/bin/python -u gradcrewlat.py grad-ride.jsonl [--since EPOCH | --hours H] [--slot-ms 400] [--pages 20]
 """
 import json
+import re
+import subprocess
 import sys
 import time
 
@@ -35,6 +42,45 @@ def med(v):
 
 def f1(x, w=7):
     return ("%*.0f" % (w, x)) if isinstance(x, (int, float)) else ("%*s" % (w, "-"))
+
+
+_LEAD, _NODES, _RTT = {}, {}, {}
+
+
+def leader_of(url, slot):
+    if slot not in _LEAD:
+        res = pm.rpc(url, "getSlotLeaders", [slot, 1]) or [None]
+        _LEAD[slot] = res[0]
+    return _LEAD[slot]
+
+
+def node_ip(url, ident):
+    if not _NODES:
+        for n in pm.rpc(url, "getClusterNodes", []) or []:
+            g = n.get("gossip") or n.get("tpuQuic") or n.get("tpu") or ""
+            _NODES[n.get("pubkey")] = g.rsplit(":", 1)[0] if g else None
+        _NODES.setdefault("_loaded", True)
+    return _NODES.get(ident)
+
+
+def ping_ms(ip):
+    if not ip:
+        return None
+    if ip not in _RTT:
+        try:
+            out = subprocess.run(["ping", "-c", "3", "-i", "0.2", "-W", "1", "-q", ip], capture_output=True,
+                                 text=True, timeout=8).stdout
+            m = re.search(r"= [\d.]+/([\d.]+)/", out)
+            _RTT[ip] = float(m.group(1)) if m else None
+        except Exception:      # noqa: BLE001
+            _RTT[ip] = None
+    return _RTT[ip]
+
+
+def band(rtt):
+    if rtt is None:
+        return "no ping reply"
+    return "< 20 ms (EU near)" if rtt < 20 else ("20-60 ms" if rtt < 60 else ">= 60 ms (far)")
 
 
 def main():
@@ -74,7 +120,7 @@ def main():
     print("fired tester trades: %d\n" % len(fired))
     url = pm.rpc_url()
     bc = {}
-    ahead_ms, ours_sum = [], []
+    ahead_ms, ours_sum, lead_sum = [], [], []
     for r in sorted(fired, key=lambda x: x["t"]):
         m8, pool = (r.get("mint") or "")[:8], r.get("pool")
         sr = {x.get("route"): x.get("ms") for x in (r.get("send_results") or [])}
@@ -84,7 +130,9 @@ def main():
         t_recv = (fwd_med or 0)
         t_signed = t_recv + (r.get("ms_signed") or 0)
         t_staked = t_signed                       # staked post starts at signing
-        t_sender = t_signed + (st or 0)           # Sender post starts after staked's reply
+        qs = {x.get("route"): x.get("q_ms") for x in (r.get("send_results") or [])}
+        # before 12-21 lanes: Sender posted after staked's reply; with lanes: at signing + its queue wait
+        t_sender = t_signed + (qs["sender"] if qs.get("sender") is not None else (st or 0))
         print("=== %s  %s UTC  slot %s  mig shred at %s ms into slot" % (
             m8, time.strftime("%m-%d %H:%M:%S", time.gmtime(r["t"])), r.get("slot"), f1(mig_ms, 0)))
         print("  OURS (ms after the migration shred): recv ~%s (est fwd) | signed %s (ms_signed %s%s) | staked post %s "
@@ -125,6 +173,13 @@ def main():
                   r["landed_slot"], r["landed_slot"] - ms_slot, oi, len(bc.get(("list", r["landed_slot"])) or []),
                   f1(rel(e_our), 0), f1(t_staked, 0), f1(t_sender, 0),
                   f1((rel(e_our) - t_staked) if rel(e_our) is not None else None, 0)))
+        ld = leader_of(url, r["landed_slot"])
+        ip = node_ip(url, ld) if ld else None
+        rtt = ping_ms(ip)
+        p2l = (rel(e_our) - t_staked) if rel(e_our) is not None else None
+        lead_sum.append((band(rtt), p2l, r["landed_slot"] - ms_slot))
+        print("  LEADER of our landing slot %s: %s  ip %s  ping %s ms -> %s" % (
+            r["landed_slot"], (ld or "?")[:8], ip or "?", f1(rtt, 0), band(rtt)))
         btw = ok[1:]
         print("  %d successful pool txs between the migration and ours:" % len(btw))
         for s in btw[:25]:
@@ -146,6 +201,12 @@ def main():
                   f1(med([x[0] for x in ours_sum]), 0), f1(med([x[0] for x in ours_sum]), 0),
                   f1(med([x[1] for x in ours_sum]), 0), f1(med([x[2] for x in ours_sum]), 0),
                   f1(med([x[3] for x in ours_sum]), 0)))
+    if lead_sum:
+        print("  our post -> landing by leader RTT from this box (est):")
+        for b in sorted({x[0] for x in lead_sum}):
+            v = [x for x in lead_sum if x[0] == b]
+            print("    %-18s n %2d  post->land median %s ms  landed same slot %d of %d" % (
+                b, len(v), f1(med([x[1] for x in v]), 0), sum(1 for x in v if x[2] == 0), len(v)))
     if ahead_ms:
         print("  txs ahead of us: %d; est landed median %s ms after the migration, median %s ms before ours; "
               "landed before our staked post: %d of %d" % (

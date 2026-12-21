@@ -4,6 +4,22 @@ Full dated status history of this repo, moved verbatim out of CLAUDE.md on 2026-
 
 
 
+
+## 2026-12-21 ~19:50 UTC: send lanes (parallel staked + Sender, warm, regional Sender) + leader RTT in gradcrewlat
+
+Jerome's crewlat1 grep: our shreds see the migration at or before the block-index estimate on all 8 tester trades
+(estimate off by +17..+200 ms, never negative), we sign ~2 ms after it, but we land an estimated 145-545 ms after our
+post (median ~230). So the loss is on the send path, not shred lag. Found in code: `_ride_buy_send` posted staked,
+waited for its reply (~30 ms), then Sender; the send thread's keep-alive connection was never warmed (the keep-warm
+thread warms its own thread-local connections only); Sender ran via beta.helius-rpc.com, not a regional endpoint.
+grad_arm md5 788a75ad: `Lane` per route (own thread + warm connection; staked getHealth every 15 s, Sender /ping
+every 4 s per Helius' 'ping when idle > 5 s'), buy queued on both at once, sell fan-out on the lanes, Sender default
+Frankfurt regional HTTP (no key in the URL), GRAD_SENDER_URL region/URL/off, `sendping` CLI to pick the region.
+gradcrewlat md5 488116ad: per trade the landing-slot leader, its gossip IP and the box's ping RTT; summary splits our
+post->landing by RTT band (coordinator: EU vs far leaders). Direct TPU/QUIC not built (see thread: unstaked QUIC
+gets the smallest stream share under stake-weighted QoS; decide after the leader split). Hypothesis to test next:
+block order among txs on the same pool follows priority fee (scheduler), our CU price 2M x 200k = 0.0004 SOL.
+
 ## 2026-12-21 ~19:45 UTC: gradcrewlat.py (tester latency, ms ahead of us)
 
 Jerome (after crewpm2 showed fee does not explain the order): "how many ms before us do they land?". `deploy/box-patches/gradcrewlat.py` (md5 c4e61184, read-only, imports gradcrewpm). Our side is measured from the rows (mig_ms, ms_signed, ms_prep, staked / Sender reply ms); forward runner->grad_arm is the median ms_fwd of curve-buy rows (estimate). Chain gives no ms, so the bots' times are estimated from block idx / N x 400 ms per slot (+400 per later slot), with the migration's idx vs its measured shred ms as a check. Code finding while building it: `_ride_buy_send` posts staked first and Sender only after the staked HTTP reply, so Sender starts one staked round trip late (the row's staked ms shows how much). Results pending.
