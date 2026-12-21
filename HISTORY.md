@@ -5,6 +5,13 @@ Full dated status history of this repo, moved verbatim out of CLAUDE.md on 2026-
 
 
 
+## 2026-12-21 ~23:40 UTC: gradshredfail v2 (7 of 7 triggers 'not found')
+
+- Jerome's first gradshredfail read (4 h, 7 shred 6002s): every verdict 'trigger tx not found on chain'; section 1 'old send 28 fires (24 x 6002, 4 bags), new send 0'. Jerome: non-completing transactions are what hits us.
+- Not yet proven: the curve lookup matched the trigger by fee payer == shred 'user' and pump 'Buy' in the logs; the shred message carries no signature. v2 (md5 4b54b606) reads the shred slot's full block (failed txs included) and lists every tx naming the curve or the buyer, reports a skipped / missing block, and the buyer's own txs to +150 slots. So the answer is one of: block dropped (shreds of a block the cluster skipped), buyer's tx in the block but failed / not a buy, or buyer absent.
+- 'new send 0': send_results holds the lane replies collected on the lanes' own thread up to the landing; an empty list was counted as old. v2 tags it 'none'. Running md5 decides whether 788a75ad was live for those fires.
+- 1b = fires / bag / 6002 per trigger buyer (data for a payer skip-list).
+
 ## 2026-12-21 ~23:30 UTC: busy skips after 6002 shred fires, reverted-buy fast release, gradshredfail
 
 Jerome: the last fires showed 'skip: busy (a trade is open)' with no trade open and -0.0005 each. Rows (21:44-23:10 UTC): 7 shred-fired ride buys, all 6002 TooMuchSolRequired, no 95 s wait, WS remainder 7-20 SOL before the shred buy; each busy skip 1-2 s after a 6002 on the same curve (the 6002 releases the curve key, the next shred buy fires, but the single ride lock was still held). Cause of the hold: `_trade_ride` kept the lock through a close tx (on a token account the reverted buy never created: ~0.000065 SOL wasted, which is why the fee read 0.00047 = 0.000405 buy + 0.000065 close), a 1 s sleep and the wallet read. grad_arm md5 2aae8c5d: landed-with-error, no bag -> book at once (wallet read only), no close, no sleep, lock freed; row fast_release. Test tests/test_grad_arm.py::test_ride_reverted_buy_frees_lock_at_once.
