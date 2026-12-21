@@ -665,6 +665,7 @@ class Arm(gp.GradProbe):
         # 12-21 bundled1 (gradfilter d29dd5bf): every BUNDLED migration (curve buy in the migration slot), gated
         # rts <= 0.35 / top10 < 0.5, skip a >= 5 SOL pool buy in the migration slot, enter the next slot
         self.crew_max_rts, self.crew_max_top10, self.crew_big_sol, self.crew_max_lag = 0.35, 0.5, 5.0, 2
+        self.crew_read_wait_s, self.crew_read_step_s = 2.0, 0.05   # pool read retries (12-21 empty-vault fix)
         self.crew_wallets = tuple(w for w in CREW_WALLETS.split(",") if w)
         self.crew_slip_bps = 3000
         self.crew_hold_s, self.crew_sl_pct, self.crew_trail_pct, self.crew_tp_pct = 300.0, 0.0, 0.0, 0.0
@@ -2533,12 +2534,30 @@ class Arm(gp.GradProbe):
         (bundled1: a >= 5 SOL buy in the migration slot n18 -6.5%, 2nd half -15%) or when the read is already more
         than GRAD_CREW_MAX_LAG_SLOTS past the migration (edge +4.9% at lag 1, +1.8% lag 2, +1.1% lag 3). Net of
         sells and everything up to the read slot, so it is a little stricter than the study's single-buy test."""
-        try:
-            st = self._ride_tp_read(info)
-        except Exception as e:     # noqa: BLE001
-            return "pool not readable (%s)" % repr(e)[:80]
+        # 12-21 Jerome ('the three empty vault reads should have been buys'): the shred migration reaches us before
+        # the RPC node has processed that slot, so ONE processed read found no pool yet (vault account missing ->
+        # 'empty vault' skip on bundles that passed every gate). Now: read with minContextSlot = migration slot and
+        # retry every GRAD_CREW_READ_STEP_S until the vault shows SOL, up to GRAD_CREW_READ_WAIT_S; the late check
+        # below still caps how far past the migration the read may be.
+        wait = getattr(self, "crew_read_wait_s", 2.0)
+        step = getattr(self, "crew_read_step_s", 0.05)
+        t0, n, st, err = self.clock(), 0, None, None
+        while True:
+            n += 1
+            try:
+                st, err = self._ride_tp_read(info, rec.get("slot")), None
+            except Exception as e:     # noqa: BLE001  (-32016 'minimum context slot not reached' while the node lags)
+                st, err = None, e
+            if st is not None and st.get("quote"):
+                break
+            if self.clock() - t0 >= wait:
+                break
+            self.sleep(step)
+        rec["pool_reads"], rec["pool_wait_ms"] = n, round(1000 * (self.clock() - t0), 1)
+        if st is None:
+            return "pool not readable after %d reads / %.1f s (%s)" % (n, wait, repr(err)[:80])
         if not st.get("quote"):
-            return "pool not readable (empty vault)"
+            return "pool not readable (empty vault after %d reads / %.1f s, node slot %s)" % (n, wait, st.get("slot"))
         q = (int(st["quote"]) + int(st.get("vq") or 0)) / 1e9
         rec.update(pool_read_slot=st.get("slot"), pool_q_sol=round(q, 4), pool_in_sol=round(q - POOL_OPEN_SOL, 4))
         if rec.get("slot") and st.get("slot"):
@@ -2874,11 +2893,15 @@ class Arm(gp.GradProbe):
         except Exception:  # noqa: BLE001
             return None
 
-    def _ride_tp_read(self, info):
-        """Pool base / quote vault amounts + boost (virtual quote) in one getMultipleAccounts at processed."""
+    def _ride_tp_read(self, info, min_slot=None):
+        """Pool base / quote vault amounts + boost (virtual quote) in one getMultipleAccounts at processed
+        (min_slot = minContextSlot: the node answers only once it has processed that slot)."""
         a = info["acc"]
+        cfg = {"encoding": "base64", "commitment": "processed"}
+        if min_slot:
+            cfg["minContextSlot"] = int(min_slot)
         r = self.rpc("getMultipleAccounts", [[a["pool_base_token_account"], a["pool_quote_token_account"], a["pool"]],
-                                             {"encoding": "base64", "commitment": "processed"}]) or {}
+                                             cfg]) or {}
         v = r.get("value") or [None, None, None]
         raw = [base64.b64decode(x["data"][0]) if x else None for x in v]
         return {"slot": (r.get("context") or {}).get("slot"), "base": token_amount(raw[0]),
@@ -3118,6 +3141,8 @@ class Arm(gp.GradProbe):
         p.crew_max_top10 = _env("GRAD_CREW_MAX_TOP10", 0.5, float)
         p.crew_big_sol = _env("GRAD_CREW_BIG_SOL", 5.0, float)
         p.crew_max_lag = _env("GRAD_CREW_MAX_LAG_SLOTS", 2, int)
+        p.crew_read_wait_s = _env("GRAD_CREW_READ_WAIT_S", 2.0, float)
+        p.crew_read_step_s = _env("GRAD_CREW_READ_STEP_S", 0.05, float)
         p.crew_ride_reserve = _env("GRAD_CREW_RIDE_RESERVE", 1, int) == 1
         p.crew_min_buyers = _env("GRAD_CREW_MIN_BUYERS", 3, int)
         p.crew_min_buy_sol = _env("GRAD_CREW_MIN_BUY_SOL", 2.0, float)

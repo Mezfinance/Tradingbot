@@ -1439,7 +1439,7 @@ def _crew_setup(tmp_path, monkeypatch, **kw):
     p.modes = ("ride",)
     p.crew_on, p.crew_paper = True, False
     p.crew_max_rts = p.crew_max_top10 = 0.0      # gates tested apart (no rts tracker in the fake)
-    p._ride_tp_read = lambda info_: {"slot": 51, "base": 10 ** 15, "quote": int(80e9), "vq": int(6.005e9)}
+    p._ride_tp_read = lambda info_, *a: {"slot": 51, "base": 10 ** 15, "quote": int(80e9), "vq": int(6.005e9)}
     curve = ga.curve_of(mint)
     raw = _curve_raw(4 * 10 ** 13, 70 * 10 ** 9)
     p.on_curve(9, curve, raw)
@@ -1574,9 +1574,9 @@ def test_crew_gates_and_pool_checks(tmp_path, monkeypatch):
     p.crew_big_sol, p.crew_max_lag = 5.0, 2
     rec = {"slot": 50}
     assert p._crew_pool_check(info, rec) is None and rec["pool_in_sol"] == 1.0
-    p._ride_tp_read = lambda info_: {"slot": 51, "base": 10 ** 15, "quote": int(86e9), "vq": int(5.005e9)}
+    p._ride_tp_read = lambda info_, *a: {"slot": 51, "base": 10 ** 15, "quote": int(86e9), "vq": int(5.005e9)}
     assert p._crew_pool_check(info, {"slot": 50}).startswith("big buy: 6.00 SOL")
-    p._ride_tp_read = lambda info_: {"slot": 54, "base": 10 ** 15, "quote": int(80e9), "vq": int(5.005e9)}
+    p._ride_tp_read = lambda info_, *a: {"slot": 54, "base": 10 ** 15, "quote": int(80e9), "vq": int(5.005e9)}
     assert p._crew_pool_check(info, {"slot": 50}).startswith("late: pool read 4 slots")
     # end to end: a gated-out bundle is logged with its reason and never sent
     vals.update(rts=0.5, top10=0.1, rts_state="ready")
@@ -1655,3 +1655,26 @@ def test_crew_own_lock_reserve_and_ride_pnl(tmp_path, monkeypatch):
     http_acc = p.rpc
     p.rpc = lambda m, a=None: {"value": {"lamports": 2_039_280}} if m == "getAccountInfo" else http_acc(m, a)
     assert p._ride_cost(bal0, "tok", flow0) == 3_000_000_000 - 2_039_280
+
+
+def test_crew_pool_read_waits_for_the_node(tmp_path, monkeypatch):
+    """12-21 Jerome: shred migration arrives before the node has the pool -> retry with minContextSlot instead
+    of skipping 'empty vault'."""
+    p, http, routes, mint, curve, info = _crew_setup(tmp_path, monkeypatch)
+    p.crew_big_sol, p.crew_max_lag, p.crew_read_wait_s, p.crew_read_step_s = 5.0, 2, 1.0, 0.05
+    reads, seen = iter([None, 0, 0, int(80e9)]), []
+
+    def rd(info_, min_slot=None):
+        seen.append(min_slot)
+        q = next(reads)
+        if q is None:
+            raise RuntimeError("Minimum context slot has not been reached")
+        return {"slot": 51, "base": 10 ** 15, "quote": q, "vq": int(5.005e9)}
+    p._ride_tp_read = rd
+    t = [0.0]
+    p.clock, p.sleep = (lambda: t[0]), (lambda s: t.__setitem__(0, t[0] + s))
+    rec = {"slot": 50}
+    assert p._crew_pool_check(info, rec) is None and rec["pool_reads"] == 4 and set(seen) == {50}
+    p._ride_tp_read = lambda info_, *a: {"slot": 49, "base": 0, "quote": 0, "vq": 0}
+    why = p._crew_pool_check(info, {"slot": 50})
+    assert why.startswith("pool not readable (empty vault after")
