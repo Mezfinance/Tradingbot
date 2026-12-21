@@ -13,6 +13,8 @@ live-setup   put the Bybit unified account in ISOLATED_MARGIN (one-off, no order
 live-rehome  account switch: open Bybit live shorts are covered later with BYBIT_OLD_API_KEY (no orders now)
 live-status  live NAV, halt state, open and closed live shorts
 live-stop    KILL SWITCH: no new live shorts, cover every live short now (reduce-only market orders)
+live-transfer --withdraw USD [--venue gate] [--note ..]  record money taken out of a live account by hand
+             (added back to live NAV for sizing + the floor); --deposit USD when it goes back in
 live-close BASE  cover one live short now and book it (or book a close already done in the Bybit app)
 live-resume  clear the halt; shorts the paper book opened while halted are not copied
 
@@ -354,10 +356,14 @@ def serve(book: Book, port: int):
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(prog="shortbook")
     ap.add_argument("cmd", choices=["run", "status", "report", "market", "leverage", "check",
-                                    "live-check", "live-setup", "live-status", "live-stop", "live-resume", "live-close", "live-rehome",
+                                    "live-check", "live-setup", "live-status", "live-stop", "live-resume", "live-close", "live-rehome", "live-transfer",
                                     "vault-check", "vault-status"])
     ap.add_argument("base", nargs="?", default=None, help="live-close: the token, e.g. PREDICT")
     ap.add_argument("--json", action="store_true")
+    ap.add_argument("--withdraw", type=float, default=0.0, help="live-transfer: USD taken out")
+    ap.add_argument("--deposit", type=float, default=0.0, help="live-transfer: USD put back")
+    ap.add_argument("--venue", default=None, help="live-transfer: which account")
+    ap.add_argument("--note", default=None, help="live-transfer: free text")
     ap.add_argument("--book", default=None, help="an extra paper book from SB_EXTRA_BOOKS, e.g. r3 (its own db, never live)")
     a = ap.parse_args(argv)
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
@@ -389,6 +395,15 @@ def main(argv=None) -> int:
         except Exception as e:
             print(f"failed: {e}")
             return 1
+        return 0
+    if a.cmd == "live-transfer":
+        lb = livemod.LiveBook(cfg, Store(cfg.db_path), venues={})
+        try:
+            out = lb.transfer(a.withdraw, a.deposit, a.venue, a.note)
+        except ValueError as e:
+            print(e)
+            return 1
+        print(json.dumps({k: out[k] for k in ("halt", "nav_usd", "nav_real_usd", "nav_offset_usd")}, indent=2, default=str))
         return 0
     if a.cmd in ("live-status", "live-stop", "live-resume", "live-close", "live-rehome"):
         if a.cmd == "live-close" and not a.base:

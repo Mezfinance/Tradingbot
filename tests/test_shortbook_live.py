@@ -141,6 +141,35 @@ def test_failed_open_is_journalled_not_retried():
     assert len(r) == 1 and r[0]["status"] == "failed" and "rejected" in r[0]["note"]
 
 
+def test_transfer_offset_keeps_book_nav_and_free_margin_caps_size():
+    c = Clock()
+    by, ga = FakeVenue("bybit", equity=810), FakeVenue("gate", equity=300)
+    ga.available = lambda: 150.0
+    lb, s = live(c, {"bybit": by, "gate": ga}, live_max_trade_usd=0)
+    lb.sync()
+    assert s.get("live_nav") == 1110
+    ga.eq = 150                                                  # $150 taken out of Gate by hand
+    lb.transfer(withdraw_usd=150, venue="gate", note="sniper top-up")
+    c.t += 10
+    paper(s, 1, "AAA", c.t, {"gate": {"symbol": "AAA_USDT"}})
+    lb.sync()
+    st = lb.status()
+    assert st["nav_usd"] == 1110 and st["nav_real_usd"] == 960 and st["nav_offset_usd"] == 150
+    assert ga.opens == [("AAA_USDT", 111.0, "sb1o")]            # 10% of book NAV, not of what's left
+    ga.available = lambda: 60.0                                  # less free cash than 10%: cut to 97% of it
+    paper(s, 2, "BBB", c.t, {"gate": {"symbol": "BBB_USDT"}})
+    lb.sync()
+    assert abs(ga.opens[-1][1] - 58.2) < 1e-9 and "free margin" in lb.rows()[-1]["note"]
+    by.eq = 560                                                  # book NAV 560+150+150 = 860: no halt
+    lb.sync()
+    assert not lb.halted()
+    by.eq = 400                                                  # real losses: 400+150+150 = 700 < 750
+    lb.sync()
+    assert lb.halted()
+    lb.transfer(deposit_usd=150)
+    assert lb.offset() == 0
+
+
 def test_floor_step():
     assert floor_step(12.3456, 0.01) == 12.34 and floor_step(7, 1) == 7 and floor_step(0.3, 0.1) == 0.3
 
