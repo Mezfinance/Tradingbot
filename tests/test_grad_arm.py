@@ -1421,3 +1421,112 @@ def test_ride_shred_chain_same_slot_only(tmp_path, monkeypatch):
     assert any(r["chained"] and r["out"] == "ride" for r in seen)
     p.ride_shred_chain = False                    # off = old behaviour (state per buy)
     assert ga.decide(p.cstate[curve][1], {}, p.modes, 4.0, curve) is None
+
+
+def _crew_setup(tmp_path, monkeypatch, **kw):
+    p, http, routes, mint = _arm_split(tmp_path, monkeypatch, **kw)
+    p.modes = ("ride",)
+    p.crew_on, p.crew_paper = True, False
+    curve = ga.curve_of(mint)
+    raw = _curve_raw(4 * 10 ** 13, 70 * 10 ** 9)
+    p.on_curve(9, curve, raw)
+    info = p._prep(curve, raw)
+    _drain(p)
+    return p, http, routes, mint, curve, info
+
+
+def _crew_bundle(p, curve, mint, pool, slot=50, users=("81miJpcpAAA", "AoYJAEAr", "DnbG8GxY", "E1xCvr5j")):
+    for i, u in enumerate(users):
+        p.on_shred_msg(json.dumps({"k": "cb", "curve": curve, "kind": "tok", "a0": 10 ** 12,
+                                   "a1": int((3.0 + i) * 1e9), "s": slot, "n": 19 + i, "user": u}))
+    _drain(p)                                    # watched curve buys: ride's own handling, not under test here
+    p.on_shred_msg(json.dumps({"k": "mig", "mint": mint, "pool": pool, "s": slot, "n": 23, "ms": 40.0,
+                               "p": users[-1]}))
+    for t_q, ev in _drain(p):
+        p.handle(ev, t_q)
+
+
+def test_crew_match_rules(tmp_path, monkeypatch):
+    """12-21 Jerome crew tester: crew wallet prefix OR >= 3 big buyers in the migration slot (either by default)."""
+    p, http, routes, mint, curve, info = _crew_setup(tmp_path, monkeypatch)
+    p._crew_note_buy(7, {"curve": curve, "user": "zzzzzzzz1", "kind": "sol", "a0": int(5e9)})
+    p._crew_note_buy(7, {"curve": curve, "user": "81miJpcpX", "kind": "tok", "a1": int(0.5e9)})
+    f, _ = p.crew_match(curve, 7)
+    assert f["match"] and f["by_wallets"] and not f["by_pattern"] and f["crew_hits"] == ["81miJpcp"]
+    p.crew_rule = "pattern"
+    assert not p.crew_match(curve, 7)[0]["match"]
+    for u in ("a1", "a2"):
+        p._crew_note_buy(7, {"curve": curve, "user": u, "kind": "sol", "a0": int(3e9)})
+    f, _ = p.crew_match(curve, 7)
+    assert f["match"] and f["big_buyers"] == 3
+    assert not p.crew_match(curve, 8)[0]["match"] and not p.crew_match("other", 7)[0]["match"]
+    for s_ in range(100, 120):                    # old slots are dropped
+        p._crew_note_buy(s_, {"curve": curve, "user": "u", "kind": "sol", "a0": 1})
+    assert 7 not in p.slot_cb and len(p.slot_cb) <= ga.CREW_SLOTS_KEPT + 4
+
+
+def test_crew_dry_logs_match_and_non_match(tmp_path, monkeypatch):
+    p, http, routes, mint, curve, info = _crew_setup(tmp_path, monkeypatch)
+    _crew_bundle(p, curve, mint, info["acc"]["pool"])
+    r = [x for x in _rows(tmp_path, "garm_crew") if x["curve"] == curve][-1]
+    assert r["match"] and r["skip"].startswith("dry") and r["buys_in_slot"] == 4 and r["big_buyers"] == 4
+    assert r["pool_match"] and r["min_out"] < r["exp_tokens"] and r["mig_payer_bought"]
+    assert len(p.migs) == 1 and _rows(tmp_path, "garm_shred_mig")            # ride's migration view still kept
+    # a second migration message on the same curve (bots retry) is not checked again
+    p.on_shred_msg(json.dumps({"k": "mig", "mint": mint, "pool": "P", "s": 51, "n": 2, "ms": 1.0, "p": "x"}))
+    for t_q, ev in _drain(p):
+        p.handle(ev, t_q)
+    assert len([x for x in _rows(tmp_path, "garm_crew") if x["curve"] == curve]) == 1
+    # an UNWATCHED curve migrating with no crew buys: logged as no pattern
+    c2 = http.new_curve()
+    m2 = http.mints[c2]
+    p.on_shred_msg(json.dumps({"k": "mig", "mint": m2, "pool": "P2", "s": 60, "n": 1, "ms": 1.0, "p": "y"}))
+    for t_q, ev in _drain(p):
+        p.handle(ev, t_q)
+    r2 = [x for x in _rows(tmp_path, "garm_crew") if x["curve"] == c2][-1]
+    assert not r2["match"] and r2["skip"] == "no crew pattern" and not r2["watched"]
+    assert not any(rt_.bundles for rt_ in routes) and "sendTransaction" not in http.calls
+
+
+def test_crew_armed_buys_and_sells_with_ride_exit(tmp_path, monkeypatch):
+    p, http, routes, mint, curve, info = _crew_setup(tmp_path, monkeypatch, fire=True, confirm="1")
+    p.crew_fire = True
+    p.start_bal = p._last_bal = 10 * 10 ** 9
+    bal = {"tok": 5_000_000}
+    p._await_land = lambda variants, poll=0.05: {"route": "fanout", "sig": variants[0]["sig"], "slot": 52,
+                                                 "err": None, "seen": 0.0}
+    p._token_balance = lambda acct: bal["tok"]
+    p.latest_blockhash = lambda: str(Keypair().pubkey())
+    p._close_token = lambda acct, prog: {"sig": "close"}
+
+    def statuses(sigs):
+        bal["tok"] = 0
+        return [{"slot": 60, "err": None}] + [None] * (len(sigs) - 1)
+    p._statuses = statuses
+    p.crew_hold_s = 0.0
+    _crew_bundle(p, curve, mint, info["acc"]["pool"])
+    t = _rows(tmp_path, "garm_trade")[-1]
+    assert t["crew"] and t["mode"] == "crew" and not t["ride"], t.get("error")
+    assert t["land_slots_after_mig"] == 2 and t["tokens"] == 5_000_000 and t["exit"] == "hold_end"
+    assert t["sell"]["sold_by"] == "fanout" and p.crew_trades == 1 and "crew_net_sol" in t
+    assert "sendTransaction" in http.calls
+    # own caps: max trades reached -> skip (paper off)
+    p.crew_max_trades = 1
+    c2 = http.new_curve()
+    p.on_curve(9, c2, _curve_raw(4 * 10 ** 13, 70 * 10 ** 9))
+    i2 = p._prep(c2, _curve_raw(4 * 10 ** 13, 70 * 10 ** 9))
+    _drain(p)
+    _crew_bundle(p, c2, http.mints[c2], i2["acc"]["pool"], slot=70)
+    r = [x for x in _rows(tmp_path, "garm_crew") if x["curve"] == c2][-1]
+    assert r["skip"] == "crew max trades 1 reached"
+
+
+def test_crew_uses_its_own_exit(tmp_path, monkeypatch):
+    """Jerome 12-21: crew trades run 120 s / SL 15 / trail 15, whatever the ride exit is set to."""
+    p, http, routes, mint, curve, info = _crew_setup(tmp_path, monkeypatch)
+    p.ride_sl_pct, p.ride_trail_pct, p.ride_tp_pct, p.ride_tp_poll_s = 0.0, 0.0, 0.0, 0.0
+    p.crew_sl_delay_s = 0.0
+    q = iter([10 ** 12, 4 * 10 ** 11] + [4 * 10 ** 11] * 50)
+    p._ride_tp_read = lambda info_: {"slot": 30, "base": 10 ** 7, "quote": next(q), "vq": 0}
+    out = p._ride_tp_watch(info, {}, 5_000_000, 10 ** 12 * 5 // 15, 120.0, ex=p.crew_exit())
+    assert out["hit"] and out["which"] in ("sl", "trail") and out["sl_pct"] == 15.0 and out["trail_pct"] == 15.0

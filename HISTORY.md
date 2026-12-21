@@ -3,6 +3,31 @@
 Full dated status history of this repo, moved verbatim out of CLAUDE.md on 2026-11-28 to keep CLAUDE.md small. Newest entries first. Add detailed entries here; keep only a short summary in CLAUDE.md "Current state".
 
 
+## 2026-12-21 ~07:55 UTC: grad_arm crew tester (built, on hold)
+
+Jerome (07:47): the bundle crew (81miJpcp 3.484, AoYJAEAr 3.583, DnbG8GxY 4.777 SOL + a changing first buyer who
+also pays the Jito-tipped migration, e.g. E1xCvr5j on 8dSCD9Mz 07:43, H6V5dssT on ABKq 05:20) completes and migrates
+in one slot; we lose those to 6005 and 'every one of these guys pools that we've missed have been pumpers'. Fire a
+small post-migration buy on their pools with our rules. Size 0.5 SOL (Jerome 07:50), exit 120 s / SL 15 / trail 15
+(07:51). 07:55 Jerome: HOLD, rerun the study with our rts/top10 filters on bundled-buy migrations first (the 12-16
+'behind the bundled big buy loses' result had no filters); size and exit come from that.
+
+grad_arm md5 00a02db7 (GRAD_CREW default 0, so nothing changes on the box until set):
+- on_shred_msg keeps every forwarded curve buy (curve, user, SOL = a0 for sol buys, a1 max cost for token buys) of
+  the last CREW_SLOTS_KEPT 6 slots; shred migrations of unwatched curves are queued too.
+- `_crew_check` (first migration per curve): row garm_crew with buys / SOL / big buyers / crew prefix hits in the
+  migration slot, migration payer bought?, watched?, match by GRAD_CREW_RULE (either | wallets | pattern | both;
+  GRAD_CREW_WALLETS prefixes, GRAD_CREW_MIN_BUYERS 3 of >= GRAD_CREW_MIN_BUY_SOL 2.0).
+- match: prep (inline for unwatched curves), pool buy GRAD_CREW_SOL 0.5 (min_out = seed-price tokens -
+  GRAD_CREW_SLIP_BPS 3000, Sender tip, staked + Sender resend 50 ms) only with --fire + GRAD_CREW_FIRE=1, own caps
+  GRAD_CREW_MAX_TRADES 10 / GRAD_CREW_MAX_LOSS_SOL 1.0 plus the shared wallet / busy / max-loss checks; exit from
+  landing GRAD_CREW_HOLD_S 120, SL GRAD_CREW_SL_PCT 15 from GRAD_CREW_SL_DELAY_S (= ride's 2), TRAIL 15, TP 0 on
+  `_ride_tp_watch(..., ex=)`; ride fan-out sell; row garm_trade crew true, land_slots_after_mig, crew_net_sol.
+- untraded matches (dry or capped): garm_crew_paper = GRAD_CREW_SOL priced into the first readable pool state
+  (vaults + boost) then the same exit watch (GRAD_CREW_PAPER 1).
+- minute log line 'crew: migrations checked, matches, trades, net'.
+Tests: 4 new (match rules, dry rows incl. unwatched no-match, armed buy + sell + own cap, own exit).
+
 ## 2026-12-21 ~03:45 UTC: grad_rts queue order fix
 
 Jerome restarted the sniper (grad_arm 2a2985b2) and asked to load history from 20 SOL out. GRAD_RTS_START_SOL 20 was already in the running env and window_sol(55) = 20.7 SOL, so loads were queued at ~20 SOL. But grad_rts.Tracker pushed each step onto its heap keyed by the SOL left at push time and never re-keyed it; workers take the lowest key first, so a curve queued far out sat behind every closer curve's chunk pages (re-pushed each page) and was still 'new, chunks 0/0' when it crossed the 4 SOL cap (21 such skips in 6.4 h). Fix grad_rts md5 e123d8af `_reprio`: when watch() gets a new SOL left, the curve's queued entries get the new key and the heap is re-heapified (no duplicate steps). Test test_queued_steps_follow_the_curve_sol_left. garm_shred_seen count 0 a few minutes after the restart is expected (rows need a shred buy on a curve within cap + 2 SOL).
