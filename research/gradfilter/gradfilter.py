@@ -809,6 +809,18 @@ def cmd_bundled(a) -> None:
     gates = [("unfiltered", None, 0.0)] + [("rts<=%.2f top10<%g" % (r, G10), r, G10) for r in rts_list]
     lab = lambda x: "off" if not x else "%g" % x
 
+    if a.bund_cell:
+        r_c = rts_list[0] if rts_list else None
+        nob = [x for x in bund if bigc(x[0]) < a.big_sol]
+        print("\n== TESTER CELL: bundled, no buy >= %g SOL in the migration slot, %s, lag %d, hold %d s, SL %s, "
+              "trail %s (SL from 0), per size:" % (
+                  a.big_sol, "rts<=%.2f top10<%g" % (r_c, G10) if r_c is not None else "unfiltered",
+                  a.bund_lag, H0, lab(SL0), lab(TR0)))
+        for gname, grp in (("no-big bundles", nob), ("  crew", [x for x in nob if x[1]["crew"]]),
+                           ("  other", [x for x in nob if not x[1]["crew"]])):
+            print("  " + gname.strip() + ":")
+            for s_ in flist(a.bund_sizes):
+                print(summ(nets(grp, S=s_, rts=r_c, g10=G10), "%g SOL" % s_))
     print("\n== MAIN CELL by group x gate, SL from 0 / from +2 s:")
     for gname, grp in groups:
         print("  " + gname.strip() + ":")
@@ -3228,6 +3240,8 @@ def main(argv=None):
     ap.add_argument("--bund-sizes", default="0.25,0.5,1,2")
     ap.add_argument("--bund-holds", default="30,60,120,300")
     ap.add_argument("--bund-trails", default="10,15,20,0")
+    ap.add_argument("--bund-cell", type=int, default=1, help="bundled: TESTER CELL block first = no-big bundles at "
+                    "the main hold/SL/trail, first --bund-rts + --bund-top10, every --bund-sizes (0 = off)")
     ap.add_argument("--bund-dump", type=int, default=1, help="bundled: list every bundled trade (0 = off)")
     a = ap.parse_args(argv)
     {"events": cmd_events, "fetch": cmd_fetch, "report": cmd_report, "windows": cmd_windows, "sizing": cmd_sizing,

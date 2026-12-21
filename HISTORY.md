@@ -19,6 +19,9 @@ read slot, so a little stricter than the study's single-buy test), pool_read_lag
 defaults hold 300 s, SL 0, trail 0, TP 0 (plain hold, armed = sleep then sell); paper rows only for matches that passed
 the gates + pool check, one read at +300 s; minute line adds gate / pool skips. Size GRAD_CREW_SOL 0.5, caps 10 trades /
 1 SOL. GRAD_CREW stays default 0.
+## 2026-12-21 ~08:15 UTC: gradfilter `bundled` TESTER CELL
+
+Jerome chose the bundled-migration tester (rts <= 0.35, top10 < 0.5, skip pools with a >= 5 SOL buy in the migration slot, entry lag 1, plain 300 s hold with no SL or trail, 0.5 SOL to start) and asked the SOL/day at 2 SOL. gradfilter md5 00e30565: `--bund-cell 1` (default) prints a TESTER CELL block before MAIN CELL: the no-big bundled group, split crew / other, at --bund-hold / --bund-sl / --bund-trail, gated by the first --bund-rts and --bund-top10, one summ row per --bund-sizes (n and /d live, mean, median, win, SOL/trade, SOL and /d live, halves). Box command: `gradfilter.new bundled --dir d --bund-rts 0.35 --bund-hold 300 --bund-sl 0 --bund-trail 0 --bund-sizes 0.5,1,2 > bundled2.txt`. Test extended. Results pending.
 
 ## 2026-12-21 ~08:05 UTC: gradfilter `bundled` (post-migration buy on bundled completions)
 
