@@ -10,11 +10,91 @@ For every fired tester trade (garm_trade crew, or an armed garm_crew row):
   * verdict: FIRED ON A FAILED ATTEMPT when the real migration slot is after the slot we fired on
   * every successful pool tx between the real migration and our buy (slot, block idx, payer, pool SOL change)
   * our landing slot, error, tokens vs expected at the seed price (fill ratio), min_out guard, exit, net SOL
-Usage: gradcrewpm.py [grad-ride.jsonl] [--since UNIX_T] [--hours H] [--pages 20]"""
+12-21 ~19:35 (Jerome: 'let's see what priority fee the bots paid'): each tx ahead of our buy, the migration tx
+and OUR buy also show CU price (micro-lamports / CU), CU limit + used, priority fee and total fee in SOL, Jito /
+Sender tips paid inside the tx, and BUNDLE? = a Jito tip paid by a tx within 2 block positions (same signer =
+likely the same bundle; --no-neighbour skips that check). End table: per payer ahead of us, times ahead, median
+CU price / priority SOL / Jito tip, next to ours.
+Usage: gradcrewpm.py [grad-ride.jsonl] [--since UNIX_T] [--hours H] [--pages 20] [--no-neighbour]"""
 import json, os, sys, time, urllib.request
 
 WSOL = "So11111111111111111111111111111111111111112"
 PUMP = "6EF8rrecthR5Dkzon8Nwu78hRvfCKubJ14M5uBEwF6P"
+CB_PROG = "ComputeBudget111111111111111111111111111111"
+JITO_TIPS = {"96gYZGLnJYVFmbjzopPSU6QiEV5fGqZNyN9nmNhvrZU5", "HFqU5x63VTqvQss8hp11i4wVV8bD44PvwucfZ2bU7gRe",
+             "Cw8CFyM9FkoMi7K7Crf6HNQqf4uEMzpKw6QNghXLvLkY", "ADaUMid9yfUytqMBgopwjb2DTLSokTSzL1zt6iGPaS49",
+             "DfXygSm4jCyNCybVYYK6DwvWqjKee8pbDmJGcLWNDXjh", "ADuUkR4vqLUMWXxW9gh6D6L8pMSawimctcNZ5pGwDcEt",
+             "DttWaMuVvTiduZRnguLF7jNxTgiMBZ1hyAumKUiL2KRL", "3AVi9Tg9Uo68tJfuvoKvqKNWKkC5wPdSSdeBnizKZ6jT"}
+SENDER_TIPS = set()
+try:
+    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+    import creation_probe as _cp  # noqa: E402
+    SENDER_TIPS = set(_cp.SENDER_TIPS)
+except Exception:  # noqa: BLE001
+    pass
+B58 = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz"
+_TXC = {}
+
+
+def b58dec(s):
+    n = 0
+    for ch in s:
+        n = n * 58 + B58.index(ch)
+    raw = n.to_bytes((n.bit_length() + 7) // 8, "big") if n else b""
+    return b"\0" * (len(s) - len(s.lstrip("1"))) + raw
+
+
+def fee_info(tx):
+    """CU price / limit / used, priority + total fee (lamports), Jito / Sender tips paid in the tx."""
+    msg, meta = tx["transaction"]["message"], tx.get("meta") or {}
+    ks = keys_of(tx)
+    price = limit = None
+    for ix in msg.get("instructions") or []:
+        try:
+            if ks[ix["programIdIndex"]] != CB_PROG:
+                continue
+            d = b58dec(ix.get("data") or "")
+        except Exception:  # noqa: BLE001
+            continue
+        if d[:1] == b"\x03" and len(d) >= 9:
+            price = int.from_bytes(d[1:9], "little")
+        elif d[:1] == b"\x02" and len(d) >= 5:
+            limit = int.from_bytes(d[1:5], "little")
+    pre, post = meta.get("preBalances") or [], meta.get("postBalances") or []
+    jito = sender = 0
+    for i, k in enumerate(ks[:len(post)]):
+        dl = post[i] - pre[i] if i < len(pre) else 0
+        if dl > 0 and k in JITO_TIPS:
+            jito += dl
+        elif dl > 0 and k in SENDER_TIPS:
+            sender += dl
+    lim = limit if limit is not None else 200_000 * max(1, len(msg.get("instructions") or []))
+    return {"payer": ks[0] if ks else None, "cu_price": price, "cu_limit": limit, "cu_used": meta.get("computeUnitsConsumed"),
+            "prio": (price or 0) * lim // 10**6, "fee": meta.get("fee") or 0, "jito": jito, "sender": sender}
+
+
+def fmt_fee(f):
+    return "CU price %s x limit %s (used %s) prio %.6f fee %.6f jito %.6f sender %.6f" % (
+        f["cu_price"], f["cu_limit"], f["cu_used"], f["prio"] / 1e9, f["fee"] / 1e9, f["jito"] / 1e9, f["sender"] / 1e9)
+
+
+def bundle_note(url, slot, idx, payer, cache):
+    """Jito tip paid by a tx at idx-2..idx+2 (bundles land contiguously; the tip often sits in its own tx)."""
+    sigs = cache.get(("list", slot)) or []
+    out = []
+    for j in range(max(0, idx - 2), min(len(sigs), idx + 3)):
+        if j == idx:
+            continue
+        if sigs[j] not in _TXC:
+            _TXC[sigs[j]] = gtx(url, sigs[j])
+        t = _TXC[sigs[j]]
+        if not t:
+            continue
+        f = fee_info(t)
+        if f["jito"]:
+            out.append("idx %d jito %.6f by %s%s" % (j, f["jito"] / 1e9, (f["payer"] or "?")[:8],
+                                                  " SAME signer" if f["payer"] == payer else ""))
+    return "BUNDLE? " + ("; ".join(out) if out else "no Jito tip within +-2")
 
 
 def rpc_url():
@@ -84,6 +164,7 @@ def block_index(url, slot, sigs, cache):
         b = rpc(url, "getBlock", [slot, {"transactionDetails": "signatures", "rewards": False,
                                          "maxSupportedTransactionVersion": 1, "commitment": "confirmed"}])
         cache[slot] = {s: i for i, s in enumerate((b or {}).get("signatures") or [])}
+        cache[("list", slot)] = (b or {}).get("signatures") or []
     return [cache[slot].get(s) for s in sigs]
 
 
@@ -91,6 +172,23 @@ def main():
     a = sys.argv[1:]
     path = a[0] if a and not a[0].startswith("--") else "grad-ride.jsonl"
     pages = int(a[a.index("--pages") + 1]) if "--pages" in a else 20
+    nb = "--no-neighbour" not in a
+    ahead, mine = {}, []
+
+    def fee_line(tx, slot, idx, tag=None):
+        f = fee_info(tx)
+        extra = ""
+        f["bundled"] = bool(f["jito"])
+        if nb and isinstance(idx, int) and not f["jito"]:
+            extra = " | " + bundle_note(url, slot, idx, f["payer"], bcache)
+            f["bundled"] = "SAME signer" in extra
+        elif f["jito"]:
+            extra = " | BUNDLE (Jito tip in this tx)"
+        print("      %s%s" % (fmt_fee(f), extra))
+        if tag == "ahead":
+            ahead.setdefault((f["payer"] or "?")[:8], []).append(f)
+        elif tag == "ours":
+            mine.append(f)
     rows = []
     with open(path, "rb") as f:
         for ln in f:
@@ -153,6 +251,8 @@ def main():
         print("  pool's first successful tx (real migration%s): slot %s payer %s %s" % (
             "" if mtx and is_migrate(mtx) else " ?not a migrate tx", real_slot, mig_payer,
             "" if full else "(PAGES CAPPED: may be later than the real first tx)"))
+        if mtx:
+            fee_line(mtx, real_slot, block_index(url, real_slot, [first["signature"]], bcache)[0])
         if isinstance(r.get("slot"), int) and isinstance(real_slot, int):
             d = real_slot - r["slot"]
             if d > 0:
@@ -174,12 +274,32 @@ def main():
             idx = block_index(url, s["slot"], [s["signature"]], bcache)[0]
             print("    slot %s (+%d) idx %s  payer %s  pool SOL %+.3f" % (
                 s["slot"], s["slot"] - real_slot, idx, keys_of(tx)[0][:8], (post - pre) / 1e9))
+            fee_line(tx, s["slot"], idx, "ahead")
         if len(between) > 25:
             print("    ... %d more" % (len(between) - 25))
         if before and r.get("landed_slot"):
             idx = block_index(url, r["landed_slot"], [before], bcache)[0]
             print("  OUR BUY slot %s idx %s" % (r["landed_slot"], idx))
+            otx = gtx(url, before)
+            if otx:
+                fee_line(otx, r["landed_slot"], idx, "ours")
     print("\nfired %d, on a failed attempt %d, net %+.4f SOL" % (len(fired), failed_n, tot))
+
+    def med(v):
+        v = sorted(v)
+        return v[len(v) // 2] if v else 0
+    print("\nPAYERS AHEAD OF OUR BUYS (times ahead, median CU price uL, median prio SOL, median fee SOL, Jito tip in tx: n / median, bundled = tip in tx or same-signer tip next to it)")
+    rowsp = sorted(ahead.items(), key=lambda x: -len(x[1]))
+    for p, fs in rowsp[:30]:
+        js = [f["jito"] for f in fs if f["jito"]]
+        print("  %-8s %3d  CU %12s  prio %.6f  fee %.6f  jito %d / %.6f  bundled %d" % (
+            p, len(fs), med([f["cu_price"] or 0 for f in fs]), med([f["prio"] for f in fs]) / 1e9,
+            med([f["fee"] for f in fs]) / 1e9, len(js), med(js) / 1e9, sum(1 for f in fs if f["bundled"])))
+    if mine:
+        js = [f["jito"] for f in mine if f["jito"]]
+        print("  %-8s %3d  CU %12s  prio %.6f  fee %.6f  jito %d / %.6f  sender %.6f" % (
+            "OURS", len(mine), med([f["cu_price"] or 0 for f in mine]), med([f["prio"] for f in mine]) / 1e9,
+            med([f["fee"] for f in mine]) / 1e9, len(js), med(js) / 1e9, med([f["sender"] for f in mine]) / 1e9))
 
 
 if __name__ == "__main__":
