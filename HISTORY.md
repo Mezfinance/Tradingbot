@@ -2,6 +2,12 @@
 
 Full dated status history of this repo, moved verbatim out of CLAUDE.md on 2026-11-28 to keep CLAUDE.md small. Newest entries first. Add detailed entries here; keep only a short summary in CLAUDE.md "Current state".
 
+
+## 2026-12-21 ~10:05 UTC: shred runner OOM guard (shredwatch md5 5b90e673)
+
+- Jerome's dmesg: `Out of memory: Killed process 1039323 (python) ... anon-rss:1254988kB` at 06:28 UTC on the 4 GB box. The runner's log (dip-measure-old) ends mid-stream on healthy minute lines with no traceback = killed from outside, so this was most likely the runner (unconfirmed by pid; the processes still alive with start times before 06:28 are ruled out).
+- shredwatch now: runner RSS above SHREDWATCH_MAX_MB (default 1000) -> planned restart (same backoff / measure-only path, --fire runners never touched); every pass sets oom_score_adj -800 on grad_arm / gradlive / gradclose / gradship and +500 on the runner, so if memory still runs out the kernel kills the runner (restarted by the watchdog) and never the armed sniper mid trade. Heartbeat and `--once` print the runner's RSS. What grows inside the runner is not found yet: an RSS log every 10 min was sent to measure the growth rate.
+
 ## 2026-12-21 ~09:55 UTC: shred feed watchdog
 
 - Jerome after the bundle tester logged 'crew: migrations checked 0' since arming (08:23): run_localshred (dip runner, --grad 1 shred forward) was not running ~07:06-09:45 UTC; Jerome restarted it with start_dip10.sh --grad 1 --dip-trade-age 240. Cause of the 07:06 death not yet read (dip-measure-old-*.log tail + dmesg OOM asked). The ride hides such outages (migrations via pool polling); the tester's only migration source is the shred forward.

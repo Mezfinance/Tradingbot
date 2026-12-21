@@ -12,6 +12,10 @@ Every CHECK_S (30 s):
 Restart = pkill -f run_localshred.py (if any), sleep 25 s (LocalShred proxy releases the subscriber), then
 `bash start_dip10.sh --grad 1 --dip-trade-age 240` = MEASURE ONLY, never --fire. A runner started with --fire (dip
 book armed by Jerome) is never killed: the watchdog only logs 'ARMED runner stalled, not touched'.
+  * runner RSS above RUNNER_MAX_MB (env SHREDWATCH_MAX_MB, default 1000; 12-21 06:28 UTC the kernel OOM-killed a
+    1.25 GB python on the 4 GB box)                      -> planned restart (reason 'runner rss N MB > cap')
+OOM guard every pass: grad_arm / gradlive / gradclose / gradship get oom_score_adj -800 and the runner +500, so if the
+box still runs out of memory the kernel kills the runner (restarted here) and never the armed sniper mid trade.
 Backoff: after a restart wait at least 60 s, doubling per restart up to 1800 s; reset after 30 min healthy. More than
 6 restarts in an hour -> pause restarts 1 h (logged). Log: /root/ls/prev2/shredwatch.log (one line per event, plus a
 heartbeat every 10 min). Read-only otherwise; no keys touched (start_dip10.sh loads ~/.shredenv itself).
@@ -33,6 +37,9 @@ START = ["bash", os.path.join(DIR, "start_dip10.sh"), "--grad", "1", "--dip-trad
 CHECK_S, STALL_S, PROXY_WAIT_S = 30, 150, 25
 BACKOFF_MIN, BACKOFF_MAX, HEALTHY_RESET_S = 60, 1800, 1800
 MAX_PER_HOUR, PAUSE_S, HEARTBEAT_S = 6, 3600, 600
+RUNNER_MAX_MB = int(os.environ.get("SHREDWATCH_MAX_MB", "1000"))
+PROTECT = ("grad_arm.py", "gradlive.py", "gradclose.py", "gradship.py")
+OOM_PROTECT, OOM_RUNNER = -800, 500
 MSGS_RE = re.compile(rb"shred msgs (\d+)")
 
 UNIT = """[Unit]
@@ -80,6 +87,32 @@ def procs(pattern):
     return out
 
 
+def rss_mb(pid):
+    """Resident memory of pid in MB, or None."""
+    try:
+        with open("/proc/%d/status" % pid) as f:
+            for line in f:
+                if line.startswith("VmRSS:"):
+                    return int(line.split()[1]) / 1024.0
+    except (OSError, ValueError):
+        pass
+    return None
+
+
+def set_oom(pid, adj):
+    """Write oom_score_adj if it differs; True if written."""
+    path = "/proc/%d/oom_score_adj" % pid
+    try:
+        with open(path) as f:
+            if int(f.read().strip()) == adj:
+                return False
+        with open(path, "w") as f:
+            f.write(str(adj))
+        return True
+    except (OSError, ValueError):
+        return False
+
+
 def last_msgs(path=GRAD_LOG, tail=65536):
     """Last 'shred msgs N' in grad_arm's log, or None."""
     try:
@@ -95,8 +128,9 @@ def last_msgs(path=GRAD_LOG, tail=65536):
 
 class Watch:
     def __init__(self, dry=False, clock=time.time, sleep=time.sleep, run=subprocess.run, procs_fn=procs,
-                 msgs_fn=last_msgs):
+                 msgs_fn=last_msgs, rss_fn=rss_mb, oom_fn=set_oom):
         self.dry, self.clock, self.sleep, self.run, self.procs, self.msgs = dry, clock, sleep, run, procs_fn, msgs_fn
+        self.rss, self.set_oom = rss_fn, oom_fn
         self.last_n, self.last_n_t = None, None
         self.last_restart, self.backoff, self.restarts = 0.0, BACKOFF_MIN, []
         self.paused_until, self.last_beat, self.healthy_since = 0.0, 0.0, None
@@ -107,6 +141,10 @@ class Watch:
         runners = self.procs("run_localshred.py")
         if not runners:
             return "runner gone", runners
+        for pid, _ in runners:
+            mb = self.rss(pid)
+            if mb is not None and mb > RUNNER_MAX_MB:
+                return "runner rss %.0f MB > cap %d MB (pid %d)" % (mb, RUNNER_MAX_MB, pid), runners
         if not self.procs("grad_arm.py run"):
             self.last_n, self.last_n_t = None, None      # nothing reads the feed: can't judge a stall
             return None, runners
@@ -154,8 +192,21 @@ class Watch:
         self.last_n, self.last_n_t, self.healthy_since = None, None, None
         return True
 
+    def guard_oom(self, runners):
+        """Kernel OOM killer: pick the runner, never the armed sniper / its helpers."""
+        if self.dry:
+            return
+        for pat in PROTECT:
+            for pid, cmd in self.procs(pat):
+                if self.set_oom(pid, OOM_PROTECT):
+                    log("oom_score_adj %d -> pid %d (%s)" % (OOM_PROTECT, pid, pat))
+        for pid, _ in runners:
+            if self.set_oom(pid, OOM_RUNNER):
+                log("oom_score_adj %d -> runner pid %d" % (OOM_RUNNER, pid))
+
     def step(self):
         why, runners = self.check()
+        self.guard_oom(runners)
         now = self.clock()
         if why:
             self.restart(why, runners)
@@ -167,9 +218,10 @@ class Watch:
                 log("healthy %d s: backoff reset to %d s" % (HEALTHY_RESET_S, BACKOFF_MIN))
         if now - self.last_beat >= HEARTBEAT_S:
             self.last_beat = now
-            log("ok: runner pids %s, grad_arm %s, shred msgs %s" % (
-                ",".join(str(p[0]) for p in runners) or "none", "up" if self.procs("grad_arm.py run") else "down",
-                self.last_n))
+            log("ok: runner pids %s (rss %s MB), grad_arm %s, shred msgs %s" % (
+                ",".join(str(p[0]) for p in runners) or "none",
+                ",".join("%.0f" % (self.rss(p[0]) or 0) for p in runners) or "-",
+                "up" if self.procs("grad_arm.py run") else "down", self.last_n))
         return why
 
 
@@ -189,7 +241,8 @@ def main(argv):
     w = Watch(dry="--dry" in argv)
     if "--once" in argv:
         why, runners = w.check()
-        print("runner pids: %s" % ([p[0] for p in runners] or "none"))
+        print("runner pids: %s | rss MB %s (cap %d)" % ([p[0] for p in runners] or "none",
+              [round(rss_mb(p[0]) or 0) for p in runners], RUNNER_MAX_MB))
         print("grad_arm: %s | shred msgs now %s" % ("up" if procs("grad_arm.py run") else "down", last_msgs()))
         print("verdict: %s" % (why or "ok (a stall needs two reads %d s apart)" % STALL_S))
         return
