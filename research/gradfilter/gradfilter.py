@@ -3145,9 +3145,312 @@ def cmd_speed(a) -> None:
         print()
 
 
+RIVAL = "38nrHYJxR5JXG2gRReAaPLZvTEY4dacYUFt2SoG1anKG"
+
+
+def _entry_idx(p: dict, cap: float, a):
+    """Index of the ride entry trade (window_rows' rule: end of the slot that first left <= cap), or None."""
+    tr = p["trades"]
+    i = next((k for k, r in enumerate(tr) if REAL_END - real_sol_from_ata(r[5]) <= cap), None)
+    if i is None:
+        return None
+    if not getattr(a, "same_slot", False):
+        while i + 1 < len(tr) and tr[i + 1][1] == tr[i][1]:
+            i += 1
+    return i
+
+
+def rival_info(p: dict, rival: str) -> dict:
+    """What the rival wallet did on one curve + its pool: completed it?, curve trades / SOL, pool buys / sells in the
+    first ~100 pool txs (payer = first 12 chars), seconds from completion to its first pool sell."""
+    tr, W = p["trades"], p["wallets"]
+    ri = W.index(rival) if rival in W else None
+    ci = next((k for k, r in enumerate(tr) if REAL_END - real_sol_from_ata(r[5]) <= 0.005), None)
+    comp = ci is not None and ri is not None and tr[ci][2] == ri
+    mine = [r for r in tr if ri is not None and r[2] == ri]
+    early = [e for e in (p.get("early") or []) if e[2] == rival[:12] and e[3] is not None]
+    sells = [e for e in early if e[3] < 0]
+    t_c = tr[ci][0] if ci is not None else p["mig_bt"]
+    bund = ci is not None and p.get("mig_slot") is not None and tr[ci][1] == p["mig_slot"]
+    return {"comp": comp, "ri": ri, "bundled": bund, "comp_slot": tr[ci][1] if ci is not None else None, "curve_n": len(mine), "curve_buy": sum(r[3] for r in mine if r[3] > 0),
+            "curve_sell": -sum(r[3] for r in mine if r[3] < 0), "comp_sol": tr[ci][3] if comp else None,
+            "comp_left": (REAL_END - real_sol_from_ata(tr[ci - 1][5])) if comp and ci else None,
+            "pool_buy": sum(e[3] for e in early if e[3] > 0), "pool_sell": -sum(e[3] for e in sells),
+            "sell_after_s": (sells[0][0] - t_c) if sells else None, "comp_bt": t_c}
+
+
+def _auc(pos, neg):
+    """Mann-Whitney AUC: P(pick value > pass value), ties half."""
+    if not pos or not neg:
+        return None
+    allv = sorted([(v, 1) for v in pos] + [(v, 0) for v in neg])
+    rank, i, rsum = 1, 0, 0.0
+    while i < len(allv):
+        j = i
+        while j + 1 < len(allv) and allv[j + 1][0] == allv[i][0]:
+            j += 1
+        avg = (rank + rank + (j - i)) / 2.0
+        rsum += avg * sum(1 for k in range(i, j + 1) if allv[k][1])
+        rank += j - i + 1
+        i = j + 1
+    return (rsum - len(pos) * (len(pos) + 1) / 2.0) / (len(pos) * len(neg))
+
+
+def _rule_pred(f, rule):
+    """A pick rule (k, side, c): predicted pick when f[k] side c; missing = not a pick."""
+    k, side, c = rule
+    x = f.get(k)
+    if not isinstance(x, (int, float)):
+        return False
+    return x <= c if side == "<=" else x >= c
+
+
+def _youden(rows, pred):
+    """rows (pick, f); pred(f) -> bool. TPR - FPR."""
+    P = [r for r in rows if r[0]]
+    N = [r for r in rows if not r[0]]
+    if not P or not N:
+        return -1.0
+    return sum(1 for r in P if pred(r[1])) / len(P) - sum(1 for r in N if pred(r[1])) / len(N)
+
+
+def _pick_rule(rows, keys, top=8):
+    """Best single + best AND-pair (from the top singles) pick rule by Youden J on `rows` [(pick, f)]."""
+    cands = _filt_rules([(None, None, None, f) for _p, f in rows], keys)
+    sc = sorted(((_youden(rows, lambda f, r=r: _rule_pred(f, r)), r) for r in cands), key=lambda x: -x[0])
+    if not sc:
+        return None, None
+    best1 = sc[0]
+    tops = [r for _j, r in sc[:top]]
+    best2 = None
+    for i in range(len(tops)):
+        for j in range(i + 1, len(tops)):
+            if tops[i][0] == tops[j][0]:
+                continue
+            pr = (tops[i], tops[j])
+            jv = _youden(rows, lambda f, pr=pr: _rule_pred(f, pr[0]) and _rule_pred(f, pr[1]))
+            if best2 is None or jv > best2[0]:
+                best2 = (jv, pr)
+    return best1, best2
+
+
+def cmd_rival(a) -> None:
+    """12-21 Jerome ('yeah let's do that', after gradtarget: rival 38nrHYJx completed 27 filtered curves at model
+    +12.5% / 26 winners while the 15 curves we landed without it priced -15.2%): on the d/ pool set (free, no RPC):
+    (1) how often the rival is present at all and how it trades (completion size, pool sells, seconds to its first
+    pool sell); (2) the live ride set at each --caps split into rival PICKS (it completed the curve) / it traded the
+    curve but someone else completed / absent, with ride return per group; (3) picks priced as a pool buy BEHIND the
+    rival after the migration (lag 1 / 2 slots, --rival-size SOL, live hold / SL / trail); (4) which entry features
+    (knowable before completion) separate picks from passes (AUC); (5) a pick rule (single / AND-pair decile rule,
+    Youden J) chosen on one half, scored on the other both ways: precision, recall, ride return kept vs dropped;
+    shuffled-label control of the whole search. Failed curve txs are not in the data, so rival ATTEMPTS that lost
+    are invisible (picks = completions only)."""
+    raw = [p for p in latest_rows(read_jsonl(os.path.join(a.dir, "pools.jsonl"))).values() if p.get("trades")]
+    raw.sort(key=lambda p: p["mig_bt"])
+    if not raw:
+        print("no pools")
+        return
+    rival = a.rival
+    evs = {r["pool"] for r in read_jsonl(os.path.join(a.dir, "events.jsonl")) if is_real(r, a)}
+    scale = max(len(evs) / len(raw), 1.0) if evs else 1.0
+    days = max((raw[-1]["mig_bt"] - raw[0]["mig_bt"]) / 86400, 1e-9)
+    mid_bt = raw[len(raw) // 2]["mig_bt"]
+    info = {p["pool"]: rival_info(p, rival) for p in raw}
+    comp = [p for p in raw if info[p["pool"]]["comp"]]
+    trd = [p for p in raw if info[p["pool"]]["curve_n"] and not info[p["pool"]]["comp"]]
+    print("RIVAL %s on %d fetched pools over %.1f d (x%.2f to live); half = before / after %s UTC. Live gates: rts <= "
+          "%.2f (unknown skipped), top10 < %s, hold %d s, SL %s from +%g s, trail %s, TP %s, %s-read fill." % (
+              rival, len(raw), days, scale, time.strftime("%m-%d %H:%M", time.gmtime(mid_bt)), a.rts,
+              a.max_top10 or "off", a.hold, a.sl or "off", a.sl_delay, a.trail or "off", a.tp or "off", a.fill))
+    print("\n== 1. PRESENCE (all fetched pools)")
+    print("  completed the curve: %d (%.1f%%, %.1f/d live) | traded the curve, someone else completed: %d | absent: %d"
+          % (len(comp), 100 * len(comp) / len(raw), len(comp) / days * scale, len(trd),
+             len(raw) - len(comp) - len(trd)))
+    by_day = {}
+    for p in raw:
+        d = time.strftime("%m-%d", time.gmtime(p["mig_bt"]))
+        by_day.setdefault(d, [0, 0])
+        by_day[d][0] += 1
+        by_day[d][1] += int(info[p["pool"]]["comp"])
+    print("  per UTC day (pools / rival completions): " + "  ".join("%s %d/%d" % (d, v[0], v[1])
+                                                                     for d, v in sorted(by_day.items())))
+    if comp:
+        md = lambda xs: ("%.2f" % statistics.median(xs)) if xs else "n/a"
+        ci = [info[p["pool"]] for p in comp]
+        print("  its completions: buy SOL median %s (p10 %s, p90 %s); SOL left before it median %s; curve buys before "
+              "the completion in %d of %d; sold in the pool (first ~100 pool txs) in %d of %d, pool sell SOL total "
+              "%.2f, median %s s from completion to its first pool sell" % (
+                  md([x["comp_sol"] for x in ci]), md(sorted(x["comp_sol"] for x in ci)[:max(1, len(ci) // 10)]),
+                  md(sorted(x["comp_sol"] for x in ci)[-max(1, len(ci) // 10):]),
+                  md([x["comp_left"] for x in ci if x["comp_left"] is not None]),
+                  sum(1 for x in ci if x["curve_n"] > 1), len(ci), sum(1 for x in ci if x["pool_sell"] > 0), len(ci),
+                  sum(x["pool_sell"] for x in ci), md([x["sell_after_s"] for x in ci if x["sell_after_s"] is not None])))
+
+    pc = lambda rr: [r[1] / r[0] * 100 for r in rr]
+
+    def summ(rr, label):
+        if not rr:
+            return "   %-34s n   0" % label
+        h = [[r for r in rr if r[2] == k] for k in (0, 1)]
+        m = lambda q: "%+6.1f%%" % statistics.mean(pc(q)) if q else "    n/a"
+        return ("   %-34s n %3d (%5.1f/d live)  mean %+6.1f%%  med %+6.1f%%  win %3.0f%%  SOL %+7.3f (%+6.2f/d live)  "
+                "h1 %s n %d | h2 %s n %d" % (
+                    label, len(rr), len(rr) / days * scale, statistics.mean(pc(rr)), statistics.median(pc(rr)),
+                    100 * sum(1 for x in pc(rr) if x > 0) / len(rr), sum(r[1] for r in rr),
+                    sum(r[1] for r in rr) / days * scale, m(h[0]), len(h[0]), m(h[1]), len(h[1])))
+
+    flist = lambda s: [float(x) for x in s.split(",") if x.strip()]
+    creators = {}
+    for p in raw:
+        if p.get("creator"):
+            creators.setdefault(p["creator"], []).append(p["mig_bt"])
+    for cap in flist(a.caps):
+        rows = []                                  # (S, net, half, group, f, p)
+        for p in raw:
+            r = _ride_one(p, cap, a, a.max_top10, feats=True)
+            if r is None:
+                continue
+            S, net, f = r
+            inf = info[p["pool"]]
+            f = dict(f)
+            sp = speed_feats(p, cap, (20, 40)) or {}
+            for k in ("n_hist", "jump_from", "dt20", "dt40"):
+                f[k] = sp.get(k)
+            ei = _entry_idx(p, cap, a)
+            ri = inf["ri"]
+            pre = p["trades"][:ei + 1] if ei is not None else []
+            f["rival_pre_n"] = sum(1 for x in pre if ri is not None and x[2] == ri)
+            f["rival_pre_sol"] = sum(x[3] for x in pre if ri is not None and x[2] == ri)
+            t_e = pre[-1][0] if pre else p["mig_bt"]
+            f["creator_prev"] = sum(1 for t in creators.get(p.get("creator"), []) if t < t_e)
+            # 12-21 coordinator / Jerome ('38nr wasn't getting curves ahead of us at cap 6'): who took it from us?
+            # rival = 38nr completed; bundle = completed in the migration slot (crew / bundler); fast = another
+            # wallet completed within --fast-s of our entry (sniper); else LEFT for us to complete.
+            wait = inf["comp_bt"] - t_e
+            f["wait_s"] = wait
+            if inf["comp"]:
+                grp = "rival"
+            elif inf["bundled"]:
+                grp = "bundle"
+            elif wait <= a.fast_s:
+                grp = "fast"
+            else:
+                grp = "left"
+            f["rival_traded"] = int(inf["curve_n"] > 0)
+            rows.append((S, net, int(p["mig_bt"] >= mid_bt), grp, f, p))
+        print("\n== CAP %.1f: %d live ride trades (gates on)" % (cap, len(rows)))
+        print("  2. RIDE RETURN by rival group (model = we complete it):")
+        print(summ([(r[0], r[1], r[2]) for r in rows], "all"))
+        print(summ([(r[0], r[1], r[2]) for r in rows if r[3] != "left"], "TAKEN by someone else first"))
+        for g, lab in (("rival", "  38nr completed"), ("bundle", "  bundle (completed in mig slot)"),
+                       ("fast", "  other wallet <= %g s after entry" % a.fast_s)):
+            print(summ([(r[0], r[1], r[2]) for r in rows if r[3] == g], lab))
+        print(summ([(r[0], r[1], r[2]) for r in rows if r[3] == "left"], "LEFT for us (> %g s)" % a.fast_s))
+        print(summ([(r[0], r[1], r[2]) for r in rows if r[3] != "rival" and r[4]["rival_traded"]],
+                   "38nr traded the curve, didn't complete"))
+        for tag, lo in (("before 12-21 04:20 UTC", 0), ("from 12-21 04:20 UTC (live cap 6)", 1)):
+            sub = [r for r in rows if (r[5]["mig_bt"] >= 1797826800) == bool(lo)]
+            print("   %s: n %d, taken %d (38nr %d, bundle %d, fast %d), left %d" % (
+                tag, len(sub), sum(1 for r in sub if r[3] != "left"), sum(1 for r in sub if r[3] == "rival"),
+                sum(1 for r in sub if r[3] == "bundle"), sum(1 for r in sub if r[3] == "fast"),
+                sum(1 for r in sub if r[3] == "left")))
+        print("  3. BEHIND THE RIVAL: pool buy of %g SOL after the migration (first read in slot >= migration + lag), "
+              "same hold / SL / trail:" % a.rival_size)
+        for lag in (1, 2):
+            for g, lab in (("rival", "38nr picks"), ("bundle", "bundles"), ("fast", "fast others"),
+                           ("left", "left for us")):
+                out = []
+                for S, _n, h, grp, _f, p in rows:
+                    if grp != g:
+                        continue
+                    pm = post_mig_path(p, a.rival_size, a.fee_bps, lag)
+                    if not pm:
+                        continue
+                    path = pm[0]
+                    i, kind = _exit_walk(path, a.rival_size, a.hold, a.sl, a.trail, a.sl_delay, a.tp)
+                    if i is None:
+                        continue
+                    v = path[i][1]
+                    if a.fill == "next" and kind != "hold" and i + 1 < len(path):
+                        v = path[i + 1][1]
+                    out.append((a.rival_size, v - a.rival_size - a.fixed, h))
+                print(summ(out, "lag %d %s" % (lag, lab)))
+        target = (lambda g: g == "rival") if a.rival_target == "rival" else (lambda g: g != "left")
+        lab_rows = [(target(r[3]), r[4]) for r in rows]
+        keys = sorted({k for _p, f in lab_rows for k, v in f.items() if isinstance(v, (int, float))
+                       and not isinstance(v, bool) and k not in ("reachable", "wait_s", "rival_traded")})  # rival_traded spans the whole curve = look-ahead
+        aucs = []
+        for k in keys:
+            pos = [f[k] for pk, f in lab_rows if pk and isinstance(f.get(k), (int, float))]
+            neg = [f[k] for pk, f in lab_rows if not pk and isinstance(f.get(k), (int, float))]
+            if len(pos) >= 3 and len(neg) >= 3:
+                au = _auc(pos, neg)
+                aucs.append((abs(au - 0.5), k, au, statistics.median(pos), statistics.median(neg), len(pos), len(neg)))
+        aucs.sort(reverse=True)
+        print("  4. [PICK = %s] FEATURES at entry, picks vs passes (AUC > 0.5 = picks higher; rival_pre_* = its own curve trades "
+              "before our entry, knowable live):" % ("38nr completed" if a.rival_target == "rival" else "taken by someone else first"))
+        for _d, k, au, mp, mn, npos, nneg in aucs[:a.top]:
+            print("   %-22s AUC %.2f  median pick %10.4g  pass %10.4g  (n %d / %d)" % (k, au, mp, mn, npos, nneg))
+        halves = [[r for r in rows if r[2] == k] for k in (0, 1)]
+        if min(sum(1 for r in hv if target(r[3])) for hv in halves) < 3:
+            print("  5. RULE: fewer than 3 picks in a half, skipped")
+            continue
+        print("  5. PICK RULE chosen on one half (Youden J), scored on the other:")
+        rk = [k for _d, k, *_r in aucs[:20]]
+        real_gain = []
+        for tr_i, te_i in ((0, 1), (1, 0)):
+            trn = [(target(r[3]), r[4]) for r in halves[tr_i]]
+            b1, b2 = _pick_rule(trn, rk)
+            for tag, best in (("single", b1), ("pair", b2)):
+                if best is None:
+                    continue
+                jv, rule = best
+                rules = rule if tag == "pair" else (rule,)
+                pred = lambda f, rules=rules: all(_rule_pred(f, q) for q in rules)
+                te = halves[te_i]
+                kept = [r for r in te if pred(r[4])]
+                drop = [r for r in te if not pred(r[4])]
+                tp = sum(1 for r in kept if target(r[3]))
+                npk = sum(1 for r in te if target(r[3]))
+                mean = lambda q: statistics.mean(pc([(x[0], x[1]) for x in q])) if q else float("nan")
+                print("   train h%d -> test h%d %-6s %-44s trainJ %.2f testJ %.2f | test kept n %d (picks %d of %d, "
+                      "precision %.0f%%) mean %+.1f%% SOL %+.3f | dropped n %d mean %+.1f%% SOL %+.3f | all mean "
+                      "%+.1f%%" % (tr_i + 1, te_i + 1, tag, " & ".join(fmt_rule(q) for q in rules), jv,
+                                   _youden([(target(r[3]), r[4]) for r in te], pred), len(kept), tp, npk,
+                                   100 * tp / len(kept) if kept else 0, mean(kept), sum(r[1] for r in kept),
+                                   len(drop), mean(drop), sum(r[1] for r in drop), mean(te)))
+                if tag == "single":
+                    real_gain.append(sum(r[1] for r in kept) - sum(r[1] for r in te) * len(kept) / max(len(te), 1))
+        rng = random.Random(a.seed)
+        hits, n_sh = 0, 0
+        for _s in range(a.shuffles):
+            g = 0.0
+            for tr_i, te_i in ((0, 1), (1, 0)):
+                lab_tr = [target(r[3]) for r in halves[tr_i]]
+                rng.shuffle(lab_tr)
+                b1, _b2 = _pick_rule(list(zip(lab_tr, [r[4] for r in halves[tr_i]])), rk, top=0)
+                if b1 is None:
+                    continue
+                te = halves[te_i]
+                kept = [r for r in te if _rule_pred(r[4], b1[1])]
+                g += sum(r[1] for r in kept) - sum(r[1] for r in te) * len(kept) / max(len(te), 1)
+            n_sh += 1
+            hits += int(g >= sum(real_gain))
+        print("   shuffle control (single rule, pick labels shuffled within the train half, %d runs): SOL gain of kept "
+              "over a same-size slice of the test half, real %+.3f, shuffles >= real %d of %d (p %.2f)" % (
+                  a.shuffles, sum(real_gain), hits, n_sh, hits / max(n_sh, 1)))
+        if a.rival_dump:
+            print("  every trade (group, mint, rem SOL, net %, rts, top10, rival_pre_n, creator_prev, wait s):")
+            for S, net, h, grp, f, p in sorted(rows, key=lambda r: r[5]["mig_bt"]):
+                print("   %s %-7s %-10s rem %5.2f  %+7.1f%%  rts %s  top10 %s  pre %d  cprev %d  wait %.0f" % (
+                    time.strftime("%m-%d %H:%M", time.gmtime(p["mig_bt"])), grp, p["mint"][:10], f.get("rem_sol") or 0,
+                    net / S * 100, "%.2f" % f["round_trip_share"] if f.get("round_trip_share") is not None else "n/a",
+                    "%.2f" % f["top10"] if f.get("top10") is not None else "n/a", f["rival_pre_n"], f["creator_prev"], f["wait_s"]))
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("cmd", choices=("events", "fetch", "report", "windows", "sizing", "exits", "slgap", "drawdown", "names", "copycat", "rugsign", "completer", "speed", "trails", "filters", "rtssweep", "clusters", "reach", "retune", "bundled"))
+    ap.add_argument("cmd", choices=("events", "fetch", "report", "windows", "sizing", "exits", "slgap", "drawdown", "names", "copycat", "rugsign", "completer", "speed", "trails", "filters", "rtssweep", "clusters", "reach", "retune", "bundled", "rival"))
     ap.add_argument("--dir", default="gradfilter")
     ap.add_argument("--days", type=float, default=10.0)
     ap.add_argument("--authority", help="pump withdraw authority (default: read from pump Global byte 113)")
@@ -3243,11 +3546,16 @@ def main(argv=None):
     ap.add_argument("--bund-cell", type=int, default=1, help="bundled: TESTER CELL block first = no-big bundles at "
                     "the main hold/SL/trail, first --bund-rts + --bund-top10, every --bund-sizes (0 = off)")
     ap.add_argument("--bund-dump", type=int, default=1, help="bundled: list every bundled trade (0 = off)")
+    ap.add_argument("--rival", default=RIVAL, help="rival: wallet (full address)")
+    ap.add_argument("--rival-size", type=float, default=1.0, help="rival: pool buy SOL behind the rival after the migration")
+    ap.add_argument("--fast-s", type=float, default=2.0, help="rival: completed by another wallet within this many s of our entry = taken first")
+    ap.add_argument("--rival-target", choices=("taken", "rival"), default="taken", help="rival: what the feature / rule search predicts: taken by anyone first, or 38nr only")
+    ap.add_argument("--rival-dump", type=int, default=1, help="rival: list every ride trade with its group (0 = off)")
     a = ap.parse_args(argv)
     {"events": cmd_events, "fetch": cmd_fetch, "report": cmd_report, "windows": cmd_windows, "sizing": cmd_sizing,
      "exits": cmd_exits, "slgap": cmd_slgap, "drawdown": cmd_drawdown, "names": cmd_names, "copycat": cmd_copycat,
      "rugsign": cmd_rugsign, "completer": cmd_completer, "speed": cmd_speed, "trails": cmd_trails,
-     "filters": cmd_filters, "rtssweep": cmd_rtssweep, "clusters": cmd_clusters, "reach": cmd_reach, "retune": cmd_retune, "bundled": cmd_bundled}[a.cmd](a)
+     "filters": cmd_filters, "rtssweep": cmd_rtssweep, "clusters": cmd_clusters, "reach": cmd_reach, "retune": cmd_retune, "bundled": cmd_bundled, "rival": cmd_rival}[a.cmd](a)
 
 
 if __name__ == "__main__":

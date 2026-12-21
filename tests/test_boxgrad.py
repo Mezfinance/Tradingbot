@@ -284,3 +284,38 @@ def test_crew_open_phase_and_dry_matches():
 
 def test_page_has_the_crew_section():
     assert 'id="bg-crew"' in dash.PAGE and "function renderGradCrew" in dash.PAGE and 'id="bg-cdec"' in dash.PAGE
+
+
+def test_ride_measure_only_mode_and_skips(tmp_path, monkeypatch):
+    monkeypatch.setenv("TB_BOXDIP_TOKEN", "t0k")
+    d = str(tmp_path)
+    ev = [{"kind": "garm", "mode": "ride", "curve": "C9", "mint": "M9aaaaaaaa", "t": T0, "rem_sol": 5.1,
+           "skip": "ride measure only (GRAD_RIDE_FIRE=0)"},
+          {"kind": "garm", "mode": "ride", "curve": "C8", "mint": "M8aaaaaaaa", "t": T0 + 1, "skip": "rts 0.5 > 0.35"}]
+    st = {"procs": [{"pid": 1, "cmd": "python grad_arm.py run --fire",
+                     "env": {"CONFIRM": "1", "GRAD_RIDE_FIRE": "0", "GRAD_CREW": "1"}}]}
+    assert _post(d, name="rows", ident="1-a", start=0, data="".join(json.dumps(r) + "\n" for r in ev),
+                 status=st)[0] == 200
+    f = boxgrad.feed(d, now=T0 + 100)
+    assert f["ride_mode"]["mode"] == "measure" and f["measured_24h"] == 1
+    assert [k for k, _ in f["skips_24h"]] == ["rts 0.5 > 0.35"]                    # measure skip is not a miss
+    assert f["by_curve"]["C9"]["measured"] and f["by_curve"]["C9"]["skip"] is None
+
+
+def test_ride_mode_from_env_and_log():
+    p = lambda env, cmd="grad_arm.py run --fire": {"procs": [{"cmd": cmd, "env": env}]}
+    assert boxgrad.ride_mode({}, [])["mode"] == "stopped"
+    assert boxgrad.ride_mode(p({"CONFIRM": "1"}, "grad_arm.py run"), [])["mode"] == "dry"
+    assert boxgrad.ride_mode(p({"CONFIRM": "1", "GRAD_RIDE_FIRE": "1"}), [])["mode"] == "armed"
+    start, meas = "[garm] RIDE: wait up to 180 s", "[garm] RIDE MEASURE ONLY (GRAD_RIDE_FIRE=0): ..."
+    assert boxgrad.ride_mode(p({"CONFIRM": "1"}), [start, meas])["mode"] == "measure"
+    assert boxgrad.ride_mode(p({"CONFIRM": "1"}), [start, meas, start])["mode"] == "armed"   # restarted without it
+    assert "MEASURE ONLY" in dash.PAGE
+
+
+def test_open_trades_card_at_top_of_grad_tab():
+    from tradingbot import dashboard as d
+    p = d.PAGE
+    assert 'id="bg-opennow"' in p and 'function glOpenCols' in p
+    # the open-trades card sits above the live curves card
+    assert p.index('id="bg-opennow"') < p.index('id="bg-live"')

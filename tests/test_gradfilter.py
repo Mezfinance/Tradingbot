@@ -562,3 +562,34 @@ def test_bundled(tmp_path, capsys):
     for k in ("BUNDLED:", "TESTER CELL", "MAIN CELL", "crew", "other bundles", "NOT bundled (control)", "size sweep", "hold sweep",
               "trail sweep", "SL sweep", "entry lag", "plain hold", "every bundled trade", "SL from +2s"):
         assert k in out, k
+
+
+def test_rival(tmp_path, capsys):
+    rng = random.Random(43)
+    d = tmp_path / "gf"
+    d.mkdir()
+    pools = []
+    for i in range(200):
+        p = synth_pool(i, rng, i % 2 == 0)
+        if i % 4 == 0:                                 # rival completes
+            p["wallets"][p["trades"][-1][2]] = gf.RIVAL
+            p["early"].append([p["mig_bt"] + 3, p["mig_slot"] + 2, gf.RIVAL[:12], -1.5, p["seed_sol"] - 1.5,
+                               p["seed_tok"]])
+        elif i % 4 == 1:                               # bundle
+            p["trades"][-1][1] = p["mig_slot"]
+        pools.append(p)
+    with open(d / "pools.jsonl", "w") as fh:
+        for p in pools:
+            fh.write(json.dumps(p) + "\n")
+    inf = gf.rival_info(pools[0], gf.RIVAL)
+    assert inf["comp"] and inf["pool_sell"] == 1.5
+    assert not gf.rival_info(pools[2], gf.RIVAL)["comp"]
+    assert gf._auc([3, 4, 5], [0, 1, 2]) == 1.0 and gf._auc([1], [1]) == 0.5
+    gf.main(["rival", "--dir", str(d), "--caps", "6,4", "--rts", "1", "--shuffles", "3"])
+    out = capsys.readouterr().out
+    for k in ("PRESENCE", "TAKEN by someone else first", "38nr completed", "bundle (completed in mig slot)",
+              "LEFT for us", "BEHIND THE RIVAL", "FEATURES at entry", "every trade"):
+        assert k in out, k
+    gf.main(["rival", "--dir", str(d), "--caps", "6", "--rts", "1", "--shuffles", "2", "--rival-target", "rival",
+             "--rival-dump", "0"])
+    assert "PICK = 38nr completed" in capsys.readouterr().out
