@@ -637,6 +637,7 @@ class Arm(gp.GradProbe):
         self.shred_slot_hi = 0           # 12-19 highest slot in any forwarded shred message (measures RPC read lag)
         self.ride_bag_wait_s = RIDE_BAG_WAIT_S
         self.ride_min_sol = RIDE_MIN_SOL
+        self.ride_fire = True            # 12-21 GRAD_RIDE_FIRE=0: ride triggers logged + skipped, tester stays armed
         self.ride_headroom_pct = 0.0     # GRAD_RIDE_HEADROOM_PCT (env default RIDE_HEADROOM_PCT)
         self.ride_shred = False          # GRAD_RIDE_SHRED (env default RIDE_SHRED)
         self.ride_shred_cap = False      # GRAD_RIDE_SHRED_CAP: shred ride buys ask the cap's worth (shred_cap_ask)
@@ -1456,6 +1457,10 @@ class Arm(gp.GradProbe):
                 meta.get("curve_max_cost", 0.0), self.ride_min_sol))
         if not self.fire:
             return self._dry_bundle(mode, info, rec, variants[0], c)
+        if mode == "ride" and not self.ride_fire:
+            # 12-21 Jerome: ride MEASURE only while the bundle tester stays armed (GRAD_RIDE_FIRE=0)
+            self.sn["ride_measure_skip"] = self.sn.get("ride_measure_skip", 0) + 1
+            return self._skip(rec, "ride measure only (GRAD_RIDE_FIRE=0)")
         why = self._armed_block(rec, meta["need_sol"] + fee_sol + self.reserve_sol)
         if why:
             return self._skip(rec, why)
@@ -2770,7 +2775,7 @@ class Arm(gp.GradProbe):
             return "no recent blockhash"
         if self.start_bal - (self._last_bal or 0) >= self.max_loss_sol * 1e9:
             return "max loss reached"
-        ride_on = "ride" in self.modes
+        ride_on = "ride" in self.modes and self.ride_fire
         if self.busy.locked():
             # a ride bag is open: its buy is out of the wallet and not booked yet; read the wallet itself
             bal = self.balance() or 0
@@ -3088,6 +3093,7 @@ class Arm(gp.GradProbe):
         p.ride_sl_delay_s = _env("GRAD_RIDE_SL_DELAY_S", RIDE_SL_DELAY_S, float)
         p.ride_bag_wait_s = _env("GRAD_RIDE_BAG_WAIT_S", RIDE_BAG_WAIT_S, float)
         p.ride_min_sol = _env("GRAD_RIDE_MIN_SOL", RIDE_MIN_SOL, float)
+        p.ride_fire = _env("GRAD_RIDE_FIRE", 1, int) == 1
         p.ride_headroom_pct = _env("GRAD_RIDE_HEADROOM_PCT", RIDE_HEADROOM_PCT, float)
         p.ride_shred = _env("GRAD_RIDE_SHRED", RIDE_SHRED, int) == 1
         p.ride_shred_cap = _env("GRAD_RIDE_SHRED_CAP", 0, int) == 1
@@ -3187,7 +3193,10 @@ class Arm(gp.GradProbe):
                     ("%.0f%% from +%gs" % (p.crew_sl_pct, p.crew_sl_delay_s)) if p.crew_sl_pct > 0 else "off",
                     ("%.0f%%" % p.crew_trail_pct) if p.crew_trail_pct > 0 else "off",
                     ("+%.0f%%" % p.crew_tp_pct) if p.crew_tp_pct > 0 else "off", "on" if p.crew_paper else "off",
-                    ("%.3f SOL" % p._ride_full_need()) if (p.crew_ride_reserve and "ride" in p.modes) else "(off)"))
+                    ("%.3f SOL" % p._ride_full_need()) if (p.crew_ride_reserve and "ride" in p.modes and p.ride_fire) else "(off)"))
+        if "ride" in p.modes and p.fire and not p.ride_fire:
+            log("[garm] RIDE MEASURE ONLY (GRAD_RIDE_FIRE=0): ride triggers are gated and logged as skips "
+                "'ride measure only', no ride buy is sent; the bundle tester is unaffected")
         log("[garm] mayhem reserved recipients: pump %d, amm %d | pump user_volume_accumulator %s" % (
             len(pump_g["reserved_recipients"]), len(amm_reserved),
             "exists" if pump_g["uva_exists"] else "missing (complete txs init it)"))

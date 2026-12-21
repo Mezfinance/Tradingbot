@@ -909,6 +909,17 @@ def test_ride_dust_floor_and_no_bag_not_counted(tmp_path, monkeypatch):
     assert p.trades == 0
 
 
+def test_ride_measure_only_keeps_fire_off_for_ride(tmp_path, monkeypatch):
+    """12-21 Jerome: GRAD_RIDE_FIRE=0 = ride triggers logged + skipped, no buy sent, no trade; tester reserve off."""
+    p, http, routes, mint, bal = _ride_armed(tmp_path, monkeypatch)
+    p.ride_fire = False
+    p.handle({"slot": 9, "curve": ga.curve_of(mint), "raw": _curve_raw(10 ** 11, 84 * 10 ** 9)}, None)
+    r = [x for x in _rows(tmp_path, "garm") if x.get("mode") == "ride"][-1]
+    assert r.get("skip") == "ride measure only (GRAD_RIDE_FIRE=0)"
+    assert p.trades == 0 and not any(rt.sent or rt.bundles for rt in routes)
+    assert not _rows(tmp_path, "garm_trade")
+
+
 def test_ride_never_fires_from_shred_buys(tmp_path, monkeypatch):
     """12-17 Jerome: ride buys fire on the WS curve state only (shred fires on predicted buys gave 6002)."""
     p, http, routes, mint = _arm_split(tmp_path, monkeypatch)

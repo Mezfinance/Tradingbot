@@ -2,6 +2,10 @@
 
 Full dated status history of this repo, moved verbatim out of CLAUDE.md on 2026-11-28 to keep CLAUDE.md small. Newest entries first. Add detailed entries here; keep only a short summary in CLAUDE.md "Current state".
 
+## 2026-12-21 ~08:50 UTC grad sniper: ride measure only, tester armed
+
+Jerome (after fvcdP523 -0.78 SOL / -14.1% trail exit, 'feels like we're being targeted'): 'switch the main sniper to measure mode. Will that turn off the migration sniper?'. Code: the bundle tester fires only with --fire + GRAD_CREW_FIRE=1, so dropping --fire disarms both. grad_arm md5 cbd6a755 adds GRAD_RIDE_FIRE (default 1). With 0 a ride trigger still runs every gate (rts, top10, dust) and builds its tx, then is skipped 'ride measure only (GRAD_RIDE_FIRE=0)' (row kind garm mode ride, counter ride_measure_skip); no ride buy is sent and no trade counted. The tester stays armed; its 'keep the ride full-cap need' wallet reserve is off while the ride is measure-only. Start log line '[garm] RIDE MEASURE ONLY (GRAD_RIDE_FIRE=0) ...'; CREW banner shows 'full-cap need (off)'. Test test_ride_measure_only_keeps_fire_off_for_ride.
+
 ## 2026-12-21 ~08:45 UTC: bundle tester section on the Grad sniper tab (boxgrad md5 ccd05dd7)
 
 Jerome: "Update the dashboard so we have a view of bundle migration decisions, open trades, closed trades, exactly as per the current ride set up". Row shapes checked against grad_arm md5 3d0aa429:
