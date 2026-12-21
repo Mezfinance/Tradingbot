@@ -1389,3 +1389,35 @@ def test_ride_shred_ws_skips_ws_remainder_over_guard(tmp_path, monkeypatch):
     rows = [x for x in _rows(tmp_path, "garm") if x.get("mode") == "ride" and x.get("trigger") == "shred"]
     assert not rows and p.sn.get("ride_shred_ws_over") == 1
     assert (curve, "ride") not in p.fired
+
+
+def test_ride_shred_chain_same_slot_only(tmp_path, monkeypatch):
+    """12-21 post mortem (4RJF: three small buys in one slot took the curve under the cap, none alone): ride shred
+    buys in the SAME slot (newer than the WS state) chain; buys in other slots are each predicted on the WS state."""
+    p, curve, rt, rq = _ride_shred_ws_setup(tmp_path, monkeypatch, 4.6)
+    p.ride_shred, p.ride_shred_ws = True, False
+    p.on_curve(9, curve, _curve_raw(rt, rq))
+    _drain(p)
+    small = int(0.25e9)
+
+    def send(slot):
+        p.on_shred_msg(json.dumps({"k": "cb", "curve": curve, "kind": "sol", "a0": small, "s": slot, "n": 3,
+                                   "ms": 90.0, "w": time.time()}))
+        for t_q, ev in _drain(p):
+            p.handle(ev, t_q)
+
+    def fires():
+        return [x for x in _rows(tmp_path, "garm", wait=0.05) if x.get("mode") == "ride" and x.get("trigger") == "shred"]
+
+    for s in (10, 11, 12, 13):                    # one small buy per slot: never under the cap
+        send(s)
+    assert not fires()
+    seen = _rows(tmp_path, "garm_shred_seen", wait=0.05)
+    assert len(seen) == 4 and all(r["out"] == "no mode" and not r["chained"] for r in seen)
+    for _ in range(4):                            # four in slot 14: chained to the line -> one fire
+        send(14)
+    assert len(fires()) == 1
+    seen = _rows(tmp_path, "garm_shred_seen", wait=0.05)
+    assert any(r["chained"] and r["out"] == "ride" for r in seen)
+    p.ride_shred_chain = False                    # off = old behaviour (state per buy)
+    assert ga.decide(p.cstate[curve][1], {}, p.modes, 4.0, curve) is None

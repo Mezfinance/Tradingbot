@@ -634,6 +634,12 @@ class Arm(gp.GradProbe):
         self.ride_shred_ws = False       # GRAD_RIDE_SHRED_WS: shred signal, buy the whole LAST WS remainder (12-20)
         self.ride_shred_over_sol = 0.5   # GRAD_RIDE_SHRED_OVER_SOL: WS remainder may be at most cap + this
         self.shred_off = set()           # curves where a cap-sized shred buy bailed: WS fires only
+        # 12-21 Jerome post mortem (3 WS-only losses to 38nrHYJx after the shred re-arm): GRAD_RIDE_SHRED_CHAIN 1 =
+        # shred buys in the SAME slot, newer than the last WS state, are chained (a curve crossed by 2-3 small buys in
+        # one slot never fired: each was predicted alone on the WS state). Never across slots (12-17 chaining bug).
+        self.ride_shred_chain = True
+        self.slot_pred: dict[str, tuple] = {}    # curve -> (shred slot, curve predicted after that slot's buys)
+        self.seen_sol = 2.0              # GRAD_SHRED_SEEN_SOL: log every shred buy / touch at <= cap + this SOL left
         self.ride_open_wait_s = 0.0      # GRAD_RIDE_OPEN_WAIT_S: our buy left the curve open -> wait for completion
         self.rts = None                  # 12-19 grad_rts.Tracker (ride mode): live round_trip_share per curve
         self.ride_max_rts = 0.0          # GRAD_RIDE_MAX_RTS: 0 = log only; > 0 = skip ride fires with rts above it
@@ -923,6 +929,16 @@ class Arm(gp.GradProbe):
         c = st[1]
         if c["complete"]:
             return
+        base, chained = c, False
+        s_ = m.get("s")
+        chain_on = self.ride_shred_chain and "ride" in self.modes
+        if chain_on and isinstance(s_, int) and isinstance(st[0], int) and s_ > st[0]:
+            sp = self.slot_pred.get(curve)
+            if sp and sp[0] == s_ and sp[1].get("_ws_slot") == st[0]:
+                base, chained = sp[1], True
+        seen = self._seen_row(curve, c, m, t_q, "cb")
+        if seen is not None:
+            seen["chained"] = chained
         cost = gc.complete_cost(c, CURVE_FEE_BPS)
         if m["kind"] == "tok":
             covers = m["a0"] >= c["real_token"] and m["a1"] >= cost["lamports"]
@@ -932,7 +948,14 @@ class Arm(gp.GradProbe):
             # 12-17 (slotpos: the completing buy sat at block idx 228, the migration at 229 = one bundle, so the
             # race is likely lost before it starts): predict the curve after this buy and fire COMPLETE from shreds
             # as soon as the rest costs <= GRAD_COMPLETE_MAX_SOL, without waiting for the WS push.
-            c_new = predict_after_buy(c, m["kind"], m["a0"])
+            c_new = predict_after_buy(base, m["kind"], m["a0"])
+            if chain_on and isinstance(s_, int) and isinstance(st[0], int) and s_ > st[0]:
+                self.slot_pred[curve] = (s_, dict(c_new, _ws_slot=st[0]))
+            c_new.pop("_ws_slot", None)
+            if seen is not None:
+                seen["rem_after"] = round(gc.complete_cost(c_new, CURVE_FEE_BPS)["with_fee"] / 1e9, 4)
+                if chained:
+                    seen["rem_base"] = round(gc.complete_cost(base, CURVE_FEE_BPS)["with_fee"] / 1e9, 4)
             # ask for the PRE-buy remainder (partial_fill buys whatever is left) but cap the SOL at the predicted
             # post-buy cost + slip: if that buy didn't land before ours, ours costs more than the cap and fails.
             # 12-17 box: 2 of 2 shred completes sim 6002 TooMuchSolRequired with the node's curve 5.5-25 SOL from
@@ -941,6 +964,9 @@ class Arm(gp.GradProbe):
             # WS state ONLY (cstate is never overwritten by a prediction), so one buy must take the curve to the line.
             c_new["req_token"] = c["real_token"]
             mode = decide(c_new, self.fired, self.modes, self.complete_max_sol, curve, self.min_curve_sol)
+            if seen is not None:
+                seen["out"] = mode or ("fired key held" if any(k[0] == curve for k in self.fired) else "no mode")
+                self.write(seen)
             if mode not in ("complete", "ride"):
                 return
             if mode == "ride" and curve in self.shred_off:
@@ -971,11 +997,27 @@ class Arm(gp.GradProbe):
                 self.sn["ride_shred_skip"] = self.sn.get("ride_shred_skip", 0) + 1
                 return
             return self._shred_fire(mode, c_new, st, m, t0, t_q)
+        if seen is not None:
+            seen["out"] = "covers (race path)"
+            self.write(seen)
         self.sn["covers"] += 1
         c_pred = dict(c, complete=True, real_token=0, real_quote=c["real_quote"] + cost["lamports"])
         if decide(c_pred, self.fired, self.modes, self.complete_max_sol, curve, self.min_curve_sol) != "race":
             return
         return self._shred_fire("race", c_pred, st, m, t0, t_q)
+
+    def _seen_row(self, curve, c, m, t_q, k):
+        """12-21: one row per forwarded shred buy / CPI touch on a watched curve with <= cap + GRAD_SHRED_SEEN_SOL
+        left (WS state): which txs reached us and what the shred path decided (why a WS-only loss got no shred fire)."""
+        if self.seen_sol <= 0 or "ride" not in self.modes:
+            return None
+        rem = gc.complete_cost(c, CURVE_FEE_BPS)["with_fee"] / 1e9
+        if rem > self.complete_max_sol + self.seen_sol:
+            return None
+        return {"kind": "garm_shred_seen", "k": k, "curve": curve, "slot": m.get("s"), "pos": m.get("n"),
+                "ms": m.get("ms"), "buyer": m.get("user") or m.get("p"), "bkind": m.get("kind"), "a0": m.get("a0"),
+                "progs": m.get("progs"), "ws_slot": c and self.cstate.get(curve, (None,))[0],
+                "rem_ws": round(rem, 4), "t": round(t_q or self.clock(), 3)}
 
     def _on_touch(self, m, st, t0, t_q):
         """A router CPI tx lists a watched curve (amount unknown): log it; fire race if little is left (speculative:
@@ -987,6 +1029,10 @@ class Arm(gp.GradProbe):
                     "progs": m.get("progs")})
         del lst[:-5]
         c = st[1]
+        if not c["complete"]:
+            seen = self._seen_row(curve, c, m, t_q, "touch")
+            if seen is not None:
+                self.write(seen)
         if c["complete"] or "race" not in self.modes or (curve, "race_touch") in self.fired \
                 or (curve, "race") in self.fired:
             return
@@ -2568,6 +2614,8 @@ class Arm(gp.GradProbe):
         p.ride_shred_cap = _env("GRAD_RIDE_SHRED_CAP", 0, int) == 1
         p.ride_shred_ws = _env("GRAD_RIDE_SHRED_WS", 0, int) == 1
         p.ride_shred_over_sol = _env("GRAD_RIDE_SHRED_OVER_SOL", 0.5, float)
+        p.ride_shred_chain = _env("GRAD_RIDE_SHRED_CHAIN", 1, int) == 1
+        p.seen_sol = _env("GRAD_SHRED_SEEN_SOL", 2.0, float)
         p.ride_open_wait_s = _env("GRAD_RIDE_OPEN_WAIT_S", 0.0, float)
         p.ride_sell_max_s = _env("GRAD_RIDE_SELL_MAX_S", RIDE_SELL_MAX_S, float)
         p.ride_crank_max_s = _env("GRAD_RIDE_CRANK_MAX_S", RIDE_CRANK_MAX_S, float)
