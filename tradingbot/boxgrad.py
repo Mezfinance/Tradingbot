@@ -433,6 +433,42 @@ def _stats(ts: list[dict]) -> dict:
     return out
 
 
+MEASURE_SKIP = "ride measure only"
+RIDE_START = "[garm] RIDE: wait"                  # grad_arm's ride banner, printed once per start
+RIDE_MEASURE_LINE = "RIDE MEASURE ONLY"           # grad_arm cbd6a755: printed after it when GRAD_RIDE_FIRE=0
+
+
+def _is_measure_skip(skip) -> bool:
+    return str(skip or "").startswith(MEASURE_SKIP)
+
+
+def ride_mode(status: dict, log_tail: list) -> dict:
+    """12-21 (Jerome: the tab said ARMED while the ride was measure only): the ride's real state.
+    armed = --fire + CONFIRM=1 and GRAD_RIDE_FIRE not 0; measure = --fire + CONFIRM=1 with GRAD_RIDE_FIRE=0 (ride
+    triggers logged as 'ride measure only' skips, the bundle tester may still be armed); dry = no --fire / CONFIRM;
+    stopped = no grad_arm process. GRAD_RIDE_FIRE comes from the process env (gradship ships GRAD_*); when it is
+    not in the env, the newest start banner in the log tail decides (RIDE MEASURE ONLY right after it = measure)."""
+    procs = status.get("procs") or []
+    if not procs:
+        return {"mode": "stopped", "source": "procs"}
+    fire = any("--fire" in (p.get("cmd") or "") and (p.get("env") or {}).get("CONFIRM") == "1" for p in procs)
+    if not fire:
+        return {"mode": "dry", "source": "procs"}
+    vals = [(p.get("env") or {}).get("GRAD_RIDE_FIRE") for p in procs]
+    vals = [v for v in vals if v is not None]
+    if vals:
+        return {"mode": "measure" if all(str(v).strip() == "0" for v in vals) else "armed", "source": "env"}
+    start = meas = -1
+    for i, x in enumerate(log_tail):
+        if RIDE_START in x:
+            start = i
+        elif RIDE_MEASURE_LINE in x:
+            meas = i
+    if meas >= 0 and meas > start:
+        return {"mode": "measure", "source": "log"}
+    return {"mode": "armed", "source": "log" if start >= 0 else "default"}
+
+
 def feed(d: str, now: float | None = None, n_events: int = 150, log_lines: int = 200) -> dict:
     """Dashboard payload: trades joined with their ride_after / hold-after rows, stats overall / 24 h / by UTC day,
     recent triggers with skip reasons, the log tail and the shipper's heartbeat (processes, settings, wallet)."""
@@ -472,8 +508,12 @@ def feed(d: str, now: float | None = None, n_events: int = 150, log_lines: int =
     trig = [e for e in ev if e.get("kind") == "garm"]
     t24 = [e for e in trig if (_ts(e) or 0) >= now - 86400]
     skips: dict = {}
+    measured: list = []
     for e in t24:
         if e.get("skip"):
+            if _is_measure_skip(e["skip"]):              # 12-21 GRAD_RIDE_FIRE=0: a measure decision, not a miss
+                measured.append(e)
+                continue
             s = str(e["skip"]).split(" (")[0][:60]
             skips[s] = skips.get(s, 0) + 1
     # 12-18 live section: what the sniper did per curve in the last 24 h (joined with the live curves / completions)
@@ -483,7 +523,10 @@ def feed(d: str, now: float | None = None, n_events: int = 150, log_lines: int =
         if not c:
             continue
         b = by_curve.setdefault(c, {"fired": [], "skip": None, "ts": None})
-        if e.get("skip"):
+        if e.get("skip") and _is_measure_skip(e["skip"]):
+            b["measured"] = True                         # would have fired; ride is measure only
+            b["skip"] = None
+        elif e.get("skip"):
             b["skip"] = str(e["skip"])[:80]
         elif e.get("mode") and e["mode"] not in b["fired"]:
             b["fired"].append(e["mode"])
@@ -492,7 +535,7 @@ def feed(d: str, now: float | None = None, n_events: int = 150, log_lines: int =
         if t.get("curve") and (t["ts"] or 0) >= now - 86400:
             b = by_curve.setdefault(t["curve"], {"fired": [], "skip": None, "ts": t["ts"]})
             b.update(trade_net_sol=t["net_sol"], trade_net_pct=t["net_pct"], trade_exit=t["exit"], bag=t["bag"])
-    log, crew_log = [], []
+    log, crew_log, tail = [], [], []
     try:
         with open(os.path.join(d, "log.txt"), "rb") as fh:
             size = fh.seek(0, os.SEEK_END)
@@ -503,11 +546,15 @@ def feed(d: str, now: float | None = None, n_events: int = 150, log_lines: int =
     except OSError:
         pass
     last = m.get("last_seen")
+    ride = ride_mode(m.get("status") or {}, tail)
     return {"built_ts": now, "last_seen": last, "age_s": (now - last) if last else None,
             "rx": m.get("rx", {}), "status": m.get("status") or {},
             "trades": out[-200:], "n_trades": len(out),
             "stats": {"all": _stats(out), "last_24h": _stats([t for t in out if (t["ts"] or 0) >= now - 86400])},
             "days": [{"day": k, **_stats(v)} for k, v in sorted(days.items())],
+            "ride_mode": ride, "measured_24h": len(measured),
+            "measured": [{k: e.get(k) for k in ("mint", "curve", "trigger", "rem_sol")} | {"ts": _ts(e)}
+                         for e in measured[-50:]],
             "triggers_24h": len(t24), "skips_24h": sorted(skips.items(), key=lambda kv: -kv[1])[:10],
             "events": [{k: e.get(k) for k in ("kind", "mode", "trigger", "mint", "curve", "skip", "rem_sol",
                                                "curve_max_cost", "error")} | {"ts": _ts(e)} for e in ev[-n_events:]],
