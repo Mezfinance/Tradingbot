@@ -376,3 +376,20 @@ def test_rugsign_check_case(tmp_path, capsys, monkeypatch):
              "--sims", "20", "--check", str(d / "ride.jsonl")])
     out = capsys.readouterr().out
     assert "CHECK CASE: MINTX" in out and "check case at this cap" in out and ("BLOCK" in out or " pass" in out)
+
+
+def test_trails(tmp_path, capsys):
+    path = [(0, 1.0), (2, 1.2), (4, 1.05), (6, 1.3)]
+    assert gf._exit_walk(path, 1.0, 30, 15, 10, 2) == (2, "trail")
+    assert gf._exit_walk(path, 1.0, 30, 15, 0, 2) == (3, "hold")
+    rng = random.Random(17)
+    d = tmp_path / "gf"
+    d.mkdir()
+    with open(d / "pools.jsonl", "w") as fh:
+        for i in range(200):
+            fh.write(json.dumps(synth_pool(i, rng, i % 2 == 0)) + "\n")
+    gf.main(["trails", "--dir", str(d), "--caps", "4", "--rts", "1", "--hold", "30", "--sl", "15", "--sl-delay", "2",
+             "--trail-list", "5,10,0", "--top10-also", "0.01"])
+    out = capsys.readouterr().out
+    assert "TRAILS" in out and "no top10 gate" in out and "top10 < 0.01" in out
+    assert "fill NEXT read" in out

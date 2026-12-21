@@ -1230,6 +1230,114 @@ def cmd_exits(a) -> None:
               "(next hold / SL / TP) also pass.\n" % (npass, len(cells), len(sel)))
 
 
+def _exit_walk(path, S, hold, sl, trail, sl_delay):
+    """exit_rule (TP off) returning (index of the read that trips, kind) or (index of the last read <= hold, 'hold')."""
+    peak, last = None, None
+    for i, (t, v) in enumerate(path):
+        if t > hold:
+            break
+        last = i
+        if sl and t >= sl_delay and v <= S * (1 - sl / 100.0):
+            return i, "sl"
+        if trail and peak is not None and peak > S and v <= peak * (1 - trail / 100.0):
+            return i, "trail"
+        peak = v if peak is None else max(peak, v)
+    return last, "hold"
+
+
+def cmd_trails(a) -> None:
+    """12-21 Jerome: 'the trail replay is the leading candidate and since we have no live justification for 10%, if
+    there's a better backtested number we go with that' (live trail 10 cut FCjH at +2% / 4VNF at +6.9%, both ~+31-35%
+    at +30 s). The live COMPLETE ride set at --caps (no-big, rts <= --rts), hold --hold, SL --sl from --sl-delay s,
+    TP off, trailing width swept over --trail-list; costs = pool fee + --fixed. Two fills: AT the read that trips
+    (as exits) and at the NEXT read (live sells after the read). Second block with the top-10 holder gate."""
+    raw = [p for p in latest_rows(read_jsonl(os.path.join(a.dir, "pools.jsonl"))).values() if p.get("trades")]
+    raw.sort(key=lambda p: p["mig_bt"])
+    if not raw:
+        print("no pools")
+        return
+    widths = [float(x) for x in a.trail_list.split(",")]
+    H = a.hold
+    mid_bt = raw[len(raw) // 2]["mig_bt"]
+    days = max((raw[-1]["mig_bt"] - raw[0]["mig_bt"]) / 86400, 1e-9)
+    print("TRAILS: COMPLETE ride, no-big class, round_trip_share <= %.2f, hold %d s, SL %s from +%g s, TP off, pool fee "
+          "%g bps, fixed %.4f SOL. %d pools over %.1f d; half = before / after %s UTC." % (
+              a.rts, H, "off" if not a.sl else "%g" % a.sl, a.sl_delay, a.fee_bps, a.fixed, len(raw), days,
+              time.strftime("%m-%d %H:%M", time.gmtime(mid_bt))))
+    print("  Reads = opening reserves + the pool's first ~100 txs + marks. 'at read' fills at the read that trips "
+          "(optimistic in a fast drop); 'next read' fills at the read after it (closer to live, which sells after "
+          "seeing the read). 'cut' = trail exits where holding to +%d s would have paid more.\n" % H)
+    gates = [0.0] + ([a.top10_also] if a.top10_also > 0 else [])
+    for cap in [float(x) for x in a.caps.split(",")]:
+        for g in gates:
+            sel = []
+            for p in raw:
+                if not (p.get("marks") or {}).get(str(H)):
+                    continue
+                w = window_rows(p, cap, a)
+                if w is None or w[1][1]["big_c"] >= a.big_sol:
+                    continue
+                r = w[0].get("round_trip_share")
+                if r is None or r > a.rts:
+                    continue
+                if g > 0 and w[0].get("top10") is not None and w[0]["top10"] >= g:
+                    continue
+                S = w[1][0]
+                path = ride_path(p, S, a.fee_bps)
+                if path:
+                    sel.append((p, S, path))
+            n1 = sum(1 for p, _S, _x in sel if p["mig_bt"] < mid_bt)
+            print("== CAP %.1f SOL%s: n %d (h1 %d / h2 %d, %.1f/day)" % (
+                cap, ", top10 < %g" % g if g else ", no top10 gate", len(sel), n1, len(sel) - n1, len(sel) / days))
+            if len(sel) < 5:
+                print("   too few trades\n")
+                continue
+            print("   %-6s | %-58s | %-30s | exits sl/trail/hold  cut" % (
+                "trail", "fill AT read: mean  med   win   SOL/tr   h1 / h2", "fill NEXT read: mean  h1 / h2"))
+            rows = []
+            for tr in widths:
+                pct, nxt, sol, h1, h2, n1x, n2x, kinds, cut = [], [], [], [], [], [], [], {}, 0
+                for p, S, path in sel:
+                    i, kind = _exit_walk(path, S, H, a.sl, tr, a.sl_delay)
+                    if i is None:
+                        continue
+                    v = path[i][1]
+                    vn = path[i + 1][1] if kind != "hold" and i + 1 < len(path) else v
+                    pc, pn = (v - S - a.fixed) / S * 100, (vn - S - a.fixed) / S * 100
+                    early = p["mig_bt"] < mid_bt
+                    pct.append(pc)
+                    nxt.append(pn)
+                    sol.append(v - S - a.fixed)
+                    (h1 if early else h2).append(pc)
+                    (n1x if early else n2x).append(pn)
+                    kinds[kind] = kinds.get(kind, 0) + 1
+                    if kind == "trail":
+                        j, _k = _exit_walk(path, S, H, a.sl, 0, a.sl_delay)
+                        cut += j is not None and path[j][1] > v
+                if not h1 or not h2:
+                    continue
+                m1, m2 = statistics.mean(h1), statistics.mean(h2)
+                c = {"tr": tr, "mean": statistics.mean(pct), "med": statistics.median(pct),
+                     "win": 100 * sum(1 for x in pct if x > 0) / len(pct), "sol": statistics.mean(sol), "h1": m1,
+                     "h2": m2, "nmean": statistics.mean(nxt), "n1": statistics.mean(n1x), "n2": statistics.mean(n2x)}
+                rows.append(c)
+                print("   %-6s | %+6.1f%% %+6.1f%% %3.0f%% %+.4f  %+6.1f / %+6.1f %s | %+6.1f%%  %+6.1f / %+6.1f %s"
+                      " | %3d / %3d / %3d   %3d" % (
+                          "off" if not tr else "%g" % tr, c["mean"], c["med"], c["win"], c["sol"], m1, m2,
+                          "PASS" if min(m1, m2) > 0 else "    ", c["nmean"], c["n1"], c["n2"],
+                          "PASS" if min(c["n1"], c["n2"]) > 0 else "    ", kinds.get("sl", 0), kinds.get("trail", 0),
+                          kinds.get("hold", 0), cut))
+            ok = [c for c in rows if min(c["h1"], c["h2"]) > 0 and min(c["n1"], c["n2"]) > 0]
+            if ok:
+                b = max(ok, key=lambda c: min(c["n1"], c["n2"]))
+                print("   best by worse half (next-read fill, both fills positive both halves): trail %s (mean %+.1f%%,"
+                      " next read %+.1f%%, h1 %+.1f / h2 %+.1f)" % ("off" if not b["tr"] else "%g" % b["tr"],
+                                                                     b["mean"], b["nmean"], b["n1"], b["n2"]))
+            else:
+                print("   no width positive in both halves under both fills")
+            print()
+
+
 def sl_delay_table(sel, a, mid_bt, days, sls) -> None:
     """12-19 Jerome: AspeYeNt (-32.9%) and 3is7YNTe (-17.9%) hit SL 15 on the first reads after the migration and then
     pumped (+44% at +60 s). Same hold / trail (--delay-at), SL x 'SL armed only from t >= D s after the migration'."""
@@ -1945,7 +2053,7 @@ def cmd_rugsign(a) -> None:
 
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("cmd", choices=("events", "fetch", "report", "windows", "sizing", "exits", "slgap", "drawdown", "names", "copycat", "rugsign"))
+    ap.add_argument("cmd", choices=("events", "fetch", "report", "windows", "sizing", "exits", "slgap", "drawdown", "names", "copycat", "rugsign", "trails"))
     ap.add_argument("--dir", default="gradfilter")
     ap.add_argument("--days", type=float, default=10.0)
     ap.add_argument("--authority", help="pump withdraw authority (default: read from pump Global byte 113)")
@@ -1988,6 +2096,8 @@ def main(argv=None):
     ap.add_argument("--delay-at", default="30/10", help="exits: HOLD/TRAIL for the SL delay table")
     ap.add_argument("--ref-sl", type=float, default=20.0, help="exits: SL for the hold x TP matrix")
     ap.add_argument("--top", type=int, default=15)
+    ap.add_argument("--trail-list", default="5,7.5,10,12.5,15,20,25,0", help="trails: trailing widths %% (0 = off)")
+    ap.add_argument("--top10-also", type=float, default=0.5, help="trails: second block with the top-10 gate (0 = no)")
     ap.add_argument("--tp", type=float, default=0.0, help="drawdown: take profit %% (0 = off)")
     ap.add_argument("--trail", type=float, default=0.0, help="drawdown: trailing stop %% off the peak (0 = off)")
     ap.add_argument("--reserve", type=float, default=0.05, help="drawdown: SOL kept for fees / rent beside the buy")
@@ -2007,7 +2117,7 @@ def main(argv=None):
     a = ap.parse_args(argv)
     {"events": cmd_events, "fetch": cmd_fetch, "report": cmd_report, "windows": cmd_windows, "sizing": cmd_sizing,
      "exits": cmd_exits, "slgap": cmd_slgap, "drawdown": cmd_drawdown, "names": cmd_names, "copycat": cmd_copycat,
-     "rugsign": cmd_rugsign}[a.cmd](a)
+     "rugsign": cmd_rugsign, "trails": cmd_trails}[a.cmd](a)
 
 
 if __name__ == "__main__":

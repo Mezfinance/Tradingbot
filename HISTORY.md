@@ -2,6 +2,12 @@
 
 Full dated status history of this repo, moved verbatim out of CLAUDE.md on 2026-11-28 to keep CLAUDE.md small. Newest entries first. Add detailed entries here; keep only a short summary in CLAUDE.md "Current state".
 
+## 2026-12-21 ~04:10 UTC: trail width replay for the ride sniper
+
+Jerome (via coordinator, 12-21 03:57 UTC): "the trail replay is the leading candidate and since we have no live justification for 10%, if there's a better backtested number we go with that". Live trail 10 cut FCjH (+2% exit, +35% at +30 s) and 4VNF (+6.9% exit, +31% at +30 s).
+
+Built `research/gradfilter/gradfilter.py trails` (md5 9413b280): same set as the 12-19 sldelay study (COMPLETE ride at --caps, no >= 5 SOL buy in the migration slot, round_trip_share <= --rts 0.30), live rule hold 30 s, SL 15 from +2 s, TP off, trailing width over `--trail-list` 5,7.5,10,12.5,15,20,25,0; costs = pool fee 125 bps + fixed 0.004 SOL. Per width: n, mean, median, win %, SOL/trade, h1 / h2 mean (split at the median migration time), the same mean / halves with the trail and SL filled at the NEXT read (live sells after seeing the read), exits by kind, and 'cut' = trail exits where holding to +30 s paid more. A second block repeats it with the top-10 holder gate (`--top10-also` 0.5, live GRAD_RIDE_MAX_TOP10). Pick line = best worse half under the next-read fill, among widths positive in both halves under both fills. Caveat: after the pool's first ~100 txs only the marks (5/10/15/20/30 s) are read, so a tight trail on a busy pool trips later in the replay than live. Results pending (box).
+
 ## 2026-12-20 ~06:55 UTC: top-10 holder gate for the ride sniper
 
 Jerome after a -58% rug at cap 3.2 (5cZZfU7Y: 1.5 h old quiet curve, 10 holders, one wallet 77%): gradfilter `rugsign --caps 3.2 --check grad-ride.jsonl` on 146 live-rule rides (no-big, rts <= 0.30, hold 30, SL 15, trail 10): all +6.1% mean / +5.5% med, 9 rugs, +21.9 SOL. Rugs vs rest medians: top10 0.76 vs 0.40, top1 0.75 vs 0.17, holders 5 vs 132. Gate top10 >= 0.5: skip 71 (8 of 9 rugs), skipped -10.7 SOL, +3.27 SOL/day live, kept +15.9% mean, halves +5.02 / +5.68 SOL, shuffle p 0.000, BLOCKs the rug; pick-on-h2 (top10 >= 0.5) scored on h1 +5.02. top10 >= 0.3 is h2 negative. act25 <= 6 second (+0.73 SOL/d, p 0.011, halves +). Holder minimums, tx counts, tr_60, jump size: halves disagree. Jerome: 'that's exactly my intuition on top holders'.
