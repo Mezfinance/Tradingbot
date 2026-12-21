@@ -1381,7 +1381,79 @@ def _ride_one(p, cap, a, g10, feats=True, rts_gate=True):
             if k in rf:
                 f[k] = rf[k]
         f["rem_sol"] = S / (1 + a.fee_bps / 1e4)
+        if getattr(a, "clust", False):
+            f.update(cluster_feats(p, cap))
     return S, v - S - a.fixed, f
+
+
+CLUST_KEYS = ["cl_slot_n", "cl_slot_n_xl", "cl_slot_share", "cl_slot_share_xl", "cl_size_n", "cl_size_share",
+              "cl_sol_n", "cl_mid_n", "cl_mid_share", "xfer_n", "xfer_sold_share", "xfer_sold_sol", "neg_top_n"]
+
+
+def cluster_feats(p: dict, cap: float, top: int = 60, tol: float = 0.03) -> dict:
+    """12-21 Jerome after 6vSin (about 19 top-60 curve holders, 0.25-0.54% of supply each, all sold in one slot 5 s
+    after the migration) and 7Fbis (19.2 of the 24.8 SOL dumped came from wallets with NO curve buy): wallet-cluster
+    and transfer signs at the ride entry, from the curve trades only (free). Top-`top` holders by net curve tokens.
+    cl_slot_n = most top holders whose FIRST curve buy sits in one slot (_xl = launch slot left out), cl_slot_share =
+    supply held by top holders sharing a first-buy slot with another top holder; cl_size_n / _share = biggest group
+    of top holders with bags within `tol` of each other; cl_sol_n = most top holders whose first buy was the same SOL
+    (0.001); cl_mid_n / _share = top holders holding 0.2-1% each; xfer_* = wallets that SOLD more curve tokens than
+    they bought (tokens came by transfer) and what they sold; neg_top_n = such wallets that sold >= 0.2% of supply.
+    Holders that got tokens by transfer and never traded the curve are invisible here (needs chain reads)."""
+    tr = p["trades"]
+    out = {k: None for k in CLUST_KEYS}
+    if not tr or not p.get("reached_start"):
+        return out
+    cut = next((i for i, r in enumerate(tr) if REAL_END - real_sol_from_ata(r[5]) <= cap), None)
+    if cut is None:
+        return out
+    reach = REAL_END - real_sol_from_ata(tr[cut][5]) > 0.005
+    pre = tr[:cut + 1] if reach else tr[:cut]
+    if not pre:
+        return out
+    hold, first, bought, sold_tok, sold_sol = {}, {}, {}, {}, {}
+    for r in pre:
+        w = r[2]
+        hold[w] = hold.get(w, 0.0) + r[4]
+        if r[3] > 0:
+            bought[w] = bought.get(w, 0.0) + r[4]
+            if w not in first:
+                first[w] = (r[1], round(r[3], 3))
+        elif r[3] < 0:
+            sold_tok[w] = sold_tok.get(w, 0.0) - r[4]
+            sold_sol[w] = sold_sol.get(w, 0.0) - r[3]
+    s0 = pre[0][1]
+    tops = sorted(((v, w) for w, v in hold.items() if v > 1.0), reverse=True)[:top]
+    by_slot, by_sol = {}, {}
+    for v, w in tops:
+        if w in first:
+            by_slot.setdefault(first[w][0], []).append(v)
+            by_sol.setdefault(first[w][1], []).append(v)
+    grp = list(by_slot.items())
+    out["cl_slot_n"] = max((len(g) for _, g in grp), default=0)
+    out["cl_slot_n_xl"] = max((len(g) for sl, g in grp if sl != s0), default=0)
+    out["cl_slot_share"] = sum(sum(g) for _, g in grp if len(g) >= 2) / SUPPLY
+    out["cl_slot_share_xl"] = sum(sum(g) for sl, g in grp if len(g) >= 2 and sl != s0) / SUPPLY
+    out["cl_sol_n"] = max((len(g) for sol, g in by_sol.items() if sol > 0), default=0)
+    vs = sorted(v for v, _ in tops)
+    best_n, best_s, j = 0, 0.0, 0
+    for i in range(len(vs)):
+        while vs[i] > vs[j] * (1 + tol):
+            j += 1
+        n = i - j + 1
+        if n > best_n:
+            best_n, best_s = n, sum(vs[j:i + 1])
+    out["cl_size_n"] = best_n
+    out["cl_size_share"] = best_s / SUPPLY
+    mid = [v for v, _ in tops if 0.002 * SUPPLY <= v <= 0.01 * SUPPLY]
+    out["cl_mid_n"] = len(mid)
+    out["cl_mid_share"] = sum(mid) / SUPPLY
+    xf = [w for w, t in sold_tok.items() if t > bought.get(w, 0.0) + 1.0]
+    out["xfer_n"] = len(xf)
+    out["xfer_sold_share"] = sum(sold_tok[w] - bought.get(w, 0.0) for w in xf) / SUPPLY
+    out["xfer_sold_sol"] = sum(sold_sol[w] for w in xf)
+    out["neg_top_n"] = sum(1 for w in xf if sold_tok[w] - bought.get(w, 0.0) >= 0.002 * SUPPLY)
+    return out
 
 
 def _filt_rules(rows, keys, qs=(0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9)):
@@ -1408,6 +1480,49 @@ def _skip(f, rule):
     if not isinstance(x, (int, float)):
         return False                          # missing = kept (as the live top10 gate)
     return x <= c if side == "<=" else x >= c
+
+
+def cmd_clusters(a) -> None:
+    """12-21 Jerome ('do the study first', 'both of them'): wallet-cluster and transfer-holder skip gates on the live
+    ride set. Prints how the cluster / transfer features sit in winners vs losers and on the check mints, then runs
+    the `filters` machinery on these features only (in-sample both-halves list, pick on one half scored on the other,
+    shuffled-outcome control); bar = total SOL. Size-up block off."""
+    a.clust = True
+    a.filt_keys = CLUST_KEYS
+    raw = [p for p in latest_rows(read_jsonl(os.path.join(a.dir, "pools.jsonl"))).values() if p.get("trades")]
+    raw.sort(key=lambda p: p["mig_bt"])
+    cap = float(a.caps.split(",")[0])
+    rows = []
+    for p in raw:
+        r = _ride_one(p, cap, a, a.max_top10)
+        if r is not None:
+            rows.append((p, r[0], r[1], r[2]))
+    print("CLUSTERS: %d ride trades at cap %.1f from %d pools (features from curve trades only; holders that got "
+          "tokens by transfer and never traded the curve are NOT seen)" % (len(rows), cap, len(raw)))
+    if rows:
+        win = [r for r in rows if r[2] > 0]
+        los = [r for r in rows if r[2] <= 0]
+        big = [r for r in rows if r[2] / r[1] <= -0.25]
+        print("   %-18s %10s %10s %10s %10s" % ("feature (median)", "all", "winners", "losers", "loss<=-25%"))
+        for k in CLUST_KEYS:
+            def md(rr):
+                xs = [r[3][k] for r in rr if isinstance(r[3].get(k), (int, float))]
+                return "%10.4g" % statistics.median(xs) if xs else "       n/a"
+            print("   %-18s %s %s %s %s" % (k, md(rows), md(win), md(los), md(big)))
+        print("   n: all %d, winners %d, losers %d, loss <= -25%% %d" % (len(rows), len(win), len(los), len(big)))
+    chk = [m.strip() for m in (a.check_mints or "").split(",") if m.strip()]
+    for m in chk:
+        hit = [p for p in raw if (p.get("mint") or "").startswith(m)]
+        if not hit:
+            print("   check %s: not in the study data (live trade after the fetch window)" % m)
+            continue
+        p = hit[0]
+        cf = cluster_feats(p, cap)
+        r = _ride_one(p, cap, a, a.max_top10)
+        print("   check %s: %s | %s" % (m, "ride net %+.3f SOL" % r[1] if r else "not in the ride set",
+                                         ", ".join("%s %.4g" % (k, v) for k, v in cf.items() if v is not None)))
+    a.size_caps = ""
+    cmd_filters(a)
 
 
 def cmd_rtssweep(a) -> None:
@@ -1522,6 +1637,8 @@ def cmd_filters(a) -> None:
     print(summ(rows, "all"))
     keys = [k for k in FEATS + FILT_EXTRA if k not in ("round_trip_share",) and k not in ("mayhem", "cashback")]
     keys += ["mayhem", "cashback"]
+    if getattr(a, "filt_keys", None):
+        keys = list(a.filt_keys)
 
     # 1) every rule on the whole set (cuts from the whole set): in-sample view, kept only if both halves gain
     rules = _filt_rules(rows, keys)
@@ -2589,7 +2706,7 @@ def cmd_speed(a) -> None:
 
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("cmd", choices=("events", "fetch", "report", "windows", "sizing", "exits", "slgap", "drawdown", "names", "copycat", "rugsign", "completer", "speed", "trails", "filters", "rtssweep"))
+    ap.add_argument("cmd", choices=("events", "fetch", "report", "windows", "sizing", "exits", "slgap", "drawdown", "names", "copycat", "rugsign", "completer", "speed", "trails", "filters", "rtssweep", "clusters"))
     ap.add_argument("--dir", default="gradfilter")
     ap.add_argument("--days", type=float, default=10.0)
     ap.add_argument("--authority", help="pump withdraw authority (default: read from pump Global byte 113)")
@@ -2665,11 +2782,12 @@ def main(argv=None):
     ap.add_argument("--bands", default="0.25-0.30,0.30-0.35,0.35-0.40,0.30-0.40,0.40-0.50,0.50-1",
                     help="rtssweep: rts bands shown on their own (lo < rts <= hi)")
     ap.add_argument("--rts-dump", type=float, default=0.40, help="rtssweep: list every trade with --rts < rts <= this")
+    ap.add_argument("--check-mints", default="7Fbis2Px,6vSin", help="clusters: mint prefixes printed as check cases")
     a = ap.parse_args(argv)
     {"events": cmd_events, "fetch": cmd_fetch, "report": cmd_report, "windows": cmd_windows, "sizing": cmd_sizing,
      "exits": cmd_exits, "slgap": cmd_slgap, "drawdown": cmd_drawdown, "names": cmd_names, "copycat": cmd_copycat,
      "rugsign": cmd_rugsign, "completer": cmd_completer, "speed": cmd_speed, "trails": cmd_trails,
-     "filters": cmd_filters, "rtssweep": cmd_rtssweep}[a.cmd](a)
+     "filters": cmd_filters, "rtssweep": cmd_rtssweep, "clusters": cmd_clusters}[a.cmd](a)
 
 
 if __name__ == "__main__":

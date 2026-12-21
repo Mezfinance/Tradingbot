@@ -464,3 +464,27 @@ def test_rtssweep(tmp_path, capsys):
     out = capsys.readouterr().out
     assert "RTS SWEEP" in out and "== cap 6.0" in out and "== cap 4.0" in out
     assert "rts unknown" in out and "bands on their own" in out
+
+
+def test_clusters(tmp_path, capsys):
+    rng = random.Random(31)
+    d = tmp_path / "gf"
+    d.mkdir()
+    with open(d / "pools.jsonl", "w") as fh:
+        for i in range(240):
+            fh.write(json.dumps(synth_pool(i, rng, i % 2 == 0)) + "\n")
+    gf.main(["clusters", "--dir", str(d), "--caps", "6", "--hold", "30", "--sl", "15", "--sl-delay", "2",
+             "--trail", "15", "--max-top10", "0.5", "--rts", "1", "--filt-sims", "20"])
+    out = capsys.readouterr().out
+    assert "CLUSTERS:" in out
+
+
+def test_cluster_feats():
+    # 3 holders first-buying in the same slot with equal bags, 1 transfer seller
+    ata0 = 793_100_000.0
+    p = {"reached_start": True, "trades": [
+        [0, 10, 0, 1.0, 5e6, ata0], [1, 11, 1, 1.0, 5e6, ata0], [1, 11, 2, 1.0, 5e6, ata0], [1, 11, 3, 1.0, 5e6, ata0],
+        [2, 12, 4, -0.5, -3e6, ata0], [3, 13, 5, 80.0, 1e8, 1e6]]}
+    f = gf.cluster_feats(p, 6.0)
+    assert f["cl_slot_n_xl"] == 3 and f["cl_size_n"] >= 4 and f["xfer_n"] == 1
+    assert abs(f["xfer_sold_share"] - 0.003) < 1e-9 and f["neg_top_n"] == 1

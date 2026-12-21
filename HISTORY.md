@@ -2,6 +2,10 @@
 
 Full dated status history of this repo, moved verbatim out of CLAUDE.md on 2026-11-28 to keep CLAUDE.md small. Newest entries first. Add detailed entries here; keep only a short summary in CLAUDE.md "Current state".
 
+## 2026-12-21 ~06:30 UTC: wallet-cluster and transfer-holder gates (study first)
+
+Jerome pasted gradsellers for the two live SL losses (6vSin -2.60 SOL: ~19 curve holders ranked #1-#57, 0.25-0.54% of supply each, all sold in slot +23 (~5 s); 7Fbis -2.42 SOL: 19.22 of the 24.82 SOL sold in the dump came from NOT ON CURVE wallets, 735Wdbc 15.19 SOL) and asked for a study of both gates before any live build. gradfilter md5 abe7aa68: `cluster_feats(p, cap)` (free, curve trades before the ride entry, top 60 holders by net curve tokens): cl_slot_n / _xl, cl_slot_share / _xl, cl_size_n / _share (bags within 3%), cl_sol_n, cl_mid_n / _share (0.2-1% each), xfer_n / xfer_sold_share / xfer_sold_sol / neg_top_n (wallets that sold more curve tokens than they bought). `clusters` = feature medians all / winners / losers / loss <= -25%, check mints (--check-mints 7Fbis2Px,6vSin; likely after the fetch window), then `cmd_filters` on CLUST_KEYS only (a.filt_keys; size-up off). Holders that got tokens by transfer and never sold on the curve are invisible without chain reads (mint transfer history, credits to be agreed with Jerome). Results pending.
+
 ## 2026-12-21 ~05:45 UTC: rts max re-sweep with the top10 gate on
 
 Jerome (via coordinator): "Top 10 holders <50% I'm confident with, but I don't think we've retested the rts numbers with Top 10 included? There are a few RTS 0.3-0.4 that we've missed on our filter but there may be no great reason that we're filtering them." Live at the time: cap 6, trail 15, TP off, SL 15 from +2 s, hold 30, top10 < 0.5, no-big, rts <= 0.30.
