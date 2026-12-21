@@ -1586,6 +1586,98 @@ def cmd_rtssweep(a) -> None:
                 print("     %.3f  %5.2f  %+6.1f%%  h%d" % (r[2], r[0] / (1 + a.fee_bps / 1e4), r[1] / r[0] * 100, r[3] + 1))
 
 
+def reach_class(p: dict, cap: float):
+    """12-21 Jerome after DOGEMAS (4 buys at idx 185-188 took the curve from ~14 SOL left to complete in ONE slot, the
+    migration next at idx 189): window_rows enters after the first trade with <= cap left, even when that state only
+    existed INSIDE a slot that also completed the curve. A WS push shows the curve at the end of a slot, so such a
+    state is never visible live. Returns (entry slot, completion slot, gap slots, completion in the migration slot,
+    trades from entry to completion, SOL left at the end of the entry slot) or None."""
+    tr = p["trades"]
+    i = next((k for k, r in enumerate(tr) if REAL_END - real_sol_from_ata(r[5]) <= cap), None)
+    if i is None:
+        return None
+    k = next((j for j in range(i, len(tr)) if REAL_END - real_sol_from_ata(tr[j][5]) <= 0.005), None)
+    s_e = tr[i][1]
+    s_c = tr[k][1] if k is not None else p.get("mig_slot")
+    if s_c is None:
+        return None
+    last = max(j for j in range(i, len(tr)) if tr[j][1] == s_e)
+    end_left = REAL_END - real_sol_from_ata(tr[last][5])
+    return s_e, s_c, s_c - s_e, s_c == p.get("mig_slot"), (k - i if k is not None else None), end_left
+
+
+def cmd_reach(a) -> None:
+    """12-21 Jerome: 'so is this a pool that the study counts as a winner? If so, our winner numbers could be
+    inflated.' Live ride set per cap (no-big, rts <= --rts, top10 < --max-top10, live exit, next-read fill) split by
+    how far the entry state sat from the completing trade: SAME SLOT (only visible inside the slot = unreachable from
+    a WS push), and of those the ones whose completion shares the migration slot (bundle-like); gap 1 slot; 2-5;
+    > 5. Then the base stats with the same-slot trades left out."""
+    raw = [p for p in latest_rows(read_jsonl(os.path.join(a.dir, "pools.jsonl"))).values() if p.get("trades")]
+    raw.sort(key=lambda p: p["mig_bt"])
+    if not raw:
+        print("no pools")
+        return
+    evs = {r["pool"] for r in read_jsonl(os.path.join(a.dir, "events.jsonl")) if is_real(r, a)}
+    scale = max(len(evs) / len(raw), 1.0) if evs else 1.0
+    days = max((raw[-1]["mig_bt"] - raw[0]["mig_bt"]) / 86400, 1e-9)
+    mid_bt = raw[len(raw) // 2]["mig_bt"]
+    g10 = a.max_top10
+    print("REACH: live ride set, no-big, rts <= %.2f, top10 < %s, hold %d s, SL %s from +%g s, trail %s, TP %s, fill at "
+          "the %s read, pool fee %g bps, fixed %.4f SOL. %d pools over %.1f d (x%.2f to live); half = before / after "
+          "%s UTC." % (a.rts, g10 or "off", a.hold, a.sl or "off", a.sl_delay, a.trail or "off", a.tp or "off",
+                       "NEXT" if a.fill == "next" else "tripping", a.fee_bps, a.fixed, len(raw), days, scale,
+                       time.strftime("%m-%d %H:%M", time.gmtime(mid_bt))))
+    print("  gap = completion slot - slot of the first trade that left <= cap. gap 0 = that state only existed inside "
+          "the completing slot: a WS push (end of slot) never shows it.")
+    pc = lambda rr: [r[1] / r[0] * 100 for r in rr]
+
+    def summ(rr, label):
+        if not rr:
+            return "   %-26s n   0" % label
+        h = [[r for r in rr if r[2] == k] for k in (0, 1)]
+        m = lambda q: "%+6.1f%%" % statistics.mean(pc(q)) if q else "    n/a"
+        return ("   %-26s n %3d (%5.1f/d live)  mean %+6.1f%%  med %+6.1f%%  win %3.0f%%  SOL/tr %+.3f  SOL %+7.3f "
+                "(%+.2f/d live)  h1 %s SOL %+.3f | h2 %s SOL %+.3f" % (
+                    label, len(rr), len(rr) / days * scale, statistics.mean(pc(rr)), statistics.median(pc(rr)),
+                    100 * sum(1 for x in pc(rr) if x > 0) / len(rr), sum(r[1] for r in rr) / len(rr),
+                    sum(r[1] for r in rr), sum(r[1] for r in rr) / days * scale, m(h[0]), sum(r[1] for r in h[0]),
+                    m(h[1]), sum(r[1] for r in h[1])))
+    for cap in [float(c) for c in a.caps.split(",") if c.strip()]:
+        rows = []
+        for p in raw:
+            r = _ride_one(p, cap, a, g10, feats=False)
+            if r is None:
+                continue
+            c = reach_class(p, cap)
+            if c is None:
+                continue
+            rows.append((r[0], r[1], int(p["mig_bt"] >= mid_bt), c, p))
+        print("\n== cap %.1f SOL: %d trades" % (cap, len(rows)))
+        same = [r for r in rows if r[3][2] <= 0]
+        print(summ(rows, "ALL (study as run)"))
+        print(summ(same, "gap 0 SAME SLOT (unreach.)"))
+        print(summ([r for r in same if r[3][3]], "  of which comp in mig slot"))
+        print(summ([r for r in same if not r[3][3]], "  of which mig later"))
+        print(summ([r for r in rows if r[3][2] == 1], "gap 1 slot"))
+        print(summ([r for r in rows if 2 <= r[3][2] <= 5], "gap 2-5 slots"))
+        print(summ([r for r in rows if r[3][2] > 5], "gap > 5 slots"))
+        print(summ([r for r in rows if r[3][3]], "comp in mig slot (any gap)"))
+        keep = [r for r in rows if r[3][2] > 0]
+        print(summ(keep, "REACHABLE (gap >= 1)"))
+        print(summ([r for r in rows if r[3][2] > 1], "STRICT (gap >= 2)"))
+        if rows and keep:
+            d_mean = statistics.mean(pc(keep)) - statistics.mean(pc(rows))
+            d_sol = sum(r[1] for r in keep) - sum(r[1] for r in rows)
+            print("  same-slot left out: mean %+.1f pts, total SOL %+.3f (%+.2f/d live)" % (
+                d_mean, d_sol, d_sol / days * scale))
+        if same and a.reach_dump:
+            print("  gap-0 trades (pool, entry slot, trades to completion, SOL left at end of entry slot, net %%, mig slot?):")
+            for r in sorted(same, key=lambda r: -r[1]):
+                c = r[3]
+                print("     %s  %d  %s  %.3f  %+6.1f%%  %s" % (r[4]["pool"][:8], c[0], c[4], c[5],
+                                                            r[1] / r[0] * 100, "mig" if c[3] else "-"))
+
+
 def cmd_filters(a) -> None:
     """12-21 Jerome: 'this is a pretty crazy mean% per trade, comparable to Shortbook really. Could you think about any
     more filters we could apply to increase mean and overall SOL profitability?' On top of the live ride gate (cap,
@@ -2706,7 +2798,7 @@ def cmd_speed(a) -> None:
 
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("cmd", choices=("events", "fetch", "report", "windows", "sizing", "exits", "slgap", "drawdown", "names", "copycat", "rugsign", "completer", "speed", "trails", "filters", "rtssweep", "clusters"))
+    ap.add_argument("cmd", choices=("events", "fetch", "report", "windows", "sizing", "exits", "slgap", "drawdown", "names", "copycat", "rugsign", "completer", "speed", "trails", "filters", "rtssweep", "clusters", "reach"))
     ap.add_argument("--dir", default="gradfilter")
     ap.add_argument("--days", type=float, default=10.0)
     ap.add_argument("--authority", help="pump withdraw authority (default: read from pump Global byte 113)")
@@ -2782,12 +2874,13 @@ def main(argv=None):
     ap.add_argument("--bands", default="0.25-0.30,0.30-0.35,0.35-0.40,0.30-0.40,0.40-0.50,0.50-1",
                     help="rtssweep: rts bands shown on their own (lo < rts <= hi)")
     ap.add_argument("--rts-dump", type=float, default=0.40, help="rtssweep: list every trade with --rts < rts <= this")
+    ap.add_argument("--reach-dump", type=int, default=1, help="reach: list every same-slot (gap 0) trade (0 = off)")
     ap.add_argument("--check-mints", default="7Fbis2Px,6vSin", help="clusters: mint prefixes printed as check cases")
     a = ap.parse_args(argv)
     {"events": cmd_events, "fetch": cmd_fetch, "report": cmd_report, "windows": cmd_windows, "sizing": cmd_sizing,
      "exits": cmd_exits, "slgap": cmd_slgap, "drawdown": cmd_drawdown, "names": cmd_names, "copycat": cmd_copycat,
      "rugsign": cmd_rugsign, "completer": cmd_completer, "speed": cmd_speed, "trails": cmd_trails,
-     "filters": cmd_filters, "rtssweep": cmd_rtssweep, "clusters": cmd_clusters}[a.cmd](a)
+     "filters": cmd_filters, "rtssweep": cmd_rtssweep, "clusters": cmd_clusters, "reach": cmd_reach}[a.cmd](a)
 
 
 if __name__ == "__main__":

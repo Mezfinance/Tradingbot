@@ -488,3 +488,33 @@ def test_cluster_feats():
     f = gf.cluster_feats(p, 6.0)
     assert f["cl_slot_n_xl"] == 3 and f["cl_size_n"] >= 4 and f["xfer_n"] == 1
     assert abs(f["xfer_sold_share"] - 0.003) < 1e-9 and f["neg_top_n"] == 1
+
+
+def _ata_for_left(left):
+    # invert real_sol_from_ata: left = REAL_END - (K / (ata + ATA_TO_VT) - VQ0)
+    return gf.K / (gf.REAL_END - left + gf.VQ0) - gf.ATA_TO_VT
+
+
+def test_reach_class():
+    a14, a4, a0 = _ata_for_left(14.0), _ata_for_left(4.0), _ata_for_left(0.0)
+    # DOGEMAS shape: 14 left, then within slot 302 down to 4 left and complete, migration same slot
+    p = {"mig_slot": 302, "trades": [[0, 300, 0, 1.0, 1e6, a14], [1, 302, 1, 10.0, 1e7, a4], [1, 302, 2, 4.0, 1e6, a0]]}
+    c = gf.reach_class(p, 6.0)
+    assert c[2] == 0 and c[3] is True and c[4] == 1
+    # entry state visible at end of slot 301, completion at 304
+    p = {"mig_slot": 305, "trades": [[0, 300, 0, 1.0, 1e6, a14], [1, 301, 1, 10.0, 1e7, a4], [2, 304, 2, 4.0, 1e6, a0]]}
+    c = gf.reach_class(p, 6.0)
+    assert c[2] == 3 and c[3] is False and abs(c[5] - 4.0) < 1e-6
+
+
+def test_reach(tmp_path, capsys):
+    rng = random.Random(31)
+    d = tmp_path / "gf"
+    d.mkdir()
+    with open(d / "pools.jsonl", "w") as fh:
+        for i in range(240):
+            fh.write(json.dumps(synth_pool(i, rng, i % 2 == 0)) + "\n")
+    gf.main(["reach", "--dir", str(d), "--caps", "6,4", "--hold", "30", "--sl", "15", "--sl-delay", "2",
+             "--trail", "15", "--max-top10", "0.5", "--rts", "1"])
+    out = capsys.readouterr().out
+    assert "REACH:" in out and "REACHABLE (gap >= 1)" in out
