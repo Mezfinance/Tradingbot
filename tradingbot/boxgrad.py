@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import hmac
 import json
+import re
 import os
 import statistics
 import threading
@@ -27,6 +28,12 @@ from tradingbot import boxdip
 NAMES = ("rows", "log", "marks")   # marks = grad-marks.jsonl from box gradmarks.py (12-18)
 MAX_BODY = boxdip.MAX_BODY
 TRADE_KINDS = ("garm_trade", "garm_ride_after", "garm_ride_hold", "garm_ride_marks")
+# 12-21 bundle-migration tester (grad_arm GRAD_CREW*): decisions + paper rows kept whole in crew.jsonl (the slim
+# events file drops rts / top10 / pool reads); its trades are garm_trade rows with crew true, kept out of ride stats
+CREW_KINDS = ("garm_crew", "garm_crew_paper")
+CREW_KEEP = 3_000_000
+CREW_DROP = ("buyers", "crew_ledger", "send_results", "variants", "tp", "sell", "close")
+CREW_OPEN_S = 1800      # a logged crew BUY with no TRADE line after it counts as open this long (no timestamps in the log)
 EVENT_KEYS = ("kind", "mode", "trigger", "curve", "mint", "t", "slot", "skip", "armed", "rem_sol", "curve_max_cost",
               "need_sol", "fee_sol", "error", "shred_fired", "ms_after")
 EVENTS_KEEP = 4_000_000
@@ -47,7 +54,7 @@ def _append(d: str, name: str, raw: bytes, ident: str, now: float) -> None:
     if name == "log":
         boxdip._append(d, "log", raw, ident, now)       # log.txt in this dir, trimmed like the dip log
         return
-    trades, events = [], []
+    trades, events, crew = [], [], []
     for line in raw.decode("utf-8", "replace").splitlines():
         try:
             r = json.loads(line)
@@ -55,22 +62,29 @@ def _append(d: str, name: str, raw: bytes, ident: str, now: float) -> None:
             continue
         if not isinstance(r, dict):
             continue
-        if r.get("kind") in TRADE_KINDS:
+        if r.get("kind") in CREW_KINDS:
+            c = {k: v for k, v in r.items() if k not in CREW_DROP}
+            if isinstance(r.get("tp"), dict):
+                c["tp"] = {k: v for k, v in r["tp"].items() if k != "path"}
+            c["_rx"] = now
+            crew.append(json.dumps(c))
+        elif r.get("kind") in TRADE_KINDS:
             r["_rx"], r["_run"] = now, ident
             trades.append(json.dumps(r))
         else:
             e = {k: r[k] for k in EVENT_KEYS if k in r}
             e["_rx"] = now
             events.append(json.dumps(e))
-    for fn, rows in (("trades.jsonl", trades), ("events.jsonl", events)):
+    for fn, rows in (("trades.jsonl", trades), ("events.jsonl", events), ("crew.jsonl", crew)):
         if not rows:
             continue
         p = os.path.join(d, fn)
         with open(p, "a") as fh:
             fh.write("\n".join(rows) + "\n")
-        if fn == "events.jsonl" and os.path.getsize(p) > 2 * EVENTS_KEEP:
+        keep = {"events.jsonl": EVENTS_KEEP, "crew.jsonl": CREW_KEEP}.get(fn)
+        if keep and os.path.getsize(p) > 2 * keep:
             with open(p, "rb") as fh:
-                fh.seek(-EVENTS_KEEP, os.SEEK_END)
+                fh.seek(-keep, os.SEEK_END)
                 tail = fh.read()
             with open(p + ".tmp", "wb") as fh:
                 fh.write(tail[tail.find(b"\n") + 1:])
@@ -254,6 +268,8 @@ def _trade_view(r: dict, after: dict | None, hold: dict | None, marks: dict | No
     # 12-18: Net % against what the buy really cost (wallet SOL out minus token-account rent, the base the ride
     # stop loss uses); the max-cost cap can be far above it (8a9Uc9Qb: cap 0.764, cost 0.114 SOL)
     cost = r.get("cost_lam") / 1e9 if isinstance(r.get("cost_lam"), (int, float)) and r.get("cost_lam") > 0 else None
+    if r.get("crew") and buy is None:
+        buy = r.get("crew_sol")
     base = cost or buy
     v = {"ts": _ts(r), "mint": r.get("mint"), "curve": r.get("curve"), "pool": r.get("pool"), "mode": r.get("mode"),
          "ride": bool(r.get("ride")), "trigger": r.get("trigger"), "exit": r.get("exit"), "buy_sol": buy,
@@ -264,7 +280,10 @@ def _trade_view(r: dict, after: dict | None, hold: dict | None, marks: dict | No
          "sold_by": sell.get("sold_by"), "sell_slot": sell.get("sell_slot"), "sell_sig": sell.get("sell_sig"),
          "bag_left": r.get("bag_left"), "error": r.get("error"), "net_sol": net,
          "net_pct": round(100 * net / base, 2) if net is not None and base else None,
-         "crank_won": (r.get("crank") or {}).get("won"), "wallet_note": wallet_note}
+         "crank_won": (r.get("crank") or {}).get("won"), "wallet_note": wallet_note, "crew": bool(r.get("crew"))}
+    if r.get("crew"):
+        v.update({k: r.get(k) for k in CREW_TRADE_KEYS})
+        v["ledger_unread"] = r.get("crew_ledger_unread") or []
     if after:
         v.update(sell_after_mig_slots=after.get("sell_after_mig_slots"), big_buy_sol=after.get("big_buy_sol"),
                  mig_slot=after.get("mig_slot"))
@@ -280,6 +299,85 @@ def _trade_view(r: dict, after: dict | None, hold: dict | None, marks: dict | No
         v["marks_error"] = marks.get("error")
         v["mig_to_sell_s"] = marks.get("hold_s")
     return v
+
+
+CREW_TRADE_KEYS = ("slot", "landed_slot", "land_slots_after_mig", "pool_read_lag", "pool_in_sol", "rts", "top10",
+                   "buys_in_slot", "buy_sol_in_slot", "mig_payer", "crew_sol", "crew_net_sol", "landed_err")
+CREW_DEC_KEYS = ("t", "curve", "mint", "pool", "slot", "skip", "armed", "error", "buys_in_slot", "buy_sol_in_slot",
+                 "mig_payer", "mig_payer_bought", "watched", "rts", "top10", "rts_state", "pool_in_sol",
+                 "pool_read_lag", "pool_match", "wallet_sol", "crew_sol", "need_sol", "fee_sol")
+
+
+def _crew_skip_key(s) -> str:
+    return re.sub(r"[-+]?\d[\d.]*", "#", str(s).split(" (")[0].split(":")[0])[:60]   # 'rts # > ...' groups
+
+
+def crew_open_from_log(log: list[str]) -> list[dict]:
+    """Tester buys in flight: a '[garm] CREW <m8> MATCH ... -> BUY' log line with no '[garm] TRADE crew <m8>' line
+    after it (the trade row is only written once the bag is sold). Last such line per mint wins."""
+    opened: dict = {}
+    for i, line in enumerate(log):
+        mm = re.search(r"\[garm\] CREW (\w{1,8}) MATCH slot (\d+).*-> BUY ([\d.]+) SOL", line)
+        if mm:
+            o = {"m8": mm.group(1), "slot": int(mm.group(2)), "sol": float(mm.group(3)), "i": i}
+            for k, rx in (("buys_in_slot", r"curve buys (\d+)"), ("buy_sol_in_slot", r"curve buys \d+ \(([\d.]+) SOL"),
+                          ("rts", r"rts ([\d.]+)"), ("top10", r"top10 ([\d.]+)"),
+                          ("pool_in_sol", r"pool in ([+-][\d.]+) SOL"), ("pool_read_lag", r"read \+(\d+) slots")):
+                x = re.search(rx, line)
+                if x:
+                    o[k] = int(x.group(1)) if k in ("buys_in_slot", "pool_read_lag") else float(x.group(1))
+            opened[mm.group(1)] = o
+            continue
+        mm = re.search(r"\[garm\] (?:TRADE crew|CREW BAG LEFT) (\w{1,8})", line)
+        if mm and "TRADE crew" in line:
+            opened.pop(mm.group(1), None)
+    for o in opened.values():
+        o["phase"] = "selling" if any("[garm] CREW %s exit" % o["m8"] in x for x in log[o["i"]:]) else "holding"
+        o.pop("i", None)
+    return list(opened.values())
+
+
+def _crew_feed(d: str, trades: list[dict], log: list[str], status: dict, now: float, n_rows: int = 150) -> dict:
+    rows = boxdip._rows(os.path.join(d, "crew.jsonl"), max_bytes=CREW_KEEP)
+    dec = [r for r in rows if r.get("kind") == "garm_crew"]
+    paper = [r for r in rows if r.get("kind") == "garm_crew_paper"]
+    # decisions = every logged garm_crew row (skips) + every tester trade (the armed BUY row is written at the end)
+    decs = [{k: r.get(k) for k in CREW_DEC_KEYS} | {"ts": _ts(r), "decision": "skip" if r.get("skip") else
+             ("error" if r.get("error") else "match")} for r in dec]
+    for t in trades:
+        decs.append({k: t.get(k) for k in CREW_DEC_KEYS if k in t} | {
+            "ts": t["ts"], "decision": "BUY", "mint": t["mint"], "curve": t["curve"], "pool": t["pool"],
+            "net_sol": t["net_sol"], "bag": t["bag"]})
+    decs.sort(key=lambda x: x.get("ts") or 0)
+    d24 = [x for x in decs if (x.get("ts") or 0) >= now - 86400]
+    sk: dict = {}
+    for x in d24:
+        if x.get("skip"):
+            k = _crew_skip_key(x["skip"])
+            sk[k] = sk.get(k, 0) + 1
+    pv = []
+    for r in paper:
+        pv.append({"ts": _ts(r), "mint": r.get("mint"), "curve": r.get("curve"), "slot": r.get("slot"),
+                   "skip": r.get("skip"), "exit": r.get("exit"), "pct": r.get("paper_pct"),
+                   "net_sol": r.get("paper_net_sol"), "entry_slots_after_mig": r.get("entry_slots_after_mig"),
+                   "entry_quote_sol": r.get("entry_quote_sol"), "error": r.get("error")})
+    pn = [x["pct"] for x in pv if x.get("pct") is not None]
+    traded = {(t.get("mint") or "")[:8] for t in trades}
+    opn = [o for o in crew_open_from_log(log) if o["m8"] not in traded]
+    env = {}
+    for pr in (status.get("procs") or []):
+        env.update({k: v for k, v in (pr.get("env") or {}).items() if k.startswith("GRAD_CREW")})
+    return {"settings": env, "open": opn,
+            "trades": trades[-200:], "n_trades": len(trades),
+            "stats": {"all": _stats(trades), "last_24h": _stats([t for t in trades if (t["ts"] or 0) >= now - 86400])},
+            "decisions": decs[-n_rows:], "n_decisions": len(decs), "decisions_24h": len(d24),
+            "buys_24h": sum(1 for x in d24 if x["decision"] == "BUY"),
+            "skips_24h": sorted(sk.items(), key=lambda kv: -kv[1])[:12],
+            "paper": pv[-n_rows:], "paper_stats": {
+                "n": len(pn), "mean_pct": statistics.fmean(pn) if pn else None,
+                "median_pct": statistics.median(pn) if pn else None,
+                "win_pct": 100 * sum(p > 0 for p in pn) / len(pn) if pn else None,
+                "net_sol": round(sum(x["net_sol"] or 0 for x in pv), 6)}}
 
 
 def _stats(ts: list[dict]) -> dict:
@@ -364,6 +462,8 @@ def feed(d: str, now: float | None = None, n_events: int = 150, log_lines: int =
         out.append(_trade_view(r, afters.get(sig) if sig else afters.get("curve:" + (r.get("curve") or "")),
                                holds.get(sig) if sig else None, marks.get(sig) if sig else None))
     out.sort(key=lambda t: t["ts"] or 0)
+    crew_tr = [t for t in out if t.get("crew")]
+    out = [t for t in out if not t.get("crew")]          # ride totals stay ride-only (12-21 Jerome)
     days: dict = {}
     for t in out:
         if t["ts"]:
@@ -392,12 +492,14 @@ def feed(d: str, now: float | None = None, n_events: int = 150, log_lines: int =
         if t.get("curve") and (t["ts"] or 0) >= now - 86400:
             b = by_curve.setdefault(t["curve"], {"fired": [], "skip": None, "ts": t["ts"]})
             b.update(trade_net_sol=t["net_sol"], trade_net_pct=t["net_pct"], trade_exit=t["exit"], bag=t["bag"])
-    log = []
+    log, crew_log = [], []
     try:
         with open(os.path.join(d, "log.txt"), "rb") as fh:
             size = fh.seek(0, os.SEEK_END)
-            fh.seek(max(0, size - 200_000))
-            log = fh.read().decode("utf-8", "replace").splitlines()[-log_lines:]
+            fh.seek(max(0, size - 1_000_000))
+            tail = fh.read().decode("utf-8", "replace").splitlines()
+            log = tail[-log_lines:]
+            crew_log = [x for x in tail if "CREW" in x or "TRADE crew" in x]   # open tester bags (300 s hold)
     except OSError:
         pass
     last = m.get("last_seen")
@@ -409,4 +511,5 @@ def feed(d: str, now: float | None = None, n_events: int = 150, log_lines: int =
             "triggers_24h": len(t24), "skips_24h": sorted(skips.items(), key=lambda kv: -kv[1])[:10],
             "events": [{k: e.get(k) for k in ("kind", "mode", "trigger", "mint", "curve", "skip", "rem_sol",
                                                "curve_max_cost", "error")} | {"ts": _ts(e)} for e in ev[-n_events:]],
-            "by_curve": by_curve, "log": log}
+            "by_curve": by_curve, "log": log,
+            "crew": _crew_feed(d, crew_tr, crew_log, m.get("status") or {}, now)}

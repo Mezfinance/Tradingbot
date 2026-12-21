@@ -2,6 +2,15 @@
 
 Full dated status history of this repo, moved verbatim out of CLAUDE.md on 2026-11-28 to keep CLAUDE.md small. Newest entries first. Add detailed entries here; keep only a short summary in CLAUDE.md "Current state".
 
+## 2026-12-21 ~08:45 UTC: bundle tester section on the Grad sniper tab (boxgrad md5 ccd05dd7)
+
+Jerome: "Update the dashboard so we have a view of bundle migration decisions, open trades, closed trades, exactly as per the current ride set up". Row shapes checked against grad_arm md5 3d0aa429:
+- `garm_crew` rows are written only for skips / errors (incl. 'dry' matches); an armed BUY writes no row until the bag is sold, then the same rec becomes `garm_trade` with `crew: true` (ride false), P&L = crew ledger. `garm_crew_paper` = untraded matches priced at the same exit.
+- boxgrad: `garm_crew` / `garm_crew_paper` rows are kept whole in crew.jsonl (minus buyers / ledger / send results / tp path; trimmed at 3 MB); before this they were slimmed into events.jsonl, so decisions shipped before the supermeme deploy show only in Recent triggers. Tester trades (`crew` true) are taken OUT of the ride's stats, days and per-curve rows; `feed()['crew']` = settings (GRAD_CREW* env from the heartbeat), open, trades + stats, decisions (skips + one BUY row per trade), 24 h skip reasons (numbers folded: 'rts # > ...'), paper rows + stats.
+- Open tester trades come from the log (last 1 MB): a `[garm] CREW <m8> MATCH ... -> BUY` line with no `[garm] TRADE crew <m8>` line after it (phase 'selling' once `CREW <m8> exit` shows); the open table joins gradlive's live wallet bag by mint prefix for cost / value / P&L, and the top open-trade card is tagged 'bundle tester'.
+- dashboard: new card 'Bundled migrations' between the live card and the ride tiles (tiles, open, closed, decisions with a show-not-bundled toggle, skip reasons, paper); ride trades card renamed 'Ride trades'. Re-renders with every gradlive push.
+- Needs a supermeme deploy only (gradship already ships every row kind and the log). Tests: tests/test_boxgrad.py (3 new).
+
 ## 2026-12-21 ~08:25 UTC: grad_arm bundle tester on its own lock (md5 3d0aa429)
 
 Jerome (08:12 UTC, after c0e35b19 shared the ride's busy lock): 'yes, definitely, because if we fire at a bundle and it migrates, we may miss the opportunity to hit the migration'. Coordinator: the wallet must cover both (skip the tester if a ride fire would then lack its ~7.2 SOL), rework per-trade P&L as needed.

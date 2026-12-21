@@ -228,3 +228,59 @@ def test_trade_view_nobag_gain_is_wallet_move():
     assert st["no_bag_sol"] == 0.0
     v2 = boxgrad._trade_view({"kind": "garm_trade", "ride": True, "tokens": 0, "true_net_sol": -0.0005}, None, None)
     assert v2["net_sol"] == -0.0005 and v2["wallet_note"] is None
+
+
+def _crew_rows():
+    return [
+        {"kind": "garm_crew", "mode": "crew", "curve": "K1", "mint": "N1nnnnnnnn", "t": T0 + 10, "slot": 500,
+         "skip": "not bundled (no curve buy in the migration slot)", "buyers": ["w"] * 50},
+        {"kind": "garm_crew", "mode": "crew", "curve": "K2", "mint": "N2nnnnnnnn", "pool": "Q2", "t": T0 + 20,
+         "slot": 600, "buys_in_slot": 3, "rts": 0.5, "top10": 0.3, "skip": "rts 0.500 > 0.35"},
+        {"kind": "garm_trade", "crew": True, "ride": False, "mode": "crew", "curve": "K3", "mint": "N3nnnnnnnn",
+         "pool": "Q3", "t": T0 + 30, "slot": 700, "crew_sol": 0.5, "tokens": 99, "cost_lam": 500_000_000,
+         "landed_slot": 701, "land_slots_after_mig": 1, "pool_in_sol": 1.2, "rts": 0.2, "top10": 0.3,
+         "exit": "hold_end", "true_net_sol": 0.05, "crew_net_sol": 0.05, "crew_ledger": [{"what": "buy"}],
+         "sell": {"sold_by": "fanout"}, "variants": [{"sig": "CB3"}]},
+        {"kind": "garm_crew_paper", "curve": "K4", "mint": "N4nnnnnnnn", "t": T0 + 40, "skip": "dry", "paper_pct": 8.0,
+         "paper_net_sol": 0.04, "exit": "hold_end", "tp": {"path": [1, 2, 3], "hit": False}},
+    ]
+
+
+def test_crew_rows_get_their_own_section_and_stay_out_of_ride_totals(tmp_path, monkeypatch):
+    monkeypatch.setenv("TB_BOXDIP_TOKEN", "t0k")
+    d = str(tmp_path)
+    data = "".join(json.dumps(r) + "\n" for r in _rows() + _crew_rows())
+    assert _post(d, name="rows", ident="1-a", start=0, data=data)[0] == 200
+    crew = [json.loads(x) for x in open(os.path.join(d, "crew.jsonl"))]
+    assert [r["kind"] for r in crew] == ["garm_crew", "garm_crew", "garm_crew_paper"]
+    assert "buyers" not in crew[0] and crew[1]["rts"] == 0.5 and crew[2]["tp"] == {"hit": False}
+    log = ("[garm] CREW N5nnnnnn MATCH slot 900: curve buys 4 (12.34 SOL), rts 0.21 top10 0.33, pool in +1.20 SOL, "
+           "read +1 slots, crew - -> BUY 0.500 SOL\n"
+           "[garm] CREW N3nnnnnn MATCH slot 700: curve buys 3 (9.00 SOL), rts 0.2 top10 0.3, pool in +1.20 SOL, "
+           "read +1 slots, crew - -> BUY 0.500 SOL\n[garm] TRADE crew N3nnnnnn landed 701 exit hold_end net +0.0500 SOL\n")
+    assert _post(d, name="log", ident="1-a", start=0, data=log)[0] == 200
+    f = boxgrad.feed(d, now=T0 + 100)
+    assert f["n_trades"] == 3 and all(not t["crew"] for t in f["trades"])            # ride numbers unchanged
+    assert abs(f["stats"]["all"]["total_sol"] - 0.0295) < 1e-9
+    c = f["crew"]
+    assert c["n_trades"] == 1 and c["trades"][0]["net_pct"] == 10.0 and c["trades"][0]["rts"] == 0.2
+    assert c["stats"]["all"]["n"] == 1 and c["buys_24h"] == 1
+    assert [x["decision"] for x in c["decisions"]] == ["skip", "skip", "BUY"]
+    assert c["skips_24h"][0][1] == 1
+    assert c["paper"][0]["pct"] == 8.0 and c["paper_stats"]["n"] == 1
+    assert [o["m8"] for o in c["open"]] == ["N5nnnnnn"]                               # N3 closed by its TRADE line
+    o = c["open"][0]
+    assert o["phase"] == "holding" and o["rts"] == 0.21 and o["pool_read_lag"] == 1 and o["buys_in_slot"] == 4
+
+
+def test_crew_open_phase_and_dry_matches():
+    L = ["[garm] CREW AAAAAAAA MATCH slot 1: curve buys 2 (3.00 SOL), rts 0.1 top10 0.2, pool in +0.50 SOL, read +1 "
+         "slots, crew - -> BUY 0.500 SOL", "[garm] CREW AAAAAAAA exit hold_end: selling",
+         "[garm] CREW BBBBBBBB MATCH slot 2: curve buys 2 (3.00 SOL), rts None top10 None, pool in +0.00 SOL, read +1 "
+         "slots, crew - -> dry (GRAD_CREW_FIRE 0 or no --fire)"]
+    o = boxgrad.crew_open_from_log(L)
+    assert len(o) == 1 and o[0]["m8"] == "AAAAAAAA" and o[0]["phase"] == "selling"
+
+
+def test_page_has_the_crew_section():
+    assert 'id="bg-crew"' in dash.PAGE and "function renderGradCrew" in dash.PAGE and 'id="bg-cdec"' in dash.PAGE
