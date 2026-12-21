@@ -854,8 +854,15 @@ def window_rows(p: dict, X: float, a):
     i = next((k for k, r in enumerate(tr) if REAL_END - real_sol_from_ata(r[5]) <= X), None)
     if i is None:
         return None
+    if not getattr(a, "same_slot", False):
+        # 12-21 Jerome approved (reach1: 70 of 152 cap-6 rides entered on a state that only existed inside the
+        # completing slot): a WS push shows the curve at the END of a slot, so the entry is the last trade of the slot
+        # that first left <= X; if that slot completed the curve, it was never reachable. --same-slot = old entry.
+        s_i = tr[i][1]
+        while i + 1 < len(tr) and tr[i + 1][1] == s_i:
+            i += 1
     left = REAL_END - real_sol_from_ata(tr[i][5])
-    if left <= 0.005:                      # this trade jumped from > X to complete: never reachable at X
+    if left <= 0.005:                      # this trade (or its slot) jumped from > X to complete: never reachable at X
         return None
     f = features(p, X)
     if f is None:
@@ -1228,6 +1235,738 @@ def cmd_exits(a) -> None:
         npass = sum(1 for c in cells if c["worse"] > 0)
         print("   %d of %d cells positive in both halves. With n ~%d a pick is only robust if its NEIGHBOURS "
               "(next hold / SL / TP) also pass.\n" % (npass, len(cells), len(sel)))
+
+
+def _exit_walk(path, S, hold, sl, trail, sl_delay, tp=0.0):
+    """exit_rule returning (index of the read that trips, kind) or (index of the last read <= hold, 'hold')."""
+    peak, last = None, None
+    for i, (t, v) in enumerate(path):
+        if t > hold:
+            break
+        last = i
+        if sl and t >= sl_delay and v <= S * (1 - sl / 100.0):
+            return i, "sl"
+        if tp and v >= S * (1 + tp / 100.0):
+            return i, "tp"
+        if trail and peak is not None and peak > S and v <= peak * (1 - trail / 100.0):
+            return i, "trail"
+        peak = v if peak is None else max(peak, v)
+    return last, "hold"
+
+
+def cmd_trails(a) -> None:
+    """12-21 Jerome: 'the trail replay is the leading candidate and since we have no live justification for 10%, if
+    there's a better backtested number we go with that' (live trail 10 cut FCjH at +2% / 4VNF at +6.9%, both ~+31-35%
+    at +30 s). The live COMPLETE ride set at --caps (no-big, rts <= --rts), hold --hold, SL --sl from --sl-delay s,
+    TP off, trailing width swept over --trail-list; costs = pool fee + --fixed. Two fills: AT the read that trips
+    (as exits) and at the NEXT read (live sells after the read). Second block with the top-10 holder gate."""
+    raw = [p for p in latest_rows(read_jsonl(os.path.join(a.dir, "pools.jsonl"))).values() if p.get("trades")]
+    raw.sort(key=lambda p: p["mig_bt"])
+    if not raw:
+        print("no pools")
+        return
+    tp_mode = bool(a.tp_list)   # 12-21 Jerome: does a TP on top of the chosen trail (a.trail) cut mean / total?
+    widths = [float(x) for x in (a.tp_list if tp_mode else a.trail_list).split(",")]
+    sweep = "TP" if tp_mode else "trail"
+    H = a.hold
+    mid_bt = raw[len(raw) // 2]["mig_bt"]
+    days = max((raw[-1]["mig_bt"] - raw[0]["mig_bt"]) / 86400, 1e-9)
+    print("TRAILS: COMPLETE ride, no-big class, round_trip_share <= %.2f, hold %d s, SL %s from +%g s, %s, pool fee "
+          "%g bps, fixed %.4f SOL. %d pools over %.1f d; half = before / after %s UTC." % (
+              a.rts, H, "off" if not a.sl else "%g" % a.sl, a.sl_delay,
+              ("trail %s, TP swept" % ("off" if not a.trail else "%g" % a.trail)) if tp_mode else "TP off, trail swept",
+              a.fee_bps, a.fixed, len(raw), days,
+              time.strftime("%m-%d %H:%M", time.gmtime(mid_bt))))
+    print("  Reads = opening reserves + the pool's first ~100 txs + marks. 'at read' fills at the read that trips "
+          "(optimistic in a fast drop); 'next read' fills at the read after it (closer to live, which sells after "
+          "seeing the read). 'cut' = %s exits where the same rule without the %s paid more.\n" % (sweep, sweep))
+    gates = [0.0] + ([a.top10_also] if a.top10_also > 0 else [])
+    for cap in [float(x) for x in a.caps.split(",")]:
+        for g in gates:
+            sel = []
+            for p in raw:
+                if not (p.get("marks") or {}).get(str(H)):
+                    continue
+                w = window_rows(p, cap, a)
+                if w is None or w[1][1]["big_c"] >= a.big_sol:
+                    continue
+                r = w[0].get("round_trip_share")
+                if r is None or r > a.rts:
+                    continue
+                if g > 0 and w[0].get("top10") is not None and w[0]["top10"] >= g:
+                    continue
+                S = w[1][0]
+                path = ride_path(p, S, a.fee_bps)
+                if path:
+                    sel.append((p, S, path))
+            n1 = sum(1 for p, _S, _x in sel if p["mig_bt"] < mid_bt)
+            print("== CAP %.1f SOL%s: n %d (h1 %d / h2 %d, %.1f/day)" % (
+                cap, ", top10 < %g" % g if g else ", no top10 gate", len(sel), n1, len(sel) - n1, len(sel) / days))
+            if len(sel) < 5:
+                print("   too few trades\n")
+                continue
+            print("   %-6s | %-58s | %-30s | exits sl/tp/trail/hold  cut  SOL total" % (
+                sweep, "fill AT read: mean  med   win   SOL/tr   h1 / h2", "fill NEXT read: mean  h1 / h2"))
+            rows = []
+            for tr in widths:
+                pct, nxt, sol, h1, h2, n1x, n2x, kinds, cut = [], [], [], [], [], [], [], {}, 0
+                tp_v, tr_v = (tr, a.trail) if tp_mode else (0.0, tr)
+                for p, S, path in sel:
+                    i, kind = _exit_walk(path, S, H, a.sl, tr_v, a.sl_delay, tp_v)
+                    if i is None:
+                        continue
+                    v = path[i][1]
+                    vn = path[i + 1][1] if kind != "hold" and i + 1 < len(path) else v
+                    pc, pn = (v - S - a.fixed) / S * 100, (vn - S - a.fixed) / S * 100
+                    early = p["mig_bt"] < mid_bt
+                    pct.append(pc)
+                    nxt.append(pn)
+                    sol.append(v - S - a.fixed)
+                    (h1 if early else h2).append(pc)
+                    (n1x if early else n2x).append(pn)
+                    kinds[kind] = kinds.get(kind, 0) + 1
+                    if kind == ("tp" if tp_mode else "trail"):
+                        j, _k = (_exit_walk(path, S, H, a.sl, tr_v, a.sl_delay, 0) if tp_mode
+                                 else _exit_walk(path, S, H, a.sl, 0, a.sl_delay))
+                        cut += j is not None and path[j][1] > v
+                if not h1 or not h2:
+                    continue
+                m1, m2 = statistics.mean(h1), statistics.mean(h2)
+                c = {"tr": tr, "mean": statistics.mean(pct), "med": statistics.median(pct),
+                     "win": 100 * sum(1 for x in pct if x > 0) / len(pct), "sol": statistics.mean(sol), "h1": m1,
+                     "h2": m2, "nmean": statistics.mean(nxt), "n1": statistics.mean(n1x), "n2": statistics.mean(n2x),
+                     "tot": sum(sol)}
+                rows.append(c)
+                print("   %-6s | %+6.1f%% %+6.1f%% %3.0f%% %+.4f  %+6.1f / %+6.1f %s | %+6.1f%%  %+6.1f / %+6.1f %s"
+                      " | %3d / %3d / %3d / %3d  %3d  %+.3f" % (
+                          "off" if not tr else "%g" % tr, c["mean"], c["med"], c["win"], c["sol"], m1, m2,
+                          "PASS" if min(m1, m2) > 0 else "    ", c["nmean"], c["n1"], c["n2"],
+                          "PASS" if min(c["n1"], c["n2"]) > 0 else "    ", kinds.get("sl", 0), kinds.get("tp", 0),
+                          kinds.get("trail", 0), kinds.get("hold", 0), cut, c["tot"]))
+            ok = [c for c in rows if min(c["h1"], c["h2"]) > 0 and min(c["n1"], c["n2"]) > 0]
+            if ok:
+                b = max(ok, key=lambda c: min(c["n1"], c["n2"]))
+                print("   best by worse half (next-read fill, both fills positive both halves): " + sweep + " %s (mean %+.1f%%,"
+                      " next read %+.1f%%, h1 %+.1f / h2 %+.1f)" % ("off" if not b["tr"] else "%g" % b["tr"],
+                                                                     b["mean"], b["nmean"], b["n1"], b["n2"]))
+            else:
+                print("   no width positive in both halves under both fills")
+            print()
+
+
+FILT_EXTRA = ["act10", "act25", "act100", "jump_sol", "jump_from", "gap_prev_s", "win_s", "rem_sol"]
+
+
+def _ride_one(p, cap, a, g10, feats=True, rts_gate=True):
+    """One live ride trade at `cap`: (S, net SOL at the next-read fill, features) or None. Gates = live: marks at the
+    hold, no-big, rts <= a.rts, top10 < g10 (None kept). Exit = hold / SL from sl_delay / trail / TP via _exit_walk."""
+    if not (p.get("marks") or {}).get(str(a.hold)):
+        return None
+    w = window_rows(p, cap, a)
+    if w is None or w[1][1]["big_c"] >= a.big_sol:
+        return None
+    r = w[0].get("round_trip_share")
+    if rts_gate and (r is None or r > a.rts):
+        return None
+    if g10 > 0 and w[0].get("top10") is not None and w[0]["top10"] >= g10:
+        return None
+    S = w[1][0]
+    path = ride_path(p, S, a.fee_bps)
+    if not path:
+        return None
+    i, kind = _exit_walk(path, S, a.hold, a.sl, a.trail, a.sl_delay, a.tp)
+    if i is None:
+        return None
+    v = path[i][1]
+    if a.fill == "next" and kind != "hold" and i + 1 < len(path):
+        v = path[i + 1][1]
+    f = {"round_trip_share": r}
+    if feats:
+        f = dict(w[0])
+        rf = rug_feats(p, cap, a.watch) or {}
+        for k in FILT_EXTRA:
+            if k in rf:
+                f[k] = rf[k]
+        f["rem_sol"] = S / (1 + a.fee_bps / 1e4)
+        if getattr(a, "clust", False):
+            f.update(cluster_feats(p, cap))
+    return S, v - S - a.fixed, f
+
+
+CLUST_KEYS = ["cl_slot_n", "cl_slot_n_xl", "cl_slot_share", "cl_slot_share_xl", "cl_size_n", "cl_size_share",
+              "cl_sol_n", "cl_mid_n", "cl_mid_share", "xfer_n", "xfer_sold_share", "xfer_sold_sol", "neg_top_n"]
+
+
+def cluster_feats(p: dict, cap: float, top: int = 60, tol: float = 0.03) -> dict:
+    """12-21 Jerome after 6vSin (about 19 top-60 curve holders, 0.25-0.54% of supply each, all sold in one slot 5 s
+    after the migration) and 7Fbis (19.2 of the 24.8 SOL dumped came from wallets with NO curve buy): wallet-cluster
+    and transfer signs at the ride entry, from the curve trades only (free). Top-`top` holders by net curve tokens.
+    cl_slot_n = most top holders whose FIRST curve buy sits in one slot (_xl = launch slot left out), cl_slot_share =
+    supply held by top holders sharing a first-buy slot with another top holder; cl_size_n / _share = biggest group
+    of top holders with bags within `tol` of each other; cl_sol_n = most top holders whose first buy was the same SOL
+    (0.001); cl_mid_n / _share = top holders holding 0.2-1% each; xfer_* = wallets that SOLD more curve tokens than
+    they bought (tokens came by transfer) and what they sold; neg_top_n = such wallets that sold >= 0.2% of supply.
+    Holders that got tokens by transfer and never traded the curve are invisible here (needs chain reads)."""
+    tr = p["trades"]
+    out = {k: None for k in CLUST_KEYS}
+    if not tr or not p.get("reached_start"):
+        return out
+    cut = next((i for i, r in enumerate(tr) if REAL_END - real_sol_from_ata(r[5]) <= cap), None)
+    if cut is None:
+        return out
+    reach = REAL_END - real_sol_from_ata(tr[cut][5]) > 0.005
+    pre = tr[:cut + 1] if reach else tr[:cut]
+    if not pre:
+        return out
+    hold, first, bought, sold_tok, sold_sol = {}, {}, {}, {}, {}
+    for r in pre:
+        w = r[2]
+        hold[w] = hold.get(w, 0.0) + r[4]
+        if r[3] > 0:
+            bought[w] = bought.get(w, 0.0) + r[4]
+            if w not in first:
+                first[w] = (r[1], round(r[3], 3))
+        elif r[3] < 0:
+            sold_tok[w] = sold_tok.get(w, 0.0) - r[4]
+            sold_sol[w] = sold_sol.get(w, 0.0) - r[3]
+    s0 = pre[0][1]
+    tops = sorted(((v, w) for w, v in hold.items() if v > 1.0), reverse=True)[:top]
+    by_slot, by_sol = {}, {}
+    for v, w in tops:
+        if w in first:
+            by_slot.setdefault(first[w][0], []).append(v)
+            by_sol.setdefault(first[w][1], []).append(v)
+    grp = list(by_slot.items())
+    out["cl_slot_n"] = max((len(g) for _, g in grp), default=0)
+    out["cl_slot_n_xl"] = max((len(g) for sl, g in grp if sl != s0), default=0)
+    out["cl_slot_share"] = sum(sum(g) for _, g in grp if len(g) >= 2) / SUPPLY
+    out["cl_slot_share_xl"] = sum(sum(g) for sl, g in grp if len(g) >= 2 and sl != s0) / SUPPLY
+    out["cl_sol_n"] = max((len(g) for sol, g in by_sol.items() if sol > 0), default=0)
+    vs = sorted(v for v, _ in tops)
+    best_n, best_s, j = 0, 0.0, 0
+    for i in range(len(vs)):
+        while vs[i] > vs[j] * (1 + tol):
+            j += 1
+        n = i - j + 1
+        if n > best_n:
+            best_n, best_s = n, sum(vs[j:i + 1])
+    out["cl_size_n"] = best_n
+    out["cl_size_share"] = best_s / SUPPLY
+    mid = [v for v, _ in tops if 0.002 * SUPPLY <= v <= 0.01 * SUPPLY]
+    out["cl_mid_n"] = len(mid)
+    out["cl_mid_share"] = sum(mid) / SUPPLY
+    xf = [w for w, t in sold_tok.items() if t > bought.get(w, 0.0) + 1.0]
+    out["xfer_n"] = len(xf)
+    out["xfer_sold_share"] = sum(sold_tok[w] - bought.get(w, 0.0) for w in xf) / SUPPLY
+    out["xfer_sold_sol"] = sum(sold_sol[w] for w in xf)
+    out["neg_top_n"] = sum(1 for w in xf if sold_tok[w] - bought.get(w, 0.0) >= 0.002 * SUPPLY)
+    return out
+
+
+def _filt_rules(rows, keys, qs=(0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9)):
+    """Skip rules 'f <= c' (low tail) and 'f >= c' (high tail), cuts at the quantiles of `rows`."""
+    out = []
+    for k in keys:
+        xs = sorted(r[3][k] for r in rows if isinstance(r[3].get(k), (int, float)))
+        if len(xs) < 10 or xs[0] == xs[-1]:
+            continue
+        seen = set()
+        for q in qs:
+            c = xs[min(int(q * len(xs)), len(xs) - 1)]
+            for side in ("<=", ">="):
+                if (side, c) in seen:
+                    continue
+                seen.add((side, c))
+                out.append((k, side, c))
+    return out
+
+
+def _skip(f, rule):
+    k, side, c = rule
+    x = f.get(k)
+    if not isinstance(x, (int, float)):
+        return False                          # missing = kept (as the live top10 gate)
+    return x <= c if side == "<=" else x >= c
+
+
+def cmd_clusters(a) -> None:
+    """12-21 Jerome ('do the study first', 'both of them'): wallet-cluster and transfer-holder skip gates on the live
+    ride set. Prints how the cluster / transfer features sit in winners vs losers and on the check mints, then runs
+    the `filters` machinery on these features only (in-sample both-halves list, pick on one half scored on the other,
+    shuffled-outcome control); bar = total SOL. Size-up block off."""
+    a.clust = True
+    a.filt_keys = CLUST_KEYS
+    raw = [p for p in latest_rows(read_jsonl(os.path.join(a.dir, "pools.jsonl"))).values() if p.get("trades")]
+    raw.sort(key=lambda p: p["mig_bt"])
+    cap = float(a.caps.split(",")[0])
+    rows = []
+    for p in raw:
+        r = _ride_one(p, cap, a, a.max_top10)
+        if r is not None:
+            rows.append((p, r[0], r[1], r[2]))
+    print("CLUSTERS: %d ride trades at cap %.1f from %d pools (features from curve trades only; holders that got "
+          "tokens by transfer and never traded the curve are NOT seen)" % (len(rows), cap, len(raw)))
+    if rows:
+        win = [r for r in rows if r[2] > 0]
+        los = [r for r in rows if r[2] <= 0]
+        big = [r for r in rows if r[2] / r[1] <= -0.25]
+        print("   %-18s %10s %10s %10s %10s" % ("feature (median)", "all", "winners", "losers", "loss<=-25%"))
+        for k in CLUST_KEYS:
+            def md(rr):
+                xs = [r[3][k] for r in rr if isinstance(r[3].get(k), (int, float))]
+                return "%10.4g" % statistics.median(xs) if xs else "       n/a"
+            print("   %-18s %s %s %s %s" % (k, md(rows), md(win), md(los), md(big)))
+        print("   n: all %d, winners %d, losers %d, loss <= -25%% %d" % (len(rows), len(win), len(los), len(big)))
+    chk = [m.strip() for m in (a.check_mints or "").split(",") if m.strip()]
+    for m in chk:
+        hit = [p for p in raw if (p.get("mint") or "").startswith(m)]
+        if not hit:
+            print("   check %s: not in the study data (live trade after the fetch window)" % m)
+            continue
+        p = hit[0]
+        cf = cluster_feats(p, cap)
+        r = _ride_one(p, cap, a, a.max_top10)
+        print("   check %s: %s | %s" % (m, "ride net %+.3f SOL" % r[1] if r else "not in the ride set",
+                                         ", ".join("%s %.4g" % (k, v) for k, v in cf.items() if v is not None)))
+    a.size_caps = ""
+    cmd_filters(a)
+
+
+def cmd_rtssweep(a) -> None:
+    """12-21 Jerome: 'Top 10 holders <50% I'm confident with, but I don't think we've retested the rts numbers with
+    Top 10 included? There are a few RTS 0.3-0.4 that we've missed on our filter.' Live ride set per cap (no-big,
+    top10 < --max-top10 with None kept, live exit, next-read fill) with NO rts gate, then: rts <= X for every X in
+    --rts-list (1 = off, rts unknown still skipped as live), each rts band in --bands on its own, and rts unknown."""
+    raw = [p for p in latest_rows(read_jsonl(os.path.join(a.dir, "pools.jsonl"))).values() if p.get("trades")]
+    raw.sort(key=lambda p: p["mig_bt"])
+    if not raw:
+        print("no pools")
+        return
+    evs = {r["pool"] for r in read_jsonl(os.path.join(a.dir, "events.jsonl")) if is_real(r, a)}
+    scale = max(len(evs) / len(raw), 1.0) if evs else 1.0
+    days = max((raw[-1]["mig_bt"] - raw[0]["mig_bt"]) / 86400, 1e-9)
+    mid_bt = raw[len(raw) // 2]["mig_bt"]
+    g10 = a.max_top10
+    xs = [float(x) for x in a.rts_list.split(",") if x.strip()]
+    bands = []
+    for b in a.bands.split(","):
+        if "-" in b:
+            lo, hi = b.split("-")
+            bands.append((float(lo), float(hi)))
+    print("RTS SWEEP: no-big, top10 < %s (unknown kept), hold %d s, SL %s from +%g s, trail %s, TP %s, fill at the %s "
+          "read, pool fee %g bps, fixed %.4f SOL. %d pools over %.1f d (x%.2f to live); half = before / after %s UTC." % (
+              g10 or "off", a.hold, a.sl or "off", a.sl_delay, a.trail or "off", a.tp or "off",
+              "NEXT" if a.fill == "next" else "tripping", a.fee_bps, a.fixed, len(raw), days, scale,
+              time.strftime("%m-%d %H:%M", time.gmtime(mid_bt))))
+    pc = lambda rr: [r[1] / r[0] * 100 for r in rr]
+
+    def summ(rr, label):
+        if not rr:
+            return "   %-22s n   0" % label
+        h = [[r for r in rr if r[3] == k] for k in (0, 1)]
+        m = lambda q: "%+6.1f%%" % statistics.mean(pc(q)) if q else "    n/a"
+        return ("   %-22s n %3d (%5.1f/d live)  mean %+6.1f%%  med %+6.1f%%  win %3.0f%%  SOL/tr %+.3f  SOL %+7.3f "
+                "(%+.2f/d live)  h1 %s SOL %+.3f | h2 %s SOL %+.3f" % (
+                    label, len(rr), len(rr) / days * scale, statistics.mean(pc(rr)), statistics.median(pc(rr)),
+                    100 * sum(1 for x in pc(rr) if x > 0) / len(rr), sum(r[1] for r in rr) / len(rr),
+                    sum(r[1] for r in rr), sum(r[1] for r in rr) / days * scale, m(h[0]), sum(r[1] for r in h[0]),
+                    m(h[1]), sum(r[1] for r in h[1])))
+    for cap in [float(c) for c in a.caps.split(",") if c.strip()]:
+        rows = []
+        for p in raw:
+            r = _ride_one(p, cap, a, g10, feats=False, rts_gate=False)
+            if r is not None:
+                rows.append((r[0], r[1], r[2].get("round_trip_share"), int(p["mig_bt"] >= mid_bt)))
+        known = [r for r in rows if r[2] is not None]
+        print("\n== cap %.1f SOL: %d trades before the rts gate (%d rts known, %d unknown)" % (
+            cap, len(rows), len(known), len(rows) - len(known)))
+        print("  rts <= X (unknown skipped, as live):")
+        for x in xs:
+            print(summ([r for r in known if r[2] <= x], "off" if x >= 1 else "rts <= %.2f" % x))
+        print("  bands on their own:")
+        for lo, hi in bands:
+            print(summ([r for r in known if lo < r[2] <= hi], "%.2f < rts <= %.2f" % (lo, hi)))
+        print(summ([r for r in rows if r[2] is None], "rts unknown"))
+        if known and a.rts_dump:
+            print("  trades with %.2f < rts <= %.2f (rts, rem SOL, net %%, half):" % (a.rts, a.rts_dump))
+            for r in sorted((r for r in known if a.rts < r[2] <= a.rts_dump), key=lambda r: r[2]):
+                print("     %.3f  %5.2f  %+6.1f%%  h%d" % (r[2], r[0] / (1 + a.fee_bps / 1e4), r[1] / r[0] * 100, r[3] + 1))
+
+
+def reach_class(p: dict, cap: float):
+    """12-21 Jerome after DOGEMAS (4 buys at idx 185-188 took the curve from ~14 SOL left to complete in ONE slot, the
+    migration next at idx 189): window_rows enters after the first trade with <= cap left, even when that state only
+    existed INSIDE a slot that also completed the curve. A WS push shows the curve at the end of a slot, so such a
+    state is never visible live. Returns (entry slot, completion slot, gap slots, completion in the migration slot,
+    trades from entry to completion, SOL left at the end of the entry slot) or None."""
+    tr = p["trades"]
+    i = next((k for k, r in enumerate(tr) if REAL_END - real_sol_from_ata(r[5]) <= cap), None)
+    if i is None:
+        return None
+    k = next((j for j in range(i, len(tr)) if REAL_END - real_sol_from_ata(tr[j][5]) <= 0.005), None)
+    s_e = tr[i][1]
+    s_c = tr[k][1] if k is not None else p.get("mig_slot")
+    if s_c is None:
+        return None
+    last = max(j for j in range(i, len(tr)) if tr[j][1] == s_e)
+    end_left = REAL_END - real_sol_from_ata(tr[last][5])
+    return s_e, s_c, s_c - s_e, s_c == p.get("mig_slot"), (k - i if k is not None else None), end_left
+
+
+def cmd_reach(a) -> None:
+    """12-21 Jerome: 'so is this a pool that the study counts as a winner? If so, our winner numbers could be
+    inflated.' Live ride set per cap (no-big, rts <= --rts, top10 < --max-top10, live exit, next-read fill) split by
+    how far the entry state sat from the completing trade: SAME SLOT (only visible inside the slot = unreachable from
+    a WS push), and of those the ones whose completion shares the migration slot (bundle-like); gap 1 slot; 2-5;
+    > 5. Then the base stats with the same-slot trades left out. Always runs on the OLD entry (it is the check of it)."""
+    a.same_slot = True
+    raw = [p for p in latest_rows(read_jsonl(os.path.join(a.dir, "pools.jsonl"))).values() if p.get("trades")]
+    raw.sort(key=lambda p: p["mig_bt"])
+    if not raw:
+        print("no pools")
+        return
+    evs = {r["pool"] for r in read_jsonl(os.path.join(a.dir, "events.jsonl")) if is_real(r, a)}
+    scale = max(len(evs) / len(raw), 1.0) if evs else 1.0
+    days = max((raw[-1]["mig_bt"] - raw[0]["mig_bt"]) / 86400, 1e-9)
+    mid_bt = raw[len(raw) // 2]["mig_bt"]
+    g10 = a.max_top10
+    print("REACH: live ride set, no-big, rts <= %.2f, top10 < %s, hold %d s, SL %s from +%g s, trail %s, TP %s, fill at "
+          "the %s read, pool fee %g bps, fixed %.4f SOL. %d pools over %.1f d (x%.2f to live); half = before / after "
+          "%s UTC." % (a.rts, g10 or "off", a.hold, a.sl or "off", a.sl_delay, a.trail or "off", a.tp or "off",
+                       "NEXT" if a.fill == "next" else "tripping", a.fee_bps, a.fixed, len(raw), days, scale,
+                       time.strftime("%m-%d %H:%M", time.gmtime(mid_bt))))
+    print("  gap = completion slot - slot of the first trade that left <= cap. gap 0 = that state only existed inside "
+          "the completing slot: a WS push (end of slot) never shows it.")
+    pc = lambda rr: [r[1] / r[0] * 100 for r in rr]
+
+    def summ(rr, label):
+        if not rr:
+            return "   %-26s n   0" % label
+        h = [[r for r in rr if r[2] == k] for k in (0, 1)]
+        m = lambda q: "%+6.1f%%" % statistics.mean(pc(q)) if q else "    n/a"
+        return ("   %-26s n %3d (%5.1f/d live)  mean %+6.1f%%  med %+6.1f%%  win %3.0f%%  SOL/tr %+.3f  SOL %+7.3f "
+                "(%+.2f/d live)  h1 %s SOL %+.3f | h2 %s SOL %+.3f" % (
+                    label, len(rr), len(rr) / days * scale, statistics.mean(pc(rr)), statistics.median(pc(rr)),
+                    100 * sum(1 for x in pc(rr) if x > 0) / len(rr), sum(r[1] for r in rr) / len(rr),
+                    sum(r[1] for r in rr), sum(r[1] for r in rr) / days * scale, m(h[0]), sum(r[1] for r in h[0]),
+                    m(h[1]), sum(r[1] for r in h[1])))
+    for cap in [float(c) for c in a.caps.split(",") if c.strip()]:
+        rows = []
+        for p in raw:
+            r = _ride_one(p, cap, a, g10, feats=False)
+            if r is None:
+                continue
+            c = reach_class(p, cap)
+            if c is None:
+                continue
+            rows.append((r[0], r[1], int(p["mig_bt"] >= mid_bt), c, p))
+        print("\n== cap %.1f SOL: %d trades" % (cap, len(rows)))
+        same = [r for r in rows if r[3][2] <= 0]
+        print(summ(rows, "ALL (study as run)"))
+        print(summ(same, "gap 0 SAME SLOT (unreach.)"))
+        print(summ([r for r in same if r[3][3]], "  of which comp in mig slot"))
+        print(summ([r for r in same if not r[3][3]], "  of which mig later"))
+        print(summ([r for r in rows if r[3][2] == 1], "gap 1 slot"))
+        print(summ([r for r in rows if 2 <= r[3][2] <= 5], "gap 2-5 slots"))
+        print(summ([r for r in rows if r[3][2] > 5], "gap > 5 slots"))
+        print(summ([r for r in rows if r[3][3]], "comp in mig slot (any gap)"))
+        keep = [r for r in rows if r[3][2] > 0]
+        print(summ(keep, "REACHABLE (gap >= 1)"))
+        print(summ([r for r in rows if r[3][2] > 1], "STRICT (gap >= 2)"))
+        if rows and keep:
+            d_mean = statistics.mean(pc(keep)) - statistics.mean(pc(rows))
+            d_sol = sum(r[1] for r in keep) - sum(r[1] for r in rows)
+            print("  same-slot left out: mean %+.1f pts, total SOL %+.3f (%+.2f/d live)" % (
+                d_mean, d_sol, d_sol / days * scale))
+        if same and a.reach_dump:
+            print("  gap-0 trades (pool, entry slot, trades to completion, SOL left at end of entry slot, net %%, mig slot?):")
+            for r in sorted(same, key=lambda r: -r[1]):
+                c = r[3]
+                print("     %s  %d  %s  %.3f  %+6.1f%%  %s" % (r[4]["pool"][:8], c[0], c[4], c[5],
+                                                            r[1] / r[0] * 100, "mig" if c[3] else "-"))
+
+
+def _retune_set(raw, cap, a, mid_bt):
+    """Per cap, every ride candidate before the rts / top10 gates: (S, path, rts, top10, half). Marks at the hold +
+    no-big as live. Entry = window_rows (reachable end-of-slot default; --same-slot = old)."""
+    out = []
+    for p in raw:
+        if not (p.get("marks") or {}).get(str(a.hold)):
+            continue
+        w = window_rows(p, cap, a)
+        if w is None or w[1][1]["big_c"] >= a.big_sol:
+            continue
+        S = w[1][0]
+        path = ride_path(p, S, a.fee_bps)
+        if path:
+            out.append((S, path, w[0].get("round_trip_share"), w[0].get("top10"), int(p["mig_bt"] >= mid_bt)))
+    return out
+
+
+def _retune_nets(cands, a, rts=None, top10=None, sl=None, trail=None, tp=None):
+    """(S, net SOL at the next-read fill, half) for the candidates passing rts (unknown skipped) / top10 (None kept)."""
+    rts = a.rts if rts is None else rts
+    top10 = a.max_top10 if top10 is None else top10
+    sl = a.sl if sl is None else sl
+    trail = a.trail if trail is None else trail
+    tp = a.tp if tp is None else tp
+    rows = []
+    for S, path, r, t10, h in cands:
+        if rts < 1 and (r is None or r > rts):
+            continue
+        if top10 > 0 and t10 is not None and t10 >= top10:
+            continue
+        i, kind = _exit_walk(path, S, a.hold, sl, trail, a.sl_delay, tp)
+        if i is None:
+            continue
+        v = path[i][1]
+        if a.fill == "next" and kind != "hold" and i + 1 < len(path):
+            v = path[i + 1][1]
+        rows.append((S, v - S - a.fixed, h))
+    return rows
+
+
+def cmd_retune(a) -> None:
+    """12-21 Jerome approved reachable-only entries as the study default ('great idea' after reach1: 70 of 152 cap-6
+    rides entered on a state that only existed inside the completing slot). One run, one file: the live settings
+    re-checked on the reachable entry at each --caps: baseline (reachable vs the old same-slot entry), trail sweep
+    (TP off), TP sweep at --trail, SL sweep, rts sweep (unknown skipped), top10 sweep, cap sweep (--cap-list). Each
+    sweep varies one knob, the rest stay at the live values given on the command line. Next-read fill by default."""
+    raw = [p for p in latest_rows(read_jsonl(os.path.join(a.dir, "pools.jsonl"))).values() if p.get("trades")]
+    raw.sort(key=lambda p: p["mig_bt"])
+    if not raw:
+        print("no pools")
+        return
+    evs = {r["pool"] for r in read_jsonl(os.path.join(a.dir, "events.jsonl")) if is_real(r, a)}
+    scale = max(len(evs) / len(raw), 1.0) if evs else 1.0
+    days = max((raw[-1]["mig_bt"] - raw[0]["mig_bt"]) / 86400, 1e-9)
+    mid_bt = raw[len(raw) // 2]["mig_bt"]
+    print("RETUNE (reachable entry = end of the slot that first left <= cap; slots that completed the curve skipped). "
+          "Live: rts <= %.2f (unknown skipped), top10 < %s (unknown kept), hold %d s, SL %s from +%g s, trail %s, TP %s, "
+          "fill at the %s read, pool fee %g bps, fixed %.4f SOL. %d pools over %.1f d (x%.2f to live); half = before / "
+          "after %s UTC." % (a.rts, a.max_top10 or "off", a.hold, a.sl or "off", a.sl_delay, a.trail or "off",
+                             a.tp or "off", "NEXT" if a.fill == "next" else "tripping", a.fee_bps, a.fixed, len(raw),
+                             days, scale, time.strftime("%m-%d %H:%M", time.gmtime(mid_bt))))
+    print("  Each block varies ONE setting; '*' = best by the worse half's SOL (both halves must be > 0).")
+    pc = lambda rr: [r[1] / r[0] * 100 for r in rr]
+
+    def summ(rr, label):
+        if not rr:
+            return "   %-18s n   0" % label, None
+        h = [[r for r in rr if r[2] == k] for k in (0, 1)]
+        m = lambda q: "%+6.1f%%" % statistics.mean(pc(q)) if q else "    n/a"
+        hs = [sum(r[1] for r in q) for q in h]
+        return ("   %-18s n %3d (%5.1f/d live)  mean %+6.1f%%  med %+6.1f%%  win %3.0f%%  SOL/tr %+.3f  SOL %+7.3f "
+                "(%+6.2f/d live)  h1 %s SOL %+.3f | h2 %s SOL %+.3f" % (
+                    label, len(rr), len(rr) / days * scale, statistics.mean(pc(rr)), statistics.median(pc(rr)),
+                    100 * sum(1 for x in pc(rr) if x > 0) / len(rr), sum(r[1] for r in rr) / len(rr),
+                    sum(r[1] for r in rr), sum(r[1] for r in rr) / days * scale, m(h[0]), hs[0], m(h[1]), hs[1]),
+                min(hs) if h[0] and h[1] else None)
+
+    def block(title, items):
+        print("  " + title)
+        lines = [summ(rr, lab) for lab, rr in items]
+        ok = [(i, k) for i, (_l, k) in enumerate(lines) if k is not None and k > 0]
+        best = max(ok, key=lambda x: x[1])[0] if ok else None
+        for i, (l, _k) in enumerate(lines):
+            print(l + ("  *" if i == best else ""))
+
+    lab = lambda x: "off" if not x else "%g" % x
+    flist = lambda s: [float(x) for x in s.split(",") if x.strip()]
+    same0 = getattr(a, "same_slot", False)
+    for cap in flist(a.caps):
+        cands = _retune_set(raw, cap, a, mid_bt)
+        a.same_slot = True
+        old = _retune_set(raw, cap, a, mid_bt)
+        a.same_slot = same0
+        print("\n== CAP %.1f SOL: %d reachable candidates before the rts / top10 gates (old same-slot entry: %d)" % (
+            cap, len(cands), len(old)))
+        block("baseline at the live settings:", [("REACHABLE (new)", _retune_nets(cands, a)),
+                                                  ("old same-slot", _retune_nets(old, a))])
+        block("trail sweep (TP off):", [("trail " + lab(x), _retune_nets(cands, a, trail=x, tp=0.0))
+                                        for x in flist(a.trail_list)])
+        block("TP sweep at trail %s:" % lab(a.trail), [("TP " + lab(x), _retune_nets(cands, a, tp=x))
+                                                       for x in flist(a.tp_list or "0,15,20,25,30,40,50")])
+        block("SL sweep (from +%g s):" % a.sl_delay, [("SL " + lab(x), _retune_nets(cands, a, sl=x))
+                                                      for x in flist(a.sls)])
+        block("rts sweep (unknown skipped; 1 = off):", [("rts <= " + ("off" if x >= 1 else "%.2f" % x),
+                                                         _retune_nets(cands, a, rts=x)) for x in flist(a.rts_list)])
+        block("top10 sweep (0 = off):", [("top10 < " + lab(x), _retune_nets(cands, a, top10=x))
+                                         for x in flist(a.top10_list)])
+    if a.cap_list:
+        print("\n== CAP SWEEP at the live settings (reachable entry):")
+        block("cap:", [("cap %g" % c, _retune_nets(_retune_set(raw, c, a, mid_bt), a)) for c in flist(a.cap_list)])
+
+
+def cmd_filters(a) -> None:
+    """12-21 Jerome: 'this is a pretty crazy mean% per trade, comparable to Shortbook really. Could you think about any
+    more filters we could apply to increase mean and overall SOL profitability?' On top of the live ride gate (cap,
+    no-big, rts, top10 < --max-top10) and live exit (hold, SL from --sl-delay, trail, TP), every entry feature cut at
+    its deciles as a SKIP rule (low or high tail). A rule must raise BOTH the kept mean %% and the total SOL (= the
+    skipped trades lose in sum). Honest checks: pick the best rule on one time half (cuts from that half only),
+    score it on the other; the same pick-and-score repeated on shuffled outcomes (within each half) = how often
+    luck alone does as well. Then SIZE instead of skip: fire at a bigger cap (--size-caps) when the rule says the
+    trade is good, else at the live cap."""
+    import random
+    raw = [p for p in latest_rows(read_jsonl(os.path.join(a.dir, "pools.jsonl"))).values() if p.get("trades")]
+    raw.sort(key=lambda p: p["mig_bt"])
+    if not raw:
+        print("no pools")
+        return
+    evs = {r["pool"] for r in read_jsonl(os.path.join(a.dir, "events.jsonl")) if is_real(r, a)}
+    scale = max(len(evs) / len(raw), 1.0) if evs else 1.0
+    days = max((raw[-1]["mig_bt"] - raw[0]["mig_bt"]) / 86400, 1e-9)
+    mid_bt = raw[len(raw) // 2]["mig_bt"]
+    rng = random.Random(a.seed)
+    cap = float(a.caps.split(",")[0])
+    g10 = a.max_top10
+    rows = []
+    for p in raw:
+        r = _ride_one(p, cap, a, g10)
+        if r is not None:
+            rows.append((p, r[0], r[1], r[2], int(p["mig_bt"] >= mid_bt)))
+    print("FILTERS: live ride set cap %.1f SOL, no-big, rts <= %.2f, top10 < %s, hold %d s, SL %s from +%g s, trail %s, "
+          "TP %s, fill at the %s read, pool fee %g bps, fixed %.4f SOL. %d pools over %.1f d (x%.2f to live); half = "
+          "before / after %s UTC." % (cap, a.rts, g10 or "off", a.hold, a.sl or "off", a.sl_delay, a.trail or "off",
+                                       a.tp or "off", "NEXT" if a.fill == "next" else "tripping", a.fee_bps, a.fixed,
+                                       len(raw), days, scale, time.strftime("%m-%d %H:%M", time.gmtime(mid_bt))))
+    if len(rows) < 20:
+        print("too few trades (%d)" % len(rows))
+        return
+    pc = lambda rr: [r[2] / r[1] * 100 for r in rr]
+    def summ(rr, label):
+        if not rr:
+            return "   %-34s n   0" % label
+        h = [[r for r in rr if r[4] == k] for k in (0, 1)]
+        m = lambda xs: "%+6.1f%%" % statistics.mean(pc(xs)) if xs else "    n/a"
+        return ("   %-34s n %3d (%5.1f/d live)  mean %+6.1f%%  med %+6.1f%%  win %3.0f%%  SOL %+7.3f (%+.2f/d live)  "
+                "h1 %s SOL %+.3f | h2 %s SOL %+.3f" % (
+                    label, len(rr), len(rr) / days * scale, statistics.mean(pc(rr)), statistics.median(pc(rr)),
+                    100 * sum(1 for x in pc(rr) if x > 0) / len(rr), sum(r[2] for r in rr),
+                    sum(r[2] for r in rr) / days * scale, m(h[0]), sum(r[2] for r in h[0]), m(h[1]),
+                    sum(r[2] for r in h[1])))
+    print("\n== BASE (live rule)")
+    print(summ(rows, "all"))
+    keys = [k for k in FEATS + FILT_EXTRA if k not in ("round_trip_share",) and k not in ("mayhem", "cashback")]
+    keys += ["mayhem", "cashback"]
+    if getattr(a, "filt_keys", None):
+        keys = list(a.filt_keys)
+
+    # 1) every rule on the whole set (cuts from the whole set): in-sample view, kept only if both halves gain
+    rules = _filt_rules(rows, keys)
+    res = []
+    for rule in rules:
+        sk = [r for r in rows if _skip(r[3], rule)]
+        if len(sk) < a.min_skip or len(sk) >= len(rows) - 5:
+            continue
+        kept = [r for r in rows if not _skip(r[3], rule)]
+        d = [-sum(r[2] for r in sk if r[4] == h) for h in (0, 1)]
+        dm = statistics.mean(pc(kept)) - statistics.mean(pc(rows))
+        res.append((rule, sk, kept, d, dm))
+    good = [x for x in res if min(x[3]) > 0 and x[4] > 0]
+    good.sort(key=lambda x: -min(x[3]))
+    print("\n== RULES that raise mean AND total SOL in BOTH halves (in-sample cuts; %d of %d rules tested; with this "
+          "many rules some pass by luck, see the pick / shuffle checks below). Top %d by the worse half, at most 2 per feature:" % (
+              len(good), len(res), a.filt_top))
+    print("   %-30s %4s %8s %8s %8s %8s %8s %8s" % ("skip when", "skip", "skipMn%", "keptMn%", "dMean", "dSOL/d",
+                                                    "h1 dSOL", "h2 dSOL"))
+    per, shown = {}, []
+    for x in good:
+        if per.get(x[0][0], 0) < 2:
+            per[x[0][0]] = per.get(x[0][0], 0) + 1
+            shown.append(x)
+    for rule, sk, kept, d, dm in shown[:a.filt_top]:
+        print("   %-30s %4d %+7.1f%% %+7.1f%% %+7.1f  %+7.3f %+8.3f %+8.3f" % (
+            "%s %s %.4g" % rule, len(sk), statistics.mean(pc(sk)), statistics.mean(pc(kept)), dm,
+            (d[0] + d[1]) / days * scale, d[0], d[1]))
+    # features most often in passing rules
+    cnt = {}
+    for x in good:
+        cnt[x[0][0]] = cnt.get(x[0][0], 0) + 1
+    if cnt:
+        print("   features in passing rules: " + ", ".join("%s %d" % kv for kv in sorted(cnt.items(),
+                                                                                   key=lambda kv: -kv[1])[:12]))
+
+    # 2) walk-forward: pick on one half (cuts from that half), score on the other; shuffle control. Features never
+    # change under the shuffle, so each half's rules + skip masks are built once.
+    print("\n== PICK ON ONE HALF, SCORE ON THE OTHER (cuts from the training half only)")
+    halves = [[r for r in rows if r[4] == h] for h in (0, 1)]
+    cands = []
+    for tr_h, te_h in ((0, 1), (1, 0)):
+        rr_tr, rr_te = halves[tr_h], halves[te_h]
+        cs = []
+        for rule in _filt_rules(rr_tr, keys):
+            m_tr = [k for k, r in enumerate(rr_tr) if _skip(r[3], rule)]
+            if len(m_tr) < a.min_skip or len(m_tr) >= len(rr_tr) - 3:
+                continue
+            cs.append((rule, m_tr, [k for k, r in enumerate(rr_te) if _skip(r[3], rule)]))
+        cands.append(cs)
+
+    def pick_score(tr_h, n_tr, n_te):
+        best, bd = None, 0.0
+        for c in cands[tr_h]:
+            g = -sum(n_tr[k] for k in c[1])
+            if g > bd:
+                best, bd = c, g
+        if best is None:
+            return None, 0.0, 0.0
+        return best, bd, -sum(n_te[k] for k in best[2])
+
+    real = []
+    for tr_h, te_h in ((0, 1), (1, 0)):
+        rr_te = halves[te_h]
+        best, bd, ts = pick_score(tr_h, [r[2] for r in halves[tr_h]], [r[2] for r in rr_te])
+        real.append(ts)
+        if best is None:
+            print("   pick on h%d: no rule skips >= %d and gains" % (tr_h + 1, a.min_skip))
+            continue
+        rule = best[0]
+        kept = [r for k, r in enumerate(rr_te) if k not in set(best[2])]
+        print("   pick on h%d -> skip '%s %s %.4g' (h%d +%.3f SOL) scored on h%d: skips %d of %d, dSOL %+.3f, kept mean "
+              "%+.1f%% vs %+.1f%%" % (tr_h + 1, rule[0], rule[1], rule[2], tr_h + 1, bd, te_h + 1, len(best[2]),
+                                     len(rr_te), ts, statistics.mean(pc(kept)) if kept else 0,
+                                     statistics.mean(pc(rr_te))))
+    ge = 0
+    for _ in range(a.filt_sims):
+        tot = 0.0
+        sh = []
+        for h in (0, 1):
+            xs = [r[2] for r in halves[h]]
+            rng.shuffle(xs)
+            sh.append(xs)
+        for tr_h, te_h in ((0, 1), (1, 0)):
+            tot += pick_score(tr_h, sh[tr_h], sh[te_h])[2]
+        ge += tot >= sum(real) - 1e-12
+    print("   out-of-sample dSOL both picks %+.3f; shuffled outcomes did as well in %d of %d runs (p %.3f; low = a real "
+          "filter, high = what the search finds by luck)" % (sum(real), ge, a.filt_sims, ge / max(a.filt_sims, 1)))
+
+    # 3) size instead of skip: bigger cap when the rule says good, else the live cap
+    scaps = [float(x) for x in a.size_caps.split(",") if x.strip()]
+    if scaps:
+        print("\n== SIZE UP INSTEAD OF SKIP: fire at the bigger cap B (curve entry with <= B SOL left, its own live gates, "
+              "rule read at that entry) when the rule does NOT say skip, else wait for the live cap %.1f" % cap)
+        sz_rules = [x[0] for x in shown[:a.size_top]]
+        for B in scaps:
+            big = {}
+            for p in raw:
+                r = _ride_one(p, B, a, g10)
+                if r is not None:
+                    big[p["pool"]] = (p, r[0], r[1], r[2], int(p["mig_bt"] >= mid_bt))
+            allB = list(big.values())
+            print(summ(allB, "everything at cap %.1f" % B))
+            base_by = {r[0]["pool"]: r for r in rows}
+            for rule in sz_rules:
+                mix = []
+                for p in raw:
+                    b = big.get(p["pool"])
+                    if b is not None and not _skip(b[3], rule):
+                        mix.append(b)
+                    elif p["pool"] in base_by:
+                        mix.append(base_by[p["pool"]])
+                print(summ(mix, "cap %.1f unless %s %s %.4g" % ((B,) + rule)))
+                filt = [r for r in rows if not _skip(r[3], rule)]
+                print(summ(filt, "   vs skip-only at cap %.1f" % cap))
+    print()
 
 
 def sl_delay_table(sel, a, mid_bt, days, sls) -> None:
@@ -2179,7 +2918,7 @@ def cmd_speed(a) -> None:
 
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("cmd", choices=("events", "fetch", "report", "windows", "sizing", "exits", "slgap", "drawdown", "names", "copycat", "rugsign", "completer", "speed"))
+    ap.add_argument("cmd", choices=("events", "fetch", "report", "windows", "sizing", "exits", "slgap", "drawdown", "names", "copycat", "rugsign", "completer", "speed", "trails", "filters", "rtssweep", "clusters", "reach", "retune"))
     ap.add_argument("--dir", default="gradfilter")
     ap.add_argument("--days", type=float, default=10.0)
     ap.add_argument("--authority", help="pump withdraw authority (default: read from pump Global byte 113)")
@@ -2226,6 +2965,9 @@ def main(argv=None):
     ap.add_argument("--delay-at", default="30/10", help="exits: HOLD/TRAIL for the SL delay table")
     ap.add_argument("--ref-sl", type=float, default=20.0, help="exits: SL for the hold x TP matrix")
     ap.add_argument("--top", type=int, default=15)
+    ap.add_argument("--trail-list", default="5,7.5,10,12.5,15,20,25,0", help="trails: trailing widths %% (0 = off)")
+    ap.add_argument("--tp-list", default="", help="trails: sweep TP %% instead (0 = off) on top of --trail")
+    ap.add_argument("--top10-also", type=float, default=0.5, help="trails: second block with the top-10 gate (0 = no)")
     ap.add_argument("--tp", type=float, default=0.0, help="drawdown: take profit %% (0 = off)")
     ap.add_argument("--trail", type=float, default=0.0, help="drawdown: trailing stop %% off the peak (0 = off)")
     ap.add_argument("--reserve", type=float, default=0.05, help="drawdown: SOL kept for fees / rent beside the buy")
@@ -2242,10 +2984,26 @@ def main(argv=None):
     ap.add_argument("--check", help="rugsign: sniper grad-ride.jsonl; newest losing trade = check case (fetched)")
     ap.add_argument("--check-mint", help="rugsign: mint prefix of the check case instead of the newest loser")
     ap.add_argument("--min-skip", type=int, default=3, help="rugsign: half-pick needs a gate skipping >= this many")
+    ap.add_argument("--fill", choices=("next", "at"), default="next", help="filters: SL / trail fill at the NEXT read "
+                    "after the trip (closer to live) or AT the tripping read")
+    ap.add_argument("--filt-top", type=int, default=25, help="filters: rules listed")
+    ap.add_argument("--filt-sims", type=int, default=200, help="filters: shuffled pick-and-score runs")
+    ap.add_argument("--size-caps", default="6,8", help="filters: bigger caps for the size-up test ('' = off)")
+    ap.add_argument("--size-top", type=int, default=5, help="filters: rules tried in the size-up test")
+    ap.add_argument("--rts-list", default="0.25,0.30,0.35,0.40,0.45,0.50,1", help="rtssweep: rts max values (1 = off)")
+    ap.add_argument("--bands", default="0.25-0.30,0.30-0.35,0.35-0.40,0.30-0.40,0.40-0.50,0.50-1",
+                    help="rtssweep: rts bands shown on their own (lo < rts <= hi)")
+    ap.add_argument("--rts-dump", type=float, default=0.40, help="rtssweep: list every trade with --rts < rts <= this")
+    ap.add_argument("--same-slot", action="store_true", help="old entry (pre 12-21): first trade with <= cap left, even when that state only existed inside the completing slot (unreachable from a WS push)")
+    ap.add_argument("--reach-dump", type=int, default=1, help="reach: list every same-slot (gap 0) trade (0 = off)")
+    ap.add_argument("--top10-list", default="0.3,0.4,0.5,0.6,0", help="retune: top10 gate values (0 = off)")
+    ap.add_argument("--cap-list", default="4,5,6,7,8", help="retune: caps for the cap sweep ('' = off)")
+    ap.add_argument("--check-mints", default="7Fbis2Px,6vSin", help="clusters: mint prefixes printed as check cases")
     a = ap.parse_args(argv)
     {"events": cmd_events, "fetch": cmd_fetch, "report": cmd_report, "windows": cmd_windows, "sizing": cmd_sizing,
      "exits": cmd_exits, "slgap": cmd_slgap, "drawdown": cmd_drawdown, "names": cmd_names, "copycat": cmd_copycat,
-     "rugsign": cmd_rugsign, "completer": cmd_completer, "speed": cmd_speed}[a.cmd](a)
+     "rugsign": cmd_rugsign, "completer": cmd_completer, "speed": cmd_speed, "trails": cmd_trails,
+     "filters": cmd_filters, "rtssweep": cmd_rtssweep, "clusters": cmd_clusters, "reach": cmd_reach, "retune": cmd_retune}[a.cmd](a)
 
 
 if __name__ == "__main__":

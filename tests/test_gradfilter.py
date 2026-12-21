@@ -378,6 +378,28 @@ def test_rugsign_check_case(tmp_path, capsys, monkeypatch):
     assert "CHECK CASE: MINTX" in out and "check case at this cap" in out and ("BLOCK" in out or " pass" in out)
 
 
+def test_trails(tmp_path, capsys):
+    path = [(0, 1.0), (2, 1.2), (4, 1.05), (6, 1.3)]
+    assert gf._exit_walk(path, 1.0, 30, 15, 10, 2) == (2, "trail")
+    assert gf._exit_walk(path, 1.0, 30, 15, 0, 2) == (3, "hold")
+    rng = random.Random(17)
+    d = tmp_path / "gf"
+    d.mkdir()
+    with open(d / "pools.jsonl", "w") as fh:
+        for i in range(200):
+            fh.write(json.dumps(synth_pool(i, rng, i % 2 == 0)) + "\n")
+    gf.main(["trails", "--dir", str(d), "--caps", "4", "--rts", "1", "--hold", "30", "--sl", "15", "--sl-delay", "2",
+             "--trail-list", "5,10,0", "--top10-also", "0.01"])
+    out = capsys.readouterr().out
+    assert "TRAILS" in out and "no top10 gate" in out and "top10 < 0.01" in out
+    assert "fill NEXT read" in out
+    assert gf._exit_walk([(0, 1.0), (2, 1.25), (4, 0.5)], 1.0, 30, 15, 15, 2, 20) == (1, "tp")
+    gf.main(["trails", "--dir", str(d), "--caps", "4", "--rts", "1", "--hold", "30", "--sl", "15", "--sl-delay", "2",
+             "--trail", "15", "--tp-list", "15,20,0", "--top10-also", "0"])
+    out = capsys.readouterr().out
+    assert "trail 15, TP swept" in out and "exits sl/tp/trail/hold" in out
+
+
 def test_completer(tmp_path, capsys):
     rng = random.Random(5)
     d = tmp_path / "gf"
@@ -412,3 +434,102 @@ def test_speed(tmp_path, capsys):
              "--sl-delay", "2", "--trail", "10", "--max-top10", "0.5"])
     out = capsys.readouterr().out
     assert "SPEED" in out and "LIVE REACHABLE" in out and "top10 unknown only" in out and "by s from <= 40" in out
+
+
+def test_filters(tmp_path, capsys):
+    rng = random.Random(23)
+    d = tmp_path / "gf"
+    d.mkdir()
+    with open(d / "pools.jsonl", "w") as fh:
+        for i in range(240):
+            fh.write(json.dumps(synth_pool(i, rng, i % 2 == 0)) + "\n")
+    assert gf._skip({"x": 3}, ("x", "<=", 3)) and not gf._skip({"x": None}, ("x", ">=", 0))
+    gf.main(["filters", "--dir", str(d), "--caps", "4", "--rts", "1", "--hold", "30", "--sl", "15", "--sl-delay", "2",
+             "--trail", "15", "--max-top10", "0.5", "--filt-sims", "5", "--size-caps", "6"])
+    out = capsys.readouterr().out
+    assert "FILTERS" in out
+    if "too few trades" not in out:
+        assert "BASE" in out and "PICK ON ONE HALF" in out and "SIZE UP" in out
+
+
+def test_rtssweep(tmp_path, capsys):
+    rng = random.Random(29)
+    d = tmp_path / "gf"
+    d.mkdir()
+    with open(d / "pools.jsonl", "w") as fh:
+        for i in range(240):
+            fh.write(json.dumps(synth_pool(i, rng, i % 2 == 0)) + "\n")
+    gf.main(["rtssweep", "--dir", str(d), "--caps", "6,4", "--hold", "30", "--sl", "15", "--sl-delay", "2",
+             "--trail", "15", "--max-top10", "0.5"])
+    out = capsys.readouterr().out
+    assert "RTS SWEEP" in out and "== cap 6.0" in out and "== cap 4.0" in out
+    assert "rts unknown" in out and "bands on their own" in out
+
+
+def test_clusters(tmp_path, capsys):
+    rng = random.Random(31)
+    d = tmp_path / "gf"
+    d.mkdir()
+    with open(d / "pools.jsonl", "w") as fh:
+        for i in range(240):
+            fh.write(json.dumps(synth_pool(i, rng, i % 2 == 0)) + "\n")
+    gf.main(["clusters", "--dir", str(d), "--caps", "6", "--hold", "30", "--sl", "15", "--sl-delay", "2",
+             "--trail", "15", "--max-top10", "0.5", "--rts", "1", "--filt-sims", "20"])
+    out = capsys.readouterr().out
+    assert "CLUSTERS:" in out
+
+
+def test_cluster_feats():
+    # 3 holders first-buying in the same slot with equal bags, 1 transfer seller
+    ata0 = 793_100_000.0
+    p = {"reached_start": True, "trades": [
+        [0, 10, 0, 1.0, 5e6, ata0], [1, 11, 1, 1.0, 5e6, ata0], [1, 11, 2, 1.0, 5e6, ata0], [1, 11, 3, 1.0, 5e6, ata0],
+        [2, 12, 4, -0.5, -3e6, ata0], [3, 13, 5, 80.0, 1e8, 1e6]]}
+    f = gf.cluster_feats(p, 6.0)
+    assert f["cl_slot_n_xl"] == 3 and f["cl_size_n"] >= 4 and f["xfer_n"] == 1
+    assert abs(f["xfer_sold_share"] - 0.003) < 1e-9 and f["neg_top_n"] == 1
+
+
+def _ata_for_left(left):
+    # invert real_sol_from_ata: left = REAL_END - (K / (ata + ATA_TO_VT) - VQ0)
+    return gf.K / (gf.REAL_END - left + gf.VQ0) - gf.ATA_TO_VT
+
+
+def test_reach_class():
+    a14, a4, a0 = _ata_for_left(14.0), _ata_for_left(4.0), _ata_for_left(0.0)
+    # DOGEMAS shape: 14 left, then within slot 302 down to 4 left and complete, migration same slot
+    p = {"mig_slot": 302, "trades": [[0, 300, 0, 1.0, 1e6, a14], [1, 302, 1, 10.0, 1e7, a4], [1, 302, 2, 4.0, 1e6, a0]]}
+    c = gf.reach_class(p, 6.0)
+    assert c[2] == 0 and c[3] is True and c[4] == 1
+    # entry state visible at end of slot 301, completion at 304
+    p = {"mig_slot": 305, "trades": [[0, 300, 0, 1.0, 1e6, a14], [1, 301, 1, 10.0, 1e7, a4], [2, 304, 2, 4.0, 1e6, a0]]}
+    c = gf.reach_class(p, 6.0)
+    assert c[2] == 3 and c[3] is False and abs(c[5] - 4.0) < 1e-6
+
+
+def test_reach(tmp_path, capsys):
+    rng = random.Random(31)
+    d = tmp_path / "gf"
+    d.mkdir()
+    with open(d / "pools.jsonl", "w") as fh:
+        for i in range(240):
+            fh.write(json.dumps(synth_pool(i, rng, i % 2 == 0)) + "\n")
+    gf.main(["reach", "--dir", str(d), "--caps", "6,4", "--hold", "30", "--sl", "15", "--sl-delay", "2",
+             "--trail", "15", "--max-top10", "0.5", "--rts", "1"])
+    out = capsys.readouterr().out
+    assert "REACH:" in out and "REACHABLE (gap >= 1)" in out
+
+
+def test_retune(tmp_path, capsys):
+    rng = random.Random(32)
+    d = tmp_path / "gf"
+    d.mkdir()
+    with open(d / "pools.jsonl", "w") as fh:
+        for i in range(240):
+            fh.write(json.dumps(synth_pool(i, rng, i % 2 == 0)) + "\n")
+    gf.main(["retune", "--dir", str(d), "--caps", "6,4", "--hold", "30", "--sl", "15", "--sl-delay", "2",
+             "--trail", "15", "--max-top10", "0.5", "--rts", "1", "--cap-list", "4,6"])
+    out = capsys.readouterr().out
+    for k in ("RETUNE", "baseline at the live settings", "REACHABLE (new)", "old same-slot", "trail sweep",
+              "TP sweep at trail 15", "SL sweep", "rts sweep", "top10 sweep", "CAP SWEEP"):
+        assert k in out, k

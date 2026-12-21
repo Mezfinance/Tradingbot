@@ -2,6 +2,54 @@
 
 Full dated status history of this repo, moved verbatim out of CLAUDE.md on 2026-11-28 to keep CLAUDE.md small. Newest entries first. Add detailed entries here; keep only a short summary in CLAUDE.md "Current state".
 
+## 2026-12-21 ~07:05 UTC: reachable entry is the study default + `retune`
+
+reach1 (Jerome's paste): cap 6 ALL n 152 +13.2% / +94.8 SOL; gap 0 (state only inside the completing slot) n 70 +11.1% / +36.35 SOL (66 with completion in the migration slot); REACHABLE (gap >= 1) n 82 +15.0% mean / +15.7% med / 70% win / +58.4 SOL (+17.86/d live), halves +12.2 / +16.2; STRICT n 76 +15.9%. Cap 4: ALL n 89 +15.7% / +46.0; REACHABLE n 60 +18.0% / +35.1 SOL (+10.74/d), halves +17.4 / +18.4. Leaving gap 0 out raises the mean (+1.8 / +2.3 pts) but cuts total SOL ~38% / ~24%. Jerome: 'great idea' -> reachable-only default.
+
+gradfilter md5 e8ad97e5: `window_rows` entry = the LAST trade of the slot that first left <= cap (what a WS push shows); if that end-of-slot state is complete the pool is unreachable (None). `--same-slot` = old entry; `reach` always runs on the old entry. Every command built on window_rows (trails, rtssweep, filters, clusters, drawdown, exits, sizing, windows, report) now uses the reachable entry, so their earlier outputs (filt1, rts1, clust1, trails, dd*) were on the inflated set. New `retune --caps 6,4 --rts 0.30 --max-top10 0.5 --hold 30 --sl 15 --sl-delay 2 --trail 15 [--trail-list --tp-list --sls --rts-list --top10-list --cap-list 4,5,6,7,8]` = one file: per cap the baseline (reachable vs old same-slot), trail sweep (TP off), TP sweep at --trail, SL sweep, rts sweep (unknown skipped), top10 sweep; then a cap sweep at the live settings; one knob at a time, next-read fill, '*' = best worse-half SOL with both halves > 0. Results pending.
+
+## 2026-12-21 ~06:55 UTC: are study winners reachable? (`reach`)
+
+Jerome pasted a gradnobag read of DOGEMAS CrhQDo7B (WS-triggered no-bag, 6005): in slot 484105302 four buys (idx 185-188, payers 5QuW9VtM 1.852, 8BmPoCUx 4.320, 5ZFuZr8U 3.294, 5m7Sr4s4 7.316 SOL) took the curve from ~14 SOL left to complete, the MIGRATE at idx 189 (5QuW9VtM, Jito tip) = one bundle; our WS push came at that slot with 10.5M tokens left, our buy landed 484105303. Jerome: "so is this a pool that the study counts as a winner? If so, our winner numbers could be inflated".
+
+Code read: yes. `window_rows` takes the first trade with <= cap left as the entry and only drops the case where that trade itself completed the curve; a state that existed only between two txs of the completing slot (DOGEMAS after idx 187, ~4 SOL) counts as reachable, while a WS push (end of slot) never shows it. gradfilter md5 005aa1c0: `reach_class(p, cap)` (entry slot, completion slot, gap, completion in the migration slot, trades to completion, SOL left at the end of the entry slot) + `reach --caps 6,4 --rts 0.30 --max-top10 0.5 --hold 30 --sl 15 --sl-delay 2 --trail 15` = live ride set split gap 0 (same slot; of which completion in the migration slot / migration later), 1, 2-5, >5, completion in mig slot at any gap, REACHABLE (gap >= 1) and STRICT (gap >= 2) with mean / median / win / SOL / per day / halves, change in mean and total SOL when gap 0 is left out, gap-0 trade list. Gap 1 is still a race (live loses some of those, e.g. a rival completing in the next slot). Results pending.
+
+## 2026-12-21 ~06:40 UTC: shortbook live sizes off book NAV after a recorded withdrawal
+
+Jerome is taking ~$150 (2.5 SOL for the graduation sniper) out of the Gate USDT futures wallet that backs the live shortbook and wants live sizing to stay on the book NAV ("size it off the book NAV, not what's left"; enough stays on Gate for one Gate trade at a time). `shortbook/live.py`: `live-transfer --withdraw USD` records the move (state `live_nav_offset`, event `live_transfer`; `--deposit` undoes it). Live NAV for sizing, gross cap and the $750 floor = real equity + offset (`live_nav`); real equity kept as `live_nav_real`. Floor on book NAV (decided): it is a loss stop, and on 12-13 an unrecorded money move tripped it with no loss; with moves recorded only losses halt. 1x isolated fit: each new short is cut to 97% of the venue's free margin (Bybit unified totalAvailableBalance, Gate futures available). Test `test_transfer_offset_keeps_book_nav_and_free_margin_caps_size`. Needs a shortbook-paper deploy, then `live-transfer --withdraw <exact USDT>`.
+
+## 2026-12-21 ~06:30 UTC: wallet-cluster and transfer-holder gates (study first)
+
+Jerome pasted gradsellers for the two live SL losses (6vSin -2.60 SOL: ~19 curve holders ranked #1-#57, 0.25-0.54% of supply each, all sold in slot +23 (~5 s); 7Fbis -2.42 SOL: 19.22 of the 24.82 SOL sold in the dump came from NOT ON CURVE wallets, 735Wdbc 15.19 SOL) and asked for a study of both gates before any live build. gradfilter md5 abe7aa68: `cluster_feats(p, cap)` (free, curve trades before the ride entry, top 60 holders by net curve tokens): cl_slot_n / _xl, cl_slot_share / _xl, cl_size_n / _share (bags within 3%), cl_sol_n, cl_mid_n / _share (0.2-1% each), xfer_n / xfer_sold_share / xfer_sold_sol / neg_top_n (wallets that sold more curve tokens than they bought). `clusters` = feature medians all / winners / losers / loss <= -25%, check mints (--check-mints 7Fbis2Px,6vSin; likely after the fetch window), then `cmd_filters` on CLUST_KEYS only (a.filt_keys; size-up off). Holders that got tokens by transfer and never sold on the curve are invisible without chain reads (mint transfer history, credits to be agreed with Jerome). Results pending.
+
+## 2026-12-21 ~05:45 UTC: rts max re-sweep with the top10 gate on
+
+Jerome (via coordinator): "Top 10 holders <50% I'm confident with, but I don't think we've retested the rts numbers with Top 10 included? There are a few RTS 0.3-0.4 that we've missed on our filter but there may be no great reason that we're filtering them." Live at the time: cap 6, trail 15, TP off, SL 15 from +2 s, hold 30, top10 < 0.5, no-big, rts <= 0.30.
+
+Built `research/gradfilter/gradfilter.py` md5 fc416fdb `rtssweep`: for each cap in `--caps` (run 6,4) the live ride set (marks at the hold, no-big, top10 < `--max-top10` with unknown kept, live exit via `_exit_walk`, next-read fill) is built with NO rts gate (`_ride_one(..., rts_gate=False)`, which now also returns the rts in its feature dict when feats=False). Then: rts <= X for X in `--rts-list` (default 0.25,0.30,0.35,0.40,0.45,0.50,1 = off; rts unknown is skipped there, as live), each band in `--bands` alone (lo < rts <= hi), the rts-unknown trades alone, and every trade with `--rts` < rts <= `--rts-dump` (0.30-0.40). Rows: n, trades/day live (x real/fetched), mean, median, win, SOL/trade, total SOL, SOL/day live, h1/h2 mean + SOL. Test `test_rtssweep`. Box run -> rts1.txt. Results pending.
+
+## 2026-12-21 ~04:25 UTC: extra filters / size-up search on the ride set
+
+TP 20 on top of trail 15 cost 22% of total SOL, so TP stays off. Jerome then asked (via coordinator): "this is a pretty crazy mean% per trade, comparable to Shortbook really. Could you think about any more filters we could apply to increase mean and overall Sol profitability?" gradfilter md5 9b9ff855 `filters` (`_ride_one`, `_filt_rules`, `_skip`, `cmd_filters`). The set is the live ride set: cap 4, no-big, rts <= 0.30, top10 < 0.5 (missing kept), hold 30, SL 15 from +2 s, trail 15, TP off. Fills are at the NEXT read (`--fill at` gives the tripping read).
+
+Features: every FEATS entry plus act10/25/100, jump_sol, jump_from, gap_prev_s, win_s and rem_sol. Each is cut at its deciles into skip rules on both tails.
+
+The output has three blocks:
+- (1) In-sample rules that raise kept mean AND total SOL in both halves. At most 2 per feature, ranked by the worse half.
+- (2) Pick the best rule on one half (cuts from that half only) and score it on the other, both ways. Then repeat the whole search on outcomes shuffled within each half (`--filt-sims` 200) to get p.
+- (3) Size-up instead of skip: fire at a bigger cap B (`--size-caps` 6,8, with the gates and rule read at that entry) when the rule does not say skip, else wait for cap 4. This is set against everything at B and against skip-only at cap 4.
+
+Results pending.
+
+## 2026-12-21 ~04:15 UTC: TP on top of trail 15
+
+Jerome pasted trails1 and switched live to trail 15 (SL 15 from +2 s). After 6vSin (peak +22.5%, then dumped to -63%): "the big dump that we caught would have been saved by a 20% TP. Can you just verify that a 20% TP actually cuts mean% and returns overall". gradfilter md5 0851f27f: `trails --tp-list 15,20,25,30,0 --trail 15` sweeps TP instead of the trail width (TP checked before the trail on each read, `_exit_walk(.., tp)`), adds exits by sl/tp/trail/hold, 'cut' = TP exits where the same rule without TP paid more, and SOL total per width. Results pending.
+
+## 2026-12-21 ~04:10 UTC: trail width replay for the ride sniper
+
+Jerome (via coordinator, 12-21 03:57 UTC): "the trail replay is the leading candidate and since we have no live justification for 10%, if there's a better backtested number we go with that". Live trail 10 cut FCjH (+2% exit, +35% at +30 s) and 4VNF (+6.9% exit, +31% at +30 s).
+
+Built `research/gradfilter/gradfilter.py trails` (md5 7c267b7c): same set as the 12-19 sldelay study (COMPLETE ride at --caps, no >= 5 SOL buy in the migration slot, round_trip_share <= --rts 0.30), live rule hold 30 s, SL 15 from +2 s, TP off, trailing width over `--trail-list` 5,7.5,10,12.5,15,20,25,0; costs = pool fee 125 bps + fixed 0.004 SOL. Per width: n, mean, median, win %, SOL/trade, h1 / h2 mean (split at the median migration time), the same mean / halves with the trail and SL filled at the NEXT read (live sells after seeing the read), exits by kind, and 'cut' = trail exits where holding to +30 s paid more. A second block repeats it with the top-10 holder gate (`--top10-also` 0.5, live GRAD_RIDE_MAX_TOP10). Pick line = best worse half under the next-read fill, among widths positive in both halves under both fills. Caveat: after the pool's first ~100 txs only the marks (5/10/15/20/30 s) are read, so a tight trail on a busy pool trips later in the replay than live. Results pending (box).
 
 ## 2026-12-21 ~07:55 UTC: grad_arm crew tester (built, on hold)
 
