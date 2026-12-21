@@ -51,6 +51,7 @@ def floor_step(x: float, step: float) -> float:
     return round(n * step, 12)
 
 
+FREE_USE = 0.97   # share of a venue's free margin a new 1x short may use (fees, price moves)
 COPYABLE = ("both", "utaOnly")   # instruments-info copyTrading values a UTA master's trade is copied on
 
 
@@ -117,6 +118,11 @@ class BybitLive:
     def equity(self) -> float:
         d = self._req("GET", "/v5/account/wallet-balance", {"accountType": "UNIFIED"})
         return _f((d.get("list") or [{}])[0].get("totalEquity"))
+
+    def available(self) -> float:
+        """USD free for new margin (unified account)."""
+        d = self._req("GET", "/v5/account/wallet-balance", {"accountType": "UNIFIED"})
+        return _f((d.get("list") or [{}])[0].get("totalAvailableBalance"))
 
     def account(self) -> dict:
         return self._req("GET", "/v5/account/info")
@@ -254,6 +260,10 @@ class GateLive:
 
     def equity(self) -> float:
         return _f(self._req("GET", "/futures/usdt/accounts").get("total"))
+
+    def available(self) -> float:
+        """USDT free for new margin in the futures account."""
+        return _f(self._req("GET", "/futures/usdt/accounts").get("available"))
 
     def dual_mode(self) -> bool:
         return bool(self._req("GET", "/futures/usdt/accounts").get("in_dual_mode"))
@@ -429,12 +439,15 @@ class LiveBook:
             self.s.event("live_error", step="nav", error=str(e)[:300])
             log.warning("live nav failed: %s", e)
             return
+        self.s.put("live_nav_real", nav)
+        if not self.vault_mode and nav is not None:
+            nav = nav + self.offset()   # book NAV: money Jerome took out (live-transfer) still counts for sizing
         self.s.put("live_nav", nav)
         if self.vault_mode and nav < self.cfg.live_min_nav_usd:
             return   # a vault with little or no capital opens nothing; deposits later resume it without a halt
-        if nav is not None and nav < self.cfg.live_min_nav_usd:
+        if nav is not None and nav < self.cfg.live_min_nav_usd:   # floor on book NAV: losses halt, recorded moves don't
             self.s.put("live_halt", f"NAV ${nav:,.2f} below ${self.cfg.live_min_nav_usd:,.0f}")
-            self.s.event("live_halt", nav=nav)
+            self.s.event("live_halt", nav=nav, real=self.s.get("live_nav_real"))
             log.warning("LIVE HALT: NAV %.2f below floor", nav)
             return
         self._opens(nav)
@@ -463,6 +476,9 @@ class LiveBook:
                 self._insert(**base, venue=None, symbol=None, status="skipped", usd=0, note=cnote or "no Bybit/Gate perp")
                 continue
             sym = perps[venue].get("symbol")
+            if self.real and venue in self.venues:   # 1x isolated: margin = notional, so never above the venue's free cash
+                usd, fnote = self._fit_free(venue, usd)
+                cnote = "; ".join(x for x in (cnote, fnote) if x) or None
             if usd < self.cfg.live_min_trade_usd:
                 self._insert(**base, venue=venue, symbol=sym, status="skipped", usd=0, note=f"size ${usd:.2f} too small")
                 continue
@@ -486,6 +502,35 @@ class LiveBook:
                 open_usd -= usd
                 continue
             self._opened(rid, o)
+
+    def _fit_free(self, venue: str, usd: float) -> tuple[float, str | None]:
+        v = self.venues[venue]
+        if not hasattr(v, "available"):
+            return usd, None
+        try:
+            free = v.available() * FREE_USE
+        except Exception as e:
+            return usd, f"free margin unread ({str(e)[:80]})"
+        if usd <= free:
+            return usd, None
+        return max(free, 0.0), f"cut to {venue} free margin ${free:,.2f} (was ${usd:,.2f})"
+
+    # recorded capital moves ------------------------------------------------
+    def offset(self) -> float:
+        return float(self.s.get("live_nav_offset") or 0.0)
+
+    def transfer(self, withdraw_usd: float = 0.0, deposit_usd: float = 0.0, venue: str | None = None,
+                 note: str | None = None) -> dict:
+        """Record money moved out of (or back into) the live accounts by hand. Withdrawals are added back to
+        live NAV for sizing and the floor, so the book keeps sizing off its own NAV; deposits undo that."""
+        amt = float(withdraw_usd or 0) - float(deposit_usd or 0)
+        if amt == 0:
+            raise ValueError("give --withdraw or --deposit")
+        new = round(self.offset() + amt, 2)
+        self.s.put("live_nav_offset", new)
+        self.s.event("live_transfer", usd=-amt, venue=venue, note=note, offset=new)
+        log.info("live transfer %+.2f (%s) -> offset %.2f", -amt, venue, new)
+        return self.status()
 
     def _insert(self, paper_id, base, due, venue, symbol, status, usd, link=None, px=None, units=None, note=None) -> int:
         return self.s.x("INSERT OR IGNORE INTO live_positions (paper_id, base, venue, symbol, status, usd, units, "
@@ -611,6 +656,7 @@ class LiveBook:
         rows = [dict(r) for r in self.rows()]
         closed = [r for r in rows if r["status"] in ("closed", "dry_closed") and r["pnl_usd"] is not None]
         return {"mode": self.mode, "vault_mode": self.vault_mode, "venues": sorted(self.venues), "halt": self.s.get("live_halt"),
-                "nav_usd": self.s.get("live_nav"), "armed_ts": self.s.get("live_armed_ts"),
+                "nav_usd": self.s.get("live_nav"), "nav_real_usd": self.s.get("live_nav_real"),
+                "nav_offset_usd": self.offset(), "armed_ts": self.s.get("live_armed_ts"),
                 "open": [r for r in rows if r["status"] in ("open", "opening", "closing", "dry")],
                 "closed_pnl_usd_excl_funding": round(sum(r["pnl_usd"] for r in closed), 2), "rows": rows[-50:]}
