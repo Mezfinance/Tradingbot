@@ -420,3 +420,40 @@ def test_router_breakdown_tallies_the_invoking_aggregator():
     assert c.cpi_txs == 1 and c.cpi_routers == {JUP: 1}            # infra + pumpswap excluded, Jupiter tallied
     c.on_tx(11, keys, ins)
     assert c.router_top()[0] == (JUP, 2)
+
+
+class _BankRunner:
+    """Runner stand-in with a SlotBank-like wallet set, to check retirement frees it."""
+    def __init__(self):
+        self.bank = type("B", (), {})()
+        self.bank.seen = set()
+
+    def on_slot(self, rec):
+        self.bank.seen.update(rec["buyers"])
+        return None
+
+
+def test_pools_retire_after_their_fire_window_and_warmup_pools_keep_no_state():
+    opened = []
+    c = lc.Consumer({}, runner_factory=_BankRunner, fresh_window_slots=10, retire_margin_slots=2,
+                    on_pool=opened.append, handmade_only=False)
+    c.on_swap(100, "OLD", "TOK", True, "w0")              # first sight during warm-up -> never fires
+    assert "OLD" not in c.pools and "OLD" in c._retired and opened == ["OLD"]
+    c.on_swap(101, "OLD", "TOK", True, "w1")
+    assert "OLD" not in c.pools and opened == ["OLD"]     # no second on_pool, no state
+    c.on_swap(120, "NEW", "TOK", True, "a")               # first sight after warm-up: tracked
+    for s in range(121, 135):
+        c.on_swap(s, "NEW", "TOK", True, "w%d" % s)
+    assert "NEW" in c.pools and c._to_retire == ["NEW"]   # slot 133 flushed 13 > 10+2 after first: queued
+    c.on_swap(135, "OTHER", "TOK", True, "x")             # next swap applies the queued retirement
+    assert "NEW" not in c.pools and "NEW" in c._retired
+    assert c.on_swap(136, "NEW", "TOK", True, "z") is None and "NEW" not in c.pools
+    assert "consumer state: pools" in c.mem_line()
+
+
+def test_retire_off_keeps_every_pool():
+    c = lc.Consumer({}, runner_factory=_BankRunner, fresh_window_slots=10, retire_margin_slots=None,
+                    handmade_only=False)
+    for s in range(100, 160):
+        c.on_swap(s, "P", "TOK", True, "w")
+    assert "P" in c.pools and not c._retired
