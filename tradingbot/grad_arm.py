@@ -165,6 +165,16 @@ RIDE_SHRED = 1                 # 12-20 Jerome ('firing earlier should be enough'
 # one of their pools we missed pumped. Buy GRAD_CREW_SOL on the new pool right after the migration shred, ride exit.
 CREW_WALLETS = "81miJpcp,AoYJAEAr,DnbG8GxY"    # prefixes (8 chars) of the crew's completing-buy wallets
 CREW_SOL = 0.5
+def crew_big_guard(st, lam, big_sol):
+    """Tokens our buy gets AFTER a pool buy of big_sol SOL landed ahead on the seed state: min_out at this value
+    makes our buy fail (pumpswap slippage, fee only) whenever >= big_sol went in ahead of us."""
+    big = int(big_sol * 1e9)
+    b, q = st["reserves"]
+    got = cp.expected_tokens(st, big)
+    st2 = dict(st, reserves=(b - got, q + big) if st["token_is_base"] else (q + big, b - got))
+    return max(1, cp.expected_tokens(st2, lam))
+
+
 POOL_OPEN_SOL = 85.005                          # pool quote + boost right after a standard migration (curve real SOL)
 CREW_SETTLE_WAIT_S = 20.0                       # ride P&L waits this long for crew txs to be booked
 CREW_TX_WAIT_S = 20.0                           # crew ledger: getTransaction polled this long per landed tx
@@ -666,6 +676,10 @@ class Arm(gp.GradProbe):
         # rts <= 0.35 / top10 < 0.5, skip a >= 5 SOL pool buy in the migration slot, enter the next slot
         self.crew_max_rts, self.crew_max_top10, self.crew_big_sol, self.crew_max_lag = 0.35, 0.5, 5.0, 2
         self.crew_read_wait_s, self.crew_read_step_s = 2.0, 0.05   # pool read retries (12-21 empty-vault fix)
+        # 12-21 Jerome 'as soon as we see the migration we should be able to fire': GRAD_CREW_SHRED_FIRE 1 = no RPC
+        # pool read; the buy is priced on the known opening pool (seed reserves) and min_out is set so a pool
+        # buy of >= GRAD_CREW_BIG_SOL landed ahead of ours makes our tx fail (fee only) = the big-buy skip on chain
+        self.crew_shred_fire = False
         self.crew_wallets = tuple(w for w in CREW_WALLETS.split(",") if w)
         self.crew_slip_bps = 3000
         self.crew_hold_s, self.crew_sl_pct, self.crew_trail_pct, self.crew_tp_pct = 300.0, 0.0, 0.0, 0.0
@@ -2472,7 +2486,8 @@ class Arm(gp.GradProbe):
             self.write(rec)
             return
         rec["pool_match"] = info["acc"]["pool"] == m.get("pool")
-        if rec["pool_match"]:
+        rec["shred_fire"] = bool(getattr(self, "crew_shred_fire", False))
+        if rec["pool_match"] and not rec["shred_fire"]:
             why = self._crew_pool_check(info, rec)
             if why:
                 rec["skip"] = why
@@ -2580,6 +2595,10 @@ class Arm(gp.GradProbe):
         st = info["st"]
         exp = cp.expected_tokens(st, lam)
         min_out = max(1, exp * (10_000 - self.crew_slip_bps) // 10_000)
+        guard = None
+        if getattr(self, "crew_shred_fire", False) and self.crew_big_sol > 0:
+            guard = crew_big_guard(st, lam, self.crew_big_sol)
+            min_out = max(min_out, guard)
         saved = self.b.nonce_pub
         self.b.nonce_pub = saved or self.b.me     # buy_ixs starts with a nonce advance: dropped below
         try:
@@ -2596,6 +2615,7 @@ class Arm(gp.GradProbe):
         fee_sol = self.micro * self.cu_buy / 1e15 + tip_sol
         v = {"route": "fanout", "raw": raw, "sig": sig, "raws": [raw], "sigs": [sig], "tip_sol": tip_sol}
         return v, {"crew_sol": self.crew_sol, "exp_tokens": exp, "min_out": min_out, "slip_bps": self.crew_slip_bps,
+                   "big_guard": guard, "min_out_vs_exp": round(min_out / exp, 4) if exp else None,
                    "size": size, "fee_sol": round(fee_sol, 6), "need_sol": lam / 1e9 + 0.0045}
 
     def _trade_crew(self, info, rec, v):
@@ -3143,6 +3163,7 @@ class Arm(gp.GradProbe):
         p.crew_max_lag = _env("GRAD_CREW_MAX_LAG_SLOTS", 2, int)
         p.crew_read_wait_s = _env("GRAD_CREW_READ_WAIT_S", 2.0, float)
         p.crew_read_step_s = _env("GRAD_CREW_READ_STEP_S", 0.05, float)
+        p.crew_shred_fire = _env("GRAD_CREW_SHRED_FIRE", 0, int) == 1
         p.crew_ride_reserve = _env("GRAD_CREW_RIDE_RESERVE", 1, int) == 1
         p.crew_min_buyers = _env("GRAD_CREW_MIN_BUYERS", 3, int)
         p.crew_min_buy_sol = _env("GRAD_CREW_MIN_BUY_SOL", 2.0, float)
@@ -3209,11 +3230,12 @@ class Arm(gp.GradProbe):
                     p.rts.threads, p.rts.nchunks, p.rts.limit, p.rts.tail_sol, p.rts.tail_s, p.rts.path))
         if p.crew_on:
             log("[garm] CREW tester: %s %.3f SOL on the pool after a migration (rule %s; gates rts <= %s, top10 < %s, "
-                "skip pool in >= %.1f SOL, read <= +%d slots), max %d trades / %.2f SOL loss, slip %d bps | exit: "
+                "skip pool in >= %.1f SOL, read <= +%d slots%s), max %d trades / %.2f SOL loss, slip %d bps | exit: "
                 "hold %.0f s from landing, SL %s, trail %s, TP %s | paper on untraded matches %s | OWN lock (never blocks "
                 "a ride fire), skip unless the wallet keeps the ride's full-cap need %s after the tester buy" % (
                     "ARMED" if (p.fire and p.crew_fire) else "DRY (GRAD_CREW_FIRE=1 + --fire to arm)", p.crew_sol,
                     p.crew_rule, p.crew_max_rts or "off", p.crew_max_top10 or "off", p.crew_big_sol, p.crew_max_lag,
+                    " | SHRED FIRE: no pool read, min_out fails on a pool buy >= big ahead" if p.crew_shred_fire else "",
                     p.crew_max_trades, p.crew_max_loss_sol, p.crew_slip_bps, p.crew_hold_s,
                     ("%.0f%% from +%gs" % (p.crew_sl_pct, p.crew_sl_delay_s)) if p.crew_sl_pct > 0 else "off",
                     ("%.0f%%" % p.crew_trail_pct) if p.crew_trail_pct > 0 else "off",

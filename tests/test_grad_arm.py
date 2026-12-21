@@ -1678,3 +1678,18 @@ def test_crew_pool_read_waits_for_the_node(tmp_path, monkeypatch):
     p._ride_tp_read = lambda info_, *a: {"slot": 49, "base": 0, "quote": 0, "vq": 0}
     why = p._crew_pool_check(info, {"slot": 50})
     assert why.startswith("pool not readable (empty vault after")
+
+
+def test_crew_shred_fire_guard_fails_behind_a_big_buy(tmp_path, monkeypatch):
+    """12-21 Jerome: fire on the shred migration, no pool read; min_out = tokens after a GRAD_CREW_BIG_SOL buy."""
+    import tradingbot.creation_probe as cp
+    p, http, routes, mint, curve, info = _crew_setup(tmp_path, monkeypatch)
+    st, lam = info["st"], int(0.5e9)
+    g = ga.crew_big_guard(st, lam, 5.0)
+    exp = cp.expected_tokens(st, lam)
+    assert 0.85 * exp < g < 0.92 * exp                      # 5 SOL into ~85 SOL lifts price ~12%
+    assert ga.crew_big_guard(st, lam, 4.0) > g               # a smaller buy ahead still fills
+    p.crew_shred_fire, p.crew_big_sol = True, 5.0
+    p._ride_tp_read = lambda *a: (_ for _ in ()).throw(AssertionError("no pool read in shred fire"))
+    v, meta = p._crew_variant(info)
+    assert meta["min_out"] == g and meta["big_guard"] == g

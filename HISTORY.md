@@ -4,6 +4,10 @@ Full dated status history of this repo, moved verbatim out of CLAUDE.md on 2026-
 
 
 
+## 2026-12-21 ~13:40 UTC: bundle tester fires on the shred migration (GRAD_CREW_SHRED_FIRE)
+
+Jerome: "Can we read the vault from shreds and fire at it? shouldn't the vault always be the same as the completed curve?" Code check: `_crew_variant` already prices the 0.5 SOL buy on `info["st"]` = grad_probe.state_for seed reserves (GRAD_ARM_SEED_SOL 85 / GRAD_SEED_TOK 2.069e8, i.e. the fixed opening pool incl. boost); the pool read in `_crew_pool_check` only fed the >= 5 SOL big-buy skip and the late (> 2 slots) skip. Shreds carry instructions, not account data, so the vault itself cannot be read from shreds, but it does not need to be. grad_arm md5 57744753: GRAD_CREW_SHRED_FIRE 1 skips the read; `crew_big_guard(st, lam, big)` = our tokens after a `big` SOL buy on the seed state, used as min_out, so if >= GRAD_CREW_BIG_SOL landed ahead of us the pumpswap slippage check fails our buy (fee only). Caveats: entry moves from the studied lag 1 to slot C/C+1; a seed off by a few % shifts the guard threshold; sells ahead raise our fill. Test test_crew_shred_fire_guard_fails_behind_a_big_buy.
+
 ## 2026-12-21 ~13:25 UTC: bundle tester empty-vault skips
 
 Jerome (screenshot of Bundled migrations): FgmTTkyJ (12:27:28), fdYLBTa6 (12:55:34), CXozCK8K (12:55:43) passed rts 0.03-0.31 / top10 0.32-0.36 and were skipped "pool not readable (empty vault)". Cause: `_crew_pool_check` made one getMultipleAccounts at processed right when the shred migration arrived; shreds lead the RPC node by about a slot, so the pool vault did not exist on the node yet (pool_match was true, so the address was right). Fix grad_arm md5 0af7429a: minContextSlot = migration slot + retry every GRAD_CREW_READ_STEP_S 0.05 s up to GRAD_CREW_READ_WAIT_S 2.0 s; rows pool_reads, pool_wait_ms; `_ride_tp_read(info, min_slot=None)`. Big-buy (>= 5 SOL) and late (> 2 slots) checks unchanged, so a read that only comes back late still skips as late. Test test_crew_pool_read_waits_for_the_node. Not on the box until Jerome copies + restarts.
