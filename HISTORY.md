@@ -2,6 +2,12 @@
 
 Full dated status history of this repo, moved verbatim out of CLAUDE.md on 2026-11-28 to keep CLAUDE.md small. Newest entries first. Add detailed entries here; keep only a short summary in CLAUDE.md "Current state".
 
+## 2026-12-21 ~05:45 UTC: rts max re-sweep with the top10 gate on
+
+Jerome (via coordinator): "Top 10 holders <50% I'm confident with, but I don't think we've retested the rts numbers with Top 10 included? There are a few RTS 0.3-0.4 that we've missed on our filter but there may be no great reason that we're filtering them." Live at the time: cap 6, trail 15, TP off, SL 15 from +2 s, hold 30, top10 < 0.5, no-big, rts <= 0.30.
+
+Built `research/gradfilter/gradfilter.py` md5 fc416fdb `rtssweep`: for each cap in `--caps` (run 6,4) the live ride set (marks at the hold, no-big, top10 < `--max-top10` with unknown kept, live exit via `_exit_walk`, next-read fill) is built with NO rts gate (`_ride_one(..., rts_gate=False)`, which now also returns the rts in its feature dict when feats=False). Then: rts <= X for X in `--rts-list` (default 0.25,0.30,0.35,0.40,0.45,0.50,1 = off; rts unknown is skipped there, as live), each band in `--bands` alone (lo < rts <= hi), the rts-unknown trades alone, and every trade with `--rts` < rts <= `--rts-dump` (0.30-0.40). Rows: n, trades/day live (x real/fetched), mean, median, win, SOL/trade, total SOL, SOL/day live, h1/h2 mean + SOL. Test `test_rtssweep`. Box run -> rts1.txt. Results pending.
+
 ## 2026-12-21 ~04:25 UTC: extra filters / size-up search on the ride set
 
 TP 20 on top of trail 15 cost 22% of total SOL, so TP stays off. Jerome then asked (via coordinator): "this is a pretty crazy mean% per trade, comparable to Shortbook really. Could you think about any more filters we could apply to increase mean and overall Sol profitability?" gradfilter md5 9b9ff855 `filters` (`_ride_one`, `_filt_rules`, `_skip`, `cmd_filters`). The set is the live ride set: cap 4, no-big, rts <= 0.30, top10 < 0.5 (missing kept), hold 30, SL 15 from +2 s, trail 15, TP off. Fills are at the NEXT read (`--fill at` gives the tripping read).

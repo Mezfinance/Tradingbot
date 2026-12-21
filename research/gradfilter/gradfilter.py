@@ -1350,7 +1350,7 @@ def cmd_trails(a) -> None:
 FILT_EXTRA = ["act10", "act25", "act100", "jump_sol", "jump_from", "gap_prev_s", "win_s", "rem_sol"]
 
 
-def _ride_one(p, cap, a, g10, feats=True):
+def _ride_one(p, cap, a, g10, feats=True, rts_gate=True):
     """One live ride trade at `cap`: (S, net SOL at the next-read fill, features) or None. Gates = live: marks at the
     hold, no-big, rts <= a.rts, top10 < g10 (None kept). Exit = hold / SL from sl_delay / trail / TP via _exit_walk."""
     if not (p.get("marks") or {}).get(str(a.hold)):
@@ -1359,7 +1359,7 @@ def _ride_one(p, cap, a, g10, feats=True):
     if w is None or w[1][1]["big_c"] >= a.big_sol:
         return None
     r = w[0].get("round_trip_share")
-    if r is None or r > a.rts:
+    if rts_gate and (r is None or r > a.rts):
         return None
     if g10 > 0 and w[0].get("top10") is not None and w[0]["top10"] >= g10:
         return None
@@ -1373,7 +1373,7 @@ def _ride_one(p, cap, a, g10, feats=True):
     v = path[i][1]
     if a.fill == "next" and kind != "hold" and i + 1 < len(path):
         v = path[i + 1][1]
-    f = {}
+    f = {"round_trip_share": r}
     if feats:
         f = dict(w[0])
         rf = rug_feats(p, cap, a.watch) or {}
@@ -1408,6 +1408,67 @@ def _skip(f, rule):
     if not isinstance(x, (int, float)):
         return False                          # missing = kept (as the live top10 gate)
     return x <= c if side == "<=" else x >= c
+
+
+def cmd_rtssweep(a) -> None:
+    """12-21 Jerome: 'Top 10 holders <50% I'm confident with, but I don't think we've retested the rts numbers with
+    Top 10 included? There are a few RTS 0.3-0.4 that we've missed on our filter.' Live ride set per cap (no-big,
+    top10 < --max-top10 with None kept, live exit, next-read fill) with NO rts gate, then: rts <= X for every X in
+    --rts-list (1 = off, rts unknown still skipped as live), each rts band in --bands on its own, and rts unknown."""
+    raw = [p for p in latest_rows(read_jsonl(os.path.join(a.dir, "pools.jsonl"))).values() if p.get("trades")]
+    raw.sort(key=lambda p: p["mig_bt"])
+    if not raw:
+        print("no pools")
+        return
+    evs = {r["pool"] for r in read_jsonl(os.path.join(a.dir, "events.jsonl")) if is_real(r, a)}
+    scale = max(len(evs) / len(raw), 1.0) if evs else 1.0
+    days = max((raw[-1]["mig_bt"] - raw[0]["mig_bt"]) / 86400, 1e-9)
+    mid_bt = raw[len(raw) // 2]["mig_bt"]
+    g10 = a.max_top10
+    xs = [float(x) for x in a.rts_list.split(",") if x.strip()]
+    bands = []
+    for b in a.bands.split(","):
+        if "-" in b:
+            lo, hi = b.split("-")
+            bands.append((float(lo), float(hi)))
+    print("RTS SWEEP: no-big, top10 < %s (unknown kept), hold %d s, SL %s from +%g s, trail %s, TP %s, fill at the %s "
+          "read, pool fee %g bps, fixed %.4f SOL. %d pools over %.1f d (x%.2f to live); half = before / after %s UTC." % (
+              g10 or "off", a.hold, a.sl or "off", a.sl_delay, a.trail or "off", a.tp or "off",
+              "NEXT" if a.fill == "next" else "tripping", a.fee_bps, a.fixed, len(raw), days, scale,
+              time.strftime("%m-%d %H:%M", time.gmtime(mid_bt))))
+    pc = lambda rr: [r[1] / r[0] * 100 for r in rr]
+
+    def summ(rr, label):
+        if not rr:
+            return "   %-22s n   0" % label
+        h = [[r for r in rr if r[3] == k] for k in (0, 1)]
+        m = lambda q: "%+6.1f%%" % statistics.mean(pc(q)) if q else "    n/a"
+        return ("   %-22s n %3d (%5.1f/d live)  mean %+6.1f%%  med %+6.1f%%  win %3.0f%%  SOL/tr %+.3f  SOL %+7.3f "
+                "(%+.2f/d live)  h1 %s SOL %+.3f | h2 %s SOL %+.3f" % (
+                    label, len(rr), len(rr) / days * scale, statistics.mean(pc(rr)), statistics.median(pc(rr)),
+                    100 * sum(1 for x in pc(rr) if x > 0) / len(rr), sum(r[1] for r in rr) / len(rr),
+                    sum(r[1] for r in rr), sum(r[1] for r in rr) / days * scale, m(h[0]), sum(r[1] for r in h[0]),
+                    m(h[1]), sum(r[1] for r in h[1])))
+    for cap in [float(c) for c in a.caps.split(",") if c.strip()]:
+        rows = []
+        for p in raw:
+            r = _ride_one(p, cap, a, g10, feats=False, rts_gate=False)
+            if r is not None:
+                rows.append((r[0], r[1], r[2].get("round_trip_share"), int(p["mig_bt"] >= mid_bt)))
+        known = [r for r in rows if r[2] is not None]
+        print("\n== cap %.1f SOL: %d trades before the rts gate (%d rts known, %d unknown)" % (
+            cap, len(rows), len(known), len(rows) - len(known)))
+        print("  rts <= X (unknown skipped, as live):")
+        for x in xs:
+            print(summ([r for r in known if r[2] <= x], "off" if x >= 1 else "rts <= %.2f" % x))
+        print("  bands on their own:")
+        for lo, hi in bands:
+            print(summ([r for r in known if lo < r[2] <= hi], "%.2f < rts <= %.2f" % (lo, hi)))
+        print(summ([r for r in rows if r[2] is None], "rts unknown"))
+        if known and a.rts_dump:
+            print("  trades with %.2f < rts <= %.2f (rts, rem SOL, net %%, half):" % (a.rts, a.rts_dump))
+            for r in sorted((r for r in known if a.rts < r[2] <= a.rts_dump), key=lambda r: r[2]):
+                print("     %.3f  %5.2f  %+6.1f%%  h%d" % (r[2], r[0] / (1 + a.fee_bps / 1e4), r[1] / r[0] * 100, r[3] + 1))
 
 
 def cmd_filters(a) -> None:
@@ -2528,7 +2589,7 @@ def cmd_speed(a) -> None:
 
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("cmd", choices=("events", "fetch", "report", "windows", "sizing", "exits", "slgap", "drawdown", "names", "copycat", "rugsign", "completer", "speed", "trails", "filters"))
+    ap.add_argument("cmd", choices=("events", "fetch", "report", "windows", "sizing", "exits", "slgap", "drawdown", "names", "copycat", "rugsign", "completer", "speed", "trails", "filters", "rtssweep"))
     ap.add_argument("--dir", default="gradfilter")
     ap.add_argument("--days", type=float, default=10.0)
     ap.add_argument("--authority", help="pump withdraw authority (default: read from pump Global byte 113)")
@@ -2600,11 +2661,15 @@ def main(argv=None):
     ap.add_argument("--filt-sims", type=int, default=200, help="filters: shuffled pick-and-score runs")
     ap.add_argument("--size-caps", default="6,8", help="filters: bigger caps for the size-up test ('' = off)")
     ap.add_argument("--size-top", type=int, default=5, help="filters: rules tried in the size-up test")
+    ap.add_argument("--rts-list", default="0.25,0.30,0.35,0.40,0.45,0.50,1", help="rtssweep: rts max values (1 = off)")
+    ap.add_argument("--bands", default="0.25-0.30,0.30-0.35,0.35-0.40,0.30-0.40,0.40-0.50,0.50-1",
+                    help="rtssweep: rts bands shown on their own (lo < rts <= hi)")
+    ap.add_argument("--rts-dump", type=float, default=0.40, help="rtssweep: list every trade with --rts < rts <= this")
     a = ap.parse_args(argv)
     {"events": cmd_events, "fetch": cmd_fetch, "report": cmd_report, "windows": cmd_windows, "sizing": cmd_sizing,
      "exits": cmd_exits, "slgap": cmd_slgap, "drawdown": cmd_drawdown, "names": cmd_names, "copycat": cmd_copycat,
      "rugsign": cmd_rugsign, "completer": cmd_completer, "speed": cmd_speed, "trails": cmd_trails,
-     "filters": cmd_filters}[a.cmd](a)
+     "filters": cmd_filters, "rtssweep": cmd_rtssweep}[a.cmd](a)
 
 
 if __name__ == "__main__":

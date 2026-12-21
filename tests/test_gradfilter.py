@@ -450,3 +450,17 @@ def test_filters(tmp_path, capsys):
     assert "FILTERS" in out
     if "too few trades" not in out:
         assert "BASE" in out and "PICK ON ONE HALF" in out and "SIZE UP" in out
+
+
+def test_rtssweep(tmp_path, capsys):
+    rng = random.Random(29)
+    d = tmp_path / "gf"
+    d.mkdir()
+    with open(d / "pools.jsonl", "w") as fh:
+        for i in range(240):
+            fh.write(json.dumps(synth_pool(i, rng, i % 2 == 0)) + "\n")
+    gf.main(["rtssweep", "--dir", str(d), "--caps", "6,4", "--hold", "30", "--sl", "15", "--sl-delay", "2",
+             "--trail", "15", "--max-top10", "0.5"])
+    out = capsys.readouterr().out
+    assert "RTS SWEEP" in out and "== cap 6.0" in out and "== cap 4.0" in out
+    assert "rts unknown" in out and "bands on their own" in out
