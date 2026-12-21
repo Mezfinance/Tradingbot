@@ -2,6 +2,15 @@
 
 Full dated status history of this repo, moved verbatim out of CLAUDE.md on 2026-11-28 to keep CLAUDE.md small. Newest entries first. Add detailed entries here; keep only a short summary in CLAUDE.md "Current state".
 
+## 2026-12-21 ~08:25 UTC: grad_arm bundle tester on its own lock (md5 3d0aa429)
+
+Jerome (08:12 UTC, after c0e35b19 shared the ride's busy lock): 'yes, definitely, because if we fire at a bundle and it migrates, we may miss the opportunity to hit the migration'. Coordinator: the wallet must cover both (skip the tester if a ride fire would then lack its ~7.2 SOL), rework per-trade P&L as needed.
+
+- **Own lock.** The tester takes `crew_busy`, never `busy`; the ride's `_armed_block` never looks at `crew_busy`. One tester bag at a time.
+- **Wallet reserve.** `_crew_block`: with no ride bag open, wallet (booked `_last_bal`) must cover tester need (0.5 SOL + fee + 0.0045) PLUS `_ride_full_need()` = cap x (1 + headroom %) x (1 + curve fee 1.25%) x (1 + GRAD_COMPLETE_SLIP_BPS) + 0.005 + GRAD_RESERVE_SOL (~7.07 SOL at cap 6, headroom 10, slip 500, reserve 0.05), else skip 'wallet X SOL < tester Y + ride reserve Z' (paper row as before). With a ride bag open the wallet itself is read and only the tester need is checked (the ride's SOL comes back at its sell). GRAD_CREW_RIDE_RESERVE=0 drops the reserve. Also halt file, blockhash, global MAX_LOSS_SOL, the tester's own trade / loss caps.
+- **P&L.** Two trades can now move the wallet at once, so the tester no longer uses a wallet difference: crew LEDGER = our lamport change (post - pre, fee and tips included) in each landed tester tx: buy, every sell try that landed (an extra one that landed with an error paid its fee), token account close; read with getTransaction (polled up to 20 s). Each is booked into `_crew_flow` and `_last_bal` when read; txs in flight are counted (`_crew_inflight`). Ride trades keep the wallet difference but subtract tester flow booked since the ride began, reading the wallet only when no tester tx is in flight (waits up to 20 s; row crew_unsettled if it gave up); the ride's TP/SL cost basis (`_ride_cost`) the same (waits up to 3 s). `check_transfer` stays out while a tester bag is open or a tester tx is in flight, so a tester buy never reads as a withdrawal. Trade rows: crew_ledger [{what, sig, lam}], crew_ledger_unread, pnl_basis; ride rows crew_flow_lam when a tester tx landed during them.
+- Tests: tests/test_grad_arm.py `test_crew_own_lock_reserve_and_ride_pnl` + armed crew test on the ledger; test_grad_arm 68 passed (test_complete_without_pool_buy flaky, fails on the old code too: reads a jsonl mid-write).
+- Not on the box; Jerome copies + restarts (replaces the unarmed c0e35b19).
 
 ## 2026-12-21 ~08:10 UTC: grad_arm bundle tester (bundled migrations, live gates, plain 300 s hold)
 
@@ -19,6 +28,7 @@ read slot, so a little stricter than the study's single-buy test), pool_read_lag
 defaults hold 300 s, SL 0, trail 0, TP 0 (plain hold, armed = sleep then sell); paper rows only for matches that passed
 the gates + pool check, one read at +300 s; minute line adds gate / pool skips. Size GRAD_CREW_SOL 0.5, caps 10 trades /
 1 SOL. GRAD_CREW stays default 0.
+
 ## 2026-12-21 ~08:15 UTC: gradfilter `bundled` TESTER CELL
 
 Jerome chose the bundled-migration tester (rts <= 0.35, top10 < 0.5, skip pools with a >= 5 SOL buy in the migration slot, entry lag 1, plain 300 s hold with no SL or trail, 0.5 SOL to start) and asked the SOL/day at 2 SOL. gradfilter md5 00e30565: `--bund-cell 1` (default) prints a TESTER CELL block before MAIN CELL: the no-big bundled group, split crew / other, at --bund-hold / --bund-sl / --bund-trail, gated by the first --bund-rts and --bund-top10, one summ row per --bund-sizes (n and /d live, mean, median, win, SOL/trade, SOL and /d live, halves). Box command: `gradfilter.new bundled --dir d --bund-rts 0.35 --bund-hold 300 --bund-sl 0 --bund-trail 0 --bund-sizes 0.5,1,2 > bundled2.txt`. Test extended. Results pending.

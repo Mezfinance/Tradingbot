@@ -166,6 +166,8 @@ RIDE_SHRED = 1                 # 12-20 Jerome ('firing earlier should be enough'
 CREW_WALLETS = "81miJpcp,AoYJAEAr,DnbG8GxY"    # prefixes (8 chars) of the crew's completing-buy wallets
 CREW_SOL = 0.5
 POOL_OPEN_SOL = 85.005                          # pool quote + boost right after a standard migration (curve real SOL)
+CREW_SETTLE_WAIT_S = 20.0                       # ride P&L waits this long for crew txs to be booked
+CREW_TX_WAIT_S = 20.0                           # crew ledger: getTransaction polled this long per landed tx
 CREW_SLOTS_KEPT = 6                            # slots of forwarded curve buys kept for the crew check
 RIDE_SENDER_TIP = 5_000        # lamports, Helius Sender swqos_only minimum
 RIDE_BUY_RESEND_S = 3.0        # ride curve buy resent to staked + Sender every 50 ms until it lands or this long
@@ -666,6 +668,16 @@ class Arm(gp.GradProbe):
         self.crew_slip_bps = 3000
         self.crew_hold_s, self.crew_sl_pct, self.crew_trail_pct, self.crew_tp_pct = 300.0, 0.0, 0.0, 0.0
         self.crew_sl_delay_s = 2.0
+        # 12-21 Jerome: the tester has its OWN lock ('if we fire at a bundle and it migrates, we may miss the
+        # opportunity to hit the migration'): a tester bag never blocks a ride fire, a ride bag never blocks the
+        # tester. The tester books its P&L from its own txs (crew ledger); ride trades take those out of their
+        # wallet difference; the tester skips unless the wallet keeps the ride's full-cap need after its buy.
+        self.crew_busy = threading.Lock()
+        self.crew_ride_reserve = True     # GRAD_CREW_RIDE_RESERVE
+        self._ledger = threading.Lock()
+        self._crew_flow = 0               # lamports moved by booked crew txs since start (+ in, - out)
+        self._crew_inflight = 0           # crew txs sent and not booked yet
+        self._crew_seq = 0                # bumped at every crew send / booking
         self.crew_trades, self.crew_net_sol = 0, 0.0
         self.slot_cb: dict[int, list] = {}
         self.crew_done: set = set()
@@ -809,11 +821,11 @@ class Arm(gp.GradProbe):
         is a transfer: row garm_transfer, start_bal shifted by the same amount (loss cap counts trading only),
         _last_bal refreshed. Smaller changes only refresh _last_bal (late fees stay in the loss count). Returns the
         delta in lamports applied as a transfer, else 0. Never takes the trade lock (a fire is never blocked)."""
-        if not self.fire or self.busy.locked() or self._last_bal is None:
+        if not self.fire or self.busy.locked() or self._last_bal is None or self._crew_open():
             return 0
-        ep = self._bal_epoch
+        ep, cs = self._bal_epoch, self._crew_seq
         bal = self.balance()
-        if self.busy.locked() or ep != self._bal_epoch or bal is None:
+        if self.busy.locked() or self._crew_open() or ep != self._bal_epoch or cs != self._crew_seq or bal is None:
             return 0          # a trade started or ended during the read: try again next time
         d = int(bal) - int(self._last_bal)
         if d == 0:
@@ -2041,7 +2053,7 @@ class Arm(gp.GradProbe):
     def _trade(self, mode, info, rec, variants):
         try:
             self._bal_epoch += 1
-            bal0 = self._last_bal
+            bal0, flow0 = self._last_bal, self._crew_flow
             sent = []
             t_send = self.clock()
             for v in variants:
@@ -2082,9 +2094,7 @@ class Arm(gp.GradProbe):
                 rec["sell"] = self._sell(info["st"], tok_acct, None)
             rec["close"] = self._close_token(tok_acct, prog)
             self.sleep(1.0)
-            rec["bal_after"] = self.balance()
-            self._last_bal = rec["bal_after"]
-            rec["true_net_sol"] = (rec["bal_after"] - bal0) / 1e9
+            self._settle_trade(rec, bal0, flow0)
             try:
                 rec["pool"] = info["acc"]["pool"]
                 rec["after"] = self.pool_report(info, None, None)
@@ -2295,7 +2305,7 @@ class Arm(gp.GradProbe):
         are frozen; sell the moment a bot migrates; no migration within GRAD_RIDE_WAIT_S -> crank + sell bundle."""
         try:
             self._bal_epoch += 1
-            bal0 = self._last_bal
+            bal0, flow0 = self._last_bal, self._crew_flow
             sent = []
             t_send = self.clock()
             landed_ev = threading.Event()
@@ -2334,7 +2344,7 @@ class Arm(gp.GradProbe):
                     rec["fired_key_released"] = True
             if tokens:
                 t_land = self.clock()
-                rec["cost_lam"] = self._ride_cost(bal0, tok_acct)
+                rec["cost_lam"] = self._ride_cost(bal0, tok_acct, flow0)
                 cab = self._ride_curve_after(info, rec.get("landed_slot"))
                 rec["curve_after_buy"] = cab
                 if cab.get("complete") is False and self.ride_open_wait_s > 0:
@@ -2375,9 +2385,7 @@ class Arm(gp.GradProbe):
                         (info.get("mint") or "")[:8], rec["bag_left"]))
             rec["close"] = self._close_token(tok_acct, prog)
             self.sleep(1.0)
-            rec["bal_after"] = self.balance()
-            self._last_bal = rec["bal_after"]
-            rec["true_net_sol"] = (rec["bal_after"] - bal0) / 1e9
+            self._settle_trade(rec, bal0, flow0)
             self.write(rec)
             self.log("[garm] TRADE ride %s landed %s exit %s sold %s net %+.4f SOL" % (
                 (info.get("mint") or "")[:8], rec.get("landed_route"), rec.get("exit"),
@@ -2479,7 +2487,7 @@ class Arm(gp.GradProbe):
         elif not rec["pool_match"]:
             why = "pool mismatch (derived %s vs shred %s)" % (info["acc"]["pool"][:8], (m.get("pool") or "")[:8])
         else:
-            why = self._armed_block(rec, meta["need_sol"] + meta["fee_sol"] + self.reserve_sol)
+            why = self._crew_block(rec, meta["need_sol"] + meta["fee_sol"])
         self.log("[garm] CREW %s %s slot %s: curve buys %d (%.2f SOL), rts %s top10 %s, pool in %+.2f SOL, read "
                  "+%s slots, crew %s -> %s" % (
                      (m.get("mint") or "")[:8], "MATCH", slot, rec["buys_in_slot"], rec["buy_sol_in_slot"],
@@ -2567,21 +2575,29 @@ class Arm(gp.GradProbe):
                    "size": size, "fee_sol": round(fee_sol, 6), "need_sol": lam / 1e9 + 0.0045}
 
     def _trade_crew(self, info, rec, v):
-        """Armed crew buy: staked + Sender (resent 50 ms), then its own exit from landing (Jerome 12-21: 120 s,
-        SL 15, trail 15): hold GRAD_CREW_HOLD_S with SL (from GRAD_CREW_SL_DELAY_S) / TP / trail on the ride's
-        0.15 s pool watch, sell through the ride fan-out."""
+        """Armed crew buy: staked + Sender (resent 50 ms), plain hold GRAD_CREW_HOLD_S from landing (Jerome 12-21:
+        300 s, no SL / trail / TP; a watch runs only if one is set), sell through the ride fan-out. Runs under its
+        OWN lock (crew_busy), beside a ride trade. P&L = the crew ledger: lamport change of our wallet in each of
+        the tester's landed txs (buy, sells, token account close), read from getTransaction, never a wallet
+        difference (a ride trade may move the wallet at the same time)."""
+        led = rec["crew_ledger"] = []
         try:
             self._bal_epoch += 1
-            bal0 = self._last_bal
             sent, ev = [], threading.Event()
-            self._ride_buy_send(v, sent.append, ev)
-            self.crew_trades += 1
-            rec.update({"kind": "garm_trade", "crew": True, "ride": False, "bal_before": bal0,
-                        "variants": [{"route": v["route"], "sig": v["sig"], "tip_sol": v["tip_sol"]}]})
-            rec.pop("skip", None)
-            landed = self._await_land([v])
-            ev.set()
-            rec["send_results"] = list(sent)
+            self._crew_begin()
+            try:
+                self._ride_buy_send(v, sent.append, ev)
+                self.crew_trades += 1
+                rec.update({"kind": "garm_trade", "crew": True, "ride": False, "bal_before": self._last_bal,
+                            "variants": [{"route": v["route"], "sig": v["sig"], "tip_sol": v["tip_sol"]}]})
+                rec.pop("skip", None)
+                landed = self._await_land([v])
+                ev.set()
+                rec["send_results"] = list(sent)
+                buy_d = self._crew_tx_delta(landed["sig"]) if landed is not None else 0
+                led.append({"what": "buy", "sig": landed and landed["sig"], "lam": buy_d})
+            finally:
+                self._crew_end(led[-1]["lam"] if led else 0)
             prog = info["prog"]
             tok_acct = cp.ata(self.b.me, prog, info["mint"])
             if landed is not None:
@@ -2597,7 +2613,8 @@ class Arm(gp.GradProbe):
                 self.crew_trades -= 1
                 rec["trade_counted"] = False
             else:
-                rec["cost_lam"] = self._ride_cost(bal0, tok_acct)
+                if buy_d is not None:
+                    rec["cost_lam"] = -int(buy_d) - self._rent_of(tok_acct)
                 m8 = (info.get("mint") or "")[:8]
                 ex = self.crew_exit()
                 watch = ex["tp"] > 0 or ex["sl"] > 0 or ex["trail"] > 0
@@ -2612,27 +2629,164 @@ class Arm(gp.GradProbe):
                     self.sleep(self.crew_hold_s)
                     rec["exit"] = "hold_end"
                 self.log("[garm] CREW %s exit %s: selling" % (m8, rec["exit"]))
-                rec["sell"] = self._ride_sell(info, tok_acct, self_crank=False)
+                self._crew_begin()
+                d = 0
+                try:
+                    rec["sell"] = self._ride_sell(info, tok_acct, self_crank=False)
+                    for t in self._crew_landed_tries(rec["sell"].get("tries") or []):
+                        dd = self._crew_tx_delta(t)
+                        led.append({"what": "sell", "sig": t, "lam": dd})
+                        d += dd or 0
+                finally:
+                    self._crew_end(d)
                 if self._token_balance(tok_acct):
                     rec["bag_left"] = self._token_balance(tok_acct)
                     self.log("[garm] CREW BAG LEFT %s: %s tokens unsold (sellbag MINT)" % (m8, rec["bag_left"]))
-            rec["close"] = self._close_token(tok_acct, prog)
-            self.sleep(1.0)
-            rec["bal_after"] = self.balance()
-            self._last_bal = rec["bal_after"]
-            rec["true_net_sol"] = (rec["bal_after"] - bal0) / 1e9
+            self._crew_begin()
+            d = 0
+            try:
+                rec["close"] = self._close_token(tok_acct, prog)
+                if (rec["close"] or {}).get("sig"):
+                    d = self._crew_tx_delta(rec["close"]["sig"])
+                    led.append({"what": "close", "sig": rec["close"]["sig"], "lam": d})
+            finally:
+                self._crew_end(d or 0)
+            rec["crew_ledger_unread"] = [x["what"] for x in led if x["lam"] is None and x["sig"]]
+            rec["true_net_sol"] = sum(x["lam"] or 0 for x in led) / 1e9
+            rec["pnl_basis"] = "crew ledger (own txs)"
+            rec["bal_after"] = self._last_bal
             self.crew_net_sol += rec["true_net_sol"]
             rec["crew_net_sol"] = round(self.crew_net_sol, 6)
             self.write(rec)
-            self.log("[garm] TRADE crew %s landed %s exit %s net %+.4f SOL (crew run %+.4f, %d trades)" % (
+            self.log("[garm] TRADE crew %s landed %s exit %s net %+.4f SOL (crew run %+.4f, %d trades)%s" % (
                 (info.get("mint") or "")[:8], rec.get("landed_slot"), rec.get("exit"), rec["true_net_sol"],
-                self.crew_net_sol, self.crew_trades))
+                self.crew_net_sol, self.crew_trades,
+                (" | ledger unread: %s" % ",".join(rec["crew_ledger_unread"])) if rec["crew_ledger_unread"] else ""))
         except Exception as e:      # noqa: BLE001
             rec["error"] = repr(e)[:300]
             self.write(rec)
         finally:
             self._bal_epoch += 1
-            self.busy.release()
+            self.crew_busy.release()
+
+    # -- crew ledger (12-21: tester beside the ride) -----------------------------------------------------------
+    def _crew_open(self):
+        return self.crew_busy.locked() or self._crew_inflight > 0
+
+    def _crew_begin(self):
+        """A crew tx is about to go out: ride P&L reads wait until it is booked."""
+        with self._ledger:
+            self._crew_inflight += 1
+            self._crew_seq += 1
+
+    def _crew_end(self, lam):
+        """Book a crew tx's lamport change into the ledger and _last_bal (None = unreadable, booked as 0)."""
+        with self._ledger:
+            d = int(lam or 0)
+            self._crew_flow += d
+            if self._last_bal is not None:
+                self._last_bal = int(self._last_bal) + d
+            self._crew_inflight = max(0, self._crew_inflight - 1)
+            self._crew_seq += 1
+
+    def _crew_tx_delta(self, sig, wait_s=None):
+        """Lamport change of our wallet in one landed tx (post - pre, fee included); None if not readable in time."""
+        wait_s = CREW_TX_WAIT_S if wait_s is None else wait_s
+        t0 = self.clock()
+        while True:
+            try:
+                tx = self.rpc("getTransaction", [sig, {"encoding": "json", "maxSupportedTransactionVersion": 1,
+                                                       "commitment": "confirmed"}])
+            except Exception:   # noqa: BLE001
+                tx = None
+            if tx and tx.get("meta"):
+                keys = ((tx.get("transaction") or {}).get("message") or {}).get("accountKeys") or []
+                keys = [k.get("pubkey") if isinstance(k, dict) else k for k in keys]
+                if self.b.me in keys:
+                    i = keys.index(self.b.me)
+                    m = tx["meta"]
+                    return int((m.get("postBalances") or [])[i]) - int((m.get("preBalances") or [])[i])
+                return None
+            if self.clock() - t0 >= wait_s:
+                return None
+            self.sleep(0.5)
+
+    def _crew_landed_tries(self, tries):
+        """Every sell try that landed (an extra one that landed with an error still paid its fee)."""
+        if not tries:
+            return []
+        self.sleep(1.0)
+        try:
+            ss = self._statuses([t["sig"] for t in tries])
+        except Exception:   # noqa: BLE001
+            return []
+        return [t["sig"] for t, st in zip(tries, ss) if st]
+
+    def _rent_of(self, acct):
+        try:
+            v = (self.rpc("getAccountInfo", [acct, {"encoding": "base64", "commitment": "processed"}]) or {}).get("value")
+            return int((v or {}).get("lamports") or 0)
+        except Exception:   # noqa: BLE001
+            return 0
+
+    def _settle_bal(self, wait_s=None):
+        """Wallet balance read while no crew tx is in flight (so a crew tx is either in both the wallet and the
+        ledger, or in neither): returns (balance, crew_flow at that read, settled?)."""
+        wait_s = CREW_SETTLE_WAIT_S if wait_s is None else wait_s
+        t0 = self.clock()
+        while True:
+            while self._crew_inflight and self.clock() - t0 < wait_s:
+                self.sleep(0.2)
+            seq, flow = self._crew_seq, self._crew_flow
+            bal = self.balance()
+            ok = not self._crew_inflight and seq == self._crew_seq
+            if ok or self.clock() - t0 >= wait_s:
+                return bal, (flow if ok else self._crew_flow), ok
+
+    def _settle_trade(self, rec, bal0, flow0):
+        """Ride / complete trade P&L = wallet difference minus the crew tester's booked txs in between."""
+        bal, flow, ok = self._settle_bal()
+        rec["bal_after"] = bal
+        cd = int(flow) - int(flow0 or 0)
+        if cd:
+            rec["crew_flow_lam"] = cd
+        if not ok:
+            rec["crew_unsettled"] = True
+        with self._ledger:
+            self._last_bal = bal
+        rec["true_net_sol"] = (bal - bal0 - cd) / 1e9
+
+    def _ride_full_need(self):
+        """SOL a full-cap ride fire needs (curve ask with headroom, curve fee, slip, priority + tip, reserve)."""
+        cap = self.complete_max_sol * (1 + self.ride_headroom_pct / 100.0)
+        return cap * (1 + CURVE_FEE_BPS / 1e4) * (1 + self.complete_slip_bps / 1e4) + 0.005 + self.reserve_sol
+
+    def _crew_block(self, rec, need_sol):
+        """Tester's own armed checks (never the ride's lock): halt, blockhash, global loss cap, wallet keeps the
+        ride's full-cap need after the tester's buy (GRAD_CREW_RIDE_RESERVE), one tester bag at a time."""
+        if os.path.exists(self.halt_path):
+            return "halt file"
+        if not (self.recent_bh or self.nonce_bh):
+            return "no recent blockhash"
+        if self.start_bal - (self._last_bal or 0) >= self.max_loss_sol * 1e9:
+            return "max loss reached"
+        ride_on = "ride" in self.modes
+        if self.busy.locked():
+            # a ride bag is open: its buy is out of the wallet and not booked yet; read the wallet itself
+            bal = self.balance() or 0
+            rec["wallet_sol"] = round(bal / 1e9, 4)
+            if bal < need_sol * 1e9:
+                return "wallet %.4f SOL < tester needs %.4f (ride bag open)" % (bal / 1e9, need_sol)
+        else:
+            bal = int(self._last_bal or 0)
+            rec["wallet_sol"] = round(bal / 1e9, 4)
+            res = self._ride_full_need() if (ride_on and self.crew_ride_reserve) else 0.0
+            rec["ride_reserve_sol"] = round(res, 4)
+            if bal < (need_sol + res) * 1e9:
+                return "wallet %.4f SOL < tester %.4f + ride reserve %.4f" % (bal / 1e9, need_sol, res)
+        if not self.crew_busy.acquire(blocking=False):
+            return "tester busy (a tester bag is open)"
+        return None
 
     def _crew_paper(self, info, rec):
         """Paper version for every crew match we did not trade: entry = GRAD_CREW_SOL at the first readable pool
@@ -2693,11 +2847,16 @@ class Arm(gp.GradProbe):
             out["complete"] = None          # unknown: don't bail on a lagging read, ride on
         return out
 
-    def _ride_cost(self, bal0, tok_acct):
+    def _ride_cost(self, bal0, tok_acct, flow0=None):
         """12-18 TP basis: SOL that left the wallet for our buy (incl. tips / fees), minus our token account's rent
-        (refunded when it is closed). None if unreadable."""
+        (refunded when it is closed). None if unreadable. flow0 (12-21): crew tester txs booked since bal0 are
+        taken out (read waits up to 3 s for an in-flight tester tx)."""
         try:
-            bal = self.balance()
+            if flow0 is None:
+                bal, cd = self.balance(), 0
+            else:
+                bal, flow, _ = self._settle_bal(3.0)
+                cd = int(flow) - int(flow0)
             rent = 0
             try:
                 v = (self.rpc("getAccountInfo", [tok_acct, {"encoding": "base64", "commitment": "processed"}])
@@ -2705,7 +2864,7 @@ class Arm(gp.GradProbe):
                 rent = int((v or {}).get("lamports") or 0)
             except Exception:  # noqa: BLE001
                 pass
-            cost = (bal0 or 0) - bal - rent
+            cost = (bal0 or 0) - bal - rent + cd
             return cost if cost > 0 else None
         except Exception:  # noqa: BLE001
             return None
@@ -2953,6 +3112,7 @@ class Arm(gp.GradProbe):
         p.crew_max_top10 = _env("GRAD_CREW_MAX_TOP10", 0.5, float)
         p.crew_big_sol = _env("GRAD_CREW_BIG_SOL", 5.0, float)
         p.crew_max_lag = _env("GRAD_CREW_MAX_LAG_SLOTS", 2, int)
+        p.crew_ride_reserve = _env("GRAD_CREW_RIDE_RESERVE", 1, int) == 1
         p.crew_min_buyers = _env("GRAD_CREW_MIN_BUYERS", 3, int)
         p.crew_min_buy_sol = _env("GRAD_CREW_MIN_BUY_SOL", 2.0, float)
         p.crew_slip_bps = _env("GRAD_CREW_SLIP_BPS", 3000, int)
@@ -3019,13 +3179,15 @@ class Arm(gp.GradProbe):
         if p.crew_on:
             log("[garm] CREW tester: %s %.3f SOL on the pool after a migration (rule %s; gates rts <= %s, top10 < %s, "
                 "skip pool in >= %.1f SOL, read <= +%d slots), max %d trades / %.2f SOL loss, slip %d bps | exit: "
-                "hold %.0f s from landing, SL %s, trail %s, TP %s | paper on untraded matches %s" % (
+                "hold %.0f s from landing, SL %s, trail %s, TP %s | paper on untraded matches %s | OWN lock (never blocks "
+                "a ride fire), skip unless the wallet keeps the ride's full-cap need %s after the tester buy" % (
                     "ARMED" if (p.fire and p.crew_fire) else "DRY (GRAD_CREW_FIRE=1 + --fire to arm)", p.crew_sol,
                     p.crew_rule, p.crew_max_rts or "off", p.crew_max_top10 or "off", p.crew_big_sol, p.crew_max_lag,
                     p.crew_max_trades, p.crew_max_loss_sol, p.crew_slip_bps, p.crew_hold_s,
                     ("%.0f%% from +%gs" % (p.crew_sl_pct, p.crew_sl_delay_s)) if p.crew_sl_pct > 0 else "off",
                     ("%.0f%%" % p.crew_trail_pct) if p.crew_trail_pct > 0 else "off",
-                    ("+%.0f%%" % p.crew_tp_pct) if p.crew_tp_pct > 0 else "off", "on" if p.crew_paper else "off"))
+                    ("+%.0f%%" % p.crew_tp_pct) if p.crew_tp_pct > 0 else "off", "on" if p.crew_paper else "off",
+                    ("%.3f SOL" % p._ride_full_need()) if (p.crew_ride_reserve and "ride" in p.modes) else "(off)"))
         log("[garm] mayhem reserved recipients: pump %d, amm %d | pump user_volume_accumulator %s" % (
             len(pump_g["reserved_recipients"]), len(amm_reserved),
             "exists" if pump_g["uva_exists"] else "missing (complete txs init it)"))

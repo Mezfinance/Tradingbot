@@ -1020,7 +1020,7 @@ def test_ride_tp_hit_sells_early(tmp_path, monkeypatch):
     """12-18 Jerome: TP +20% during the 120 s hold after a bot's migration -> sell the moment the bag reaches it."""
     p, http, routes, mint, bal = _ride_armed(tmp_path, monkeypatch)
     p.ride_hold_s, p.ride_tp_pct, p.ride_tp_poll_s, p.ride_sl_pct = 120.0, 20.0, 0.0, 0.0
-    p._ride_cost = lambda bal0, acct: 1_000_000_000
+    p._ride_cost = lambda bal0, acct, flow0=None: 1_000_000_000
     reads = {"n": 0}
 
     def rd(info):
@@ -1039,7 +1039,7 @@ def test_ride_tp_hit_sells_early(tmp_path, monkeypatch):
 def test_ride_tp_not_hit_backstop(tmp_path, monkeypatch):
     p, http, routes, mint, bal = _ride_armed(tmp_path, monkeypatch)
     p.ride_hold_s, p.ride_tp_pct, p.ride_tp_poll_s, p.ride_sl_pct = 0.0001, 20.0, 0.0, 0.0
-    p._ride_cost = lambda bal0, acct: 10 ** 15
+    p._ride_cost = lambda bal0, acct, flow0=None: 10 ** 15
     p._ride_tp_read = lambda info: {"slot": 30, "base": 10 ** 14, "quote": 60 * 10 ** 9, "vq": 0}
     curve = ga.curve_of(mint)
     p.migs[curve] = {"t": 0.0, "slot": 11, "pos": 3, "payer": "B", "ms": 5, "by": "shred"}
@@ -1053,7 +1053,7 @@ def test_ride_sl_hit_sells_early(tmp_path, monkeypatch):
     p, http, routes, mint, bal = _ride_armed(tmp_path, monkeypatch)
     assert ga.RIDE_TP_PCT == 0 and ga.RIDE_SL_PCT == 20
     p.ride_hold_s, p.ride_tp_pct, p.ride_sl_pct, p.ride_tp_poll_s = 60.0, 0.0, 20.0, 0.0
-    p._ride_cost = lambda bal0, acct: 1_000_000_000
+    p._ride_cost = lambda bal0, acct, flow0=None: 1_000_000_000
     reads = {"n": 0}
 
     def rd(info):
@@ -1072,7 +1072,7 @@ def test_ride_sl_hit_sells_early(tmp_path, monkeypatch):
 def test_ride_sl_not_hit_sells_at_hold_end(tmp_path, monkeypatch):
     p, http, routes, mint, bal = _ride_armed(tmp_path, monkeypatch)
     p.ride_hold_s, p.ride_tp_pct, p.ride_sl_pct, p.ride_tp_poll_s = 0.0001, 0.0, 20.0, 0.0
-    p._ride_cost = lambda bal0, acct: 10 ** 9
+    p._ride_cost = lambda bal0, acct, flow0=None: 10 ** 9
     p._ride_tp_read = lambda info: {"slot": 30, "base": 10 ** 7, "quote": 10 ** 12, "vq": 0}   # bag way up, no TP
     curve = ga.curve_of(mint)
     p.migs[curve] = {"t": 0.0, "slot": 11, "pos": 3, "payer": "B", "ms": 5, "by": "shred"}
@@ -1098,7 +1098,7 @@ def _ride_trail_run(tmp_path, monkeypatch, quotes):
     p, http, routes, mint, bal = _ride_armed(tmp_path, monkeypatch)
     assert ga.RIDE_TRAIL_PCT == 0
     p.ride_hold_s, p.ride_tp_pct, p.ride_sl_pct, p.ride_trail_pct, p.ride_tp_poll_s = 30.0, 0.0, 15.0, 10.0, 0.0
-    p._ride_cost = lambda bal0, acct: 1_000_000_000
+    p._ride_cost = lambda bal0, acct, flow0=None: 1_000_000_000
     reads = {"n": 0}
 
     def rd(info):
@@ -1307,7 +1307,7 @@ def test_ride_rts_loading_skip_retries_next_push(tmp_path, monkeypatch):
     fires once history is ready (one skip row while waiting). A top10 over the cut stays final."""
     p, http, routes, mint, bal = _ride_armed(tmp_path, monkeypatch)
     p.ride_hold_s, p.ride_tp_pct, p.ride_sl_pct, p.ride_trail_pct, p.ride_tp_poll_s = 0.0, 0.0, 0.0, 0.0, 0.0
-    p._ride_cost = lambda bal0, acct: 1_000_000_000
+    p._ride_cost = lambda bal0, acct, flow0=None: 1_000_000_000
     st = {"v": {"rts": None, "top10": None, "rts_state": "hist", "rts_chunks": "0/6"}}
     p.rts = types.SimpleNamespace(watch=lambda c, r: None, value=lambda c: dict(st["v"]))
     p.ride_max_top10, p.ride_max_rts = 0.5, 0.30
@@ -1512,9 +1512,24 @@ def test_crew_armed_buys_and_sells_with_ride_exit(tmp_path, monkeypatch):
         return [{"slot": 60, "err": None}] + [None] * (len(sigs) - 1)
     p._statuses = statuses
     p.crew_hold_s = 0.0
+    # 12-21 crew ledger: P&L from the tester's own txs (buy -0.502, sell +0.55, close +0.002 rent back)
+    deltas = {"close": 2_039_280}
+    p._crew_tx_delta = lambda sig, wait_s=None: deltas.get(sig, -502_000_000 if not deltas.get("sold") else 550_000_000)
+    p._rent_of = lambda acct: 2_039_280
+    p.sleep = lambda s: None
+    p.balance = lambda: 1                      # a wallet read would be wrong: the ledger must not use it
+    orig_ride_sell = p._ride_sell
+
+    def ride_sell(*a, **k):
+        deltas["sold"] = True
+        return orig_ride_sell(*a, **k)
+    p._ride_sell = ride_sell
     _crew_bundle(p, curve, mint, info["acc"]["pool"])
     t = _rows(tmp_path, "garm_trade")[-1]
     assert t["crew"] and t["mode"] == "crew" and not t["ride"], t.get("error")
+    assert abs(t["true_net_sol"] - (-0.502 + 0.55 + 0.00203928)) < 1e-9 and t["pnl_basis"].startswith("crew ledger")
+    assert t["cost_lam"] == 502_000_000 - 2_039_280 and [x["what"] for x in t["crew_ledger"]] == ["buy", "sell", "close"]
+    assert p._last_bal == 10 * 10 ** 9 + int((-0.502 + 0.55) * 1e9) + 2_039_280 and not p._crew_open()
     assert t["land_slots_after_mig"] == 2 and t["tokens"] == 5_000_000 and t["exit"] == "hold_end"
     assert t["sell"]["sold_by"] == "fanout" and p.crew_trades == 1 and "crew_net_sol" in t
     assert "sendTransaction" in http.calls
@@ -1577,3 +1592,55 @@ def test_crew_uses_its_own_exit(tmp_path, monkeypatch):
     p._ride_tp_read = lambda info_: {"slot": 30, "base": 10 ** 7, "quote": next(q), "vq": 0}
     out = p._ride_tp_watch(info, {}, 5_000_000, 10 ** 12 * 5 // 15, 120.0, ex=p.crew_exit())
     assert out["hit"] and out["which"] in ("sl", "trail") and out["sl_pct"] == 15.0 and out["trail_pct"] == 15.0
+
+
+def test_crew_own_lock_reserve_and_ride_pnl(tmp_path, monkeypatch):
+    """12-21 Jerome: the tester never blocks a ride fire and the ride never blocks the tester; the tester keeps the
+    ride's full-cap need in the wallet; ride P&L takes the tester's booked txs out of its wallet difference."""
+    p, http, routes, mint, curve, info = _crew_setup(tmp_path, monkeypatch, fire=True, confirm="1")
+    p.crew_fire = True
+    p.complete_max_sol, p.ride_headroom_pct, p.reserve_sol = 6.0, 10.0, 0.05
+    need = p._ride_full_need()
+    assert 7.0 < need < 7.2
+    # wallet 7.5 SOL: tester 0.5 would leave < the ride's need -> skip, no lock taken
+    p.start_bal = p._last_bal = int(7.5e9)
+    rec = {}
+    why = p._crew_block(rec, 0.505)
+    assert why.startswith("wallet 7.5000 SOL < tester 0.5050 + ride reserve") and not p.crew_busy.locked()
+    p.crew_ride_reserve = False
+    assert p._crew_block({}, 0.505) is None and p.crew_busy.locked()
+    p.crew_busy.release()
+    p.crew_ride_reserve = True
+    # wallet 9 SOL, a ride bag open (ride lock held): the tester still fires (reads the wallet itself)
+    p._last_bal = int(9e9)
+    assert p.busy.acquire(blocking=False)
+    p.balance = lambda: int(2e9)
+    assert p._crew_block({}, 0.505) is None and p.crew_busy.locked()
+    p.busy.release()
+    # a tester bag open: the ride's own armed check never looks at the tester lock
+    assert p._armed_block({}, 1.0) is None and p.busy.locked()
+    # check_transfer stays out while the tester is open
+    p.balance = lambda: int(5e9)
+    p.busy.release()
+    assert p.check_transfer() == 0 and p._last_bal == int(9e9)
+    p.crew_busy.release()
+    # ride P&L: ride bal0 9.0, tester buy -0.502 booked during the ride, wallet at the end 8.398 -> ride -0.1
+    p.sleep = lambda s: None
+    bal0, flow0 = p._last_bal, p._crew_flow
+    p._crew_begin()
+    assert p._crew_open()
+    p._crew_end(-502_000_000)
+    assert p._last_bal == int(9e9) - 502_000_000
+    p.balance = lambda: int(9e9) - 502_000_000 - 100_000_000
+    r = {}
+    p._settle_trade(r, bal0, flow0)
+    assert abs(r["true_net_sol"] + 0.1) < 1e-9 and r["crew_flow_lam"] == -502_000_000 and not r.get("crew_unsettled")
+    assert p._last_bal == int(9e9) - 602_000_000
+    # buy cost read while a tester buy is booked during the ride: taken out too
+    p._rent_of = lambda a: 0
+    bal0, flow0 = p._last_bal, p._crew_flow
+    p._crew_end(-502_000_000)             # (no begin: inflight floors at 0)
+    p.balance = lambda: bal0 - 502_000_000 - 3_000_000_000
+    http_acc = p.rpc
+    p.rpc = lambda m, a=None: {"value": {"lamports": 2_039_280}} if m == "getAccountInfo" else http_acc(m, a)
+    assert p._ride_cost(bal0, "tok", flow0) == 3_000_000_000 - 2_039_280
