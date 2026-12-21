@@ -2,6 +2,19 @@
 
 Full dated status history of this repo, moved verbatim out of CLAUDE.md on 2026-11-28 to keep CLAUDE.md small. Newest entries first. Add detailed entries here; keep only a short summary in CLAUDE.md "Current state".
 
+## 2026-12-21 ~04:25 UTC: extra filters / size-up search on the ride set
+
+TP 20 on top of trail 15 cost 22% of total SOL, so TP stays off. Jerome then asked (via coordinator): "this is a pretty crazy mean% per trade, comparable to Shortbook really. Could you think about any more filters we could apply to increase mean and overall Sol profitability?" gradfilter md5 9b9ff855 `filters` (`_ride_one`, `_filt_rules`, `_skip`, `cmd_filters`). The set is the live ride set: cap 4, no-big, rts <= 0.30, top10 < 0.5 (missing kept), hold 30, SL 15 from +2 s, trail 15, TP off. Fills are at the NEXT read (`--fill at` gives the tripping read).
+
+Features: every FEATS entry plus act10/25/100, jump_sol, jump_from, gap_prev_s, win_s and rem_sol. Each is cut at its deciles into skip rules on both tails.
+
+The output has three blocks:
+- (1) In-sample rules that raise kept mean AND total SOL in both halves. At most 2 per feature, ranked by the worse half.
+- (2) Pick the best rule on one half (cuts from that half only) and score it on the other, both ways. Then repeat the whole search on outcomes shuffled within each half (`--filt-sims` 200) to get p.
+- (3) Size-up instead of skip: fire at a bigger cap B (`--size-caps` 6,8, with the gates and rule read at that entry) when the rule does not say skip, else wait for cap 4. This is set against everything at B and against skip-only at cap 4.
+
+Results pending.
+
 ## 2026-12-21 ~04:15 UTC: TP on top of trail 15
 
 Jerome pasted trails1 and switched live to trail 15 (SL 15 from +2 s). After 6vSin (peak +22.5%, then dumped to -63%): "the big dump that we caught would have been saved by a 20% TP. Can you just verify that a 20% TP actually cuts mean% and returns overall". gradfilter md5 0851f27f: `trails --tp-list 15,20,25,30,0 --trail 15` sweeps TP instead of the trail width (TP checked before the trail on each read, `_exit_walk(.., tp)`), adds exits by sl/tp/trail/hold, 'cut' = TP exits where the same rule without TP paid more, and SOL total per width. Results pending.

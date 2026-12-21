@@ -1347,6 +1347,238 @@ def cmd_trails(a) -> None:
             print()
 
 
+FILT_EXTRA = ["act10", "act25", "act100", "jump_sol", "jump_from", "gap_prev_s", "win_s", "rem_sol"]
+
+
+def _ride_one(p, cap, a, g10, feats=True):
+    """One live ride trade at `cap`: (S, net SOL at the next-read fill, features) or None. Gates = live: marks at the
+    hold, no-big, rts <= a.rts, top10 < g10 (None kept). Exit = hold / SL from sl_delay / trail / TP via _exit_walk."""
+    if not (p.get("marks") or {}).get(str(a.hold)):
+        return None
+    w = window_rows(p, cap, a)
+    if w is None or w[1][1]["big_c"] >= a.big_sol:
+        return None
+    r = w[0].get("round_trip_share")
+    if r is None or r > a.rts:
+        return None
+    if g10 > 0 and w[0].get("top10") is not None and w[0]["top10"] >= g10:
+        return None
+    S = w[1][0]
+    path = ride_path(p, S, a.fee_bps)
+    if not path:
+        return None
+    i, kind = _exit_walk(path, S, a.hold, a.sl, a.trail, a.sl_delay, a.tp)
+    if i is None:
+        return None
+    v = path[i][1]
+    if a.fill == "next" and kind != "hold" and i + 1 < len(path):
+        v = path[i + 1][1]
+    f = {}
+    if feats:
+        f = dict(w[0])
+        rf = rug_feats(p, cap, a.watch) or {}
+        for k in FILT_EXTRA:
+            if k in rf:
+                f[k] = rf[k]
+        f["rem_sol"] = S / (1 + a.fee_bps / 1e4)
+    return S, v - S - a.fixed, f
+
+
+def _filt_rules(rows, keys, qs=(0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9)):
+    """Skip rules 'f <= c' (low tail) and 'f >= c' (high tail), cuts at the quantiles of `rows`."""
+    out = []
+    for k in keys:
+        xs = sorted(r[3][k] for r in rows if isinstance(r[3].get(k), (int, float)))
+        if len(xs) < 10 or xs[0] == xs[-1]:
+            continue
+        seen = set()
+        for q in qs:
+            c = xs[min(int(q * len(xs)), len(xs) - 1)]
+            for side in ("<=", ">="):
+                if (side, c) in seen:
+                    continue
+                seen.add((side, c))
+                out.append((k, side, c))
+    return out
+
+
+def _skip(f, rule):
+    k, side, c = rule
+    x = f.get(k)
+    if not isinstance(x, (int, float)):
+        return False                          # missing = kept (as the live top10 gate)
+    return x <= c if side == "<=" else x >= c
+
+
+def cmd_filters(a) -> None:
+    """12-21 Jerome: 'this is a pretty crazy mean% per trade, comparable to Shortbook really. Could you think about any
+    more filters we could apply to increase mean and overall SOL profitability?' On top of the live ride gate (cap,
+    no-big, rts, top10 < --max-top10) and live exit (hold, SL from --sl-delay, trail, TP), every entry feature cut at
+    its deciles as a SKIP rule (low or high tail). A rule must raise BOTH the kept mean %% and the total SOL (= the
+    skipped trades lose in sum). Honest checks: pick the best rule on one time half (cuts from that half only),
+    score it on the other; the same pick-and-score repeated on shuffled outcomes (within each half) = how often
+    luck alone does as well. Then SIZE instead of skip: fire at a bigger cap (--size-caps) when the rule says the
+    trade is good, else at the live cap."""
+    import random
+    raw = [p for p in latest_rows(read_jsonl(os.path.join(a.dir, "pools.jsonl"))).values() if p.get("trades")]
+    raw.sort(key=lambda p: p["mig_bt"])
+    if not raw:
+        print("no pools")
+        return
+    evs = {r["pool"] for r in read_jsonl(os.path.join(a.dir, "events.jsonl")) if is_real(r, a)}
+    scale = max(len(evs) / len(raw), 1.0) if evs else 1.0
+    days = max((raw[-1]["mig_bt"] - raw[0]["mig_bt"]) / 86400, 1e-9)
+    mid_bt = raw[len(raw) // 2]["mig_bt"]
+    rng = random.Random(a.seed)
+    cap = float(a.caps.split(",")[0])
+    g10 = a.max_top10
+    rows = []
+    for p in raw:
+        r = _ride_one(p, cap, a, g10)
+        if r is not None:
+            rows.append((p, r[0], r[1], r[2], int(p["mig_bt"] >= mid_bt)))
+    print("FILTERS: live ride set cap %.1f SOL, no-big, rts <= %.2f, top10 < %s, hold %d s, SL %s from +%g s, trail %s, "
+          "TP %s, fill at the %s read, pool fee %g bps, fixed %.4f SOL. %d pools over %.1f d (x%.2f to live); half = "
+          "before / after %s UTC." % (cap, a.rts, g10 or "off", a.hold, a.sl or "off", a.sl_delay, a.trail or "off",
+                                       a.tp or "off", "NEXT" if a.fill == "next" else "tripping", a.fee_bps, a.fixed,
+                                       len(raw), days, scale, time.strftime("%m-%d %H:%M", time.gmtime(mid_bt))))
+    if len(rows) < 20:
+        print("too few trades (%d)" % len(rows))
+        return
+    pc = lambda rr: [r[2] / r[1] * 100 for r in rr]
+    def summ(rr, label):
+        if not rr:
+            return "   %-34s n   0" % label
+        h = [[r for r in rr if r[4] == k] for k in (0, 1)]
+        m = lambda xs: "%+6.1f%%" % statistics.mean(pc(xs)) if xs else "    n/a"
+        return ("   %-34s n %3d (%5.1f/d live)  mean %+6.1f%%  med %+6.1f%%  win %3.0f%%  SOL %+7.3f (%+.2f/d live)  "
+                "h1 %s SOL %+.3f | h2 %s SOL %+.3f" % (
+                    label, len(rr), len(rr) / days * scale, statistics.mean(pc(rr)), statistics.median(pc(rr)),
+                    100 * sum(1 for x in pc(rr) if x > 0) / len(rr), sum(r[2] for r in rr),
+                    sum(r[2] for r in rr) / days * scale, m(h[0]), sum(r[2] for r in h[0]), m(h[1]),
+                    sum(r[2] for r in h[1])))
+    print("\n== BASE (live rule)")
+    print(summ(rows, "all"))
+    keys = [k for k in FEATS + FILT_EXTRA if k not in ("round_trip_share",) and k not in ("mayhem", "cashback")]
+    keys += ["mayhem", "cashback"]
+
+    # 1) every rule on the whole set (cuts from the whole set): in-sample view, kept only if both halves gain
+    rules = _filt_rules(rows, keys)
+    res = []
+    for rule in rules:
+        sk = [r for r in rows if _skip(r[3], rule)]
+        if len(sk) < a.min_skip or len(sk) >= len(rows) - 5:
+            continue
+        kept = [r for r in rows if not _skip(r[3], rule)]
+        d = [-sum(r[2] for r in sk if r[4] == h) for h in (0, 1)]
+        dm = statistics.mean(pc(kept)) - statistics.mean(pc(rows))
+        res.append((rule, sk, kept, d, dm))
+    good = [x for x in res if min(x[3]) > 0 and x[4] > 0]
+    good.sort(key=lambda x: -min(x[3]))
+    print("\n== RULES that raise mean AND total SOL in BOTH halves (in-sample cuts; %d of %d rules tested; with this "
+          "many rules some pass by luck, see the pick / shuffle checks below). Top %d by the worse half, at most 2 per feature:" % (
+              len(good), len(res), a.filt_top))
+    print("   %-30s %4s %8s %8s %8s %8s %8s %8s" % ("skip when", "skip", "skipMn%", "keptMn%", "dMean", "dSOL/d",
+                                                    "h1 dSOL", "h2 dSOL"))
+    per, shown = {}, []
+    for x in good:
+        if per.get(x[0][0], 0) < 2:
+            per[x[0][0]] = per.get(x[0][0], 0) + 1
+            shown.append(x)
+    for rule, sk, kept, d, dm in shown[:a.filt_top]:
+        print("   %-30s %4d %+7.1f%% %+7.1f%% %+7.1f  %+7.3f %+8.3f %+8.3f" % (
+            "%s %s %.4g" % rule, len(sk), statistics.mean(pc(sk)), statistics.mean(pc(kept)), dm,
+            (d[0] + d[1]) / days * scale, d[0], d[1]))
+    # features most often in passing rules
+    cnt = {}
+    for x in good:
+        cnt[x[0][0]] = cnt.get(x[0][0], 0) + 1
+    if cnt:
+        print("   features in passing rules: " + ", ".join("%s %d" % kv for kv in sorted(cnt.items(),
+                                                                                   key=lambda kv: -kv[1])[:12]))
+
+    # 2) walk-forward: pick on one half (cuts from that half), score on the other; shuffle control. Features never
+    # change under the shuffle, so each half's rules + skip masks are built once.
+    print("\n== PICK ON ONE HALF, SCORE ON THE OTHER (cuts from the training half only)")
+    halves = [[r for r in rows if r[4] == h] for h in (0, 1)]
+    cands = []
+    for tr_h, te_h in ((0, 1), (1, 0)):
+        rr_tr, rr_te = halves[tr_h], halves[te_h]
+        cs = []
+        for rule in _filt_rules(rr_tr, keys):
+            m_tr = [k for k, r in enumerate(rr_tr) if _skip(r[3], rule)]
+            if len(m_tr) < a.min_skip or len(m_tr) >= len(rr_tr) - 3:
+                continue
+            cs.append((rule, m_tr, [k for k, r in enumerate(rr_te) if _skip(r[3], rule)]))
+        cands.append(cs)
+
+    def pick_score(tr_h, n_tr, n_te):
+        best, bd = None, 0.0
+        for c in cands[tr_h]:
+            g = -sum(n_tr[k] for k in c[1])
+            if g > bd:
+                best, bd = c, g
+        if best is None:
+            return None, 0.0, 0.0
+        return best, bd, -sum(n_te[k] for k in best[2])
+
+    real = []
+    for tr_h, te_h in ((0, 1), (1, 0)):
+        rr_te = halves[te_h]
+        best, bd, ts = pick_score(tr_h, [r[2] for r in halves[tr_h]], [r[2] for r in rr_te])
+        real.append(ts)
+        if best is None:
+            print("   pick on h%d: no rule skips >= %d and gains" % (tr_h + 1, a.min_skip))
+            continue
+        rule = best[0]
+        kept = [r for k, r in enumerate(rr_te) if k not in set(best[2])]
+        print("   pick on h%d -> skip '%s %s %.4g' (h%d +%.3f SOL) scored on h%d: skips %d of %d, dSOL %+.3f, kept mean "
+              "%+.1f%% vs %+.1f%%" % (tr_h + 1, rule[0], rule[1], rule[2], tr_h + 1, bd, te_h + 1, len(best[2]),
+                                     len(rr_te), ts, statistics.mean(pc(kept)) if kept else 0,
+                                     statistics.mean(pc(rr_te))))
+    ge = 0
+    for _ in range(a.filt_sims):
+        tot = 0.0
+        sh = []
+        for h in (0, 1):
+            xs = [r[2] for r in halves[h]]
+            rng.shuffle(xs)
+            sh.append(xs)
+        for tr_h, te_h in ((0, 1), (1, 0)):
+            tot += pick_score(tr_h, sh[tr_h], sh[te_h])[2]
+        ge += tot >= sum(real) - 1e-12
+    print("   out-of-sample dSOL both picks %+.3f; shuffled outcomes did as well in %d of %d runs (p %.3f; low = a real "
+          "filter, high = what the search finds by luck)" % (sum(real), ge, a.filt_sims, ge / max(a.filt_sims, 1)))
+
+    # 3) size instead of skip: bigger cap when the rule says good, else the live cap
+    scaps = [float(x) for x in a.size_caps.split(",") if x.strip()]
+    if scaps:
+        print("\n== SIZE UP INSTEAD OF SKIP: fire at the bigger cap B (curve entry with <= B SOL left, its own live gates, "
+              "rule read at that entry) when the rule does NOT say skip, else wait for the live cap %.1f" % cap)
+        sz_rules = [x[0] for x in shown[:a.size_top]]
+        for B in scaps:
+            big = {}
+            for p in raw:
+                r = _ride_one(p, B, a, g10)
+                if r is not None:
+                    big[p["pool"]] = (p, r[0], r[1], r[2], int(p["mig_bt"] >= mid_bt))
+            allB = list(big.values())
+            print(summ(allB, "everything at cap %.1f" % B))
+            base_by = {r[0]["pool"]: r for r in rows}
+            for rule in sz_rules:
+                mix = []
+                for p in raw:
+                    b = big.get(p["pool"])
+                    if b is not None and not _skip(b[3], rule):
+                        mix.append(b)
+                    elif p["pool"] in base_by:
+                        mix.append(base_by[p["pool"]])
+                print(summ(mix, "cap %.1f unless %s %s %.4g" % ((B,) + rule)))
+                filt = [r for r in rows if not _skip(r[3], rule)]
+                print(summ(filt, "   vs skip-only at cap %.1f" % cap))
+    print()
+
+
 def sl_delay_table(sel, a, mid_bt, days, sls) -> None:
     """12-19 Jerome: AspeYeNt (-32.9%) and 3is7YNTe (-17.9%) hit SL 15 on the first reads after the migration and then
     pumped (+44% at +60 s). Same hold / trail (--delay-at), SL x 'SL armed only from t >= D s after the migration'."""
@@ -2296,7 +2528,7 @@ def cmd_speed(a) -> None:
 
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("cmd", choices=("events", "fetch", "report", "windows", "sizing", "exits", "slgap", "drawdown", "names", "copycat", "rugsign", "completer", "speed", "trails"))
+    ap.add_argument("cmd", choices=("events", "fetch", "report", "windows", "sizing", "exits", "slgap", "drawdown", "names", "copycat", "rugsign", "completer", "speed", "trails", "filters"))
     ap.add_argument("--dir", default="gradfilter")
     ap.add_argument("--days", type=float, default=10.0)
     ap.add_argument("--authority", help="pump withdraw authority (default: read from pump Global byte 113)")
@@ -2362,10 +2594,17 @@ def main(argv=None):
     ap.add_argument("--check", help="rugsign: sniper grad-ride.jsonl; newest losing trade = check case (fetched)")
     ap.add_argument("--check-mint", help="rugsign: mint prefix of the check case instead of the newest loser")
     ap.add_argument("--min-skip", type=int, default=3, help="rugsign: half-pick needs a gate skipping >= this many")
+    ap.add_argument("--fill", choices=("next", "at"), default="next", help="filters: SL / trail fill at the NEXT read "
+                    "after the trip (closer to live) or AT the tripping read")
+    ap.add_argument("--filt-top", type=int, default=25, help="filters: rules listed")
+    ap.add_argument("--filt-sims", type=int, default=200, help="filters: shuffled pick-and-score runs")
+    ap.add_argument("--size-caps", default="6,8", help="filters: bigger caps for the size-up test ('' = off)")
+    ap.add_argument("--size-top", type=int, default=5, help="filters: rules tried in the size-up test")
     a = ap.parse_args(argv)
     {"events": cmd_events, "fetch": cmd_fetch, "report": cmd_report, "windows": cmd_windows, "sizing": cmd_sizing,
      "exits": cmd_exits, "slgap": cmd_slgap, "drawdown": cmd_drawdown, "names": cmd_names, "copycat": cmd_copycat,
-     "rugsign": cmd_rugsign, "completer": cmd_completer, "speed": cmd_speed, "trails": cmd_trails}[a.cmd](a)
+     "rugsign": cmd_rugsign, "completer": cmd_completer, "speed": cmd_speed, "trails": cmd_trails,
+     "filters": cmd_filters}[a.cmd](a)
 
 
 if __name__ == "__main__":

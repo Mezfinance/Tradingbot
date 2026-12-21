@@ -434,3 +434,19 @@ def test_speed(tmp_path, capsys):
              "--sl-delay", "2", "--trail", "10", "--max-top10", "0.5"])
     out = capsys.readouterr().out
     assert "SPEED" in out and "LIVE REACHABLE" in out and "top10 unknown only" in out and "by s from <= 40" in out
+
+
+def test_filters(tmp_path, capsys):
+    rng = random.Random(23)
+    d = tmp_path / "gf"
+    d.mkdir()
+    with open(d / "pools.jsonl", "w") as fh:
+        for i in range(240):
+            fh.write(json.dumps(synth_pool(i, rng, i % 2 == 0)) + "\n")
+    assert gf._skip({"x": 3}, ("x", "<=", 3)) and not gf._skip({"x": None}, ("x", ">=", 0))
+    gf.main(["filters", "--dir", str(d), "--caps", "4", "--rts", "1", "--hold", "30", "--sl", "15", "--sl-delay", "2",
+             "--trail", "15", "--max-top10", "0.5", "--filt-sims", "5", "--size-caps", "6"])
+    out = capsys.readouterr().out
+    assert "FILTERS" in out
+    if "too few trades" not in out:
+        assert "BASE" in out and "PICK ON ONE HALF" in out and "SIZE UP" in out
