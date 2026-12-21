@@ -1693,3 +1693,25 @@ def test_crew_shred_fire_guard_fails_behind_a_big_buy(tmp_path, monkeypatch):
     p._ride_tp_read = lambda *a: (_ for _ in ()).throw(AssertionError("no pool read in shred fire"))
     v, meta = p._crew_variant(info)
     assert meta["min_out"] == g and meta["big_guard"] == g
+
+
+def test_ride_reverted_buy_frees_lock_at_once(tmp_path, monkeypatch):
+    """12-21 Jerome: busy skips 1-2 s after each 6002 ride buy. A reverted buy (landed with an error, no bag) is
+    booked at once: no close tx, no 1 s sleep, lock free when the trade thread returns."""
+    p, http, routes, mint, bal = _ride_armed(tmp_path, monkeypatch)
+    bal["tok"] = 0
+    p._await_land = lambda variants, poll=0.05: {"route": "staked", "sig": variants[0]["sig"], "slot": 10,
+                                                 "err": {"InstructionError": [3, {"Custom": 6002}]}, "seen": 0.0}
+    closed, slept = [], []
+    p._close_token = lambda acct, prog: closed.append(acct) or {"sig": "close"}
+    real_sleep = p.sleep
+    p.sleep = lambda s: slept.append(s) or real_sleep(min(s, 0.01))
+    p.handle({"slot": 9, "curve": ga.curve_of(mint), "raw": _curve_raw(10 ** 11, 84 * 10 ** 9)}, None)
+    for _ in range(200):
+        if _rows(tmp_path, "garm_trade") and not p.busy.locked():
+            break
+        time.sleep(0.01)
+    t = _rows(tmp_path, "garm_trade")[-1]
+    assert t["fast_release"] and t["close"] == {"skipped": "buy reverted"} and t["tokens"] == 0
+    assert "true_net_sol" in t and not closed and 1.0 not in slept
+    assert not p.busy.locked() and p.trades == 0

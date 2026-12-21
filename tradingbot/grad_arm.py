@@ -2479,6 +2479,17 @@ class Arm(gp.GradProbe):
                     # release the key so the real completion (WS push or a later shred buy) can still fire
                     self.fired.pop((info["curve"], "ride"), None)
                     rec["fired_key_released"] = True
+                if landed is not None and landed.get("err"):
+                    # 12-21 Jerome (busy skips 1-2 s after each 6002): a reverted buy leaves no bag and no token
+                    # account. Book it at once and free the lock (finally): no close tx (it failed on a missing
+                    # account and cost ~0.000065 SOL), no 1 s sleep, no after-trade read.
+                    rec["close"] = {"skipped": "buy reverted"}
+                    rec["fast_release"] = True
+                    self._settle_trade(rec, bal0, flow0)
+                    self.write(rec)
+                    self.log("[garm] TRADE ride %s buy reverted (%s): fee only, net %+.4f SOL, lock freed" % (
+                        (info.get("mint") or "")[:8], json.dumps(landed.get("err"))[:60], rec["true_net_sol"]))
+                    return
             if tokens:
                 t_land = self.clock()
                 rec["cost_lam"] = self._ride_cost(bal0, tok_acct, flow0)
