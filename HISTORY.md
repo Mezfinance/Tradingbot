@@ -2,6 +2,10 @@
 
 Full dated status history of this repo, moved verbatim out of CLAUDE.md on 2026-11-28 to keep CLAUDE.md small. Newest entries first. Add detailed entries here; keep only a short summary in CLAUDE.md "Current state".
 
+## 2026-12-21 ~08:15 UTC: gradfilter `bundled` TESTER CELL
+
+Jerome chose the bundled-migration tester (rts <= 0.35, top10 < 0.5, skip pools with a >= 5 SOL buy in the migration slot, entry lag 1, plain 300 s hold with no SL or trail, 0.5 SOL to start) and asked the SOL/day at 2 SOL. gradfilter md5 00e30565: `--bund-cell 1` (default) prints a TESTER CELL block before MAIN CELL: the no-big bundled group, split crew / other, at --bund-hold / --bund-sl / --bund-trail, gated by the first --bund-rts and --bund-top10, one summ row per --bund-sizes (n and /d live, mean, median, win, SOL/trade, SOL and /d live, halves). Box command: `gradfilter.new bundled --dir d --bund-rts 0.35 --bund-hold 300 --bund-sl 0 --bund-trail 0 --bund-sizes 0.5,1,2 > bundled2.txt`. Test extended. Results pending.
+
 ## 2026-12-21 ~08:05 UTC: gradfilter `bundled` (post-migration buy on bundled completions)
 
 Jerome (07:47-07:55 UTC): crews (81miJpcp / AoYJAEAr / DnbG8GxY, fixed completing buys 2.986 / 3.484 / 3.583 / 4.777 SOL, e.g. Cheese 8dSCD9Mz, ABKq) complete their own curve in the migration's Jito bundle and then pump the pool. Proposal: a 1 SOL post-migration tester at their pools, hold 120 s, SL 15, trail 15. Before sizing: rerun the old 'loser after a bundled buy' result (12-16, E1 behind the big buy -3.5% median) with our two live filters.

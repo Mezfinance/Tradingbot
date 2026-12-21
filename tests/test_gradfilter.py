@@ -559,6 +559,6 @@ def test_bundled(tmp_path, capsys):
     assert src == "early" and -0.05 < path[0][1] - 1.0 < 0       # bought then valued at once: fee + impact only
     gf.main(["bundled", "--dir", str(d), "--bund-rts", "1,0.30"])
     out = capsys.readouterr().out
-    for k in ("BUNDLED:", "MAIN CELL", "crew", "other bundles", "NOT bundled (control)", "size sweep", "hold sweep",
+    for k in ("BUNDLED:", "TESTER CELL", "MAIN CELL", "crew", "other bundles", "NOT bundled (control)", "size sweep", "hold sweep",
               "trail sweep", "SL sweep", "entry lag", "plain hold", "every bundled trade", "SL from +2s"):
         assert k in out, k
