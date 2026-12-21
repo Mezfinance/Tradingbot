@@ -854,8 +854,15 @@ def window_rows(p: dict, X: float, a):
     i = next((k for k, r in enumerate(tr) if REAL_END - real_sol_from_ata(r[5]) <= X), None)
     if i is None:
         return None
+    if not getattr(a, "same_slot", False):
+        # 12-21 Jerome approved (reach1: 70 of 152 cap-6 rides entered on a state that only existed inside the
+        # completing slot): a WS push shows the curve at the END of a slot, so the entry is the last trade of the slot
+        # that first left <= X; if that slot completed the curve, it was never reachable. --same-slot = old entry.
+        s_i = tr[i][1]
+        while i + 1 < len(tr) and tr[i + 1][1] == s_i:
+            i += 1
     left = REAL_END - real_sol_from_ata(tr[i][5])
-    if left <= 0.005:                      # this trade jumped from > X to complete: never reachable at X
+    if left <= 0.005:                      # this trade (or its slot) jumped from > X to complete: never reachable at X
         return None
     f = features(p, X)
     if f is None:
@@ -1611,7 +1618,8 @@ def cmd_reach(a) -> None:
     inflated.' Live ride set per cap (no-big, rts <= --rts, top10 < --max-top10, live exit, next-read fill) split by
     how far the entry state sat from the completing trade: SAME SLOT (only visible inside the slot = unreachable from
     a WS push), and of those the ones whose completion shares the migration slot (bundle-like); gap 1 slot; 2-5;
-    > 5. Then the base stats with the same-slot trades left out."""
+    > 5. Then the base stats with the same-slot trades left out. Always runs on the OLD entry (it is the check of it)."""
+    a.same_slot = True
     raw = [p for p in latest_rows(read_jsonl(os.path.join(a.dir, "pools.jsonl"))).values() if p.get("trades")]
     raw.sort(key=lambda p: p["mig_bt"])
     if not raw:
@@ -1676,6 +1684,118 @@ def cmd_reach(a) -> None:
                 c = r[3]
                 print("     %s  %d  %s  %.3f  %+6.1f%%  %s" % (r[4]["pool"][:8], c[0], c[4], c[5],
                                                             r[1] / r[0] * 100, "mig" if c[3] else "-"))
+
+
+def _retune_set(raw, cap, a, mid_bt):
+    """Per cap, every ride candidate before the rts / top10 gates: (S, path, rts, top10, half). Marks at the hold +
+    no-big as live. Entry = window_rows (reachable end-of-slot default; --same-slot = old)."""
+    out = []
+    for p in raw:
+        if not (p.get("marks") or {}).get(str(a.hold)):
+            continue
+        w = window_rows(p, cap, a)
+        if w is None or w[1][1]["big_c"] >= a.big_sol:
+            continue
+        S = w[1][0]
+        path = ride_path(p, S, a.fee_bps)
+        if path:
+            out.append((S, path, w[0].get("round_trip_share"), w[0].get("top10"), int(p["mig_bt"] >= mid_bt)))
+    return out
+
+
+def _retune_nets(cands, a, rts=None, top10=None, sl=None, trail=None, tp=None):
+    """(S, net SOL at the next-read fill, half) for the candidates passing rts (unknown skipped) / top10 (None kept)."""
+    rts = a.rts if rts is None else rts
+    top10 = a.max_top10 if top10 is None else top10
+    sl = a.sl if sl is None else sl
+    trail = a.trail if trail is None else trail
+    tp = a.tp if tp is None else tp
+    rows = []
+    for S, path, r, t10, h in cands:
+        if rts < 1 and (r is None or r > rts):
+            continue
+        if top10 > 0 and t10 is not None and t10 >= top10:
+            continue
+        i, kind = _exit_walk(path, S, a.hold, sl, trail, a.sl_delay, tp)
+        if i is None:
+            continue
+        v = path[i][1]
+        if a.fill == "next" and kind != "hold" and i + 1 < len(path):
+            v = path[i + 1][1]
+        rows.append((S, v - S - a.fixed, h))
+    return rows
+
+
+def cmd_retune(a) -> None:
+    """12-21 Jerome approved reachable-only entries as the study default ('great idea' after reach1: 70 of 152 cap-6
+    rides entered on a state that only existed inside the completing slot). One run, one file: the live settings
+    re-checked on the reachable entry at each --caps: baseline (reachable vs the old same-slot entry), trail sweep
+    (TP off), TP sweep at --trail, SL sweep, rts sweep (unknown skipped), top10 sweep, cap sweep (--cap-list). Each
+    sweep varies one knob, the rest stay at the live values given on the command line. Next-read fill by default."""
+    raw = [p for p in latest_rows(read_jsonl(os.path.join(a.dir, "pools.jsonl"))).values() if p.get("trades")]
+    raw.sort(key=lambda p: p["mig_bt"])
+    if not raw:
+        print("no pools")
+        return
+    evs = {r["pool"] for r in read_jsonl(os.path.join(a.dir, "events.jsonl")) if is_real(r, a)}
+    scale = max(len(evs) / len(raw), 1.0) if evs else 1.0
+    days = max((raw[-1]["mig_bt"] - raw[0]["mig_bt"]) / 86400, 1e-9)
+    mid_bt = raw[len(raw) // 2]["mig_bt"]
+    print("RETUNE (reachable entry = end of the slot that first left <= cap; slots that completed the curve skipped). "
+          "Live: rts <= %.2f (unknown skipped), top10 < %s (unknown kept), hold %d s, SL %s from +%g s, trail %s, TP %s, "
+          "fill at the %s read, pool fee %g bps, fixed %.4f SOL. %d pools over %.1f d (x%.2f to live); half = before / "
+          "after %s UTC." % (a.rts, a.max_top10 or "off", a.hold, a.sl or "off", a.sl_delay, a.trail or "off",
+                             a.tp or "off", "NEXT" if a.fill == "next" else "tripping", a.fee_bps, a.fixed, len(raw),
+                             days, scale, time.strftime("%m-%d %H:%M", time.gmtime(mid_bt))))
+    print("  Each block varies ONE setting; '*' = best by the worse half's SOL (both halves must be > 0).")
+    pc = lambda rr: [r[1] / r[0] * 100 for r in rr]
+
+    def summ(rr, label):
+        if not rr:
+            return "   %-18s n   0" % label, None
+        h = [[r for r in rr if r[2] == k] for k in (0, 1)]
+        m = lambda q: "%+6.1f%%" % statistics.mean(pc(q)) if q else "    n/a"
+        hs = [sum(r[1] for r in q) for q in h]
+        return ("   %-18s n %3d (%5.1f/d live)  mean %+6.1f%%  med %+6.1f%%  win %3.0f%%  SOL/tr %+.3f  SOL %+7.3f "
+                "(%+6.2f/d live)  h1 %s SOL %+.3f | h2 %s SOL %+.3f" % (
+                    label, len(rr), len(rr) / days * scale, statistics.mean(pc(rr)), statistics.median(pc(rr)),
+                    100 * sum(1 for x in pc(rr) if x > 0) / len(rr), sum(r[1] for r in rr) / len(rr),
+                    sum(r[1] for r in rr), sum(r[1] for r in rr) / days * scale, m(h[0]), hs[0], m(h[1]), hs[1]),
+                min(hs) if h[0] and h[1] else None)
+
+    def block(title, items):
+        print("  " + title)
+        lines = [summ(rr, lab) for lab, rr in items]
+        ok = [(i, k) for i, (_l, k) in enumerate(lines) if k is not None and k > 0]
+        best = max(ok, key=lambda x: x[1])[0] if ok else None
+        for i, (l, _k) in enumerate(lines):
+            print(l + ("  *" if i == best else ""))
+
+    lab = lambda x: "off" if not x else "%g" % x
+    flist = lambda s: [float(x) for x in s.split(",") if x.strip()]
+    same0 = getattr(a, "same_slot", False)
+    for cap in flist(a.caps):
+        cands = _retune_set(raw, cap, a, mid_bt)
+        a.same_slot = True
+        old = _retune_set(raw, cap, a, mid_bt)
+        a.same_slot = same0
+        print("\n== CAP %.1f SOL: %d reachable candidates before the rts / top10 gates (old same-slot entry: %d)" % (
+            cap, len(cands), len(old)))
+        block("baseline at the live settings:", [("REACHABLE (new)", _retune_nets(cands, a)),
+                                                  ("old same-slot", _retune_nets(old, a))])
+        block("trail sweep (TP off):", [("trail " + lab(x), _retune_nets(cands, a, trail=x, tp=0.0))
+                                        for x in flist(a.trail_list)])
+        block("TP sweep at trail %s:" % lab(a.trail), [("TP " + lab(x), _retune_nets(cands, a, tp=x))
+                                                       for x in flist(a.tp_list or "0,15,20,25,30,40,50")])
+        block("SL sweep (from +%g s):" % a.sl_delay, [("SL " + lab(x), _retune_nets(cands, a, sl=x))
+                                                      for x in flist(a.sls)])
+        block("rts sweep (unknown skipped; 1 = off):", [("rts <= " + ("off" if x >= 1 else "%.2f" % x),
+                                                         _retune_nets(cands, a, rts=x)) for x in flist(a.rts_list)])
+        block("top10 sweep (0 = off):", [("top10 < " + lab(x), _retune_nets(cands, a, top10=x))
+                                         for x in flist(a.top10_list)])
+    if a.cap_list:
+        print("\n== CAP SWEEP at the live settings (reachable entry):")
+        block("cap:", [("cap %g" % c, _retune_nets(_retune_set(raw, c, a, mid_bt), a)) for c in flist(a.cap_list)])
 
 
 def cmd_filters(a) -> None:
@@ -2798,7 +2918,7 @@ def cmd_speed(a) -> None:
 
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("cmd", choices=("events", "fetch", "report", "windows", "sizing", "exits", "slgap", "drawdown", "names", "copycat", "rugsign", "completer", "speed", "trails", "filters", "rtssweep", "clusters", "reach"))
+    ap.add_argument("cmd", choices=("events", "fetch", "report", "windows", "sizing", "exits", "slgap", "drawdown", "names", "copycat", "rugsign", "completer", "speed", "trails", "filters", "rtssweep", "clusters", "reach", "retune"))
     ap.add_argument("--dir", default="gradfilter")
     ap.add_argument("--days", type=float, default=10.0)
     ap.add_argument("--authority", help="pump withdraw authority (default: read from pump Global byte 113)")
@@ -2874,13 +2994,16 @@ def main(argv=None):
     ap.add_argument("--bands", default="0.25-0.30,0.30-0.35,0.35-0.40,0.30-0.40,0.40-0.50,0.50-1",
                     help="rtssweep: rts bands shown on their own (lo < rts <= hi)")
     ap.add_argument("--rts-dump", type=float, default=0.40, help="rtssweep: list every trade with --rts < rts <= this")
+    ap.add_argument("--same-slot", action="store_true", help="old entry (pre 12-21): first trade with <= cap left, even when that state only existed inside the completing slot (unreachable from a WS push)")
     ap.add_argument("--reach-dump", type=int, default=1, help="reach: list every same-slot (gap 0) trade (0 = off)")
+    ap.add_argument("--top10-list", default="0.3,0.4,0.5,0.6,0", help="retune: top10 gate values (0 = off)")
+    ap.add_argument("--cap-list", default="4,5,6,7,8", help="retune: caps for the cap sweep ('' = off)")
     ap.add_argument("--check-mints", default="7Fbis2Px,6vSin", help="clusters: mint prefixes printed as check cases")
     a = ap.parse_args(argv)
     {"events": cmd_events, "fetch": cmd_fetch, "report": cmd_report, "windows": cmd_windows, "sizing": cmd_sizing,
      "exits": cmd_exits, "slgap": cmd_slgap, "drawdown": cmd_drawdown, "names": cmd_names, "copycat": cmd_copycat,
      "rugsign": cmd_rugsign, "completer": cmd_completer, "speed": cmd_speed, "trails": cmd_trails,
-     "filters": cmd_filters, "rtssweep": cmd_rtssweep, "clusters": cmd_clusters, "reach": cmd_reach}[a.cmd](a)
+     "filters": cmd_filters, "rtssweep": cmd_rtssweep, "clusters": cmd_clusters, "reach": cmd_reach, "retune": cmd_retune}[a.cmd](a)
 
 
 if __name__ == "__main__":

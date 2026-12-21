@@ -2,6 +2,12 @@
 
 Full dated status history of this repo, moved verbatim out of CLAUDE.md on 2026-11-28 to keep CLAUDE.md small. Newest entries first. Add detailed entries here; keep only a short summary in CLAUDE.md "Current state".
 
+## 2026-12-21 ~07:05 UTC: reachable entry is the study default + `retune`
+
+reach1 (Jerome's paste): cap 6 ALL n 152 +13.2% / +94.8 SOL; gap 0 (state only inside the completing slot) n 70 +11.1% / +36.35 SOL (66 with completion in the migration slot); REACHABLE (gap >= 1) n 82 +15.0% mean / +15.7% med / 70% win / +58.4 SOL (+17.86/d live), halves +12.2 / +16.2; STRICT n 76 +15.9%. Cap 4: ALL n 89 +15.7% / +46.0; REACHABLE n 60 +18.0% / +35.1 SOL (+10.74/d), halves +17.4 / +18.4. Leaving gap 0 out raises the mean (+1.8 / +2.3 pts) but cuts total SOL ~38% / ~24%. Jerome: 'great idea' -> reachable-only default.
+
+gradfilter md5 e8ad97e5: `window_rows` entry = the LAST trade of the slot that first left <= cap (what a WS push shows); if that end-of-slot state is complete the pool is unreachable (None). `--same-slot` = old entry; `reach` always runs on the old entry. Every command built on window_rows (trails, rtssweep, filters, clusters, drawdown, exits, sizing, windows, report) now uses the reachable entry, so their earlier outputs (filt1, rts1, clust1, trails, dd*) were on the inflated set. New `retune --caps 6,4 --rts 0.30 --max-top10 0.5 --hold 30 --sl 15 --sl-delay 2 --trail 15 [--trail-list --tp-list --sls --rts-list --top10-list --cap-list 4,5,6,7,8]` = one file: per cap the baseline (reachable vs old same-slot), trail sweep (TP off), TP sweep at --trail, SL sweep, rts sweep (unknown skipped), top10 sweep; then a cap sweep at the live settings; one knob at a time, next-read fill, '*' = best worse-half SOL with both halves > 0. Results pending.
+
 ## 2026-12-21 ~06:55 UTC: are study winners reachable? (`reach`)
 
 Jerome pasted a gradnobag read of DOGEMAS CrhQDo7B (WS-triggered no-bag, 6005): in slot 484105302 four buys (idx 185-188, payers 5QuW9VtM 1.852, 8BmPoCUx 4.320, 5ZFuZr8U 3.294, 5m7Sr4s4 7.316 SOL) took the curve from ~14 SOL left to complete, the MIGRATE at idx 189 (5QuW9VtM, Jito tip) = one bundle; our WS push came at that slot with 10.5M tokens left, our buy landed 484105303. Jerome: "so is this a pool that the study counts as a winner? If so, our winner numbers could be inflated".

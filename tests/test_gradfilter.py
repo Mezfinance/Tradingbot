@@ -518,3 +518,18 @@ def test_reach(tmp_path, capsys):
              "--trail", "15", "--max-top10", "0.5", "--rts", "1"])
     out = capsys.readouterr().out
     assert "REACH:" in out and "REACHABLE (gap >= 1)" in out
+
+
+def test_retune(tmp_path, capsys):
+    rng = random.Random(32)
+    d = tmp_path / "gf"
+    d.mkdir()
+    with open(d / "pools.jsonl", "w") as fh:
+        for i in range(240):
+            fh.write(json.dumps(synth_pool(i, rng, i % 2 == 0)) + "\n")
+    gf.main(["retune", "--dir", str(d), "--caps", "6,4", "--hold", "30", "--sl", "15", "--sl-delay", "2",
+             "--trail", "15", "--max-top10", "0.5", "--rts", "1", "--cap-list", "4,6"])
+    out = capsys.readouterr().out
+    for k in ("RETUNE", "baseline at the live settings", "REACHABLE (new)", "old same-slot", "trail sweep",
+              "TP sweep at trail 15", "SL sweep", "rts sweep", "top10 sweep", "CAP SWEEP"):
+        assert k in out, k
