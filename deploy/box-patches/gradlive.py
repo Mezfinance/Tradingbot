@@ -580,13 +580,19 @@ class Live:
             cst = parse_curve(raw.get(curve))
             if not cst:
                 continue
+            prev = self.state.get(curve)
+            # 12-20 fix (Jerome: completions missing from the card): a bot's MigrateV2 usually lands in the
+            # completion slot and moves the curve's SOL to the pool, so the first complete read shows real SOL ~0
+            # and the junk check (< GRAD_MIN_CURVE_SOL at completion) dropped it before it was recorded. A curve
+            # seen open (and not junk then) that now reads complete is always recorded.
+            just_done = bool(cst["complete"] and prev is not None and not prev["complete"]
+                             and curve not in self.comps and curve_junk(prev, cfg) is None)
             why = curve_junk(cst, cfg)
-            if why and curve not in bag_curves:
+            if why and curve not in bag_curves and not just_done:
                 if curve in watched:
                     hidden[why] += 1
                 self.state[curve] = cst              # no mint / holder / metadata reads for these
                 continue
-            prev = self.state.get(curve)
             self.state[curve] = cst
             h = self.hist.setdefault(curve, Hist())
             h.add(t, cst)
@@ -596,9 +602,14 @@ class Live:
                 self.errors.append("mint %s: %r" % (curve[:8], e))
                 continue
             if cst["complete"] and (prev is None or not prev["complete"]) and curve not in self.comps:
+                real = cst["real_quote"]
+                drained = prev is not None and real < 1e9          # SOL already moved to the pool
+                if drained:                                       # SOL at completion from the last open read
+                    real = prev["real_quote"] + gc.complete_cost(prev, CURVE_FEE_BPS)["lamports"]
                 self._comp_write({"kind": "complete", "curve": curve, "mint": m.get("mint"),
                                   "symbol": m.get("symbol"), "t_complete": round(t, 1),
-                                  "real_sol": round(cst["real_quote"] / 1e9, 3), "seen_before": prev is not None})
+                                  "real_sol": round(real / 1e9, 3), "seen_before": prev is not None,
+                                  "migrated_on_first_read": drained})
             hold = {}
             try:
                 hold = self._holders(curve, cst, m, t)

@@ -393,3 +393,39 @@ def test_trails(tmp_path, capsys):
     out = capsys.readouterr().out
     assert "TRAILS" in out and "no top10 gate" in out and "top10 < 0.01" in out
     assert "fill NEXT read" in out
+
+
+def test_completer(tmp_path, capsys):
+    rng = random.Random(5)
+    d = tmp_path / "gf"
+    d.mkdir()
+    with open(d / "pools.jsonl", "w") as fh:
+        for i in range(120):
+            p = synth_pool(i, rng, i % 2 == 0)
+            comp = p["wallets"][p["trades"][-1][2]]
+            mig, q, b = p["mig_bt"], p["seed_sol"], p["seed_tok"]
+            p["early"] = [[mig + 1, 5001, comp[:12], -0.8 if i % 3 == 0 else 0.4, q, b],
+                          [mig + 2, 5002, "NewGuy%d" % i, 2.5, q, b],
+                          [mig + 5, 5010, "W1", -1.2, q, b],
+                          [mig + 40, 5100, "x", 0.1, q, b]]
+            fh.write(json.dumps(p) + "\n")
+    gf.main(["completer", "--dir", str(d), "--caps", "3.2", "--rts", "1", "--hold", "30", "--sl", "30",
+             "--sl-delay", "2", "--trail", "10", "--dump"])
+    out = capsys.readouterr().out
+    assert "COMPLETER" in out and "by WHO COMPLETED" in out and "completer SOLD" in out
+    assert "new (not on curve)" in out and "LOSERS" in out
+    f = gf.comp_feats(p, 30)
+    assert f["covered"] and f["new_in"] == 2.5 and f["holder_out"] >= 1.2
+
+
+def test_speed(tmp_path, capsys):
+    rng = random.Random(7)
+    d = tmp_path / "gf"
+    d.mkdir()
+    with open(d / "pools.jsonl", "w") as fh:
+        for i in range(120):
+            fh.write(json.dumps(synth_pool(i, rng, i % 2 == 0)) + "\n")
+    gf.main(["speed", "--dir", str(d), "--caps", "4", "--rts", "1", "--hold", "30", "--sl", "30",
+             "--sl-delay", "2", "--trail", "10", "--max-top10", "0.5"])
+    out = capsys.readouterr().out
+    assert "SPEED" in out and "LIVE REACHABLE" in out and "top10 unknown only" in out and "by s from <= 40" in out

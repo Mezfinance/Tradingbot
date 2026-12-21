@@ -230,6 +230,9 @@ def closes(d: str, now: float | None = None) -> list[dict]:
     return rows[-10:][::-1]
 
 
+NOBAG_MAX_GAIN_SOL = 0.005   # a no-bag trade can't gain; above this the wallet moved outside it
+
+
 def _ts(r: dict) -> float | None:
     t = r.get("t")
     return float(t) if isinstance(t, (int, float)) and t > 1e9 else r.get("_rx")
@@ -242,6 +245,12 @@ def _trade_view(r: dict, after: dict | None, hold: dict | None, marks: dict | No
     bag = bool(tokens) if "tokens" in r else bool(r.get("landed_sig"))
     buy = r.get("curve_max_cost")
     net = r.get("true_net_sol")
+    # 12-20 (25WKKkk7 +2.9985 SOL with no bag = Jerome's wallet top-up between trades, booked as that trade's net):
+    # a trade with no bag can only cost fees, so a gain on one is SOL moved outside the trade: shown as no net
+    wallet_note = None
+    if not bag and isinstance(net, (int, float)) and net > NOBAG_MAX_GAIN_SOL:
+        wallet_note = "wallet changed outside the trade (%+.4f SOL), not P&L" % net
+        net = None
     # 12-18: Net % against what the buy really cost (wallet SOL out minus token-account rent, the base the ride
     # stop loss uses); the max-cost cap can be far above it (8a9Uc9Qb: cap 0.764, cost 0.114 SOL)
     cost = r.get("cost_lam") / 1e9 if isinstance(r.get("cost_lam"), (int, float)) and r.get("cost_lam") > 0 else None
@@ -255,7 +264,7 @@ def _trade_view(r: dict, after: dict | None, hold: dict | None, marks: dict | No
          "sold_by": sell.get("sold_by"), "sell_slot": sell.get("sell_slot"), "sell_sig": sell.get("sell_sig"),
          "bag_left": r.get("bag_left"), "error": r.get("error"), "net_sol": net,
          "net_pct": round(100 * net / base, 2) if net is not None and base else None,
-         "crank_won": (r.get("crank") or {}).get("won")}
+         "crank_won": (r.get("crank") or {}).get("won"), "wallet_note": wallet_note}
     if after:
         v.update(sell_after_mig_slots=after.get("sell_after_mig_slots"), big_buy_sol=after.get("big_buy_sol"),
                  mig_slot=after.get("mig_slot"))

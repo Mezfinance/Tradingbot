@@ -293,6 +293,7 @@ class Tracker:
         with self.lock:
             if self.prio.get(curve) != rem_sol:
                 self.dirty[curve] = True
+                self._reprio(curve, rem_sol)
             self.prio[curve] = rem_sol         # latest SOL left: history order + whether the tail runs
             if curve in self.h:
                 h = self.h[curve]
@@ -315,6 +316,19 @@ class Tracker:
                     h.state = "hist" if h.chunks else "new"
             self.h[curve] = h
             self._queue(curve, h)
+
+    def _reprio(self, curve, rem_sol):
+        """12-21: steps already queued keep the SOL left they were pushed with. A curve queued at ~20 SOL out sat
+        behind every closer curve's chunk pages and was still 'new, chunks 0/0' when it reached the cap (21 ride
+        skips 'top10 unknown (history new)'). Now a changed SOL left re-keys the curve's queued steps (same steps, no
+        copies, so nothing runs twice). Lock held."""
+        hit = False
+        for i, e in enumerate(self.heap):
+            if e[2] == curve and e[0] != rem_sol:
+                self.heap[i] = (rem_sol, e[1], e[2], e[3])
+                hit = True
+        if hit:
+            heapq.heapify(self.heap)
 
     def _queue(self, curve, h):
         """Queue a history's remaining steps under a new generation (steps of an older one are dropped). Lock held."""

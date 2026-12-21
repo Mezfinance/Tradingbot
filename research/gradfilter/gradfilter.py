@@ -2051,9 +2051,243 @@ def cmd_rugsign(a) -> None:
         print()
 
 
+def comp_feats(p: dict, hold: int):
+    """12-20 (Jerome: 'we're just replacing the completion buy someone else would have made, unless those completion
+    buys came from insiders'; and 'do pools run when no outside money comes in?'): who completed the curve, and who
+    bought / sold in the pool in the first `hold` s after the migration (first ~100 pool txs, payer = fee payer,
+    matched to curve wallets by its first 12 chars). None without a completing curve trade."""
+    tr, W = p["trades"], p["wallets"]
+    ci = next((k for k, r in enumerate(tr) if REAL_END - real_sol_from_ata(r[5]) <= 0.005), None)
+    if ci is None:
+        return None
+    cr = tr[ci]
+    comp = W[cr[2]]
+    hold_tok = {}
+    for r in tr[:ci + 1]:
+        hold_tok[r[2]] = hold_tok.get(r[2], 0.0) + r[4]
+    ranked = sorted((w for w, v in hold_tok.items() if v > 1.0), key=lambda w: -hold_tok[w])
+    top10 = {W[w][:12] for w in ranked[:10]}
+    holders = {W[w][:12] for w in ranked}
+    prior = {r[2] for r in tr[:ci] if r[3] > 0}
+    creator = (p.get("creator") or "")[:12]
+    cranker = (p.get("cranker") or "")[:12]
+    if p.get("reached_start") and comp == p.get("creator"):
+        cls = "creator"
+    elif comp[:12] == cranker:
+        cls = "completer = cranker"
+    elif cr[2] in prior and comp[:12] in top10:
+        cls = "prior buyer, top10"
+    elif cr[2] in prior:
+        cls = "prior buyer"
+    elif p.get("reached_start"):
+        cls = "fresh wallet"
+    else:
+        cls = "fresh? (history cut)"
+
+    def who(pay):
+        if pay == comp[:12]:
+            return "completer"
+        if creator and pay == creator:
+            return "creator"
+        if pay in top10:
+            return "top10 holder"
+        if pay in holders:
+            return "other holder"
+        if pay == cranker:
+            return "cranker"
+        return "new (not on curve)"
+    flow = {}
+    early = [e for e in (p.get("early") or []) if e[0] <= p["mig_bt"] + hold and e[3] is not None]
+    for e in early:
+        if e[1] == p["mig_slot"] and e[2] == cranker:
+            continue                                   # the migration tx itself
+        side = "buy" if e[3] > 0 else "sell"
+        k = (side, who(e[2]))
+        flow[k] = flow.get(k, 0.0) + abs(e[3])
+    covered = bool(p.get("early")) and p["early"][-1][0] >= p["mig_bt"] + hold
+    return {"cls": cls, "comp_sol": cr[3], "comp_gap_s": cr[0] - tr[ci - 1][0] if ci else None,
+            "comp_rank": (ranked.index(cr[2]) + 1) if cr[2] in ranked else None, "flow": flow, "covered": covered,
+            "comp_sold": flow.get(("sell", "completer"), 0.0), "comp_bought": flow.get(("buy", "completer"), 0.0),
+            "new_in": flow.get(("buy", "new (not on curve)"), 0.0),
+            "holder_out": sum(v for (sd, w), v in flow.items() if sd == "sell" and w != "new (not on curve)")}
+
+
+def cmd_completer(a) -> None:
+    """12-20 live trades: 3 trail stops, each one 7-10% sell between two reads 2-24 s after the migration. Jerome:
+    is our completing buy the outside money that triggers holders to dump (handmade pools), or do we just replace
+    a completion buy someone else made (and those made money), unless those completers were insiders? On the study's
+    live ride set (same rules as drawdown / rugsign): P&L split by who completed, completion size, whether the
+    completer traded in the pool in the hold, new money in, holder selling; and who sold in the losers."""
+    raw = [p for p in latest_rows(read_jsonl(os.path.join(a.dir, "pools.jsonl"))).values() if p.get("trades")]
+    raw.sort(key=lambda p: p["mig_bt"])
+    if not raw:
+        print("no pools")
+        return
+    mid_bt = raw[len(raw) // 2]["mig_bt"]
+    print("COMPLETER: ride COMPLETE, no-big, rts <= %.2f, top10 < %s, hold %d s, SL %s from %g s, trail %s. Study "
+          "prices US as the completer (we buy the remainder), but the pool flow after the migration is the real one, "
+          "made with the REAL completer's buy in. Pool flow = first ~100 pool txs (rows marked partial when they end "
+          "before +hold), payer matched to curve wallets by the first 12 chars of the fee payer.\n" % (
+              a.rts, a.max_top10 or "off", a.hold, a.sl or "off", a.sl_delay, a.trail or "off"))
+
+    def line(rows, label):
+        if not rows:
+            return "   %-34s n   0" % label
+        pc = [v / S * 100 for _p, S, v, _f in rows]
+        h = [[v / S * 100 for p, S, v, _f in rows if (p["mig_bt"] >= mid_bt) == k] for k in (0, 1)]
+        m = lambda xs: "%+6.1f" % statistics.mean(xs) if xs else "   n/a"
+        return ("   %-34s n %3d mean %+6.1f%% med %+6.1f%% win %3.0f%% SOL %+7.3f | h1 %s (n %d) h2 %s (n %d)" % (
+            label, len(rows), statistics.mean(pc), statistics.median(pc), 100 * sum(1 for v in pc if v > 0) / len(pc),
+            sum(v for _p, _S, v, _f in rows), m(h[0]), len(h[0]), m(h[1]), len(h[1])))
+
+    def bucket(rows, key, cuts, unit):
+        out = []
+        for lo, hi in zip(cuts[:-1], cuts[1:]):
+            sel = [r for r in rows if lo <= key(r) < hi]
+            out.append(line(sel, "%s %g..%g" % (unit, lo, hi) if hi < 1e9 else "%s >= %g" % (unit, lo)))
+        return out
+
+    for cap in [float(x) for x in a.caps.split(",")]:
+        rows = []
+        for p, S, v in ride_trades(raw, cap, a):
+            f = comp_feats(p, a.hold)
+            if f is not None:
+                rows.append((p, S, v, f))
+        cov = [r for r in rows if r[3]["covered"]]
+        print("== CAP %.1f SOL: %d trades (%d with pool flow covering the hold)" % (cap, len(rows), len(cov)))
+        if not rows:
+            continue
+        print(line(rows, "all"))
+        print("  by WHO COMPLETED the curve:")
+        for c in ("creator", "completer = cranker", "prior buyer, top10", "prior buyer", "fresh wallet",
+                  "fresh? (history cut)"):
+            sel = [r for r in rows if r[3]["cls"] == c]
+            if sel:
+                print(line(sel, c))
+        print("  by completion buy SOL:")
+        for ln in bucket(rows, lambda r: r[3]["comp_sol"], [0, 0.5, 1.5, 3, 6, 1e9], "SOL"):
+            print(ln)
+        print("  completer in the pool within %d s (covered rows):" % a.hold)
+        print(line([r for r in cov if r[3]["comp_sold"] > 0], "completer SOLD"))
+        print(line([r for r in cov if r[3]["comp_bought"] > 0 and not r[3]["comp_sold"]], "completer bought more"))
+        print(line([r for r in cov if not r[3]["comp_sold"] and not r[3]["comp_bought"]], "completer did nothing"))
+        print("  NEW money in (pool buys by wallets never on the curve) within %d s (covered rows):" % a.hold)
+        for ln in bucket(cov, lambda r: r[3]["new_in"], [0, 1e-9, 2, 5, 15, 1e9], "SOL"):
+            print(ln.replace("SOL 0..1e-09", "none   "))
+        print("  curve HOLDERS selling (completer, creator, top10, others) within %d s (covered rows):" % a.hold)
+        for ln in bucket(cov, lambda r: r[3]["holder_out"], [0, 1e-9, 2, 5, 15, 1e9], "SOL"):
+            print(ln.replace("SOL 0..1e-09", "none   "))
+        for lab, sel in (("ALL covered", cov),
+                         ("WINNERS (net > 0)", [r for r in cov if r[2] > 0]),
+                         ("LOSERS (net <= -8%)", [r for r in cov if r[2] / r[1] * 100 <= -8])):
+            tot = {}
+            for r in sel:
+                for k, v in r[3]["flow"].items():
+                    tot[k] = tot.get(k, 0.0) + v
+            for sd in ("sell", "buy"):
+                s_all = sum(v for (x, _w), v in tot.items() if x == sd)
+                parts = sorted(((w, v) for (x, w), v in tot.items() if x == sd), key=lambda t: -t[1])
+                print("  %-20s %-4s %8.2f SOL (per trade %.2f): %s" % (
+                    lab, sd, s_all, s_all / max(len(sel), 1),
+                    ", ".join("%s %.0f%%" % (w, 100 * v / s_all) for w, v in parts) if s_all else "-"))
+        if a.dump:
+            print("  losers <= -8%:")
+            for p, S, v, f in sorted([r for r in cov if r[2] / r[1] * 100 <= -8], key=lambda r: r[2] / r[1])[:20]:
+                print("    %s %+6.1f%% completer %s %.2f SOL | %s" % (
+                    p["pool"][:8], v / S * 100, f["cls"], f["comp_sol"],
+                    ", ".join("%s %s %.2f" % (sd, w, x) for (sd, w), x in sorted(f["flow"].items(), key=lambda t: -t[1]))))
+        print()
+
+
+def speed_feats(p: dict, cap: float, starts):
+    """12-20 (Jerome: 'missing the good ones, hitting the bad ones'; Akame / OUINON came in fast and were skipped
+    because the live history wasn't loaded): per ride trade, seconds from the first curve trade with <= X SOL left
+    (X = live GRAD_RTS_START_SOL candidates) to the first trade inside the cap window (= our trigger), the SOL left
+    just before that, and the curve's successful trades up to the trigger (history size)."""
+    tr = p["trades"]
+    lefts = [REAL_END - real_sol_from_ata(r[5]) for r in tr]
+    i = next((k for k, v in enumerate(lefts) if v <= cap), None)
+    if i is None:
+        return None
+    out = {"t_cap": tr[i][0], "n_hist": i + 1, "jump_from": lefts[i - 1] if i > 0 else REAL_END}
+    for X in starts:
+        j = next((k for k, v in enumerate(lefts) if v <= X), None)
+        out["dt%g" % X] = (tr[i][0] - tr[j][0]) if j is not None else None
+    return out
+
+
+def cmd_speed(a) -> None:
+    """Split the live ride set by how fast the curve ran from X SOL left into the cap window, and score the subset
+    the live sniper could have reached (history loaded before the trigger) vs the one it skips."""
+    raw = [p for p in latest_rows(read_jsonl(os.path.join(a.dir, "pools.jsonl"))).values() if p.get("trades")]
+    raw.sort(key=lambda p: p["mig_bt"])
+    if not raw:
+        print("no pools")
+        return
+    mid_bt = raw[len(raw) // 2]["mig_bt"]
+    starts = [float(x) for x in a.starts.split(",")]
+    print("SPEED: ride COMPLETE, no-big, rts <= %.2f, top10 < %s, hold %d s, SL %s from %g s, trail %s. dtX = s from "
+          "the first curve trade with <= X SOL left to our trigger (first trade inside the cap). Live loads history "
+          "from the first WS push <= GRAD_RTS_START_SOL; load model = %.1f s + successful trades x %.0f txs / %.0f "
+          "txs/s (12-20 OUINON: 4,530 txs / 199 trades in 1.3 s). blockTime is whole seconds.\n" % (
+              a.rts, a.max_top10 or "off", a.hold, a.sl or "off", a.sl_delay, a.trail or "off",
+              a.load_base_s, a.txs_per_trade, a.load_rate))
+
+    def line(rows, label):
+        if not rows:
+            return "   %-40s n   0" % label
+        pc = [v / S * 100 for _p, S, v, _f in rows]
+        h = [[v / S * 100 for p, S, v, _f in rows if (p["mig_bt"] >= mid_bt) == k] for k in (0, 1)]
+        m = lambda xs: "%+6.1f" % statistics.mean(xs) if xs else "   n/a"
+        return ("   %-40s n %3d mean %+6.1f%% med %+6.1f%% win %3.0f%% SOL %+7.3f | h1 %s (n %d) h2 %s (n %d)" % (
+            label, len(rows), statistics.mean(pc), statistics.median(pc), 100 * sum(1 for v in pc if v > 0) / len(pc),
+            sum(v for _p, _S, v, _f in rows), m(h[0]), len(h[0]), m(h[1]), len(h[1])))
+
+    a2 = argparse.Namespace(**vars(a))
+    a2.max_top10 = 0.0                      # top10 applied below, so its unknown rows can be shown apart
+    for cap in [float(x) for x in a.caps.split(",")]:
+        rows = []
+        for p, S, v in ride_trades(raw, cap, a2):
+            w = window_rows(p, cap, a)
+            f = speed_feats(p, cap, starts)
+            if w is None or f is None:
+                continue
+            f["top10"] = w[0].get("top10")
+            rows.append((p, S, v, f))
+        cut10 = a.max_top10 or 0
+        unk = [r for r in rows if cut10 and r[3]["top10"] is None]
+        rows = [r for r in rows if not (cut10 and r[3]["top10"] is not None and r[3]["top10"] >= cut10)]
+        known = [r for r in rows if r not in unk]
+        print("== CAP %.1f SOL: %d trades after the gates (%d with top10 unknown in the study = page-capped history; "
+              "live skips those)" % (cap, len(rows), len(unk)))
+        print(line(rows, "all (study keeps top10-unknown)"))
+        print(line(known, "top10 known only"))
+        print(line(unk, "top10 unknown only (live skips)"))
+        for X in starts:
+            k = "dt%g" % X
+            print("  by s from <= %g SOL left to the trigger:" % X)
+            for lo, hi in ((-1, 1), (1, 3), (3, 10), (10, 30), (30, 120), (120, 1e9)):
+                sel = [r for r in rows if r[3][k] is not None and lo < r[3][k] <= hi]
+                print(line(sel, "%s s" % ("<= 1" if lo < 0 else ("> %g" % lo if hi > 1e8 else "%g..%g" % (lo, hi)))))
+            print(line([r for r in rows if r[3][k] is None], "never seen at <= %g (jumped)" % X))
+            print("  LIVE REACHABLE at GRAD_RTS_START_SOL %g (load done before the trigger, top10 known):" % X)
+            ok, miss = [], []
+            for r in rows:
+                f = r[3]
+                load = a.load_base_s + f["n_hist"] * a.txs_per_trade / a.load_rate
+                (ok if f[k] is not None and f[k] >= load and f["top10"] is not None else miss).append(r)
+            print(line(ok, "reachable"))
+            print(line(miss, "missed (fast / jumped / capped)"))
+        print("  SOL left just before the trade that entered the cap window:")
+        for lo, hi in ((0, 10), (10, 20), (20, 40), (40, 1e9)):
+            sel = [r for r in rows if lo <= r[3]["jump_from"] < hi]
+            print(line(sel, "from %g..%g SOL" % (lo, hi) if hi < 1e8 else "from >= %g SOL" % lo))
+        print()
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("cmd", choices=("events", "fetch", "report", "windows", "sizing", "exits", "slgap", "drawdown", "names", "copycat", "rugsign", "trails"))
+    ap.add_argument("cmd", choices=("events", "fetch", "report", "windows", "sizing", "exits", "slgap", "drawdown", "names", "copycat", "rugsign", "completer", "speed", "trails"))
     ap.add_argument("--dir", default="gradfilter")
     ap.add_argument("--days", type=float, default=10.0)
     ap.add_argument("--authority", help="pump withdraw authority (default: read from pump Global byte 113)")
@@ -2086,6 +2320,10 @@ def main(argv=None):
     ap.add_argument("--rts", type=float, default=0.30, help="windows / sizing: round_trip_share cut (1 = off)")
     ap.add_argument("--grid", default="0.5:10:0.5", help="sizing: cap grid lo:hi:step SOL")
     ap.add_argument("--caps", default="1.5,3", help="exits: caps to grid (each its own trade set)")
+    ap.add_argument("--starts", default="20,40", help="speed: GRAD_RTS_START_SOL candidates (SOL left)")
+    ap.add_argument("--load-base-s", type=float, default=1.5, help="speed: fixed history load time (s)")
+    ap.add_argument("--txs-per-trade", type=float, default=23.0, help="speed: curve txs per successful trade")
+    ap.add_argument("--load-rate", type=float, default=3500.0, help="speed: history load txs per second")
     ap.add_argument("--holds", default="15,30,60,120,300,600", help="exits: holds, s after the migration")
     ap.add_argument("--sls", default="0,10,15,20,30", help="exits: stop loss %% (0 = off)")
     ap.add_argument("--tps", default="0,10,20,30,50", help="exits: take profit %% (0 = off)")
@@ -2117,7 +2355,7 @@ def main(argv=None):
     a = ap.parse_args(argv)
     {"events": cmd_events, "fetch": cmd_fetch, "report": cmd_report, "windows": cmd_windows, "sizing": cmd_sizing,
      "exits": cmd_exits, "slgap": cmd_slgap, "drawdown": cmd_drawdown, "names": cmd_names, "copycat": cmd_copycat,
-     "rugsign": cmd_rugsign, "trails": cmd_trails}[a.cmd](a)
+     "rugsign": cmd_rugsign, "completer": cmd_completer, "speed": cmd_speed, "trails": cmd_trails}[a.cmd](a)
 
 
 if __name__ == "__main__":

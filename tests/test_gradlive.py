@@ -224,3 +224,34 @@ def test_sol_usd_falls_back_and_clears_errors(tmp_path, monkeypatch):
     live._usd(5000.0)
     assert live.sol_usd == 123.45
     assert live.errors[-1].startswith("SOL/USD: every source failed")
+
+
+def test_completion_recorded_when_migrated_before_first_complete_read(tmp_path, monkeypatch):
+    """12-20 (Jerome: completions missing): the bot's MigrateV2 lands in the completion slot, so the first complete
+    read shows real SOL 0; the junk check (< 60 SOL at completion) used to drop it before it was recorded."""
+    gl = _load()
+    curve = cp.pda([b"bonding-curve", cp.key(MINT)], gc.PUMP)
+    acc = gc.derive(MINT, curve, None, base_prog=gc.TOKEN)
+    (tmp_path / "grad-watched.txt").write_text(curve + "\n")
+    monkeypatch.setattr(gl, "sniper_proc", lambda: {"pid": 1, "fire": True, "env": {"GRAD_MODES": "ride"}})
+    clock = [1000.0]
+    rpc = FakeRpc(gl, curve)
+    live = gl.Live(rpc, str(tmp_path), wallet=WALLET, now=lambda: clock[0])
+    monkeypatch.setattr(live, "_usd", lambda t: setattr(live, "sol_usd", 100.0))
+    vt, vq = 300_000_000_000_000, 100_000_000_000
+    rpc.acc[curve] = curve_raw(vt, vq, 2 * 10 ** 12, 80_000_000_000)
+    assert len(live.tick()["curves"]) == 1
+    clock[0] = 1001.0                                  # completed AND migrated between reads: real SOL 0, pool exists
+    rpc.acc[curve] = curve_raw(vt - 2 * 10 ** 12, vq + 4 * 10 ** 9, 0, 0, complete=True)
+    rpc.acc[acc["pool"]] = pool_raw(20 * 10 ** 9)
+    s = live.tick()
+    c = s["completions"][0]
+    assert c["curve"] == curve and c["migrated_on_first_read"] is True and 80 < c["real_sol"] < 81
+    clock[0] = 1002.0
+    c = live.tick()["completions"][0]
+    assert c["t_pool"] == 1002.0
+    # a curve first seen already complete and drained (e.g. at a gradlive restart) is still left out
+    live2 = gl.Live(rpc, str(tmp_path / "x"), wallet=WALLET, now=lambda: clock[0]) if (tmp_path / "x").mkdir() is None else None
+    (tmp_path / "x" / "grad-watched.txt").write_text(curve + "\n")
+    monkeypatch.setattr(live2, "_usd", lambda t: setattr(live2, "sol_usd", 100.0))
+    assert live2.tick()["completions"] == []

@@ -1264,3 +1264,160 @@ def test_ride_fires_from_shred_buys_with_headroom(tmp_path, monkeypatch):
     _, cost, hr = ga.ride_ask(c_new, 10, p.complete_slip_bps)
     assert r["headroom_tokens"] == hr and abs(r["curve_max_cost"] - cost / 1e9) < 1e-9
     assert not p.sn.get("ride_shred_skip")
+
+
+def test_check_transfer_books_topup_outside_pnl(tmp_path, monkeypatch):
+    # 12-20 25WKKkk7: a ~3 SOL top-up between trades was booked as the next no-bag trade's +2.9985 SOL net
+    p, http, routes, mint = _arm(tmp_path, monkeypatch, fire=True, confirm="1")
+    bal = {"v": 100_000_000 + 3_000_000_000}
+    p.balance = lambda: bal["v"]
+    assert p.check_transfer() == 3_000_000_000
+    assert p._last_bal == bal["v"] and p.start_bal == bal["v"]       # loss cap base moved with the deposit
+    (row,) = _rows(tmp_path, "garm_transfer")
+    assert abs(row["delta_sol"] - 3.0) < 1e-9
+    bal["v"] -= 1_000_000                                             # small change (late fee): no transfer
+    assert p.check_transfer() == 0 and p._last_bal == bal["v"] and p.start_bal == bal["v"] + 1_000_000
+    p.busy.acquire()                                                  # trade open: never read / never blocks
+    bal["v"] += 5_000_000_000
+    assert p.check_transfer() == 0 and p._last_bal != bal["v"]
+    p.busy.release()
+    p.fire = False                                                    # dry run: nothing
+    assert p.check_transfer() == 0
+
+
+def test_shred_cap_ask_covers_both_outcomes():
+    # 12-20: 5 of 5 shred ride fires 6002 (shred buy never landed, 4.9-5.9 SOL left vs cap 4.0)
+    pre = ga.gc.parse_curve(_curve_raw(18 * 10 ** 12, 64 * 10 ** 9))
+    rem_pre = gc.complete_cost(pre, ga.CURVE_FEE_BPS)["with_fee"] / 1e9
+    assert rem_pre > 4.0
+    post = ga.predict_after_buy(pre, "sol", int(2.5e9))
+    assert gc.complete_cost(post, ga.CURVE_FEE_BPS)["with_fee"] / 1e9 <= 4.0
+    amt, mx = ga.shred_cap_ask(pre, post, 4.0, 10.0, 500)
+    assert amt >= post["real_token"]                       # rival landed: the ask covers what is left
+    assert amt < pre["real_token"]                         # rival didn't: buys the cap's worth, curve stays open
+    vt, vq = pre["virtual_token"], pre["virtual_quote"]
+    tok = min(amt, pre["real_token"])
+    cost_pre = (vq * tok // (vt - tok) + 1) * (10_000 + ga.CURVE_FEE_BPS) // 10_000
+    assert cost_pre <= mx <= 4.0e9 * 1.06                  # affordable on the pre-buy state, about the cap
+    assert gc.complete_cost(post, ga.CURVE_FEE_BPS)["with_fee"] <= mx
+
+
+def test_ride_rts_loading_skip_retries_next_push(tmp_path, monkeypatch):
+    """12-20 Akame: a ride skip because history is still loading releases the key; the next WS push re-gates and
+    fires once history is ready (one skip row while waiting). A top10 over the cut stays final."""
+    p, http, routes, mint, bal = _ride_armed(tmp_path, monkeypatch)
+    p.ride_hold_s, p.ride_tp_pct, p.ride_sl_pct, p.ride_trail_pct, p.ride_tp_poll_s = 0.0, 0.0, 0.0, 0.0, 0.0
+    p._ride_cost = lambda bal0, acct: 1_000_000_000
+    st = {"v": {"rts": None, "top10": None, "rts_state": "hist", "rts_chunks": "0/6"}}
+    p.rts = types.SimpleNamespace(watch=lambda c, r: None, value=lambda c: dict(st["v"]))
+    p.ride_max_top10, p.ride_max_rts = 0.5, 0.30
+    curve = ga.curve_of(mint)
+    p.migs[curve] = {"t": 0.0, "slot": 11, "pos": 3, "payer": "B", "ms": 5, "by": "shred"}
+    raw = _curve_raw(10 ** 11, 84 * 10 ** 9)
+    p.handle({"slot": 9, "curve": curve, "raw": raw}, None)
+    p.handle({"slot": 10, "curve": curve, "raw": raw}, None)
+    skips = [r for r in _rows(tmp_path, "garm") if r.get("skip") or r.get("reason")]
+    assert len(skips) == 1 and skips[0].get("rts_retry") is True
+    assert not _rows(tmp_path, "garm_trade")
+    st["v"] = {"rts": 0.2, "top10": 0.3, "rts_state": "ready", "rts_chunks": "6/6"}
+    p.handle({"slot": 11, "curve": curve, "raw": raw}, None)
+    _rows(tmp_path, "garm_trade", wait=5.0)
+    rows = _rows(tmp_path)
+    fired = [r for r in rows if r.get("rts_wait_pushes")]
+    assert fired and fired[-1]["rts_wait_pushes"] == 2
+    assert p.sn["ride_rts_wait"] == 2
+
+
+def test_ride_top10_over_cut_stays_final(tmp_path, monkeypatch):
+    p, http, routes, mint, bal = _ride_armed(tmp_path, monkeypatch)
+    p.rts = types.SimpleNamespace(watch=lambda c, r: None,
+                                  value=lambda c: {"rts": 0.2, "top10": 0.7, "rts_state": "ready"})
+    p.ride_max_top10, p.ride_max_rts = 0.5, 0.30
+    curve = ga.curve_of(mint)
+    raw = _curve_raw(10 ** 11, 84 * 10 ** 9)
+    p.handle({"slot": 9, "curve": curve, "raw": raw}, None)
+    p.handle({"slot": 10, "curve": curve, "raw": raw}, None)
+    assert (curve, "ride") in p.fired
+    assert len([r for r in _rows(tmp_path, "garm") if "top10" in str(r.get("skip") or r.get("reason") or "")]) == 1
+
+
+def _ride_shred_ws_setup(tmp_path, monkeypatch, rem_sol_target):
+    p, http, routes, mint = _arm_split(tmp_path, monkeypatch)
+    p.modes = ("ride",)
+    p.ride_shred, p.ride_shred_ws, p.ride_headroom_pct, p.ride_min_sol = False, True, 10.0, 0.0
+    p.complete_max_sol, p.ride_shred_over_sol = 4.0, 0.5
+    curve = ga.curve_of(mint)
+    rq = 80 * 10 ** 9
+    rt = 10 ** 12
+    while gc.complete_cost(gc.parse_curve(_curve_raw(rt, rq)), ga.CURVE_FEE_BPS)["with_fee"] / 1e9 < rem_sol_target:
+        rt += 10 ** 11
+    return p, curve, rt, rq
+
+
+def test_ride_shred_ws_asks_whole_ws_remainder(tmp_path, monkeypatch):
+    """12-20 diag1 (38nrHYJx reacts inside the slot to the buy that takes the curve under the cap): a shred buy that
+    takes the curve under the cap fires the ride buy for the whole LAST WS remainder (+headroom) priced on that
+    state, so it completes whether or not the shred buy landed first."""
+    p, curve, rt, rq = _ride_shred_ws_setup(tmp_path, monkeypatch, 4.2)
+    p.on_curve(9, curve, _curve_raw(rt, rq))
+    _drain(p)
+    pre = gc.parse_curve(_curve_raw(rt, rq))
+    assert gc.complete_cost(pre, ga.CURVE_FEE_BPS)["with_fee"] / 1e9 > 4.0
+    p.on_shred_msg(json.dumps({"k": "cb", "curve": curve, "kind": "sol", "a0": int(0.35e9), "s": 10, "n": 3,
+                               "ms": 90.0, "w": time.time()}))
+    for t_q, ev in _drain(p):
+        p.handle(ev, t_q)
+    rows = [x for x in _rows(tmp_path, "garm") if x.get("mode") == "ride" and x.get("trigger") == "shred"]
+    assert rows, _rows(tmp_path, "garm")
+    r = rows[-1]
+    amt, mx, hr = ga.ride_ask(pre, 10.0, p.complete_slip_bps)
+    assert r.get("shred_ws_ask") is True and r["ask_tokens"] == amt and amt > rt
+    assert abs(r["curve_max_cost"] - mx / 1e9) < 1e-9
+    assert mx / 1e9 > gc.complete_cost(pre, ga.CURVE_FEE_BPS)["with_fee"] / 1e9    # affords the whole WS remainder
+    assert not p.sn.get("ride_shred_skip")
+
+
+def test_ride_shred_ws_skips_ws_remainder_over_guard(tmp_path, monkeypatch):
+    # the 5 old shred 6002s: WS state still had 4.9-5.9 SOL left -> no fire (WS push still fires later)
+    p, curve, rt, rq = _ride_shred_ws_setup(tmp_path, monkeypatch, 5.2)
+    p.on_curve(9, curve, _curve_raw(rt, rq))
+    _drain(p)
+    p.on_shred_msg(json.dumps({"k": "cb", "curve": curve, "kind": "sol", "a0": int(1.6e9), "s": 10, "n": 3,
+                               "ms": 90.0, "w": time.time()}))
+    for t_q, ev in _drain(p):
+        p.handle(ev, t_q)
+    rows = [x for x in _rows(tmp_path, "garm") if x.get("mode") == "ride" and x.get("trigger") == "shred"]
+    assert not rows and p.sn.get("ride_shred_ws_over") == 1
+    assert (curve, "ride") not in p.fired
+
+
+def test_ride_shred_chain_same_slot_only(tmp_path, monkeypatch):
+    """12-21 post mortem (4RJF: three small buys in one slot took the curve under the cap, none alone): ride shred
+    buys in the SAME slot (newer than the WS state) chain; buys in other slots are each predicted on the WS state."""
+    p, curve, rt, rq = _ride_shred_ws_setup(tmp_path, monkeypatch, 4.6)
+    p.ride_shred, p.ride_shred_ws = True, False
+    p.on_curve(9, curve, _curve_raw(rt, rq))
+    _drain(p)
+    small = int(0.25e9)
+
+    def send(slot):
+        p.on_shred_msg(json.dumps({"k": "cb", "curve": curve, "kind": "sol", "a0": small, "s": slot, "n": 3,
+                                   "ms": 90.0, "w": time.time()}))
+        for t_q, ev in _drain(p):
+            p.handle(ev, t_q)
+
+    def fires():
+        return [x for x in _rows(tmp_path, "garm", wait=0.05) if x.get("mode") == "ride" and x.get("trigger") == "shred"]
+
+    for s in (10, 11, 12, 13):                    # one small buy per slot: never under the cap
+        send(s)
+    assert not fires()
+    seen = _rows(tmp_path, "garm_shred_seen", wait=0.05)
+    assert len(seen) == 4 and all(r["out"] == "no mode" and not r["chained"] for r in seen)
+    for _ in range(4):                            # four in slot 14: chained to the line -> one fire
+        send(14)
+    assert len(fires()) == 1
+    seen = _rows(tmp_path, "garm_shred_seen", wait=0.05)
+    assert any(r["chained"] and r["out"] == "ride" for r in seen)
+    p.ride_shred_chain = False                    # off = old behaviour (state per buy)
+    assert ga.decide(p.cstate[curve][1], {}, p.modes, 4.0, curve) is None

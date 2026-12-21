@@ -299,3 +299,17 @@ def test_top10_gate():
 def test_old_checkpoint_without_pos_reloads():
     h = grts.Hist.from_json({"curve": CURVE, "mint": MINT, "state": "ready", "w": {"a": 1}, "trades": 3})
     assert h.state == "new" and h.trades == 0
+
+
+def test_queued_steps_follow_the_curve_sol_left(tmp_path):
+    """12-21: a curve queued at 20 SOL out was still 'new' at the cap: its init kept the 20 SOL key behind
+    closer curves' pages. A later push with less SOL left re-keys its queued steps (no duplicates)."""
+    rpc = FakeRPC(_history(), now=160)
+    t = _tracker(tmp_path, rpc)
+    t.watch("far", 20.0)
+    for i in range(5):
+        t.watch("near%d" % i, 8.0)
+    t.watch("far", 4.0)                              # the far curve is now the closest to completion
+    assert len(t.heap) == 6
+    assert sorted(e[2] for e in t.heap if e[2] == "far") == ["far"]
+    assert __import__("heapq").heappop(t.heap)[2] == "far"
