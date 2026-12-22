@@ -4364,19 +4364,13 @@ def sendsplit_cli(path, hours=24.0, chain=False, out=print):
         first = [x for x in cands if push and x.get("slot") == push]
         first_ms = round(1000 * (r["t"] - first[0]["t"])) if first else None
         cls = "first shred %s ms before fire; " % first_ms if first_ms is not None else ""
-        if chain and rpc_url and oc == "6005" and xs and land:
+        if chain and rpc_url and oc == "6005" and land and (xs or push):
             try:
-                ours = r.get("landed_sig")
-                lo = min(v for v in (xs, push) if v)
-                sigs = _ss_sigs_back(rpc_url, r["curve"], lo)
-                good = sorted((x for x in sigs if not x.get("err") and x.get("signature") != ours
-                               and lo <= x["slot"] <= land), key=lambda x: int(x["slot"]))
-                comp = good[0]["slot"] if good else None
-                cls = sendsplit_class(comp, push, land) + (" (completer slot %s)" % comp)
+                comp = _ss_completer(rpc_url, r, xs, push, land)
+                cls = sendsplit_class(comp.get("slot"), push, land) + (" (completer slot %s)" % comp.get("slot"))
                 agg.setdefault("_cls", {}).setdefault(cls.split()[0], 0)
                 agg["_cls"][cls.split()[0]] += 1
-                if good:
-                    detail.append(_ss_detail(rpc_url, r, good[0]["signature"], ours, comp, land))
+                detail.append(_ss_row(r, comp, push, land))
             except Exception as e:  # noqa: BLE001
                 cls = "chain err %r" % (e,)
         if tpu:
@@ -4404,12 +4398,19 @@ def sendsplit_cli(path, hours=24.0, chain=False, out=print):
         out("6005 classes: " + ", ".join("%s %d" % kv for kv in sorted(cl.items())))
     if detail:
         out("")
-        out("6005 detail (completer = first other successful curve tx from the crossing / push slot on):")
-        out("%-9s %-7s %-9s %8s %8s %11s %11s %9s %9s %s" % (
-            "mint", "class", "payer", "comp idx", "our idx", "comp CU pr", "our CU pr", "comp tip", "our tip",
-            "comp kind"))
+        out("6005 detail (completer = the LAST successful tx before ours that paid SOL INTO the curve account;"
+            " after it the curve is complete, so only migrations / failed buys follow):")
+        hdr = ("mint", "class", "payer", "comp slot", "slots", "comp idx", "our idx", "ahead", "comp SOL",
+               "WS rem", "buys", "comp fee", "comp tip", "our fee", "our tip", "via")
+        fmt = "%-9s %-7s %-9s %10s %5s %8s %7s %6s %8s %7s %4s %9s %9s %8s %8s %s"
+        out(fmt % hdr)
         for d in detail:
-            out("%-9s %-7s %-9s %8s %8s %11s %11s %9s %9s %s" % tuple(d))
+            out(fmt % tuple(d))
+        out("slots = our landing slot - completer slot; ahead = block positions ahead of us in the same slot;"
+            " comp SOL = SOL the completer put into the curve; WS rem = SOL left in the WS push we fired on;"
+            " buys = successful curve buys from the push slot up to and including the completer (1 = the"
+            " completer was the first buy after our push state); fees in lamports (base + priority), tips"
+            " = Jito / Sender tip accounts; via = top-level program of the completer (pump = direct, else a router)")
     out("Classes are against our push and landing slots: SEND = completer landed before the slot we landed in "
         "(a faster send could have put us in its slot), IN-SLOT = same slot, ahead of us (fee / order).")
     return 0
@@ -4438,8 +4439,10 @@ def _ss_sigs_back(url, addr, lo, pages=20):
     return out
 
 
-def _ss_tx(url, sig):
-    """CU price (micro-lamports), tips (Jito + any SOL to a Sender / Jito tip account in the tx), kind, payer."""
+def _ss_tx(url, sig, curve=None):
+    """One tx: payer, CU price, fee (meta.fee, base + priority), tips (Jito + Sender tip accounts), SOL into
+    `curve` (lamport change of the curve account: > 0 = a buy landed SOL there, < 0 = sell / migration),
+    top-level programs."""
     tx = cp_rpc(url, "getTransaction", [sig, {"encoding": "json", "maxSupportedTransactionVersion": 1,
                                               "commitment": "confirmed"}]) or {}
     msg = (tx.get("transaction") or {}).get("message") or {}
@@ -4448,10 +4451,16 @@ def _ss_tx(url, sig):
     la = meta.get("loadedAddresses") or {}
     keys += list(la.get("writable") or []) + list(la.get("readonly") or [])
     price = None
+    progs = []
     for ix in msg.get("instructions") or []:
         try:
-            if keys[ix["programIdIndex"]] != "ComputeBudget111111111111111111111111111111":
-                continue
+            pk = keys[ix["programIdIndex"]]
+        except Exception:  # noqa: BLE001
+            continue
+        if pk != "ComputeBudget111111111111111111111111111111":
+            progs.append(pk)
+            continue
+        try:
             d = _b58dec(ix.get("data") or "")
         except Exception:  # noqa: BLE001
             continue
@@ -4459,13 +4468,101 @@ def _ss_tx(url, sig):
             price = int.from_bytes(d[1:9], "little")
     pre, post = meta.get("preBalances") or [], meta.get("postBalances") or []
     tip = 0
+    into = 0
     for i, k in enumerate(keys[:len(post)]):
-        if i < len(pre) and post[i] > pre[i] and (k in _SS_JITO or k in _ss_sender_tips()):
+        if i >= len(pre):
+            continue
+        if post[i] > pre[i] and (k in _SS_JITO or k in _ss_sender_tips()):
             tip += post[i] - pre[i]
+        if curve and k == curve:
+            into = post[i] - pre[i]
+    if curve:  # SOL quote held as WSOL in a token account the curve owns (buy_v2 curves) counts too
+        wsol = "So11111111111111111111111111111111111111112"
+
+        def _w(bals):
+            return {b.get("accountIndex"): int((b.get("uiTokenAmount") or {}).get("amount") or 0)
+                    for b in bals or [] if b.get("owner") == curve and b.get("mint") == wsol}
+        wpre, wpost = _w(meta.get("preTokenBalances")), _w(meta.get("postTokenBalances"))
+        into += sum(wpost.get(k, 0) - wpre.get(k, 0) for k in set(wpre) | set(wpost))
     logs = " ".join(meta.get("logMessages") or [])
     kind = "MIGRATE+buy" if "Migrate" in logs and "Buy" in logs else (
         "MIGRATE" if "Migrate" in logs else "buy" if "Buy" in logs else "sell" if "Sell" in logs else "other")
-    return {"payer": keys[0] if keys else "", "price": price, "tip": tip, "kind": kind}
+    via = next((p for p in progs if p not in ("11111111111111111111111111111111",
+                                               "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA",
+                                               "ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efjaKDkxdpf8nE",
+                                               "TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb")), None)
+    return {"payer": keys[0] if keys else "", "price": price, "tip": tip, "kind": kind, "fee": meta.get("fee"),
+            "into": into, "via": via, "ok": meta.get("err") is None and bool(tx)}
+
+
+def _ss_block_sigs(url, slot, cache):
+    if slot not in cache:
+        b = cp_rpc(url, "getBlock", [slot, {"encoding": "json", "transactionDetails": "signatures",
+                                            "rewards": False, "maxSupportedTransactionVersion": 1,
+                                            "commitment": "confirmed"}]) or {}
+        cache[slot] = b.get("signatures") or []
+    return cache[slot]
+
+
+def _ss_completer(url, r, xs, push, land, max_tx=150):
+    """12-22: the tx that completed the curve before our 6005 buy = the LAST successful tx before ours (slot, then
+    block index) whose curve-account lamport change is > 0 (SOL paid in: any buy, direct, inner-instruction or
+    router). Once the curve is complete only migrations (SOL out) and failed buys follow, so later txs are
+    skipped by construction (the first split took the first tx of any kind after the crossing slot, which was
+    often the migration or a spam tx that only lists the curve). Walks back from our landing slot, newest first,
+    one getBlock per slot for the order; counts the buys from the push slot to the completer."""
+    curve, ours = r["curve"], r.get("landed_sig")
+    lo = min(v for v in (xs, push) if v) - 3
+    sigs = [x for x in _ss_sigs_back(url, curve, lo) if not x.get("err") and x.get("signature") != ours
+            and lo <= x["slot"] <= land]
+    blocks = {}
+    by_slot = {}
+    for x in sigs:
+        by_slot.setdefault(x["slot"], []).append(x["signature"])
+    ours_idx = None
+    if ours:
+        bl = _ss_block_sigs(url, land, blocks)
+        ours_idx = bl.index(ours) if ours in bl else None
+    seen_buys = []
+    n = 0
+    comp = {}
+    for slot in sorted(by_slot, reverse=True):
+        bl = _ss_block_sigs(url, slot, blocks)
+        cand = [(bl.index(sg) if sg in bl else -1, sg) for sg in by_slot[slot]]
+        if slot == land and ours_idx is not None:
+            cand = [c for c in cand if c[0] < ours_idx]
+        for idx, sg in sorted(cand, reverse=True):
+            if n >= max_tx:
+                break
+            n += 1
+            t = _ss_tx(url, sg, curve)
+            if t["ok"] and t["into"] > 0:
+                if not comp:
+                    comp = dict(t, slot=slot, idx=idx, sig=sg)
+                if push is None or slot >= push:
+                    seen_buys.append(sg)
+                elif comp:
+                    break
+        if comp and push is not None and slot < push:
+            break
+    o = _ss_tx(url, ours, curve) if ours else {}
+    comp["ours"] = o
+    comp["ours_idx"] = ours_idx
+    comp["buys"] = len(seen_buys) if comp.get("sig") else 0
+    comp["scanned"] = n
+    return comp
+
+
+def _ss_row(r, c, push, land):
+    o = c.get("ours") or {}
+    same = c.get("slot") == land
+    return [(r.get("mint") or "")[:8], sendsplit_class(c.get("slot"), push, land), (c.get("payer") or "?")[:8],
+            c.get("slot"), (land - c["slot"]) if c.get("slot") else None,
+            c.get("idx") if same else None, c.get("ours_idx"),
+            (c["ours_idx"] - c["idx"]) if same and c.get("ours_idx") is not None and c.get("idx", -1) >= 0 else None,
+            round(c["into"] / 1e9, 3) if c.get("into") else None, r.get("rem_sol"), c.get("buys"),
+            c.get("fee"), c.get("tip"), o.get("fee"), o.get("tip"),
+            "pump" if (c.get("via") or "").startswith("6EF8") else (c.get("via") or "?")[:8]]
 
 
 def _ss_sender_tips():
@@ -4482,21 +4579,6 @@ def _b58dec(s):
         n = n * 58 + a.index(ch)
     raw = n.to_bytes((n.bit_length() + 7) // 8, "big") if n else b""
     return b"\0" * (len(s) - len(s.lstrip("1"))) + raw
-
-
-def _ss_detail(url, r, comp_sig, our_sig, comp_slot, land):
-    """One 6005: completer vs our tx (payer, block index, CU price, tips); block index only when same slot."""
-    c = _ss_tx(url, comp_sig)
-    o = _ss_tx(url, our_sig) if our_sig else {}
-    ci = oi = None
-    if comp_slot == land:
-        b = cp_rpc(url, "getBlock", [land, {"encoding": "json", "transactionDetails": "signatures", "rewards": False,
-                                            "maxSupportedTransactionVersion": 1, "commitment": "confirmed"}]) or {}
-        sl = b.get("signatures") or []
-        ci = sl.index(comp_sig) if comp_sig in sl else None
-        oi = sl.index(our_sig) if our_sig in sl else None
-    return [(r.get("mint") or "")[:8], sendsplit_class(comp_slot, r.get("slot"), land), c["payer"][:8], ci, oi,
-            c["price"], o.get("price"), c["tip"], o.get("tip"), c["kind"]]
 
 
 def sendsplit_class(comp, push, land):
