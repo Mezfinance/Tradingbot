@@ -2,6 +2,10 @@
 
 Full dated status history of this repo, moved verbatim out of CLAUDE.md on 2026-11-28 to keep CLAUDE.md small. Newest entries first. Add detailed entries here; keep only a short summary in CLAUDE.md "Current state".
 
+## 2026-12-22 ~09:35 UTC crewpm.py: report shows payer per paper pool (md5 960b617b)
+- Payer test on the backtest (crewpm payer): migration payer bought the curve in 1 of 124 tester-cell trades (set A) / 2 of 134 (set B) vs 12 of 41 on paper, so the two fields don't measure the same thing. Code: live `mig_payer_bought` (grad_arm `_crew_check`) = payer of the FIRST migrate tx seen in shreds (can be a failed attempt) is among the signers of any forwarded curve buy in that slot (shreds can't tell failed from landed); backtest = payer of the successful migrate_v2 among successful curve buys in the migration slot.
+- Jerome said go to the paid paper-pool fetch (~150 credits/pool, cap 10,000). `report` section A now adds per pool: chain payer + bought (successful txs), live payer + live mig_payer_bought, whether the backtest would take it (bundled and no >= 5 SOL pool buy; rts/top10 = live tracker values, the fetch can't recompute them), and a live-vs-chain payer cross-tab with paper %.
+
 ## 2026-12-22 ~09:30 UTC crewpm.py: box import fix + migration payer test on the backtest
 
 - Jerome's `crewpm.py paper` printed the 41 paper trades (n 41, -4.8% mean / +2.9% median, 56% win, -0.977 SOL) then crashed: `gradfilter has no attribute bund_info`. The box keeps an OLD gradfilter.py beside the newest gradfilter.new and crewpm imported the old one first. Now gradfilter.new is loaded first when it exists (and a copy without bund_info / post_mig_path is refused). The line '(gradfilter loaded from ...)' says which.

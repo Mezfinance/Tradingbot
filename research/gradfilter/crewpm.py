@@ -512,9 +512,14 @@ def cmd_report(a):
     st = study_set(a)
     _p("== A. SAME TRADE? paper %% vs the backtest's pricing of the SAME pool (lag 1, plain %d s, %g SOL, fixed %.4f "
        "SOL), and the backtest's own labels" % (a.hold, a.size, a.fixed))
-    _p("   %-8s %7s %7s %6s  %-7s %6s %5s %6s %7s  %s" % ("mint", "paper", "model", "diff", "bundled", "compS",
-                                                         "big", "entlag", "poolin", "note"))
-    lv, diffs, cls = [], [], {}
+    _p("   rts / top10 gates: the live tracker's values (full curve history; every paper trade passed them). The "
+       "fetch reads only the curve's last txs, so the backtest's own rts / top10 can't be recomputed here.")
+    _p("   payer: chain = the successful migrate_v2's payer + did it buy the curve in the migration slot (successful "
+       "txs); live = the shred migration payer + grad_arm's mig_payer_bought (forwarded curve buys, may be failed txs)")
+    _p("   %-8s %7s %7s %6s  %-7s %6s %5s %6s %7s  %-8s %-3s %-8s %-3s %-4s %s" % (
+        "mint", "paper", "model", "diff", "bundled", "compS", "big", "entlag", "poolin", "chainpay", "bgt",
+        "livepay", "bgt", "bt?", "note"))
+    lv, diffs, cls, pay = [], [], {}, {}
     for r in paper:
         p = live.get(r.get("pool") or "")
         if not p or p.get("error"):
@@ -539,10 +544,18 @@ def cmd_report(a):
             note.append("backtest would NOT trade (not bundled)")
         if big:
             note.append("backtest would NOT trade (big buy)")
-        _p("   %-8s %+6.1f%% %7s %6s  %-7s %6s %5s %6s %7s  %s" % (
+        cpay = (p.get("cranker") or "")[:8]
+        lpay = (d.get("mig_payer") or "")[:8]
+        cb, lb = bool(f["cranker_bought"]), bool(d.get("mig_payer_bought"))
+        takes = bool(bund) and not big
+        if lpay and cpay and lpay != cpay:
+            note.append("live payer != chain payer (failed attempt?)")
+        pay.setdefault((lb, cb), []).append(r["pct"])
+        _p("   %-8s %+6.1f%% %7s %6s  %-7s %6s %5s %6s %7s  %-8s %-3s %-8s %-3s %-4s %s" % (
             (r.get("mint") or "")[:8], r["pct"], "%+6.1f%%" % m[0] if m else "n/a",
             "%+5.1f" % (r["pct"] - m[0]) if m else "", "yes" if bund else "NO", "%.2f" % (b.get("comp_sol") or 0),
-            "%.1f" % f["pool_mig_max"], f["entry_lag"], f["pool_in_entry"], "; ".join(note)))
+            "%.1f" % f["pool_mig_max"], f["entry_lag"], f["pool_in_entry"], cpay or "?", "Y" if cb else "n",
+            lpay or "?", "Y" if lb else "n", "YES" if takes else "no", "; ".join(note)))
         if m:
             diffs.append(r["pct"] - m[0])
             lv.append({"p": p, "f": f, "pct": r["pct"], "model": m[0], "path": m[2], "bund": bund, "big": big})
@@ -555,6 +568,9 @@ def cmd_report(a):
         _p("   by the backtest's own label (paper %):")
         for k, v in sorted(cls.items()):
             _p(line(k, v))
+        _p("   payer bought the curve, live field vs chain (paper %):")
+        for (lb, cb), v in sorted(pay.items()):
+            _p(line("live %s / chain %s" % ("YES" if lb else "no", "YES" if cb else "no"), v))
         same = [x for x in lv if x["bund"] and not x["big"]]
         _p(line("paper, only pools the backtest would trade", [x["pct"] for x in same]))
         _p(line("model, same pools", [x["model"] for x in same]))
