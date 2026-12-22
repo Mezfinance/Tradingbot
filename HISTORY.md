@@ -5,6 +5,10 @@ Full dated status history of this repo, moved verbatim out of CLAUDE.md on 2026-
 
 
 
+## 2026-12-22 ~02:25 UTC: gradcnc.py (top up a ride that left the curve open?)
+
+Jerome: when a ride buy lands but the curve stays open, complete it if the rest costs ~20% extra, else sell back. Now: re-read curve after landing (up to ~2 s), wait GRAD_RIDE_OPEN_WAIT_S for a completion, then sell back on the curve (exit curve_not_complete). `deploy/box-patches/gradcnc.py` (md5 745033eb, read-only) lists every such ride trade: cost, SOL left (85.005 - real quote, est), left % of cost, wait, net, seconds to the migration seen in shreds. Results pending; top-up not built.
+
 ## 2026-12-21 ~23:40 UTC: gradshredfail v2 (7 of 7 triggers 'not found')
 
 - Jerome's first gradshredfail read (4 h, 7 shred 6002s): every verdict 'trigger tx not found on chain'; section 1 'old send 28 fires (24 x 6002, 4 bags), new send 0'. Jerome: non-completing transactions are what hits us.
