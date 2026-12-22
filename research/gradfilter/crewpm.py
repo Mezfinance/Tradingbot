@@ -103,6 +103,12 @@ def live_rows(paths):
     return list(decs.values()), out
 
 
+def _pin(r):
+    """Net SOL already in the pool at the paper entry read = quote + boost - 85.005 (the tester's own big-buy measure)."""
+    q, b = r.get("entry_quote_sol"), r.get("entry_boost_sol")
+    return None if q is None or b is None else q + b - POOL_OPEN
+
+
 def cmd_paper(a):
     decs, paper = live_rows(a.rows)
     if not decs:
@@ -121,17 +127,17 @@ def cmd_paper(a):
     _p("\n== PAPER TRADES (%d; 0.5 SOL, entry = first readable pool state, one read after 300 s, no tips / fees beyond "
        "the pool fee):" % len(paper))
     _p("   %-11s %-8s %7s  %5s %5s  %4s %6s  %3s %5s %6s %6s %6s  %s" % (
-        "UTC", "mint", "pct", "rts", "top10", "buys", "bSOL", "big", "crew", "poolin", "lagr", "entlg", "quote/boost"))
+        "UTC", "mint", "pct", "rts", "top10", "buys", "bSOL", "big", "crew", "poolin", "lagr", "entlg", "in@entry"))
     for r in paper:
         d = r["dec"]
-        _p("   %-11s %-8s %+6.1f%%  %5s %5s  %4s %6s  %3s %5s %6s %6s %6s  %s/%s" % (
+        _p("   %-11s %-8s %+6.1f%%  %5s %5s  %4s %6s  %3s %5s %6s %6s %6s  %s" % (
             _ts(r.get("t_dec")), (r.get("mint") or "")[:8], r["pct"],
             "%.2f" % d["rts"] if d.get("rts") is not None else "-",
             "%.2f" % d["top10"] if d.get("top10") is not None else "-", d.get("buys_in_slot", "-"),
             "%.2f" % (d.get("buy_sol_in_slot") or 0), d.get("big_buyers", "-"),
             "Y" if d.get("crew_hits") else "-", "%+.2f" % d["pool_in_sol"] if d.get("pool_in_sol") is not None else "-",
-            d.get("pool_read_lag", "-"), r.get("entry_slots_after_mig", "-"), r.get("entry_quote_sol"),
-            r.get("entry_boost_sol")))
+            d.get("pool_read_lag", "-"), r.get("entry_slots_after_mig", "-"),
+            "%+.2f" % _pin(r) if _pin(r) is not None else "-"))
     pc = [r["pct"] for r in paper]
     _p("\n== PAPER SUMMARY")
     _p(line("all", pc))
@@ -145,7 +151,9 @@ def cmd_paper(a):
               ("big buyers (>= 2 SOL) >= 1", lambda r: (r["dec"].get("big_buyers") or 0) >= 1),
               ("migration payer bought the curve", lambda r: bool(r["dec"].get("mig_payer_bought"))),
               ("pool in at check >= 1 SOL", lambda r: (r["dec"].get("pool_in_sol") or 0) >= 1),
-              ("entry quote vault >= 75 SOL", lambda r: (r.get("entry_quote_sol") or 0) >= 75),
+              ("pool in at PAPER ENTRY >= 5 SOL (backtest skips)", lambda r: _pin(r) is not None and _pin(r) >= 5),
+              ("paper entry > 2 slots after the shred migration", lambda r: (r.get("entry_slots_after_mig") or 0) > 2),
+              ("shred fire on (no pool check before paper)", lambda r: bool(r["dec"].get("shred_fire"))),
               ("rts <= 0.25", lambda r: (r["dec"].get("rts") or 9) <= 0.25),
               ("top10 < 0.35", lambda r: (r["dec"].get("top10") or 9) < 0.35)]
     _p("  splits (live fields; yes / no):")
