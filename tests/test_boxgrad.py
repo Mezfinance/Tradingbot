@@ -311,3 +311,32 @@ def test_ride_mode_from_env_and_log():
     assert boxgrad.ride_mode(p({"CONFIRM": "1"}), [start, meas])["mode"] == "measure"
     assert boxgrad.ride_mode(p({"CONFIRM": "1"}), [start, meas, start])["mode"] == "armed"   # restarted without it
     assert "MEASURE ONLY" in dash.PAGE
+
+
+def test_open_trades_card_at_top_of_grad_tab():
+    from tradingbot import dashboard as d
+    p = d.PAGE
+    assert 'id="bg-opennow"' in p and 'function glOpenCols' in p
+    # the open-trades card sits above the live curves card
+    assert p.index('id="bg-opennow"') < p.index('id="bg-live"')
+
+
+def test_grad_tab_has_ride_and_bundle_subsections():
+    from tradingbot import dashboard as d
+    p = d.PAGE
+    for i in ('bg-subs', 'bg-ride-sec', 'bg-crew-sec', 'bg-cpstats'):
+        assert p.count('id="%s"' % i) == 1
+    # crew cards sit inside the bundle subsection, ride trades inside the ride one
+    assert p.index('id="bg-crew-sec"') < p.index('id="bg-crew"')
+    assert p.index('id="bg-ride-sec"') < p.index('id="bg-trades"') < p.index('id="bg-crew-sec"')
+    assert 'function glSub' in p
+
+
+def test_grad_subsection_wrappers_shrink_on_mobile():
+    # main is a CSS grid: a wrapper div without min-width:0 lets wide tables
+    # widen the whole page on a phone (12-22 regression)
+    from tradingbot import dashboard as d
+    p = d.PAGE
+    assert '.gl-sec{display:grid;gap:24px;min-width:0}' in p
+    assert '<div class="gl-sec" id="bg-ride-sec">' in p
+    assert '<div class="gl-sec" id="bg-crew-sec" hidden>' in p

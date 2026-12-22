@@ -169,8 +169,18 @@ class Consumer:
                  fresh_window_slots: int = 0, on_capture: Optional[Callable] = None,
                  handmade_only: bool = True, on_pool: Optional[Callable] = None, reserves=None,
                  is_armed: Optional[Callable] = None, route_classify: Optional[Callable] = None,
-                 route_measure_only: bool = False):
+                 route_measure_only: bool = False, retire_margin_slots: Optional[int] = 10):
         self.gate = gate
+        # Memory bound (12-21: the box runner grew ~150 MB/h and was OOM-killed at 1.25 GB): every pool's
+        # _PoolState keeps a Runner whose SlotBank holds every buyer wallet it ever saw (seen set + run_cnt
+        # Counter), and pools were never dropped, so mature wash pools grew without end. With the freshness gate
+        # on, a pool can only fire within fresh_window_slots of its first sight and never if first seen during
+        # warm-up, so its state is retired once it can no longer fire: the pool goes to _retired (pool -> None,
+        # a few bytes) and later swaps on it are skipped (on_pool is not called again, so the box's vault
+        # subscription logic is unchanged). None = never retire (old behaviour); off when the window is 0.
+        self.retire_margin_slots = retire_margin_slots
+        self._retired: dict = {}
+        self._to_retire: list = []
         self.tier = str(tier)
         self.flurry_min = flurry_min
         self.on_fire = on_fire
@@ -253,6 +263,26 @@ class Consumer:
             return False
         return (signal_slot - st.first_slot) <= w          # and the fire is within the fresh window
 
+    def _never_fires(self, st: _PoolState, slot: Optional[int] = None) -> bool:
+        """True once this pool can never fire again under the freshness gate (so its state can go)."""
+        w, m = self.fresh_window_slots, self.retire_margin_slots
+        if w <= 0 or m is None or self._start_slot is None or st.first_slot is None:
+            return False
+        if (st.first_slot - self._start_slot) < w:        # first seen during warm-up: _fresh_ok is always False
+            return True
+        return slot is not None and (slot - st.first_slot) > w + m
+
+    def _retire(self, pool: str) -> None:
+        self.pools.pop(pool, None)
+        self._retired[pool] = None
+
+    def mem_line(self) -> str:
+        """Sizes of the per-pool state (box log, next to the 'v2 decoded' line)."""
+        wallets = sum(len(st.runner.bank.seen) for st in self.pools.values()
+                      if getattr(getattr(st.runner, "bank", None), "seen", None) is not None)
+        return "consumer state: pools %d retired %d known %d wallets %d cpi_routers %d" % (
+            len(self.pools), len(self._retired), len(self.known_pools), wallets, len(self.cpi_routers))
+
     def _flush(self, pool: str, st: _PoolState) -> Optional[dict]:
         if st.slot is None:
             return None
@@ -265,6 +295,11 @@ class Consumer:
         st.n_buys = 0
         st.n_sells = 0
         st.buyers = []
+        if self._never_fires(st, signal_slot):
+            # can't fire any more: drop its bank (memory bound). Deferred to the next swap, so a caller
+            # iterating self.pools while flushing never sees the dict change size under it.
+            self._to_retire.append(pool)
+            return None
         if not sig or not self._fresh_ok(signal_slot, st):
             return None
         if self.is_armed is not None and not self.is_armed(pool):
@@ -292,14 +327,24 @@ class Consumer:
             self._start_slot = slot
         if self.handmade_only and not is_handmade(token):
             return None                                  # skip pump.fun graduations: the gate is hand-made only
+        if self._to_retire:
+            for p in self._to_retire:
+                self._retire(p)
+            self._to_retire = []
+        if pool in self._retired:
+            return None                                  # past its fire window: state dropped (memory bound)
         st = self.pools.get(pool)
         if st is None:
-            st = _PoolState(self._make_runner())
-            st.first_slot = slot
-            self.pools[pool] = st
             self.known_pools.setdefault(pool, token)     # any pool we track is recoverable for routed swaps
             if self.on_pool:
                 self.on_pool(pool)                           # first sight -> box subscribes this pool's vaults
+            st = _PoolState(None)
+            st.first_slot = slot
+            if self._never_fires(st):                        # first seen during warm-up: never fires, keep no bank
+                self._retired[pool] = None
+                return None
+            st.runner = self._make_runner()
+            self.pools[pool] = st
         fired = None
         if st.slot is not None and slot != st.slot:      # pool advanced -> close the active slot it held
             fired = self._flush(pool, st)
@@ -326,6 +371,7 @@ class Consumer:
                 print(self.v2_line(), flush=True)
                 if self.route_classify is not None:
                     print(self.route_line(), flush=True)
+                print(self.mem_line(), flush=True)
         # CPI drop: pumpswap was invoked in this tx (its program id is in the account list) but there is no
         # top-level pumpswap instruction to decode -> the swap was routed through an aggregator CPI (a compiled
         # message carries no inner instructions), so we drop it. A proxy count of the invisible CPI swaps.
