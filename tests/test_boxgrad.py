@@ -330,3 +330,13 @@ def test_grad_tab_has_ride_and_bundle_subsections():
     assert p.index('id="bg-crew-sec"') < p.index('id="bg-crew"')
     assert p.index('id="bg-ride-sec"') < p.index('id="bg-trades"') < p.index('id="bg-crew-sec"')
     assert 'function glSub' in p
+
+
+def test_grad_subsection_wrappers_shrink_on_mobile():
+    # main is a CSS grid: a wrapper div without min-width:0 lets wide tables
+    # widen the whole page on a phone (12-22 regression)
+    from tradingbot import dashboard as d
+    p = d.PAGE
+    assert '.gl-sec{display:grid;gap:24px;min-width:0}' in p
+    assert '<div class="gl-sec" id="bg-ride-sec">' in p
+    assert '<div class="gl-sec" id="bg-crew-sec" hidden>' in p

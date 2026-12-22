@@ -5,6 +5,10 @@ Full dated status history of this repo, moved verbatim out of CLAUDE.md on 2026-
 
 
 
+## 2026-12-22 ~02:55 UTC Grad tab: mobile view fix
+
+Jerome after the 7fa141c deploy: 'you've killed the mobile view'. Cause: the two new wrapper divs (`#bg-ride-sec`, `#bg-crew-sec`) sit inside `main` (a CSS grid) without `min-width:0`, so a wide table inside them stretched the page (reproduced at 390 px: page 1,784 px wide vs 390 before 7fa141c) and the cards lost their 24 px gap. Fix: class `gl-sec` = display:grid, gap 24px, min-width 0 on both wrappers (same as `.card`). Rechecked at 390 px: both sections and every other tab 390 px. Test `test_grad_subsection_wrappers_shrink_on_mobile`.
+
 ## 2026-12-22 ~02:45 UTC Grad tab: bundle trader in its own subsection
 
 Jerome (02:35 UTC): "do me a favour and put the bundle trader in its own subsection of the graduation sniper dashboard". dashboard.py: under the shared 'Open trades' card (both books) a Section switch `#bg-subs` (`glSub`, choice saved per browser in localStorage `gsub`, default Ride sniper). `#bg-ride-sec` = Curves and completions + every ride card (stats, trades, marks, hold-after, days, skips, triggers, log). `#bg-crew-sec` = the bundle trader split into three cards so live and paper never mix: 'Bundle trader: live' (status + settings tile, live net / 24 h / per-trade tiles, open and closed live tester trades), 'Paper trades' (own tiles `#bg-cpstats`: paper net + per-trade mean / median / win, then the paper table), 'Decisions' (bundled decisions with the not-bundled tick box, 24 h skip reasons). The paper tile was taken out of the live tile row. Test `test_grad_tab_has_ride_and_bundle_subsections`; JS node --check OK; headless render with fake data switches both ways. Needs a supermeme deploy only.
