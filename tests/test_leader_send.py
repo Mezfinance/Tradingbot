@@ -125,3 +125,43 @@ def test_sendsplit_reads_rows(tmp_path):
     assert "1 ride fires" in txt
     row = next(x for x in lines if x.startswith("M1xxxxxx"))
     assert "6005" in row and " 600 " in row and "tpu ready 1/2" in row
+
+
+def test_sendsplit_class_against_push_and_landing():
+    import tradingbot.grad_arm as g
+    assert g.sendsplit_class(100, 100, 100) == "IN-SLOT"      # completer in the slot we landed in (EcNzfwMH shape)
+    assert g.sendsplit_class(100, 100, 101) == "SEND"         # completer in our push slot, we landed next slot
+    assert g.sendsplit_class(99, 100, 100) == "EARLY"
+    assert g.sendsplit_class(None, 100, 100) == "?"
+
+
+def test_sendsplit_chain_pages_back_and_details(tmp_path, monkeypatch):
+    import tradingbot.grad_arm as g
+    p = tmp_path / "r.jsonl"
+    rows = [{"kind": "garm_shred_seen", "curve": "C1", "slot": 100, "ms": 40, "t": 10.0, "bkind": "buy"},
+            {"kind": "garm_trade", "ride": True, "curve": "C1", "mint": "M1xxxxxxxx", "t": 10.01, "slot": 100,
+             "landed_slot": 100, "landed_sig": "OURS", "landed_err": {"InstructionError": [3, {"Custom": 6005}]}}]
+    p.write_text("\n".join(json.dumps(r) for r in rows))
+    page1 = [{"signature": "n%d" % i, "slot": 200, "err": None} for i in range(1000)]
+    page2 = [{"signature": "OURS", "slot": 100, "err": {"x": 1}}, {"signature": "COMP", "slot": 100, "err": None},
+             {"signature": "old", "slot": 90, "err": None}]
+    calls = []
+
+    def fake(url, method, params):
+        calls.append(method)
+        if method == "getSignaturesForAddress":
+            return page2 if params[1].get("before") else page1
+        if method == "getBlock":
+            return {"signatures": ["x", "COMP", "y", "OURS"]}
+        return {"transaction": {"message": {"accountKeys": ["PAYERxxxxx"], "instructions": []}},
+                "meta": {"logMessages": ["Instruction: Buy"], "preBalances": [0], "postBalances": [0]}}
+    monkeypatch.setattr(g, "cp_rpc", fake)
+    monkeypatch.setenv("RPC", "http://x")
+    monkeypatch.setattr(g.time, "time", lambda: 20.0)
+    lines = []
+    g.sendsplit_cli(str(p), hours=1, chain=True, out=lines.append)
+    txt = "\n".join(lines)
+    assert calls.count("getSignaturesForAddress") == 2
+    assert "IN-SLOT (completer slot 100)" in txt and "6005 classes: IN-SLOT 1" in txt
+    det = next(x for x in lines if x.startswith("M1xxxxxx") and "PAYERxxx" in x)
+    assert " 1 " in det and " 3 " in det

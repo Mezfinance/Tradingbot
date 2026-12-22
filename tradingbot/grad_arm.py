@@ -4322,11 +4322,16 @@ def sendsplit_cli(path, hours=24.0, chain=False, out=print):
                curve under the cap, as shreds saw it: slot, ms into the slot)
       trig   = ms from that shred to our fire (WS push wait + queue), and push slot - shred slot
       land   = our landing slot - push slot, and - shred slot
-      --chain: the completer's slot (first successful curve tx in slots >= shred slot that isn't ours,
-               getSignaturesForAddress on the curve, 1 call per miss) -> each 6005 is classed
-               TRIGGER (completer in the crossing slot: a WS fire can't land there, no send speed fixes it),
-               SEND (completer landed in a later slot than the crossing slot but before ours),
-               IN-SLOT (same slot as ours, ahead of us: fee / order / route)."""
+      --chain: the completer's slot (first successful curve tx in slots >= min(shred, push) slot that isn't
+               ours, getSignaturesForAddress on the curve, 1 call per miss) -> each 6005 is classed against OUR
+               push and landing slots (12-22 fix: the first split assumed the WS push comes after the crossing slot
+               executed; split0 showed it arrives INSIDE that slot (land - push 0 on wins), so 'completer in the
+               crossing slot' was not a trigger loss):
+               EARLY   (completer before our push slot: gone before our state showed it),
+               SEND    (completer in our push slot or later, but before the slot we landed in: a faster send could
+                        have put us in its slot),
+               IN-SLOT (completer in our landing slot, ahead of us: fee / order / route).
+      A shred row that reached us AFTER the fire (trig_ms < 0) is not what triggered us: counted apart."""
     import statistics as st
     rows = [json.loads(x) for x in open(path) if x.strip()]
     t_min = time.time() - hours * 3600
@@ -4340,6 +4345,7 @@ def sendsplit_cli(path, hours=24.0, chain=False, out=print):
     out("%-9s %-5s %-7s %10s %7s %9s %8s %8s %6s %s" % ("mint", "trig", "outcome", "cross slot", "ms_in", "trig_ms",
                                                         "push-x", "land-p", "land-x", "class / tpu"))
     agg = {}
+    detail = []
     rpc_url = os.environ.get("RPC")
     for r in tr:
         oc = "BAG" if r.get("tokens") else ("err %s" % _err_code(r.get("landed_err")) if r.get("landed_slot")
@@ -4353,16 +4359,24 @@ def sendsplit_cli(path, hours=24.0, chain=False, out=print):
         push = r.get("slot") if (r.get("trigger") or "ws") == "ws" else None
         land = r.get("landed_slot")
         tpu = next((x for x in (r.get("send_results") or []) if x.get("route") == "tpu"), None)
-        cls = ""
+        # 12-22: the EARLIEST shred row in the push slot (the matched row is the newest, often a later buy that
+        # reached us after the fire): positive = shreds had that slot's first buy before the WS push
+        first = [x for x in cands if push and x.get("slot") == push]
+        first_ms = round(1000 * (r["t"] - first[0]["t"])) if first else None
+        cls = "first shred %s ms before fire; " % first_ms if first_ms is not None else ""
         if chain and rpc_url and oc == "6005" and xs and land:
             try:
-                sigs = cp_rpc(rpc_url, "getSignaturesForAddress", [r["curve"], {"limit": 100}]) or []
                 ours = r.get("landed_sig")
-                good = sorted((x["slot"] for x in sigs if not x.get("err") and x.get("signature") != ours
-                               and xs <= x["slot"] <= land), key=int)
-                comp = good[0] if good else None
-                cls = ("TRIGGER" if comp == xs else "SEND" if comp is not None and comp < land
-                       else "IN-SLOT" if comp == land else "?") + (" (completer slot %s)" % comp)
+                lo = min(v for v in (xs, push) if v)
+                sigs = _ss_sigs_back(rpc_url, r["curve"], lo)
+                good = sorted((x for x in sigs if not x.get("err") and x.get("signature") != ours
+                               and lo <= x["slot"] <= land), key=lambda x: int(x["slot"]))
+                comp = good[0]["slot"] if good else None
+                cls = sendsplit_class(comp, push, land) + (" (completer slot %s)" % comp)
+                agg.setdefault("_cls", {}).setdefault(cls.split()[0], 0)
+                agg["_cls"][cls.split()[0]] += 1
+                if good:
+                    detail.append(_ss_detail(rpc_url, r, good[0]["signature"], ours, comp, land))
             except Exception as e:  # noqa: BLE001
                 cls = "chain err %r" % (e,)
         if tpu:
@@ -4377,14 +4391,125 @@ def sendsplit_cli(path, hours=24.0, chain=False, out=print):
             if v is not None:
                 a[k].append(v)
     out("")
+    cl = agg.pop("_cls", {})
     out("by outcome: median trig_ms | push - cross slots | land - push slots | land - cross slots")
     for k, a in sorted(agg.items()):
         med = lambda v: st.median(v) if v else None  # noqa: E731
         out("  %-8s n %-3d trig %s ms | push-x %s | land-p %s | land-x %s" % (
             k, max(len(v) for v in a.values()), med(a["trig"]), med(a["px"]), med(a["lp"]), med(a["lx"])))
-    out("A WS fire cannot land in the crossing slot (the push comes after that slot executed): a completer there "
-        "is a TRIGGER loss, whatever the send path. Run with --chain to class each 6005.")
+    late = sum(1 for v in agg.values() for x in v["trig"] if x < 0)
+    out("shred rows that reached us after the fire (trig_ms < 0, so the shred feed was slower than the WS push): %d"
+        % late)
+    if cl:
+        out("6005 classes: " + ", ".join("%s %d" % kv for kv in sorted(cl.items())))
+    if detail:
+        out("")
+        out("6005 detail (completer = first other successful curve tx from the crossing / push slot on):")
+        out("%-9s %-7s %-9s %8s %8s %11s %11s %9s %9s %s" % (
+            "mint", "class", "payer", "comp idx", "our idx", "comp CU pr", "our CU pr", "comp tip", "our tip",
+            "comp kind"))
+        for d in detail:
+            out("%-9s %-7s %-9s %8s %8s %11s %11s %9s %9s %s" % tuple(d))
+    out("Classes are against our push and landing slots: SEND = completer landed before the slot we landed in "
+        "(a faster send could have put us in its slot), IN-SLOT = same slot, ahead of us (fee / order).")
     return 0
+
+
+_SS_JITO = {"96gYZGLnJYVFmbjzopPSU6QiEV5fGqZNyN9nmNhvrZU5", "HFqU5x63VTqvQss8hp11i4wVV8bD44PvwucfZ2bU7gRe",
+            "Cw8CFyM9FkoMi7K7Crf6HNQqf4uEMzpKw6QNghXLvLkY", "ADaUMid9yfUytqMBgopwjb2DTLSokTSzL1zt6iGPaS49",
+            "DfXygSm4jCyNCybVYYK6DwvWqjKee8pbDmJGcLWNDXjh", "ADuUkR4vqLUMWXxW9gh6D6L8pMSawimctcNZ5pGwDcEt",
+            "DttWaMuVvTiduZRnguLF7jNxTgiMBZ1hyAumKUiL2KRL", "3AVi9Tg9Uo68tJfuvoKvqKNWKkC5wPdSSdeBnizKZ6jT"}
+
+
+def _ss_sigs_back(url, addr, lo, pages=20):
+    """12-22: the curve's signatures paged back (getSignaturesForAddress, `before`) until one is older than slot
+    `lo` (the first split read only the newest 100, which on busy / spammed curves never reached the fire: 4 of 8
+    6005s came back 'completer slot None')."""
+    out, before = [], None
+    for _ in range(pages):
+        opt = {"limit": 1000}
+        if before:
+            opt["before"] = before
+        got = cp_rpc(url, "getSignaturesForAddress", [addr, opt]) or []
+        out += got
+        if not got or got[-1]["slot"] < lo or len(got) < 1000:
+            break
+        before = got[-1]["signature"]
+    return out
+
+
+def _ss_tx(url, sig):
+    """CU price (micro-lamports), tips (Jito + any SOL to a Sender / Jito tip account in the tx), kind, payer."""
+    tx = cp_rpc(url, "getTransaction", [sig, {"encoding": "json", "maxSupportedTransactionVersion": 1,
+                                              "commitment": "confirmed"}]) or {}
+    msg = (tx.get("transaction") or {}).get("message") or {}
+    meta = tx.get("meta") or {}
+    keys = list(msg.get("accountKeys") or [])
+    la = meta.get("loadedAddresses") or {}
+    keys += list(la.get("writable") or []) + list(la.get("readonly") or [])
+    price = None
+    for ix in msg.get("instructions") or []:
+        try:
+            if keys[ix["programIdIndex"]] != "ComputeBudget111111111111111111111111111111":
+                continue
+            d = _b58dec(ix.get("data") or "")
+        except Exception:  # noqa: BLE001
+            continue
+        if d[:1] == b"\x03" and len(d) >= 9:
+            price = int.from_bytes(d[1:9], "little")
+    pre, post = meta.get("preBalances") or [], meta.get("postBalances") or []
+    tip = 0
+    for i, k in enumerate(keys[:len(post)]):
+        if i < len(pre) and post[i] > pre[i] and (k in _SS_JITO or k in _ss_sender_tips()):
+            tip += post[i] - pre[i]
+    logs = " ".join(meta.get("logMessages") or [])
+    kind = "MIGRATE+buy" if "Migrate" in logs and "Buy" in logs else (
+        "MIGRATE" if "Migrate" in logs else "buy" if "Buy" in logs else "sell" if "Sell" in logs else "other")
+    return {"payer": keys[0] if keys else "", "price": price, "tip": tip, "kind": kind}
+
+
+def _ss_sender_tips():
+    try:
+        return set(cp.SENDER_TIPS)
+    except Exception:  # noqa: BLE001
+        return set()
+
+
+def _b58dec(s):
+    a = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz"
+    n = 0
+    for ch in s:
+        n = n * 58 + a.index(ch)
+    raw = n.to_bytes((n.bit_length() + 7) // 8, "big") if n else b""
+    return b"\0" * (len(s) - len(s.lstrip("1"))) + raw
+
+
+def _ss_detail(url, r, comp_sig, our_sig, comp_slot, land):
+    """One 6005: completer vs our tx (payer, block index, CU price, tips); block index only when same slot."""
+    c = _ss_tx(url, comp_sig)
+    o = _ss_tx(url, our_sig) if our_sig else {}
+    ci = oi = None
+    if comp_slot == land:
+        b = cp_rpc(url, "getBlock", [land, {"encoding": "json", "transactionDetails": "signatures", "rewards": False,
+                                            "maxSupportedTransactionVersion": 1, "commitment": "confirmed"}]) or {}
+        sl = b.get("signatures") or []
+        ci = sl.index(comp_sig) if comp_sig in sl else None
+        oi = sl.index(our_sig) if our_sig in sl else None
+    return [(r.get("mint") or "")[:8], sendsplit_class(comp_slot, r.get("slot"), land), c["payer"][:8], ci, oi,
+            c["price"], o.get("price"), c["tip"], o.get("tip"), c["kind"]]
+
+
+def sendsplit_class(comp, push, land):
+    """12-22: class one 6005 by the completer's slot vs our WS push slot and landing slot."""
+    if comp is None or land is None:
+        return "?"
+    if push is not None and comp < push:
+        return "EARLY"
+    if comp < land:
+        return "SEND"
+    if comp == land:
+        return "IN-SLOT"
+    return "?"
 
 
 def cp_rpc(url, method, params):

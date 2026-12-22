@@ -2,6 +2,10 @@
 
 Full dated status history of this repo, moved verbatim out of CLAUDE.md on 2026-11-28 to keep CLAUDE.md small. Newest entries first. Add detailed entries here; keep only a short summary in CLAUDE.md "Current state".
 
+
+## 2026-12-22 ~20:55 UTC sendsplit classes fixed (grad_arm b1c741c4)
+
+split0.txt (27 ride fires / 24 h, before GRAD_TPU): WS wins land in the push slot (10 bags: land - push 0 in 7, 1 in 3), and the push slot equals the crossing shred's slot; the matched shred row reached us 6-50 ms AFTER the fire in 15 of 17 rows (our shred feed is slower than Helius' processed WS push). So the footer 'a WS fire cannot land in the crossing slot' and the TRIGGER label were wrong. 6005 read from the rows: IN-SLOT (we landed in the completer's slot) EcNzfwMH, likely 2Mi82XwR / 5UUmkQam / EtfUrGhw (landed in push slot, completer unread); SEND (completer in the push slot, we landed +1) F8kjYM2N, Dp9CizBR; late WS push 8DGsASDc (push +1 slot, trig 216 ms), 31LSEUcd (+9 slots, 2,069 ms). `completer slot None` = getSignaturesForAddress limit 100 never reached the fire on spammed curves: now paged back (`_ss_sigs_back`). New: sendsplit_class (EARLY / SEND / IN-SLOT vs push + landing slot), 6005 detail (completer payer, block idx both, CU price both, tips both, kind), earliest shred row in the push slot vs the fire. Tests in tests/test_leader_send.py.
 ## 2026-12-22 ~20:45 UTC leader_send.py + grad_arm 70ecdd67: ride buys straight to the slot leaders (GRAD_TPU)
 
 Jerome: 'send to leader, as we're still missing a tonne of them so I want to get the send latency down as much as possible' / 'this may help us get the dip book up and running too' / 'once the fast send is going it may be worth turning shreds back on'.
