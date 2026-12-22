@@ -4,6 +4,11 @@ Full dated status history of this repo, moved verbatim out of CLAUDE.md on 2026-
 
 
 
+## 2026-12-22 ~21:45 UTC leader send slot fix (leader_send 196715e0)
+
+Jerome's `race --n 20 --send` (micro 2M): tpu 10/10 and staked 10/10 both median 4 slots send->land (tpu min 2 max 25), live ride buys land 0-1 slots after the WS push. Both routes counted from `LeaderTracker.slot()` = getSlot processed every 2 s + 0.4 s/slot wall extrapolation; in the standalone race there is no shred hint, so a tracker running behind the tip inflates both routes equally and makes the tpu "current leader" often already finished (9 of 10 tpu sends landed in the second listed leader's window; the missing 300 / 416 windows are HEL1USMZ's second window, deduped by design). Unverified until `slots` runs.
+Fix: tracker reads its own slotSubscribe WS (WS_ENDPOINT / HELIUS_WS_URL / HELIUS_API_KEY; TPU_SLOT_WS=0 off), slot = max(rpc, ws, hint); FANOUT 3, PREWARM 4. `leader_send.py slots --secs 15` prints each source minus a fresh getSlot. Race: send slot = fresh getSlot, trk lag per send, ms send -> first seen (getSignatureStatuses every 50 ms), landing leader and whether targeted, summary per route. TpuSender.status adds slot_rpc / slot_ws / slot_hint / ws_errors (grad_arm minute 'tpu:' line). Live grad_arm uses the shred slot hint (shred_slot_hi). tpu.send never blocks (call_soon_threadsafe), staked + Sender queued right after it.
+
 ## 2026-12-22 ~21:35 UTC sendsplit completer fix (grad_arm ddbed357)
 
 split1 (b1c741c4) took the first successful curve tx of ANY kind from the crossing slot on, so its 'completer' was often the migration or a spam tx that only lists the curve: in all 3 IN-SLOT rows it sat after our tx in the block (289 vs 267, 528 vs 522, 553 vs 261), kinds other / sell. Fix: `_ss_completer` walks back from our landing slot (getBlock order per slot) and takes the last successful tx before ours whose curve-account lamports (or the curve's WSOL account) went UP = the buy that completed the curve, wherever it was routed. New detail table: payer, completer slot, slots and block positions ahead of us, SOL in, WS remainder, buys from the push slot up to the completer, fee (meta.fee) + tip for both, top-level program. Rows with no shred cross are now chained too (EtfUrGhw was missing). Read-only. Fee decision waits on this rerun.

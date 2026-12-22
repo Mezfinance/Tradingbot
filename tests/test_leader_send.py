@@ -179,3 +179,25 @@ def test_sendsplit_chain_finds_the_completing_buy(tmp_path, monkeypatch):
     assert det.split()[1] == "SEND" or det.split()[1] == "IN-SLOT"
     assert "IN-SLOT" in det and " 1 " in det and " 5 " in det and " 4 " in det and "pump" in det
     assert " 2 " in det  # buys from the push slot: B1 + COMP
+
+
+def test_ws_slot_push_feeds_tracker_and_status():
+    now = [1000.0]
+    tr = ls.LeaderTracker("http://127.0.0.1:1", start=False, clock=lambda: now[0])
+    tr.rpc_slot, tr.rpc_slot_t = 500, 1000.0
+    tr.on_ws_message('{"jsonrpc":"2.0","method":"slotNotification","params":{"result":{"slot":504,"parent":503,"root":470},"subscription":1}}')
+    tr.on_ws_message('{"jsonrpc":"2.0","result":7,"id":1}')          # subscribe ack ignored
+    tr.on_ws_message('{"params":{"result":{"slot":502}}}')            # older push never moves it back
+    assert tr.sources() == {"rpc": 500, "ws": 504, "hint": 0} and tr.slot() == 504
+    now[0] += 4.0                                                     # ws extrapolates at most 2 slots, rpc up to 8
+    assert tr.sources()["ws"] == 506 and tr.sources()["rpc"] == 508 and tr.slot() == 508
+    ts = ls.TpuSender(tr, start=False)
+    st = ts.status()
+    assert st["slot"] == 508 and st["slot_ws"] == 506 and st["slot_rpc"] == 508 and ts.fanout == 3
+
+
+def test_ws_url_from_env():
+    assert ls.ws_url_from_env({"WS_ENDPOINT": "wss://x"}) == "wss://x"
+    assert ls.ws_url_from_env({"HELIUS_API_KEY": "k"}).endswith("api-key=k")
+    assert ls.ws_url_from_env({"WS_ENDPOINT": "wss://x", "TPU_SLOT_WS": "0"}) is None
+    assert ls.ws_url_from_env({}) is None
