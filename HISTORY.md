@@ -2,6 +2,14 @@
 
 Full dated status history of this repo, moved verbatim out of CLAUDE.md on 2026-11-28 to keep CLAUDE.md small. Newest entries first. Add detailed entries here; keep only a short summary in CLAUDE.md "Current state".
 
+## 2026-12-22 ~09:30 UTC crewpm.py: box import fix + migration payer test on the backtest
+
+- Jerome's `crewpm.py paper` printed the 41 paper trades (n 41, -4.8% mean / +2.9% median, 56% win, -0.977 SOL) then crashed: `gradfilter has no attribute bund_info`. The box keeps an OLD gradfilter.py beside the newest gradfilter.new and crewpm imported the old one first. Now gradfilter.new is loaded first when it exists (and a copy without bund_info / post_mig_path is refused). The line '(gradfilter loaded from ...)' says which.
+- Paper's best split: migration payer bought the curve YES n12 +5.3% / 83% win vs no n29 -8.9% / 45% (one of 11 splits, a lead only). Jerome: the payer may be an insider with a reason for the coin to run; 'let's run it on the backtest'.
+- New `payer` subcommand (free, pools.jsonl): tester cell (300 s plain, 0.5 SOL, rts <= 0.35, top10 < 0.5, lag 1) split by cranker in the curve buys of the migration slot (same meaning as live mig_payer_bought), all / both halves, shuffled-label p of the mean gap, with the >= 5 SOL pool-buy skip (set A) and without it (set B, what paper traded), whether the payer sold into the pool within the hold (pool's first ~100 saved txs; unknown when not covered), every payer-bought trade listed.
+- `paper` also prints the backtest twins of the paper splits on both halves.
+- Paper read: every entry lag 0 = the RPC read's slot equals the migration slot (end-of-migration-slot state); the backtest enters after the first pool tx of slot >= mig+1, so paper's price is slightly better, not worse. The ~18 'template' rows (12 buys, ~937-945 curve buy SOL, 11 big buyers, ~+10.9 SOL in at entry) are forwarded buys whose amount is the max SOL cost (~85 SOL each), mostly failed racers; they averaged ~-5.9% vs ~-4.0% for the rest.
+
 ## 2026-12-22 ~09:20 UTC crewpm.py: bundle tester post mortem (paper vs backtest, rules in both)
 
 Jerome 09:05 UTC: 'post mortem on the bundle measure, 40 trades, not performing the way we expected; any rules that would have made money here and in the backtest?' (01:34 at 23 trades: 57% win, -6.9% mean, +2.9% median, -0.79 SOL at 0.5 SOL, four dumps -53..-84%; backtest tester cell 124 trades 83% win +11%).

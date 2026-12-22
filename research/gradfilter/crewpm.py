@@ -31,16 +31,34 @@ import sys
 import time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-try:
-    import gradfilter as gf  # noqa: E402
-except ImportError:  # the box keeps the newest copy as gradfilter.new
+
+
+def _load_gf():
+    """The box keeps the newest gradfilter as gradfilter.new beside an OLD gradfilter.py (no bund_info): prefer
+    gradfilter.new when it exists, else gradfilter.py; refuse a copy without the functions this needs."""
     import importlib.machinery
     import importlib.util
-    _p = os.path.join(os.path.dirname(os.path.abspath(__file__)), "gradfilter.new")
-    _l = importlib.machinery.SourceFileLoader("gradfilter", _p)
-    _s = importlib.util.spec_from_loader("gradfilter", _l)
-    gf = importlib.util.module_from_spec(_s)
-    _l.exec_module(gf)
+    here = os.path.dirname(os.path.abspath(__file__))
+    for name in ("gradfilter.new", "gradfilter.py"):
+        path = os.path.join(here, name)
+        if not os.path.exists(path):
+            continue
+        ld = importlib.machinery.SourceFileLoader("gradfilter", path)
+        sp = importlib.util.spec_from_loader("gradfilter", ld)
+        mod = importlib.util.module_from_spec(sp)
+        sys.modules["gradfilter"] = mod
+        ld.exec_module(mod)
+        if all(hasattr(mod, fn) for fn in ("bund_info", "post_mig_path", "_exit_walk", "latest_rows")):
+            mod.LOADED_FROM = path
+            return mod
+    import gradfilter as mod  # noqa: E402  (tests / repo checkout)
+    if not hasattr(mod, "bund_info"):
+        raise SystemExit("gradfilter beside crewpm.py has no bund_info: copy the repo's gradfilter.py as gradfilter.new")
+    mod.LOADED_FROM = getattr(mod, "__file__", "?")
+    return mod
+
+
+gf = _load_gf()
 
 POOL_OPEN = 85.005
 LIVE_MARKS = (5, 10, 15, 20, 30, 45, 60, 90, 120, 180, 240, 300, 420)
@@ -163,6 +181,7 @@ def cmd_paper(a):
         _p(line(lab + "  YES", yes))
         _p(line(lab + "  no", no))
     if a.dir:
+        _p("\n(gradfilter loaded from %s)" % gf.LOADED_FROM)
         st = study_set(a)
         if st:
             v = [x["pct"] for x in st]
@@ -176,6 +195,102 @@ def cmd_paper(a):
             _p(line("backtest ex worst 4", sorted(v)[4:], a.size))
             _p("   live paper period %s .. %s UTC" % (_ts(paper[0].get("t_dec")) if paper else "?",
                                                     _ts(paper[-1].get("t_dec")) if paper else "?"))
+        backtest_splits(a, paper)
+
+
+# the same yes/no splits on the backtest (free, pools.jsonl): field names map live -> backtest
+BT_SPLITS = (
+    ("migration payer bought the curve", "mig_payer_bought", lambda f: f["cranker_bought"] >= 1),
+    ("curve buys in mig slot >= 2", "buys_in_slot", lambda f: f["slot_buyers"] >= 2),
+    ("curve buy SOL in mig slot >= 3", "buy_sol_in_slot", lambda f: f["slot_buy_sol"] >= 3),
+    ("pool in at entry >= 5 SOL", None, lambda f: (f["pool_in_entry"] or 0) >= 5),
+    ("rts <= 0.25", None, lambda f: (f["rts"] if f["rts"] is not None else 9) <= 0.25),
+    ("top10 < 0.35", None, lambda f: (f["top10"] if f["top10"] is not None else 9) < 0.35),
+)
+
+
+def backtest_splits(a, paper):
+    """Every paper split that has a backtest twin, on BOTH time halves of the backtest. Set A = the tester cell
+    (big pool buy skipped), set B = same gates WITHOUT the big-buy skip (what paper actually traded)."""
+    for lab_set, st in (("A tester cell (big buy skipped)", study_set(a)),
+                        ("B no big-buy skip (as paper traded)", study_set(a, skip_big=False))):
+        if not st:
+            continue
+        h = len(st) // 2
+        _p("\n== BACKTEST SPLITS, set %s, n %d (halves by migration time; SOL at %g SOL):" % (lab_set, len(st), a.size))
+        for lab, _, f in BT_SPLITS:
+            for yn, keep in (("YES", True), ("no", False)):
+                pick = lambda xs: [x["pct"] for x in xs if bool(f(x["f"])) == keep]
+                _p(line("%s  %s" % (lab, yn), pick(st), a.size))
+                _p(line("     half 1", pick(st[:h]), a.size))
+                _p(line("     half 2", pick(st[h:]), a.size))
+
+
+def payer_sold(p, secs):
+    """Did the migration payer (cranker) sell into the pool within secs of the migration? Read from the pool's first
+    ~100 saved txs; None when those txs stop before mig + secs and show no sell (not covered)."""
+    ck = (p.get("cranker") or "")[:12]
+    mbt = p.get("mig_bt") or 0
+    early = p.get("early") or []
+    if not ck:
+        return None
+    for e in early:
+        if (e[0] or 0) > mbt + secs:
+            break
+        if e[2] == ck and e[3] is not None and e[3] < 0:
+            return True
+    if early and (early[-1][0] or 0) >= mbt + secs:
+        return False
+    return None
+
+
+def cmd_payer(a):
+    """Jerome 12-22: 'migration payer bought the curve' on the backtest: tester cell yes vs no, halves, shuffle,
+    with and without the >= big_sol pool-buy skip; plus whether that payer sold within the hold."""
+    _p("(gradfilter loaded from %s)" % gf.LOADED_FROM)
+    rnd = random.Random(7)
+    for lab_set, st in (("A tester cell (>= %g SOL pool buy in mig slot skipped)" % a.big_sol, study_set(a)),
+                        ("B no big-buy skip (as paper traded)", study_set(a, skip_big=False))):
+        if not st:
+            _p("\n== set %s: no rows" % lab_set)
+            continue
+        h = len(st) // 2
+        miss = sum(1 for x in st if not x["p"].get("cranker"))
+        _p("\n== set %s: n %d, migrations %s .. %s UTC, rows without a saved migration payer %d" % (
+            lab_set, len(st), _ts(st[0]["bt"]), _ts(st[-1]["bt"]), miss))
+        yes = lambda x: x["f"]["cranker_bought"] >= 1
+        for part, xs in (("all", st), ("half 1", st[:h]), ("half 2", st[h:])):
+            _p(line("payer bought  YES  %s" % part, [x["pct"] for x in xs if yes(x)], a.size))
+            _p(line("payer bought  no   %s" % part, [x["pct"] for x in xs if not yes(x)], a.size))
+        lab = [yes(x) for x in st]
+        v = [x["pct"] for x in st]
+
+        def gap(lb):
+            y = [p for p, k in zip(v, lb) if k]
+            n = [p for p, k in zip(v, lb) if not k]
+            return (statistics.mean(y) - statistics.mean(n)) if y and n else 0.0
+        g0 = gap(lab)
+        sh = []
+        for _ in range(a.shuffles):
+            lb = lab[:]
+            rnd.shuffle(lb)
+            sh.append(gap(lb))
+        pv = sum(1 for g in sh if g >= g0) / max(1, len(sh))
+        _p("   mean gap YES - no %+.1f pts; shuffled labels (%d): p %.3f (share of shuffles with a gap >= this)" % (
+            g0, a.shuffles, pv))
+        _p("   did the payer SELL into the pool within %d s? (pool's first ~100 saved txs; 'unknown' = not covered)"
+           % a.hold)
+        for k, nm in ((True, "sold"), (False, "held"), (None, "unknown")):
+            _p(line("   payer bought + %s" % nm, [x["pct"] for x in st if yes(x) and payer_sold(x["p"], a.hold) is k],
+                    a.size))
+        _p("   per trade (payer bought): UTC, mint, pct, payer, sold<=hold, slot buy SOL, pool in at entry")
+        for x in st:
+            if yes(x):
+                _p("     %s %-8s %+7.1f%%  %-8s %-7s %7.2f %7s" % (
+                    _ts(x["bt"]), (x["p"].get("mint") or "")[:8], x["pct"], (x["p"].get("cranker") or "")[:8],
+                    {True: "sold", False: "held", None: "?"}[payer_sold(x["p"], a.hold)], x["f"]["slot_buy_sol"],
+                    "%+.2f" % x["f"]["pool_in_entry"] if x["f"]["pool_in_entry"] is not None else "-"))
+
 
 
 # -- features (one function for both sets) ------------------------------------------------------------------------
@@ -240,7 +355,7 @@ def model(p, a, S=None, hold=None, sl=0.0, trail=0.0, tp=0.0):
     return (v - S - a.fixed) / S * 100, kind, path
 
 
-def study_set(a):
+def study_set(a, skip_big=True):
     raw = [p for p in gf.latest_rows(gf.read_jsonl(os.path.join(a.dir, "pools.jsonl"))).values() if p.get("trades")]
     raw.sort(key=lambda p: p["mig_bt"])
     crew_pfx = [c.strip() for c in a.crew.split(",") if c.strip()]
@@ -258,14 +373,14 @@ def study_set(a):
             continue
         big = max((e[3] for e in p.get("early") or [] if e[1] == p.get("mig_slot") and e[3] and e[3] > 0),
                   default=0.0)
-        if big >= a.big_sol:
+        if skip_big and big >= a.big_sol:
             continue
         m = model(p, a)
         if not m:
             continue
         f = feats(p, b)
         f["rts"], f["top10"] = b["rts_pre"], b["top10_pre"]
-        out.append({"p": p, "b": b, "f": f, "pct": m[0], "bt": p["mig_bt"]})
+        out.append({"p": p, "b": b, "f": f, "pct": m[0], "bt": p["mig_bt"], "big": big})
     return out
 
 
@@ -544,7 +659,7 @@ def cmd_report(a):
 
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("cmd", choices=("paper", "fetch", "report"))
+    ap.add_argument("cmd", choices=("paper", "fetch", "report", "payer"))
     ap.add_argument("--rows", action="append", default=None, help="grad_arm rows (repeatable); default "
                     "/root/ls/prev2/grad-ride.jsonl")
     ap.add_argument("--dir", default="d", help="gradfilter data dir (pools.jsonl)")
@@ -566,7 +681,7 @@ def main(argv=None):
     ap.add_argument("--shuffles", type=int, default=200)
     a = ap.parse_args(argv)
     a.rows = a.rows or ["/root/ls/prev2/grad-ride.jsonl"]
-    {"paper": cmd_paper, "fetch": cmd_fetch, "report": cmd_report}[a.cmd](a)
+    {"paper": cmd_paper, "fetch": cmd_fetch, "report": cmd_report, "payer": cmd_payer}[a.cmd](a)
 
 
 if __name__ == "__main__":

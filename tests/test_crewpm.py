@@ -72,3 +72,13 @@ def test_feats_and_keep():
     f = cp.feats(p, b)
     assert f["slot_buyers"] == 1 and f["slot_buy_sol"] > 0 and f["pool_mig_txs"] == 1
     assert cp._keep({"x": 2}, ("x", ">=", 1)) and not cp._keep({"x": None}, ("x", "<=", 1))
+
+
+
+def test_payer_cmd(tmp_path, capsys):
+    d, rows, live = _setup(tmp_path)
+    cp.main(["payer", "--dir", str(d), "--shuffles", "5"])
+    out = capsys.readouterr().out
+    for k in ("gradfilter loaded from", "set A tester cell", "set B no big-buy skip", "payer bought  YES  half 1",
+              "shuffled labels", "did the payer SELL"):
+        assert k in out, k
