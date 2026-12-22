@@ -2,6 +2,14 @@
 
 Full dated status history of this repo, moved verbatim out of CLAUDE.md on 2026-11-28 to keep CLAUDE.md small. Newest entries first. Add detailed entries here; keep only a short summary in CLAUDE.md "Current state".
 
+## 2026-12-22 ~09:20 UTC crewpm.py: bundle tester post mortem (paper vs backtest, rules in both)
+
+Jerome 09:05 UTC: 'post mortem on the bundle measure, 40 trades, not performing the way we expected; any rules that would have made money here and in the backtest?' (01:34 at 23 trades: 57% win, -6.9% mean, +2.9% median, -0.79 SOL at 0.5 SOL, four dumps -53..-84%; backtest tester cell 124 trades 83% win +11%).
+
+Code read of the two sides: paper (grad_arm `_crew_paper`) = 0.5 SOL on the first readable pool state after the gates (rts / top10 from the live tracker, pool net-in < 5 SOL and read <= 2 slots after the migration), one read after 300 s, constant-product sale incl. boost; backtest (`bundled --bund-cell`) = first pool tx in slot >= migration + 1, value = linear marginal price, 300 s = the mark / last read at or before 300 s, fixed 0.004 SOL. Two definition gaps: live 'bundled' = ANY forwarded curve buy / touch in the migration slot (shreds carry failed txs too), backtest = the completing SUCCESSFUL trade sits in the migration slot; live big-buy = net pool SOL in by the read slot, backtest = the largest single pool buy in the migration slot.
+
+`research/gradfilter/crewpm.py` (md5 bf15b16f, needs gradfilter beside it): `paper` (free) = funnel of every garm_crew row by skip reason, every paper trade with live fields, splits, backtest tester cell + both periods; `fetch` (paid, ~150 credits per pool, spends nothing without --go) = per paper pool the migration tx, the curve's last 100 succeeded txs and the pool's first 100 txs + marks to +420 s in pools.jsonl shape -> crewpm/live.jsonl; `report` = A paper % vs the backtest's pricing of the SAME pool + the backtest's own labels (bundled? big buy?), B entry feature medians backtest vs live, C1 decile keep-rules picked on paper scored on backtest halves (bar: paper and both halves positive and above base) + shuffle control, C2 rules picked on backtest half 1 scored on half 2 and paper, D exit grid 135 cells (hold x SL x trail x TP) on backtest halves + live model paths. Tests tests/test_crewpm.py. Results pending.
+
 ## 2026-12-21 ~09:25 UTC gradfilter `rival` + walletpull.py (who takes the curves, rival 38nrHYJx history)
 
 Jerome 09:12 UTC ('yeah let's do that') after gradtarget: rival 38nrHYJxR5JXG2gRReAaPLZvTEY4dacYUFt2SoG1anKG completed 27 filtered curves (model +12.5%, 26 winners) while the 15 curves we landed without it priced -15.2%. Then 09:15: '38nr wasn't getting curves ahead of us when we raised the cap to 6 anymore though?' (since 04:20 UTC the controls were bundle completions ABKq / CrhQDo7B / 8dSCD9Mz, all model winners). So the split is TAKEN by someone else first vs LEFT for us, 38nr broken out.
