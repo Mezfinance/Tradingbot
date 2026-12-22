@@ -5,6 +5,10 @@ Full dated status history of this repo, moved verbatim out of CLAUDE.md on 2026-
 
 
 
+## 2026-12-22 ~02:45 UTC Grad tab: bundle trader in its own subsection
+
+Jerome (02:35 UTC): "do me a favour and put the bundle trader in its own subsection of the graduation sniper dashboard". dashboard.py: under the shared 'Open trades' card (both books) a Section switch `#bg-subs` (`glSub`, choice saved per browser in localStorage `gsub`, default Ride sniper). `#bg-ride-sec` = Curves and completions + every ride card (stats, trades, marks, hold-after, days, skips, triggers, log). `#bg-crew-sec` = the bundle trader split into three cards so live and paper never mix: 'Bundle trader: live' (status + settings tile, live net / 24 h / per-trade tiles, open and closed live tester trades), 'Paper trades' (own tiles `#bg-cpstats`: paper net + per-trade mean / median / win, then the paper table), 'Decisions' (bundled decisions with the not-bundled tick box, 24 h skip reasons). The paper tile was taken out of the live tile row. Test `test_grad_tab_has_ride_and_bundle_subsections`; JS node --check OK; headless render with fake data switches both ways. Needs a supermeme deploy only.
+
 ## 2026-12-22 ~02:25 UTC: gradcnc.py (top up a ride that left the curve open?)
 
 Jerome: when a ride buy lands but the curve stays open, complete it if the rest costs ~20% extra, else sell back. Now: re-read curve after landing (up to ~2 s), wait GRAD_RIDE_OPEN_WAIT_S for a completion, then sell back on the curve (exit curve_not_complete). `deploy/box-patches/gradcnc.py` (md5 745033eb, read-only) lists every such ride trade: cost, SOL left (85.005 - real quote, est), left % of cost, wait, net, seconds to the migration seen in shreds. Results pending; top-up not built.

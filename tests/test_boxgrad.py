@@ -319,3 +319,14 @@ def test_open_trades_card_at_top_of_grad_tab():
     assert 'id="bg-opennow"' in p and 'function glOpenCols' in p
     # the open-trades card sits above the live curves card
     assert p.index('id="bg-opennow"') < p.index('id="bg-live"')
+
+
+def test_grad_tab_has_ride_and_bundle_subsections():
+    from tradingbot import dashboard as d
+    p = d.PAGE
+    for i in ('bg-subs', 'bg-ride-sec', 'bg-crew-sec', 'bg-cpstats'):
+        assert p.count('id="%s"' % i) == 1
+    # crew cards sit inside the bundle subsection, ride trades inside the ride one
+    assert p.index('id="bg-crew-sec"') < p.index('id="bg-crew"')
+    assert p.index('id="bg-ride-sec"') < p.index('id="bg-trades"') < p.index('id="bg-crew-sec"')
+    assert 'function glSub' in p
