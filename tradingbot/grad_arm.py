@@ -2590,6 +2590,14 @@ class Arm(gp.GradProbe):
                "mig_ms": m.get("ms"), "watched": curve in self.cstate, "rule": self.crew_rule, "armed": False}
         fields, users = self.crew_match(curve, slot)
         rec.update(fields)
+        # 12-22 log only: was the curve already complete on a WS push BEFORE the migration slot? (the study's bundled
+        # = completing buy in the migration slot; live 'bundled' = any curve buy there; rule unchanged)
+        cs = self.cstate.get(curve)
+        if cs is not None:
+            rec["ws_slot"] = cs[0]
+            rec["ws_complete_before_mig"] = bool(cs[1].get("complete")) and (cs[0] or 0) < (slot or 0)
+            if not cs[1].get("complete"):
+                rec["ws_rem_sol"] = round(gc.complete_cost(cs[1], CURVE_FEE_BPS)["with_fee"] / 1e9, 4)
         rec["mig_payer_bought"] = (m.get("p") or "") in users
         self.sn["crew_mig"] = self.sn.get("crew_mig", 0) + 1
         if not rec["match"]:
@@ -2962,15 +2970,25 @@ class Arm(gp.GradProbe):
 
     def _crew_paper(self, info, rec):
         """Paper version for every crew match we did not trade: entry = GRAD_CREW_SOL at the first readable pool
-        state after the migration (vaults + boost, pool fee), then the same ride exit watch on that bag."""
+        state at or after the migration slot (vaults + boost, pool fee), then the same exit watch on that bag.
+        12-22 Jerome ('go the paper fix'): paper counts a trade only when the real order would have filled, so it
+        refuses (row paper_refused, no paper_pct / paper_net_sol; would_pct kept) when (1) the order's min_out
+        (incl. crew_big_guard on shred fires) exceeds the tokens the entry state gives = >= GRAD_CREW_BIG_SOL got in
+        ahead of us, (2) the entry read is more than GRAD_CREW_MAX_LAG_SLOTS after the migration, (3) the pool's
+        first successful tx is not in the migration slot (a failed migrate attempt, or an older pool). Every row
+        logs pool_in_sol (SOL already in the pool at entry) and the lag; paper_v 2 marks the new rows."""
         out = {"kind": "garm_crew_paper", "mode": "crew", "curve": info["curve"], "mint": info.get("mint"),
-               "slot": rec.get("slot"), "skip": rec.get("skip")}
+               "slot": rec.get("slot"), "skip": rec.get("skip"), "paper_v": 2,
+               "shred_fire": rec.get("shred_fire"), "min_out": rec.get("min_out"), "big_guard": rec.get("big_guard")}
+        for k in ("ws_complete_before_mig", "ws_slot", "ws_rem_sol"):
+            out[k] = rec.get(k)
         try:
             lam, t0, st = int(self.crew_sol * 1e9), self.clock(), None
+            mig_slot = rec.get("slot")
             while self.clock() - t0 < 10.0:
                 try:
-                    st = self._ride_tp_read(info)
-                except Exception:   # noqa: BLE001
+                    st = self._ride_tp_read(info, mig_slot)
+                except Exception:   # noqa: BLE001  (-32016 while the node has not reached the migration slot)
                     st = None
                 if st and st.get("base") and st.get("quote"):
                     break
@@ -2978,13 +2996,29 @@ class Arm(gp.GradProbe):
                 self.sleep(0.15)
             if st is None:
                 out["error"] = "pool not readable within 10 s"
+                out["paper_refused"] = "pool not readable within 10 s (no pool = a real buy fails)"
                 return self.write(out)
             fee = info["st"]["fee_bps"]
-            tokens = cp.amount_out(lam, int(st["quote"]) + int(st["vq"] or 0), int(st["base"]), fee)
+            q_all = int(st["quote"]) + int(st["vq"] or 0)
+            tokens = cp.amount_out(lam, q_all, int(st["base"]), fee)
             out.update({"entry_slot": st.get("slot"), "entry_s": round(self.clock() - t0, 3), "tokens": tokens,
-                        "entry_quote_sol": round(st["quote"] / 1e9, 4), "entry_boost_sol": round(st["vq"] / 1e9, 4)})
-            if rec.get("slot") and st.get("slot"):
-                out["entry_slots_after_mig"] = st["slot"] - rec["slot"]
+                        "entry_quote_sol": round(st["quote"] / 1e9, 4), "entry_boost_sol": round(st["vq"] / 1e9, 4),
+                        "pool_in_sol": round(q_all / 1e9 - POOL_OPEN_SOL, 4)})
+            if mig_slot and st.get("slot"):
+                out["entry_slots_after_mig"] = st["slot"] - mig_slot
+            refused = None
+            mo = rec.get("min_out")
+            if mo and tokens < mo:
+                refused = "min_out: entry gives %d tokens < order min_out %d (%.2f SOL in the pool ahead of us)" % (
+                    tokens, mo, out["pool_in_sol"])
+            elif self.crew_max_lag > 0 and (out.get("entry_slots_after_mig") or 0) > self.crew_max_lag:
+                refused = "late: entry read %s slots after the migration > GRAD_CREW_MAX_LAG_SLOTS %d" % (
+                    out["entry_slots_after_mig"], self.crew_max_lag)
+            if refused:
+                out["paper_refused"] = refused
+                out["skip"] = "%s; paper refused (%s)" % (rec.get("skip"), refused.split(":")[0])
+                self.log("[garm] CREW PAPER %s REFUSED %s" % ((info.get("mint") or "")[:8], refused))
+                return self.write(out)
             ex = self.crew_exit()
             if ex["tp"] > 0 or ex["sl"] > 0 or ex["trail"] > 0:
                 tpr = self._ride_tp_watch(info, out, tokens, lam, self.crew_hold_s, ex=ex)
@@ -2995,12 +3029,46 @@ class Arm(gp.GradProbe):
             out["tp"] = tpr
             out["exit"] = tpr["which"] if tpr.get("hit") else "hold_end"
             pct = tpr.get("hit_pct") if tpr.get("hit") else tpr.get("last_pct")
+            out["would_pct"] = pct
+            mv = self._crew_mig_verify(info, mig_slot)
+            out.update(mv)
+            if mv.get("mig_ok") is False:
+                out["paper_refused"] = mv["mig_why"]
+                out["skip"] = "%s; paper refused (migration)" % rec.get("skip")
+                self.log("[garm] CREW PAPER %s REFUSED %s (would %s%%)" % (
+                    (info.get("mint") or "")[:8], mv["mig_why"], pct))
+                return self.write(out)
             out["paper_pct"] = pct
             out["paper_net_sol"] = round(lam / 1e9 * (pct or 0) / 100.0, 6) if pct is not None else None
-            self.log("[garm] CREW PAPER %s exit %s %s%%" % ((info.get("mint") or "")[:8], out["exit"], pct))
+            self.log("[garm] CREW PAPER %s exit %s %s%% (pool in %+.2f SOL, +%s slots)" % (
+                (info.get("mint") or "")[:8], out["exit"], pct, out["pool_in_sol"], out.get("entry_slots_after_mig")))
         except Exception as e:   # noqa: BLE001
             out["error"] = repr(e)[:300]
         self.write(out)
+
+    def _crew_mig_verify(self, info, mig_slot):
+        """Did THIS migration create the pool? The pool's oldest successful tx must sit in the migration slot:
+        earlier = an older pool (failed attempt on a migrated curve), later = a failed attempt (real one later).
+        Unreadable -> mig_ok None (kept)."""
+        pool = info["acc"]["pool"]
+        try:
+            sigs, _n, full = gc.oldest_sigs(self.rpc, pool)
+        except Exception as e:   # noqa: BLE001
+            return {"mig_ok": None, "mig_why": "pool sigs unreadable (%s)" % repr(e)[:80]}
+        ok = [x for x in sigs if not x.get("err")]
+        if not ok or not full:
+            return {"mig_ok": None, "mig_why": "pool start not reached (%d sigs)" % len(sigs)}
+        first = ok[0].get("slot")
+        out = {"pool_first_slot": first}
+        if not mig_slot or first is None:
+            return dict(out, mig_ok=None, mig_why="no slot")
+        if first == mig_slot:
+            return dict(out, mig_ok=True, mig_why=None)
+        if first < mig_slot:
+            return dict(out, mig_ok=False, mig_why="pool older: first pool tx slot %s < migration slot %s" % (
+                first, mig_slot))
+        return dict(out, mig_ok=False, mig_why="failed migrate attempt: pool created at slot %s > shred slot %s" % (
+            first, mig_slot))
 
     def _ride_curve_after(self, info, landed_slot):
         """The curve right after our buy landed, read from a node at or past our landing slot (re-read up to ~2 s:

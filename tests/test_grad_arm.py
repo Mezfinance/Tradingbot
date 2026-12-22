@@ -1715,3 +1715,29 @@ def test_ride_reverted_buy_frees_lock_at_once(tmp_path, monkeypatch):
     assert t["fast_release"] and t["close"] == {"skipped": "buy reverted"} and t["tokens"] == 0
     assert "true_net_sol" in t and not closed and 1.0 not in slept
     assert not p.busy.locked() and p.trades == 0
+
+
+def test_crew_paper_refuses_like_the_real_order(tmp_path, monkeypatch):
+    """12-22 Jerome 'go the paper fix': paper counts only what the real order would fill: min_out (big guard),
+    late entry, failed / older migration -> paper_refused, no paper_pct; pool_in_sol + lag logged."""
+    p, http, routes, mint, curve, info = _crew_setup(tmp_path, monkeypatch)
+    p.crew_hold_s, p.crew_tp_pct, p.crew_sl_pct, p.crew_trail_pct = 0.0, 0.0, 0.0, 0.0
+    monkeypatch.setattr(ga.gc, "oldest_sigs", lambda rpc, addr, max_pages=20: ([{"slot": 50, "err": None}], 1, True))
+    lam = int(p.crew_sol * 1e9)
+    # entry state at slot 51 (lag 1), 1 SOL in the pool: gives ~ tokens on 86 SOL
+    p._ride_tp_read = lambda info_, *a: {"slot": 51, "base": 10 ** 15, "quote": int(80e9), "vq": int(6.005e9)}
+    toks = ga.cp.amount_out(lam, int(86.005e9), 10 ** 15, info["st"]["fee_bps"])
+    p._crew_paper(info, {"slot": 50, "skip": "dry", "min_out": toks + 1})
+    r = _rows(tmp_path, "garm_crew_paper", wait=0.05)[-1]
+    assert r["paper_refused"].startswith("min_out") and r.get("paper_pct") is None and r["pool_in_sol"] == 1.0
+    p._crew_paper(info, {"slot": 50, "skip": "dry", "min_out": toks - 1})
+    r = _rows(tmp_path, "garm_crew_paper", wait=0.05)[-1]
+    assert not r.get("paper_refused") and r["paper_pct"] is not None and r["mig_ok"] is True
+    assert r["entry_slots_after_mig"] == 1 and r["paper_v"] == 2
+    p._crew_paper(info, {"slot": 47, "skip": "dry", "min_out": 1})          # read 4 slots after: late
+    assert _rows(tmp_path, "garm_crew_paper", wait=0.05)[-1]["paper_refused"].startswith("late")
+    monkeypatch.setattr(ga.gc, "oldest_sigs", lambda rpc, addr, max_pages=20: ([{"slot": 52, "err": None}], 1, True))
+    p._crew_paper(info, {"slot": 50, "skip": "dry", "min_out": 1})
+    r = _rows(tmp_path, "garm_crew_paper", wait=0.05)[-1]
+    assert r["paper_refused"].startswith("failed migrate") and r.get("paper_pct") is None
+    assert r["would_pct"] is not None

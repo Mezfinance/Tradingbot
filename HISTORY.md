@@ -2,6 +2,12 @@
 
 Full dated status history of this repo, moved verbatim out of CLAUDE.md on 2026-11-28 to keep CLAUDE.md small. Newest entries first. Add detailed entries here; keep only a short summary in CLAUDE.md "Current state".
 
+## 2026-12-22 ~09:30 UTC grad_arm 45cf4b95: bundle tester paper counts only fillable trades
+
+Jerome ('go the paper fix'). Code check confirmed: with GRAD_CREW_SHRED_FIRE=1 `_crew_check` skips `_crew_pool_check`, so paper rows got no big-buy and no late check and entered at the first readable pool state within 10 s (a failed migrate attempt followed by a later real one was entered late). The live order's guard holds in the current code: `_crew_variant` sets min_out = max(seed-price - 3000 bps, `crew_big_guard`) = tokens after a 5 SOL pool buy on the seed state (vault + boost 85.005), so >= ~5 SOL net in ahead of our buy (bundle or after the migration, before ours) reverts it, fee only; the cut-off moves with how far the real opening state is off the seed.
+
+Paper now: entry read with minContextSlot = migration slot; refused (row paper_refused, paper_pct / paper_net_sol empty, would_pct kept, skip gets '; paper refused (...)') when tokens < the order's min_out, entry > GRAD_CREW_MAX_LAG_SLOTS 2 after the migration, or the pool's oldest successful tx (gc.oldest_sigs, after the hold) is not in the migration slot (later = failed attempt, earlier = older pool). Rows paper_v 2, pool_in_sol, entry_slots_after_mig, mig_ok, pool_first_slot. garm_crew log-only: ws_slot, ws_complete_before_mig (last WS push showed the curve complete before the migration slot = completing buy NOT in it), ws_rem_sol; live 'bundled' rule unchanged. Ride path untouched. Test test_crew_paper_refuses_like_the_real_order.
+
 ## 2026-12-22 ~09:20 UTC crewpm.py: bundle tester post mortem (paper vs backtest, rules in both)
 
 Jerome 09:05 UTC: 'post mortem on the bundle measure, 40 trades, not performing the way we expected; any rules that would have made money here and in the backtest?' (01:34 at 23 trades: 57% win, -6.9% mean, +2.9% median, -0.79 SOL at 0.5 SOL, four dumps -53..-84%; backtest tester cell 124 trades 83% win +11%).
