@@ -10,6 +10,8 @@ Code read of the two sides: paper (grad_arm `_crew_paper`) = 0.5 SOL on the firs
 
 `research/gradfilter/crewpm.py` (md5 dfc7873f, needs gradfilter beside it): `paper` (free) = funnel of every garm_crew row by skip reason, every paper trade with live fields, splits, backtest tester cell + both periods; `fetch` (paid, ~150 credits per pool, spends nothing without --go) = per paper pool the migration tx, the curve's last 100 succeeded txs and the pool's first 100 txs + marks to +420 s in pools.jsonl shape -> crewpm/live.jsonl; `report` = A paper % vs the backtest's pricing of the SAME pool + the backtest's own labels (bundled? big buy?), B entry feature medians backtest vs live, C1 decile keep-rules picked on paper scored on backtest halves (bar: paper and both halves positive and above base) + shuffle control, C2 rules picked on backtest half 1 scored on half 2 and paper, D exit grid 135 cells (hold x SL x trail x TP) on backtest halves + live model paths. Tests tests/test_crewpm.py. Results pending.
 
+Merged with the 12-21 tester work: with GRAD_CREW_SHRED_FIRE=1 `_crew_check` skips `_crew_pool_check`, so paper rows have NO big-buy and NO lag gate and enter at the first readable pool state (any SOL already bought in, any slot), and a failed migrate attempt can trigger them; `paper` prints the pool net-in at the paper entry (quote + boost - 85.005), entry slots after the shred migration and the shred_fire flag as splits.
+
 
 
 ## 2026-12-22 ~02:55 UTC Grad tab: mobile view fix
