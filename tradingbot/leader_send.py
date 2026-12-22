@@ -24,13 +24,18 @@ available False, so a runner never breaks because of it.
 
 CLI (RPC from env: set -a; . ~/.shredenv; set +a):
   leader_send.py leaders            next leaders, their TPU QUIC address, QUIC handshake ms from this box
-  leader_send.py race --n 20        DRY: prints what it would send. With --send and CONFIRM=1: tiny self-transfers
-                                    (fee ~0.00001 SOL each, GRAD_KEY wallet) sent by turns via TPU only and via the
-                                    staked RPC only; per send: fresh getSlot vs tracker, slots + ms send -> first
-                                    seen, landing slot's leader and whether we targeted it.
+  leader_send.py race --n 140       DRY: cost + plan. With --send and CONFIRM=1: tiny self-transfers (GRAD_KEY
+                                    wallet) over 7 arms shuffled per round: tpu, staked, sender (swqos_only tip
+                                    5,000), jito_min (tip 1,000) / jito_tip (TPU_RACE_JITO_TIP, default 100,000) via
+                                    Jito sendTransaction bundleOnly, live3 (tpu + staked + sender at once = live ride
+                                    buy), all (live3 + Jito). Prints the total cost first and refuses above
+                                    TPU_RACE_MAX_SOL (0.01). Per send: slots + ms send -> first seen (signatureSubscribe,
+                                    poll as fallback), landing leader, runs Jito?, block position.
   leader_send.py slots --secs 15    each slot source (rpc poll, ws slotSubscribe, tracker) minus a fresh getSlot.
   12-22 race read: tpu and staked both median 4 slots (live buys land 0-1 after the push), counted from the
   tracker's slot. Tracker now also reads a slotSubscribe WS (TPU_SLOT_WS=0 off), FANOUT 3 / PREWARM 4.
+  12-22 slots read: rpc poll median -2 (to -5), ws +1; race 2: tpu 409 ms / staked 372 ms median, n 10 each = too
+  few to call. s per slot is now measured (box: ~0.22 s, was assumed 0.4); race = 7 arms incl. Sender and Jito.
 """
 import asyncio
 import base64
@@ -62,6 +67,23 @@ NODES_REFRESH_S = 300.0
 SLOT_POLL_S = 2.0          # getSlot every 2 s (~43k credits/day); in between: wall-clock extrapolation + slot hint
 MAX_EXTRAP_SLOTS = 8
 WS_EXTRAP_SLOTS = 2        # a WS slot push is fresh: extrapolate it at most 2 slots
+SLOT_S_START = 0.4         # s per slot until measured; 12-22 box read 0.22 s/slot (66 slots in 14.6 s), so the
+                           # tracker measures it from its own getSlot polls (SLOT_S_MIN_SPAN_S apart) and uses that
+SLOT_S_MIN_SPAN_S = 6.0
+JITO_BE_DEFAULT = "https://frankfurt.mainnet.block-engine.jito.wtf"
+JITO_MIN_TIP = 1_000       # lamports, Jito's minimum (docs.jito.wtf/lowlatencytxnsend)
+SENDER_TIP = 5_000         # lamports, Helius Sender swqos_only minimum (as live ride buys)
+SENDER_URL_DEFAULT = "http://fra-sender.helius-rpc.com/fast?swqos_only=true"
+JITO_TIPS = ["96gYZGLnJYVFmbjzopPSU6QiEV5fGqZNyN9nmNhvrZU5", "HFqU5x63VTqvQss8hp11i4wVV8bD44PvwucfZ2bU7gRe",
+             "Cw8CFyM9FkoMi7K7Crf6HNQqf4uEMzpKw6QNghXLvLkY", "ADaUMid9yfUytqMBgopwjb2DTLSokTSzL1zt6iGPaS49",
+             "DfXygSm4jCyNCybVYYK6DwvWqjKee8pbDmJGcLWNDXjh", "ADuUkR4vqLUMWXxW9gh6D6L8pMSawimctcNZ5pGwDcEt",
+             "DttWaMuVvTiduZRnguLF7jNxTgiMBZ1hyAumKUiL2KRL", "3AVi9Tg9Uo68tJfuvoKvqKNWKkC5wPdSSdeBnizKZ6jT"]
+SENDER_TIPS = ["4ACfpUFoaSD9bfPdeu6DBt89gB6ENTeHBXCAi87NhDEE", "D2L6yPZ2FmmmTKPgzaMKdhu6EWZcTpLy1Vhx8uvZe7NZ",
+               "9bnz4RShgq1hAnLnZbP8kbgBg1kEmcJBYQq3gQbmnSta", "5VY91ws6B2hMmBFRsXkoAAdsPHBJwRfBht4DXox3xkwn",
+               "2nyhqdwKcJZR2vcqCyrYsaPVdAnFoJjiksCXJ7hfEYgD", "2q5pghRs6arqVjRvT5gfgWfWcHWmw1ZuCzphgd5KfWGJ",
+               "wyvPkWjVZz1M8fHQnMMCDTQDbkManefNNhweYk5WkcF", "3KCKozbAaF75qEU33jtzozcJ29yJuaLJTy2jFdzUY8bT",
+               "4vieeGHPYPG2MmyPRcYjdiDmmhN3ww7hsFNap8pVN3Ey", "4TQLFNWK8AovT1gFvda5jfw2oJeRMKEmw7aH6MGBJ3or"]
+RACE_ARMS = ("tpu", "staked", "sender", "jito_min", "jito_tip", "live3", "all")
 
 
 def _env(name, default, cast=str):
@@ -97,6 +119,8 @@ class LeaderTracker:
         self.rpc = rpc if isinstance(rpc, Rpc) else Rpc(rpc)
         self.slot_hint, self.clock = slot_hint, clock
         self.rpc_slot, self.rpc_slot_t = 0, 0.0
+        self.slot_s = float(os.environ.get("TPU_SLOT_S") or SLOT_S_START)   # measured from polls (refresh_slot)
+        self._rate0 = None
         self.ws_slot, self.ws_slot_t = 0, 0.0      # 12-22: slotSubscribe push (freshest RPC-side source)
         self.ws_url, self.ws_errors, self.ws_last_error = ws_url, 0, None
         self.leaders = {}            # slot -> leader pubkey
@@ -113,20 +137,20 @@ class LeaderTracker:
 
     # -- state ----------------------------------------------------------------------------------------------------
     def slot(self):
-        """Best current slot: RPC processed slot advanced by wall time (~0.4 s / slot, at most MAX_EXTRAP_SLOTS),
+        """Best current slot: RPC processed slot advanced by wall time (measured s / slot, at most MAX_EXTRAP_SLOTS),
         or the caller's hint (newest shred slot) when that is newer."""
         return max(self.sources().values())
 
     def sources(self):
-        """Each slot source as it stands now: rpc (getSlot every 2 s + 0.4 s/slot extrapolation), ws (slotSubscribe
+        """Each slot source as it stands now: rpc (getSlot every 2 s + measured s/slot extrapolation), ws (slotSubscribe
         push + at most WS_EXTRAP_SLOTS), hint (caller's, e.g. newest forwarded shred slot). slot() = the max."""
         now = self.clock()
         s = self.rpc_slot
         if s and self.rpc_slot_t:
-            s += min(MAX_EXTRAP_SLOTS, int((now - self.rpc_slot_t) / 0.4))
+            s += min(MAX_EXTRAP_SLOTS, int((now - self.rpc_slot_t) / self.slot_s))
         w = self.ws_slot
         if w and self.ws_slot_t:
-            w += min(WS_EXTRAP_SLOTS, int((now - self.ws_slot_t) / 0.4))
+            w += min(WS_EXTRAP_SLOTS, int((now - self.ws_slot_t) / self.slot_s))
         h = 0
         if self.slot_hint:
             try:
@@ -157,7 +181,20 @@ class LeaderTracker:
     def refresh_slot(self):
         s = self.rpc.call("getSlot", [{"commitment": "processed"}])
         if isinstance(s, int):
-            self.rpc_slot, self.rpc_slot_t = s, self.clock()
+            now = self.clock()
+            self.rpc_slot, self.rpc_slot_t = s, now
+            self.note_rate(s, now)
+
+    def note_rate(self, s, now):
+        """12-22: seconds per slot measured between polls >= SLOT_S_MIN_SPAN_S apart (EMA, clamped 0.1..0.6)."""
+        if self._rate0 is None or s < self._rate0[0]:
+            self._rate0 = (s, now)
+            return
+        s0, t0 = self._rate0
+        if now - t0 >= SLOT_S_MIN_SPAN_S and s > s0:
+            r = min(0.6, max(0.1, (now - t0) / (s - s0)))
+            self.slot_s = r if self.slot_s == SLOT_S_START else 0.7 * self.slot_s + 0.3 * r
+            self._rate0 = (s, now)
 
     def refresh_leaders(self, force=False):
         s = self.slot()
@@ -353,7 +390,8 @@ class TpuSender:
         return dict(self.stats, conns_ok=ok, conns=len(self.conns),
                     hs_ms_med=round(statistics.median(hs), 1) if hs else None,
                     slot=max(src.values()), slot_rpc=src["rpc"], slot_ws=src["ws"], slot_hint=src["hint"],
-                    tracker_errors=self.tracker.errors, ws_errors=self.tracker.ws_errors)
+                    slot_s=round(self.tracker.slot_s, 3), tracker_errors=self.tracker.errors,
+                    ws_errors=self.tracker.ws_errors)
 
     # -- loop thread ----------------------------------------------------------------------------------------------
     def _thread(self, ready):
@@ -524,7 +562,128 @@ def _cli_slots(secs):
     return 0
 
 
+class SigWatch:
+    """12-22: signatureSubscribe (processed) on one WS: the time each signature is first reported processed, on a
+    finer clock than a 50 ms getSignatureStatuses poll. subscribe(sig) BEFORE the send; seen[sig] = (t, slot)."""
+
+    def __init__(self, url):
+        self.url, self.seen, self.errors, self.last_error = url, {}, 0, None
+        self._req, self._subs, self._acks = {}, {}, {}
+        self._n, self._lock, self.ws = 100, threading.Lock(), None
+        if url:
+            try:
+                self.ws = _ws_connect(url)
+                threading.Thread(target=self._read, daemon=True, name="sig-watch").start()
+            except Exception as e:  # noqa: BLE001
+                self.errors, self.last_error, self.ws = 1, repr(e)[:160], None
+
+    def subscribe(self, sig, wait_s=1.0):
+        if self.ws is None:
+            return False
+        with self._lock:
+            self._n += 1
+            rid = self._n
+            self._req[rid] = sig
+            ev = self._acks[rid] = threading.Event()
+        try:
+            self.ws.send(json.dumps({"jsonrpc": "2.0", "id": rid, "method": "signatureSubscribe",
+                                     "params": [sig, {"commitment": "processed"}]}))
+        except Exception as e:  # noqa: BLE001
+            self.errors, self.last_error = self.errors + 1, repr(e)[:160]
+            return False
+        return ev.wait(wait_s)
+
+    def on_message(self, text, now=None):
+        now = time.time() if now is None else now
+        try:
+            m = json.loads(text)
+        except (TypeError, ValueError):
+            return
+        if not isinstance(m, dict):
+            return
+        if "id" in m and m.get("id") in self._req:
+            with self._lock:
+                sig = self._req.pop(m["id"])
+                if isinstance(m.get("result"), int):
+                    self._subs[m["result"]] = sig
+                ev = self._acks.pop(m["id"], None)
+            if ev:
+                ev.set()
+            return
+        pr = m.get("params") or {}
+        sig = self._subs.get(pr.get("subscription"))
+        if sig and sig not in self.seen:
+            slot = ((pr.get("result") or {}).get("context") or {}).get("slot")
+            self.seen[sig] = (now, slot)
+
+    def _read(self):
+        while self.ws is not None:
+            try:
+                txt = self.ws.recv(30.0)
+            except Exception as e:  # noqa: BLE001
+                self.errors, self.last_error = self.errors + 1, repr(e)[:160]
+                return
+            if txt is not None:
+                self.on_message(txt)
+
+
+def race_cost(n, micro, cu, jito_tip):
+    """Upper bound in lamports of a race of n sends spread evenly over RACE_ARMS (every send landing)."""
+    per = {"tpu": 0, "staked": 0, "sender": SENDER_TIP, "jito_min": JITO_MIN_TIP, "jito_tip": jito_tip,
+           "live3": SENDER_TIP, "all": SENDER_TIP + JITO_MIN_TIP}
+    fee = 5_000 + (micro * cu + 999_999) // 1_000_000
+    k = -(-n // len(RACE_ARMS))
+    return sum(k * (fee + per[a]) for a in RACE_ARMS), fee, per
+
+
+def _post(url, payload, timeout=5.0):
+    req = urllib.request.Request(url, json.dumps(payload).encode(), {"Content-Type": "application/json"})
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        return json.loads(r.read())
+
+
+def _get(url, timeout=8.0):
+    req = urllib.request.Request(url, headers={"User-Agent": "leader-send/1"})
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        return json.loads(r.read())
+
+
+def _jito_leaders(rpc):
+    """node pubkey -> running Jito? from Jito's public validator list (by vote account) + getVoteAccounts."""
+    try:
+        v = _get("https://kobe.mainnet.jito.network/api/v1/validators")
+        vals = v.get("validators") if isinstance(v, dict) else v
+        jv = {x.get("vote_account"): bool(x.get("running_jito")) for x in vals or [] if isinstance(x, dict)}
+        va = rpc.call("getVoteAccounts") or {}
+        out = {}
+        for x in (va.get("current") or []) + (va.get("delinquent") or []):
+            if x.get("votePubkey") in jv:
+                out[x.get("nodePubkey")] = jv[x["votePubkey"]]
+        return out, None
+    except Exception as e:  # noqa: BLE001
+        return {}, repr(e)[:120]
+
+
+def _q(v, f):
+    v = sorted(v)
+    return v[min(len(v) - 1, int(f * len(v)))] if v else None
+
+
+def _boot_diff(a, b, k=2000, seed=7):
+    """90% bootstrap range of median(a) - median(b)."""
+    if len(a) < 3 or len(b) < 3:
+        return None
+    rnd = random.Random(seed)
+    d = sorted(statistics.median(rnd.choices(a, k=len(a))) - statistics.median(rnd.choices(b, k=len(b)))
+               for _ in range(k))
+    return d[int(0.05 * k)], d[int(0.95 * k)]
+
+
 def _cli_race(n, send):
+    """12-22 four routes + combos, measure only: tiny self-transfers, one arm per send, arms shuffled per round so
+    each sees similar leaders. Arms: tpu (direct QUIC), staked (Helius staked RPC), sender (Helius Sender
+    swqos_only + 5,000 lamport tip, as live), jito_min / jito_tip (Jito sendTransaction bundleOnly, tip 1,000 /
+    TPU_RACE_JITO_TIP), live3 (same tx to tpu + staked + sender at once = live ride buy), all (live3 + Jito)."""
     url = os.environ.get("RPC")
     k = os.environ.get("HELIUS_MAIN_KEY")
     if not url or not k:
@@ -534,75 +693,176 @@ def _cli_race(n, send):
     from solders.compute_budget import set_compute_unit_limit, set_compute_unit_price
     from solders.hash import Hash
     from solders.keypair import Keypair
+    from solders.pubkey import Pubkey
     from solders.system_program import TransferParams, transfer
     from solders.transaction import Transaction
     kp = Keypair.from_bytes(bytes(json.load(open(_env("GRAD_KEY", "/root/grad_key.json")))))
     micro = _env("TPU_RACE_MICRO", 2_000_000, int)
+    cu = 1_400
+    jito_tip = _env("TPU_RACE_JITO_TIP", 100_000, int)
+    cap_sol = _env("TPU_RACE_MAX_SOL", 0.01, float)
+    jito_url = _env("JITO_BE", JITO_BE_DEFAULT).rstrip("/") + "/api/v1/transactions?bundleOnly=true"
+    sender_url = os.environ.get("GRAD_SENDER_URL", "").strip() or SENDER_URL_DEFAULT
+    if not sender_url.startswith("http"):
+        sender_url = "http://%s-sender.helius-rpc.com/fast?swqos_only=true" % sender_url
     staked = Rpc("https://mainnet.helius-rpc.com/?api-key=" + k)
     rpc = Rpc(url)
+    total, fee, per = race_cost(n, micro, cu, jito_tip)
+    floor = None
+    try:
+        tf = _get("https://bundles.jito.wtf/api/v1/bundles/tip_floor")
+        tf = tf[0] if isinstance(tf, list) and tf else tf
+        floor = {q: tf.get("landed_tips_%s_percentile" % q) for q in ("50th", "75th", "95th")}
+    except Exception as e:  # noqa: BLE001
+        floor = {"error": repr(e)[:80]}
+    live = send and os.environ.get("CONFIRM") == "1"
+    print("wallet %s | %d sends over %d arms (%s) | micro %d cu %d | fee/send %d lamports" % (
+        str(kp.pubkey())[:8], n, len(RACE_ARMS), ",".join(RACE_ARMS), micro, cu, fee))
+    print("tips (lamports): %s | jito tip floor now (SOL): %s" % (json.dumps(per), json.dumps(floor)))
+    print("jito %s | sender %s" % (jito_url.split("?")[0], sender_url.split("?")[0]))
+    print("COST if every send lands: %d lamports = %.6f SOL (cap TPU_RACE_MAX_SOL %.4f) -> %s" % (
+        total, total / 1e9, cap_sol, "OK" if total / 1e9 <= cap_sol else "REFUSED"))
+    if total / 1e9 > cap_sol:
+        raise SystemExit("cost over the cap: lower --n or TPU_RACE_JITO_TIP, or raise TPU_RACE_MAX_SOL")
     tr = LeaderTracker(url, ws_url=ws_url_from_env())
     ts = TpuSender(tr)
+    sw = SigWatch(ws_url_from_env({**os.environ, "TPU_SLOT_WS": "1"}))
+    jl, jl_err = _jito_leaders(rpc)
     time.sleep(3.0)                     # tracker + prewarm
-    live = send and os.environ.get("CONFIRM") == "1"
-    print("wallet %s | %d sends, alternating tpu / staked | micro %d | fanout %d | slot ws %s | %s" % (
-        str(kp.pubkey())[:8], n, micro, ts.fanout, "on" if tr.ws_url else "OFF",
+    print("sig watch %s | jito validator map %d nodes %s | slot ws %s | %s" % (
+        "on" if sw.ws else "OFF (poll only)", len(jl), jl_err or "", "on" if tr.ws_url else "OFF",
         "LIVE" if live else "DRY (add --send and CONFIRM=1)"))
-    print("  slot = fresh getSlot (processed) just before the send; trk = tracker minus that; ms = send -> first "
-          "seen by getSignatureStatuses (polled every 50 ms); land leader = who led the landing slot")
-    res = {"tpu": [], "staked": []}
-    for i in range(n):
-        route = "tpu" if i % 2 == 0 else "staked"
+    print("  slot = fresh getSlot (processed) before the send; ms = send -> first seen (sub = signatureSubscribe, "
+          "poll = getSignatureStatuses every 50 ms); pos = index in the block / block size")
+    rounds = -(-n // len(RACE_ARMS))
+    plan, rnd = [], random.Random(int(time.time()))
+    for _ in range(rounds):
+        r = list(RACE_ARMS)
+        rnd.shuffle(r)
+        plan += r
+    plan = plan[:n]
+    rows, last_jito = [], -9.0
+    for i, arm in enumerate(plan):
         bh = Hash.from_string(rpc.call("getLatestBlockhash", [{"commitment": "confirmed"}])["value"]["blockhash"])
-        ixs = [set_compute_unit_limit(1_000), set_compute_unit_price(micro),
+        ixs = [set_compute_unit_limit(cu), set_compute_unit_price(micro),
                transfer(TransferParams(from_pubkey=kp.pubkey(), to_pubkey=kp.pubkey(), lamports=i + 1))]
+        if arm in ("sender", "live3", "all"):
+            ixs.append(transfer(TransferParams(from_pubkey=kp.pubkey(), lamports=SENDER_TIP,
+                                               to_pubkey=Pubkey.from_string(rnd.choice(SENDER_TIPS)))))
+        jt = {"jito_min": JITO_MIN_TIP, "jito_tip": jito_tip, "all": JITO_MIN_TIP}.get(arm)
+        if jt:
+            ixs.append(transfer(TransferParams(from_pubkey=kp.pubkey(), lamports=jt,
+                                               to_pubkey=Pubkey.from_string(rnd.choice(JITO_TIPS)))))
         tx = Transaction.new_signed_with_payer(ixs, kp.pubkey(), [kp], bh)
         raw, sig = bytes(tx), str(tx.signatures[0])
-        g = rpc.call("getSlot", [{"commitment": "processed"}])
-        src = tr.sources()
-        trk = max(src.values())
+        b64 = base64.b64encode(raw).decode()
         if not live:
-            print("  %2d %-6s would send at slot %s (tracker %+d, ws %s)" % (
-                i, route, g, trk - g, (src["ws"] - g) if src["ws"] else "-"))
+            print("  %3d %-8s would send (%d bytes)" % (i, arm, len(raw)))
             continue
+        if jt:                                          # Jito default limit: 1 request / s / IP / region
+            while time.time() - last_jito < 1.1:
+                time.sleep(0.05)
+        subbed = sw.subscribe(sig)
+        g = rpc.call("getSlot", [{"commitment": "processed"}])
+        trk = max(tr.sources().values()) - g
+        errs, info = [], {}
         t_send = time.time()
-        if route == "tpu":
-            info = ts.send(raw)
-        else:
-            info = {}
-            staked.call("sendTransaction", [base64.b64encode(raw).decode(),
-                                            {"encoding": "base64", "skipPreflight": True, "maxRetries": 0}])
-        land, ms = None, None
-        while time.time() - t_send < 20:
+        if arm in ("tpu", "live3", "all"):
+            info = ts.send(raw) or {}
+
+        def _bg(name, fn):
+            def run():
+                try:
+                    out = fn()
+                    if isinstance(out, dict) and out.get("error"):
+                        errs.append("%s %s" % (name, str(out["error"])[:80]))
+                except Exception as e:  # noqa: BLE001
+                    errs.append("%s %s" % (name, repr(e)[:80]))
+            th = threading.Thread(target=run, daemon=True)
+            th.start()
+            return th
+        ths = []
+        prm = [b64, {"encoding": "base64", "skipPreflight": True, "maxRetries": 0}]
+        if arm in ("staked", "live3", "all"):
+            ths.append(_bg("staked", lambda: staked.call("sendTransaction", prm)))
+        if arm in ("sender", "live3", "all"):
+            ths.append(_bg("sender", lambda: _post(sender_url, {"jsonrpc": "2.0", "id": 1, "method":
+                                                                "sendTransaction", "params": prm})))
+        if jt:
+            last_jito = t_send
+            ths.append(_bg("jito", lambda: _post(jito_url, {"jsonrpc": "2.0", "id": 1, "method": "sendTransaction",
+                                                            "params": [b64, {"encoding": "base64"}]})))
+        land, ms_poll = None, None
+        while time.time() - t_send < 15:
             time.sleep(0.05)
+            if sig in sw.seen and land is None:
+                land = sw.seen[sig][1]
             st = (rpc.call("getSignatureStatuses", [[sig]]) or {}).get("value") or [None]
             if st[0]:
-                land, ms = st[0].get("slot"), round(1000 * (time.time() - t_send))
+                land, ms_poll = st[0].get("slot"), round(1000 * (time.time() - t_send))
                 break
+        for th in ths:
+            th.join(2.0)
+        sub = sw.seen.get(sig)
+        ms_sub = round(1000 * (sub[0] - t_send)) if sub else None
+        ms = ms_sub if ms_sub is not None else ms_poll
         d = (land - g) if land else None
-        lw = (land - land % SLOTS_PER_LEADER) if land else None
-        lld = (tr.leaders.get(lw) or tr.leaders.get(land) or "")[:8] if land else ""
+        lld = (tr.leaders.get(land) or tr.leaders.get(land - land % SLOTS_PER_LEADER) or "") if land else ""
         tg = [x[1] for x in info.get("leaders") or []]
-        hit = ("targeted #%d" % (tg.index(lld) + 1)) if lld and lld in tg else ("NOT targeted" if tg else "")
-        res[route].append((d, ms, trk - g, hit))
-        print("  %2d %-6s slot %s trk %+d landed %s -> %s slots %s ms | land leader %s %s %s" % (
-            i, route, g, trk - g, land, d, ms, lld, hit,
-            json.dumps([[x[0], x[1], x[3]] for x in info.get("leaders") or []]) if route == "tpu" else ""))
-        time.sleep(1.0)
-    if live:
-        for r, v in res.items():
-            ok = [x for x in v if x[0] is not None]
-            sl, mss, lag = [x[0] for x in ok], [x[1] for x in ok], [x[2] for x in v]
-            print("%-6s landed %d/%d  slots median %s (min %s max %s)  ms median %s (min %s max %s)  tracker lag "
-                  "median %s" % (r, len(ok), len(v), statistics.median(sl) if sl else "-", min(sl) if sl else "-",
-                                 max(sl) if sl else "-", statistics.median(mss) if mss else "-",
-                                 min(mss) if mss else "-", max(mss) if mss else "-",
-                                 statistics.median(lag) if lag else "-"))
-            if r == "tpu":
-                hits = [x[3] for x in ok]
-                print("tpu    landed in a targeted leader's window: %d of %d (%s)" % (
-                    sum(1 for h in hits if h.startswith("targeted")), len(hits),
-                    ", ".join("%s %d" % (h, hits.count(h)) for h in sorted(set(hits)))))
-        print("tpu sender:", json.dumps(ts.status()))
+        hit = (("tgt#%d" % (tg.index(lld) + 1)) if lld in tg else "NOT tgt") if (land and tg) else ""
+        jito_ld = jl.get(lld) if lld else None
+        rows.append({"arm": arm, "sig": sig, "slot": g, "trk": trk, "land": land, "d": d, "ms": ms,
+                     "ms_sub": ms_sub, "ms_poll": ms_poll, "leader": lld, "jito": jito_ld, "hit": hit,
+                     "errs": errs, "subbed": subbed})
+        print("  %3d %-8s slot %s trk %+d land %s -> %s slots | ms sub %s poll %s | leader %s jito %s %s %s" % (
+            i, arm, g, trk, land, d, ms_sub, ms_poll, lld[:8], {True: "yes", False: "NO", None: "?"}[jito_ld],
+            hit, ("ERR " + "; ".join(errs)) if errs else ""))
+        time.sleep(0.6)
+    if not live:
+        return 0
+    # block position, after the sends so it never delays them
+    blocks = {}
+    for r in rows:
+        s = r["land"]
+        if s and s not in blocks:
+            try:
+                b = rpc.call("getBlock", [s, {"transactionDetails": "signatures", "rewards": False,
+                                              "commitment": "confirmed", "maxSupportedTransactionVersion": 0}])
+                blocks[s] = (b or {}).get("signatures") or []
+            except Exception:  # noqa: BLE001
+                blocks[s] = []
+        sg = blocks.get(s) or []
+        r["pos"] = (sg.index(r["sig"]), len(sg)) if r["sig"] in sg else None
+    print("\nper arm (ms = sub where seen, else poll; pos = median position as % of the block; p90 = 90th pct)")
+    print("  arm       landed   slots med/p90/max   ms med/p90/max     pos%% med  jito-leader landed  ERR sends")
+    base = [r["ms"] for r in rows if r["arm"] == "staked" and r["ms"] is not None]
+    for a in RACE_ARMS:
+        v = [r for r in rows if r["arm"] == a]
+        if not v:
+            continue
+        ok = [r for r in v if r["land"]]
+        sl, mss = [r["d"] for r in ok], [r["ms"] for r in ok if r["ms"] is not None]
+        ps = [100.0 * r["pos"][0] / max(1, r["pos"][1]) for r in ok if r.get("pos")]
+        jy = sum(1 for r in ok if r["jito"] is True)
+        jn = sum(1 for r in ok if r["jito"] is False)
+        bd = _boot_diff(mss, base) if a != "staked" else None
+        print("  %-9s %2d/%-2d   %s/%s/%s           %s/%s/%s   %s   yes %d no %d ?%d   %d%s" % (
+            a, len(ok), len(v), statistics.median(sl) if sl else "-", _q(sl, 0.9), max(sl) if sl else "-",
+            statistics.median(mss) if mss else "-", _q(mss, 0.9), max(mss) if mss else "-",
+            ("%.0f" % statistics.median(ps)) if ps else "-", jy, jn, len(ok) - jy - jn,
+            sum(1 for r in v if r["errs"]),
+            ("   vs staked ms median diff 90%% [%+.0f, %+.0f]" % bd) if bd else ""))
+    for a in ("jito_min", "jito_tip", "all"):
+        ok = [r for r in rows if r["arm"] == a and r["land"]]
+        for flag, lab in ((True, "jito leader"), (False, "non-jito leader")):
+            m = [r["ms"] for r in ok if r["jito"] is flag and r["ms"] is not None]
+            if m:
+                print("  %-9s on %-15s n %2d  ms median %s" % (a, lab, len(m), statistics.median(m)))
+    miss = [r for r in rows if not r["land"]]
+    if miss:
+        print("not landed in 15 s: " + ", ".join("%s(%s)" % (r["arm"], "; ".join(r["errs"]) or "no error")
+                                                 for r in miss))
+    print("sig watch errors %d %s | tpu sender: %s" % (sw.errors, sw.last_error or "", json.dumps(ts.status())))
     return 0
 
 
@@ -616,7 +876,7 @@ def main(argv=None):
     if a[0] == "slots":
         return _cli_slots(float(a[a.index("--secs") + 1]) if "--secs" in a else 15.0)
     if a[0] == "race":
-        n = int(a[a.index("--n") + 1]) if "--n" in a else 20
+        n = int(a[a.index("--n") + 1]) if "--n" in a else 140
         return _cli_race(n, "--send" in a)
     print(__doc__)
     return 1

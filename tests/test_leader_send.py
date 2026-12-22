@@ -201,3 +201,30 @@ def test_ws_url_from_env():
     assert ls.ws_url_from_env({"HELIUS_API_KEY": "k"}).endswith("api-key=k")
     assert ls.ws_url_from_env({"WS_ENDPOINT": "wss://x", "TPU_SLOT_WS": "0"}) is None
     assert ls.ws_url_from_env({}) is None
+
+
+def test_slot_rate_measured_from_polls():
+    t = [100.0]
+    tr = ls.LeaderTracker("http://x", clock=lambda: t[0], start=False)
+    assert tr.slot_s == ls.SLOT_S_START
+    tr.note_rate(1000, 100.0)
+    tr.note_rate(1030, 106.6)       # 30 slots in 6.6 s = 0.22 s/slot
+    assert abs(tr.slot_s - 0.22) < 1e-6
+    tr.rpc_slot, tr.rpc_slot_t = 1030, 106.6
+    t[0] = 106.6 + 0.45
+    assert tr.sources()["rpc"] == 1032
+
+
+def test_sigwatch_records_first_seen():
+    w = ls.SigWatch(None)
+    w._req[101] = "SIG"
+    w.on_message('{"jsonrpc":"2.0","result":55,"id":101}')
+    w.on_message('{"params":{"subscription":55,"result":{"context":{"slot":9},"value":{"err":null}}}}', now=5.0)
+    w.on_message('{"params":{"subscription":55,"result":{"context":{"slot":10},"value":{"err":null}}}}', now=6.0)
+    assert w.seen["SIG"] == (5.0, 9)
+
+
+def test_race_cost_bound():
+    total, fee, per = ls.race_cost(140, 2_000_000, 1_400, 100_000)
+    assert fee == 7_800 and per["all"] == ls.SENDER_TIP + ls.JITO_MIN_TIP
+    assert total == 20 * (7 * 7_800 + 5_000 + 1_000 + 100_000 + 5_000 + 6_000)
