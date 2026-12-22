@@ -87,6 +87,13 @@ except ImportError:  # pragma: no cover - repo
     from tradingbot import grad_curve as gcv  # type: ignore
     from tradingbot import grad_probe as gp  # type: ignore
     from tradingbot import grad_rts as grts  # type: ignore
+try:  # 12-22 direct QUIC send to the slot leaders (aioquic; module stays importable without it)
+    import leader_send as lsend  # type: ignore
+except ImportError:
+    try:
+        from tradingbot import leader_send as lsend  # type: ignore
+    except ImportError:
+        lsend = None
 try:  # 12-17 local mainnet fork (LiteSVM): curve tx then crank tx, sequentially
     import grad_fork as gfork  # type: ignore
 except ImportError:  # pragma: no cover - repo
@@ -2262,13 +2269,29 @@ class Arm(gp.GradProbe):
         (12-21: was staked, wait for its reply, then Sender), resent every 50 ms until it lands or
         RIDE_BUY_RESEND_S. done() gets each route's first reply (route, ms = HTTP round trip, q_ms = queue wait)."""
         lanes = self._lanes()
+        tpu = getattr(self, "_tpu", None)
+        if tpu is not None:                 # 12-22 Jerome: direct QUIC to the current + next leader, first of all
+            t = self.clock()
+            try:
+                info = tpu.send(v["raw"])
+                info.update({"route": "tpu", "ms": round(1000 * (self.clock() - t), 2)})
+            except Exception as e:  # noqa: BLE001
+                info = {"route": "tpu", "error": repr(e)[:160]}
+            if done:
+                done(info)
         for ln in lanes:
             ln.send(v["raw"], done)
 
         def loop():
-            t0 = self.clock()
+            t0, n = self.clock(), 0
             while not stop.is_set() and self.clock() - t0 < RIDE_BUY_RESEND_S:
                 self.sleep(0.05)
+                n += 1
+                if tpu is not None and n % 2 == 0:     # leaders roll every 4 slots: resend there every 100 ms
+                    try:
+                        tpu.send(v["raw"])
+                    except Exception:  # noqa: BLE001
+                        pass
                 for ln in lanes:
                     ln.send(v["raw"])
         threading.Thread(target=loop, daemon=True).start()
@@ -3384,6 +3407,15 @@ class Arm(gp.GradProbe):
                                  day_credits=_env("GRAD_RTS_DAY_CREDITS", grts.DAY_CREDITS, int))
             p.rts_start_sol = max(_env("GRAD_RTS_START_SOL", 3.0, float), p.complete_max_sol + 0.5)
             p.rts_retry = bool(_env("GRAD_RIDE_RTS_RETRY", 1, int))
+        p._tpu = None
+        if _env("GRAD_TPU", 0, int):                      # 12-22 direct leader send for ride buys (default off)
+            if lsend is None or not lsend.HAVE_QUIC:
+                log("[garm] GRAD_TPU=1 but aioquic is not installed (~/sv/bin/pip install aioquic): leader send OFF")
+            else:
+                p._tpu = lsend.from_env(p.rpc_url, slot_hint=lambda: getattr(p, "shred_slot_hi", 0), log=log)
+                log("[garm] LEADER SEND ON: ride buys also go over QUIC to the current + next %d leader(s) (unstaked, "
+                    "fanout %d, prewarm %d windows); staked + Sender unchanged" % (
+                        p._tpu.fanout - 1, p._tpu.fanout, p._tpu.prewarm))
         p.start()
         if p.fire:
             p._lanes()                                    # 12-21: warm send lanes from the start
@@ -3534,6 +3566,8 @@ def run(fire, out, log=print, stop=None):  # pragma: no cover - box I/O
                                 p.sn.get("crew_mig", 0), p.crew_rule, p.sn.get("crew_match", 0),
                                 p.sn.get("crew_gate_skip", 0), p.sn.get("crew_pool_skip", 0), p.crew_trades,
                                 p.crew_net_sol))
+                    if getattr(p, "_tpu", None) is not None:
+                        log("[garm] tpu: %s" % json.dumps(p._tpu.status()))
                     if p.rts is not None:
                         log("[garm] rts history: %s | credits %d (UTC day %d of %s) calls %d errors %d" % (
                             " ".join("%s %d" % kv for kv in sorted(p.rts.stats().items())) or "none",
@@ -4269,6 +4303,98 @@ def rts_cli(mint, log=print):  # pragma: no cover - box I/O
     return 0 if v.get("rts_state") == "ready" else 2
 
 
+def _err_code(err):
+    if not err:
+        return None
+    try:
+        ie = err.get("InstructionError") if isinstance(err, dict) else None
+        if ie and isinstance(ie[1], dict) and "Custom" in ie[1]:
+            return ie[1]["Custom"]
+    except Exception:  # noqa: BLE001
+        pass
+    return str(err)[:40]
+
+
+def sendsplit_cli(path, hours=24.0, chain=False, out=print):
+    """12-22 (coordinator, before the leader send: how much of the misses is trigger, send or in-slot?): per ride fire
+    since --hours, from the rows only (no RPC unless --chain):
+      cross  = the newest forwarded shred buy on that curve before we fired (garm_shred_seen; the buy that took the
+               curve under the cap, as shreds saw it: slot, ms into the slot)
+      trig   = ms from that shred to our fire (WS push wait + queue), and push slot - shred slot
+      land   = our landing slot - push slot, and - shred slot
+      --chain: the completer's slot (first successful curve tx in slots >= shred slot that isn't ours,
+               getSignaturesForAddress on the curve, 1 call per miss) -> each 6005 is classed
+               TRIGGER (completer in the crossing slot: a WS fire can't land there, no send speed fixes it),
+               SEND (completer landed in a later slot than the crossing slot but before ours),
+               IN-SLOT (same slot as ours, ahead of us: fee / order / route)."""
+    import statistics as st
+    rows = [json.loads(x) for x in open(path) if x.strip()]
+    t_min = time.time() - hours * 3600
+    seen = {}
+    for r in rows:
+        if r.get("kind") == "garm_shred_seen" and r.get("bkind") != "touch":
+            seen.setdefault(r.get("curve"), []).append(r)
+    tr = [r for r in rows if r.get("kind") == "garm_trade" and r.get("ride") and not r.get("crew")
+          and (r.get("t") or 0) >= t_min]
+    out("SEND SPLIT: %d ride fires in the last %.0f h (%s)" % (len(tr), hours, path))
+    out("%-9s %-5s %-7s %10s %7s %9s %8s %8s %6s %s" % ("mint", "trig", "outcome", "cross slot", "ms_in", "trig_ms",
+                                                        "push-x", "land-p", "land-x", "class / tpu"))
+    agg = {}
+    rpc_url = os.environ.get("RPC")
+    for r in tr:
+        oc = "BAG" if r.get("tokens") else ("err %s" % _err_code(r.get("landed_err")) if r.get("landed_slot")
+                                           else "no land")
+        oc = oc.replace("err 6005", "6005").replace("err 6002", "6002")
+        cands = [x for x in seen.get(r.get("curve"), []) if (x.get("t") or 0) <= (r.get("t") or 0) + 0.05
+                 and (r.get("t") or 0) - (x.get("t") or 0) < 30]
+        cx = cands[-1] if cands else None
+        xs = cx.get("slot") if cx else None
+        trig_ms = round(1000 * (r["t"] - cx["t"])) if cx else None
+        push = r.get("slot") if (r.get("trigger") or "ws") == "ws" else None
+        land = r.get("landed_slot")
+        tpu = next((x for x in (r.get("send_results") or []) if x.get("route") == "tpu"), None)
+        cls = ""
+        if chain and rpc_url and oc == "6005" and xs and land:
+            try:
+                sigs = cp_rpc(rpc_url, "getSignaturesForAddress", [r["curve"], {"limit": 100}]) or []
+                ours = r.get("landed_sig")
+                good = sorted((x["slot"] for x in sigs if not x.get("err") and x.get("signature") != ours
+                               and xs <= x["slot"] <= land), key=int)
+                comp = good[0] if good else None
+                cls = ("TRIGGER" if comp == xs else "SEND" if comp is not None and comp < land
+                       else "IN-SLOT" if comp == land else "?") + (" (completer slot %s)" % comp)
+            except Exception as e:  # noqa: BLE001
+                cls = "chain err %r" % (e,)
+        if tpu:
+            cls += " tpu ready %s/%s" % (sum(1 for x in tpu.get("leaders") or [] if x[3]), len(tpu.get("leaders") or []))
+        out("%-9s %-5s %-7s %10s %7s %9s %8s %8s %6s %s" % (
+            (r.get("mint") or "")[:8], (r.get("trigger") or "ws")[:5], oc, xs, cx.get("ms") if cx else None, trig_ms,
+            (push - xs) if push and xs else None, (land - push) if land and push else None,
+            (land - xs) if land and xs else None, cls))
+        a = agg.setdefault(oc, {"trig": [], "lp": [], "lx": [], "px": []})
+        for k, v in (("trig", trig_ms), ("lp", (land - push) if land and push else None),
+                     ("lx", (land - xs) if land and xs else None), ("px", (push - xs) if push and xs else None)):
+            if v is not None:
+                a[k].append(v)
+    out("")
+    out("by outcome: median trig_ms | push - cross slots | land - push slots | land - cross slots")
+    for k, a in sorted(agg.items()):
+        med = lambda v: st.median(v) if v else None  # noqa: E731
+        out("  %-8s n %-3d trig %s ms | push-x %s | land-p %s | land-x %s" % (
+            k, max(len(v) for v in a.values()), med(a["trig"]), med(a["px"]), med(a["lp"]), med(a["lx"])))
+    out("A WS fire cannot land in the crossing slot (the push comes after that slot executed): a completer there "
+        "is a TRIGGER loss, whatever the send path. Run with --chain to class each 6005.")
+    return 0
+
+
+def cp_rpc(url, method, params):
+    import urllib.request
+    req = urllib.request.Request(url, json.dumps({"jsonrpc": "2.0", "id": 1, "method": method,
+                                                  "params": params}).encode(), {"Content-Type": "application/json"})
+    with urllib.request.urlopen(req, timeout=20) as f:
+        return json.loads(f.read()).get("result")
+
+
 def pollcheck_cli(path, out=print):
     """12-19 Jerome ('as long as it polls every 0.15 seconds and that holds then we're good'): per armed ride hold,
     the real time between pool reads (p50 / p95 / max), RPC call ms, read slot behind the newest shred slot, and the
@@ -4360,6 +4486,10 @@ def main(argv=None):
         return rts_cli(a[1])
     if a[0] == "pollcheck":       # 12-19: real hold read interval + lag vs shreds + study class per trade
         pollcheck_cli(a[1] if len(a) > 1 and not a[1].startswith("--") else os.path.join(HERE, "grad-arm.jsonl"))
+        return 0
+    if a[0] == "sendsplit":       # 12-22: misses split into trigger delay / send-to-land / in-slot
+        sendsplit_cli(a[1] if len(a) > 1 and not a[1].startswith("--") else os.path.join(HERE, "grad-ride.jsonl"),
+                      float(opt("--hours", "24")), chain="--chain" in a)
         return 0
     if a[0] == "sendping":        # 12-21: round trip to each Sender region + staked RPC from this box
         return sendping_cli(int(opt("--n", "10")))
