@@ -120,9 +120,20 @@ class BybitLive:
         return _f((d.get("list") or [{}])[0].get("totalEquity"))
 
     def available(self) -> float:
-        """USD free for new margin (unified account)."""
+        """USD free for new margin. totalAvailableBalance is only filled in cross / portfolio margin: in
+        ISOLATED_MARGIN (this account) Bybit returns it as an empty string, which read as $0 and skipped DIA on
+        12-23. Then: USDT coin row walletBalance - totalPositionIM - totalOrderIM (same as drifttrader 12-10)."""
+        a = self.wallet_raw()
+        if str(a.get("totalAvailableBalance") or "").strip():
+            return _f(a.get("totalAvailableBalance"))
+        for c in a.get("coin") or []:
+            if c.get("coin") == "USDT":
+                return _f(c.get("walletBalance")) - _f(c.get("totalPositionIM")) - _f(c.get("totalOrderIM"))
+        raise LiveError("bybit available: totalAvailableBalance empty and no USDT coin row")
+
+    def wallet_raw(self) -> dict:
         d = self._req("GET", "/v5/account/wallet-balance", {"accountType": "UNIFIED"})
-        return _f((d.get("list") or [{}])[0].get("totalAvailableBalance"))
+        return (d.get("list") or [{}])[0]
 
     def account(self) -> dict:
         return self._req("GET", "/v5/account/info")
@@ -508,9 +519,16 @@ class LiveBook:
         if not hasattr(v, "available"):
             return usd, None
         try:
-            free = v.available() * FREE_USE
+            raw = v.available()
         except Exception as e:
-            return usd, f"free margin unread ({str(e)[:80]})"
+            raw, err = None, str(e)[:200]
+        else:
+            err = None if raw > 0 else f"read {raw}"
+        if err:   # a bad read never sizes a short to $0 in silence: logged loudly, trade left to the venue's own check
+            self.s.event("live_error", step="free_margin", venue=venue, error=err)
+            log.error("LIVE free margin read failed on %s (%s): sending at full size, venue checks margin", venue, err)
+            return usd, f"free margin unread on {venue} ({err[:80]})"
+        free = raw * FREE_USE
         if usd <= free:
             return usd, None
         return max(free, 0.0), f"cut to {venue} free margin ${free:,.2f} (was ${usd:,.2f})"

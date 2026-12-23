@@ -170,6 +170,39 @@ def test_transfer_offset_keeps_book_nav_and_free_margin_caps_size():
     assert lb.offset() == 0
 
 
+def test_bybit_available_in_isolated_margin_uses_usdt_row():
+    acct = {"totalEquity": "944", "totalAvailableBalance": "", "coin": [
+        {"coin": "USDT", "walletBalance": "830", "totalPositionIM": "111", "totalOrderIM": "0"}]}
+
+    def handler(req):
+        return httpx.Response(200, json={"retCode": 0, "result": {"list": [acct]}})
+
+    b = BybitLive("K", "S", client=httpx.Client(transport=httpx.MockTransport(handler)))
+    assert b.available() == 719.0                               # 12-23 DIA: '' had read as $0
+    acct["totalAvailableBalance"] = "650"
+    assert b.available() == 650.0
+
+
+def test_zero_or_failed_free_margin_read_is_logged_not_sized_to_zero():
+    c = Clock()
+    by = FakeVenue("bybit", equity=1000)
+    by.available = lambda: 0.0
+    lb, s = live(c, {"bybit": by}, live_max_trade_usd=0)
+    c.t += 10
+    paper(s, 1, "DIA", c.t, {"bybit": {"symbol": "DIAUSDT"}})
+    lb.sync()
+    assert by.opens == [("DIAUSDT", 100.0, "sb1o")]
+    ev = s.q("SELECT data FROM events WHERE kind='live_error'")
+    assert ev and "free_margin" in ev[0]["data"]
+
+    def boom():
+        raise LiveError("timeout")
+    by.available = boom
+    paper(s, 2, "EEE", c.t, {"bybit": {"symbol": "EEEUSDT"}})
+    lb.sync()
+    assert by.opens[-1][0] == "EEEUSDT" and "unread" in lb.rows()[-1]["note"]
+
+
 def test_floor_step():
     assert floor_step(12.3456, 0.01) == 12.34 and floor_step(7, 1) == 7 and floor_step(0.3, 0.1) == 0.3
 
