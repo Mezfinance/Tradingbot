@@ -4,6 +4,10 @@ Full dated status history of this repo, moved verbatim out of CLAUDE.md on 2026-
 
 
 
+## 2026-12-23 ~09:50 UTC gradskips.py (no ride trades since the 06:53 restart?)
+
+- `deploy/box-patches/gradskips.py` (md5 aec920d6, read-only, no RPC): ride triggers (kind garm mode ride = a WS state inside the cap) and skips by reason since a restart vs the 3 h before and the same hours on the two days before, ride buys sent, one line per trigger; then every completion in gradlive's grad-completions.jsonl with no ride row explained from garm_shred_seen (rem_ws = SOL left on the last WS state before each forwarded buy), garm_ws_lag (first push slot vs complete push slot) and garm_shred_mig: NEVER SEEN / FIRST PUSH COMPLETE / JUMPED PAST CAP / INSIDE CAP, NO ROW (possible bug); grad_rts cap / budget lines. Minute line: 'fired complete / race' count only those modes' keys (never ride); 'trades' = landed ride/complete trades with a bag since start. 4a82847b left rts_gate, decide, _armed_block unchanged.
+
 ## 2026-12-23 ~09:10 UTC: shortbook live missed DIA (free-margin read bug from f77d8b8)
 
 Paper #11 DIA (Bybit DIAUSDT) got a live row 'skipped, size $0.00 too small' at 08:35 UTC. Cause: the 12-21 free-margin cap read Bybit `totalAvailableBalance`, which Bybit leaves as an empty string in ISOLATED_MARGIN (known since the drift trader 12-10); `_f('')` = 0, so the cap cut the short to $0. Jerome's app showed $698 available. DIA was the first entry since f77d8b8. Fix: USDT coin row walletBalance - totalPositionIM - totalOrderIM when the account field is blank; a zero or failed read now logs `live_error` (step free_margin) and the order goes at full size. Tests added. Needs a shortbook-paper deploy. ~09:20: `python -m shortbook live-test [SYMBOL] [--venue bybit] [--test-usd 6]` (Jerome: test open + close after the deploy): sizing printout via `LiveBook._target` + `_fit_free` (the same code `_opens` now calls), then a real short + cover, one `live_test` event, nothing in live_positions.
