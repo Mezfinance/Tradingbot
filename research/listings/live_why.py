@@ -12,7 +12,8 @@ lag = float(os.environ.get("SB_LIVE_MAX_LAG_S", 1800))
 print("env SB_LIVE =", os.environ.get("SB_LIVE"), "| SB_LIVE_CONFIRM set =", bool(os.environ.get("SB_LIVE_CONFIRM")),
       "| venues =", os.environ.get("SB_LIVE_VENUES", "bybit,gate (default)"),
       "| keys bybit/gate =", bool(os.environ.get("BYBIT_API_KEY")), bool(os.environ.get("GATE_API_KEY")))
-print("live_halt =", st.get("live_halt"), "| armed =", T(st.get("live_armed_ts")), "| live_nav =", st.get("live_nav"),
+print("live_halt =", st.get("live_halt"), "| armed =", T(st.get("live_armed_ts")), "| live_nav (book) =", st.get("live_nav"), "| real =", st.get("live_nav_real"),
+      "| offset =", st.get("live_nav_offset"),
       "| heartbeat age s =", round(time.time() - st["heartbeat"]) if st.get("heartbeat") else None, "| max lag s =", lag)
 print("open live rows:", [(r["base"], r["venue"], r["status"], round(r["usd"] or 0, 2)) for r in
                           db.execute("SELECT * FROM live_positions WHERE status IN ('open','opening','closing')")])
