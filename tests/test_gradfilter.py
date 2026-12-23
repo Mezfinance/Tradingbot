@@ -593,3 +593,66 @@ def test_rival(tmp_path, capsys):
     gf.main(["rival", "--dir", str(d), "--caps", "6", "--rts", "1", "--shuffles", "2", "--rival-target", "rival",
              "--rival-dump", "0"])
     assert "PICK = 38nr completed" in capsys.readouterr().out
+
+
+def test_top1(tmp_path, capsys):
+    rng = random.Random(77)
+    d = tmp_path / "gf"
+    d.mkdir()
+    with open(d / "pools.jsonl", "w") as fh:
+        for i in range(240):
+            fh.write(json.dumps(synth_pool(i, rng, i % 2 == 0)) + "\n")
+    gf.main(["top1", "--dir", str(d), "--caps", "6,3", "--hold", "120", "--sl", "30", "--sl-delay", "2",
+             "--max-top10", "0.5", "--rts", "1", "--top10-list", "0.3,0.35,0.4,0.45,0.5,0", "--shuffles-t1", "50",
+             "--corner", "0.05"])
+    out = capsys.readouterr().out
+    for k in ("TOP1 RULE", "== CAP 6.0", "== CAP 3.0", "BASE (no top1 rule)", "top1 < 0.05 KEPT", "skipped >= 0.40",
+              "BEST-OF-CUTS control", "top10 sweep", "top10 < 0.35", "CORNER top1 >= 0.05", "base set by top1"):
+        assert k in out, k
+
+
+def test_cover(tmp_path, capsys):
+    rng = random.Random(78)
+    d = tmp_path / "gf"
+    d.mkdir()
+    pools = [synth_pool(i, rng, i % 2 == 0) for i in range(240)]
+    # drop the credited tokens of the first trade on 30 pools: a tx where several wallets bought, one credited
+    lossy = 0
+    for p in pools[:60:2]:
+        if p.get("trades") and p.get("reached_start"):
+            p["trades"][0][4] *= 0.3
+            lossy += 1
+    with open(d / "pools.jsonl", "w") as fh:
+        for p in pools:
+            fh.write(json.dumps(p) + "\n")
+    c = gf.cover_at(pools[0], 3.0) if pools[0].get("reached_start") else None
+    if c:
+        assert c["cov"] < 1.0 and c["top10_adj"] >= c["top10"]
+    gf.main(["cover", "--dir", str(d), "--caps", "6,3", "--hold", "120", "--sl", "30", "--sl-delay", "2",
+             "--max-top10", "0.5", "--rts", "1"])
+    out = capsys.readouterr().out
+    for k in ("COVERAGE", "ALL pools with full history", "== CAP 6.0", "BASE (as live today)", "A: top10_adj",
+              "B: skip coverage < 0.90", "rts-passing trades with coverage"):
+        assert k in out, k
+
+
+def test_curve_trades_every_wallet():
+    """12-23: a launch tx where three wallets buy: curve_trade (live / default) credits only the biggest,
+    curve_trades (fetch --all-legs) credits all three with SOL split by tokens."""
+    tx = curve_tx(1, 1, "Dev", 3.0, None, 1e9 - 7.5e8, None, 3.75e8, create=True)
+    tx["meta"]["postTokenBalances"] += [tb("W2", MINT, 2.5e8), tb("W3", MINT, 1.25e8)]
+    one = gf.curve_trade(tx, CURVE, MINT)
+    assert one[0] == "Dev" and abs(one[2] - 3.75e8) < 1 and abs(one[1] - 3.0) < 1e-9
+    legs = gf.curve_trades(tx, CURVE, MINT)
+    assert [l[0] for l in legs] == ["Dev", "W2", "W3"]
+    assert abs(sum(l[2] for l in legs) - 7.5e8) < 1
+    assert abs(sum(l[1] for l in legs) - 3.0) < 1e-6 and abs(legs[1][1] - 1.0) < 1e-6
+    # single-wallet tx: same as curve_trade
+    t = curve_tx(1, 1, "W1", 1.0, 5e8, 4.9e8, 0, 1e7)
+    l1 = gf.curve_trades(t, CURVE, MINT)
+    assert len(l1) == 1 and l1[0][0] == "W1" and abs(l1[0][1] - 1.0) < 1e-9
+    # mixed tx: one buys 2e7, one sells 1e7 -> net curve -1e7
+    t = curve_tx(1, 1, "W1", 0.1, 5e8, 4.9e8, 0, 2e7)
+    t["meta"]["preTokenBalances"].append(tb("W4", MINT, 1e7))
+    legs = {l[0]: l for l in gf.curve_trades(t, CURVE, MINT)}
+    assert legs["W1"][2] > 0 and legs["W4"][2] < 0 and legs["W4"][1] < 0
