@@ -488,3 +488,15 @@ def test_venues_from_env_builds_the_old_bybit_account():
     v = venues_from_env({"BYBIT_API_KEY": "a", "BYBIT_API_SECRET": "b", "BYBIT_OLD_API_KEY": "c",
                          "BYBIT_OLD_API_SECRET": "d"})
     assert set(v) == {"bybit", "bybit_old"} and v["bybit_old"].name == "bybit_old"
+
+
+def test_live_test_prints_real_sizing_and_never_leaves_short_open():
+    c = Clock()
+    by = FakeVenue("bybit", equity=1000)
+    by.available = lambda: 698.0
+    lb, s = live(c, {"bybit": by}, live_max_trade_usd=0)
+    out = lb.test_trade("bybit", "DOGEUSDT", 6.0)
+    assert out["next_short_usd"] == 100.0 and not out["would_skip"]
+    assert out["left_open_qty"] == 0 and lb.rows() == []
+    by.available = lambda: 0.0
+    assert lb.test_trade("bybit", "DOGEUSDT", 6.0)["next_short_usd"] == 100.0

@@ -463,6 +463,55 @@ class LiveBook:
             return
         self._opens(nav)
 
+    def _target(self, nav, open_usd, perps, venue) -> float:
+        room = nav * self.cfg.live_gross_cap_pct / 100 - open_usd
+        if self.vault_mode:   # no dollar cap; at most live_oi_cap_pct of the venue's open interest
+            oi = (perps.get(venue) or {}).get("oi_usd") if venue else None
+            oi_cap = oi * self.cfg.live_oi_cap_pct / 100 if oi else 0.0
+            return min(nav * self.cfg.live_trade_pct / 100, room, oi_cap)
+        cap = self.cfg.live_max_trade_usd if self.cfg.live_max_trade_usd > 0 else float("inf")
+        return min(nav * self.cfg.live_trade_pct / 100, cap, room)
+
+    def test_trade(self, venue: str = "bybit", symbol: str = "DOGEUSDT", usd: float = 6.0) -> dict:
+        """Real round trip to check the live path (12-23, after the DIA free-margin bug): prints the size the bot
+        would give the next short on `venue` through the same NAV / cap / free-margin code as a real entry, then
+        shorts $usd of `symbol` and covers it at once. Writes no live row and no P&L (one live_test event only)."""
+        if not self.real or venue not in self.venues:
+            raise LiveError("needs SB_LIVE_CONFIRM and keys for " + venue)
+        v = self.venues[venue]
+        if v.short_qty(symbol) > 0:
+            raise LiveError(f"{symbol} already has a short on {venue}: pick another symbol")
+        nav_real = self.nav()
+        nav = nav_real + (0.0 if self.vault_mode else self.offset())
+        open_usd = sum(r["usd"] or 0 for r in self.rows("status IN ('open','opening','closing','dry')"))
+        target = self._target(nav, open_usd, {}, venue)
+        free = v.available() if hasattr(v, "available") else None
+        sized, fnote = self._fit_free(venue, target)
+        out = {"book_nav": nav, "real_nav": nav_real, "open_usd": open_usd, "target_usd": target,
+               "free_margin_read": free, "next_short_usd": sized, "size_note": fnote,
+               "would_skip": sized < self.cfg.live_min_trade_usd}
+        tag = f"sbtest{int(self.now())}"
+        try:
+            out["open"] = v.open_short(symbol, usd, tag + "o")
+        finally:
+            for i in range(4):   # never leave the test short open
+                try:
+                    out["close"] = v.cover(symbol, tag + f"c{i}")
+                    if v.short_qty(symbol) <= 0:
+                        break
+                except Exception as e:
+                    out["close_error"] = str(e)[:200]
+                time.sleep(2)
+            out["left_open_qty"] = v.short_qty(symbol)
+            if out["left_open_qty"] > 0:
+                log.error("LIVE TEST: %s short left open on %s, close it by hand", symbol, venue)
+            o, c = out.get("open") or {}, out.get("close") or {}
+            if o.get("units") and c.get("px"):
+                out["test_pnl_usd"] = o["units"] * (o["px"] - c["px"]) - (o.get("fee") or 0) - (c.get("fee") or 0)
+            self.s.event("live_test", venue=venue, symbol=symbol, **{k: out.get(k) for k in
+                         ("next_short_usd", "free_margin_read", "left_open_qty", "test_pnl_usd")})
+        return out
+
     def _opens(self, nav: float) -> None:
         now = self.now()
         armed = float(self.s.get("live_armed_ts") or now)
@@ -474,14 +523,7 @@ class LiveBook:
                 continue
             perps = (json.loads(p["ld"] or "{}").get("perps")) or {}
             venue, cnote = (self.pick(perps), None) if self.vault_mode else self.pick_copy(perps)
-            room = nav * self.cfg.live_gross_cap_pct / 100 - open_usd
-            if self.vault_mode:   # no dollar cap; at most live_oi_cap_pct of the venue's open interest
-                oi = (perps.get(venue) or {}).get("oi_usd") if venue else None
-                oi_cap = oi * self.cfg.live_oi_cap_pct / 100 if oi else 0.0
-                usd = min(nav * self.cfg.live_trade_pct / 100, room, oi_cap)
-            else:
-                cap = self.cfg.live_max_trade_usd if self.cfg.live_max_trade_usd > 0 else float("inf")
-                usd = min(nav * self.cfg.live_trade_pct / 100, cap, room)
+            usd = self._target(nav, open_usd, perps, venue)
             base = dict(paper_id=p["id"], base=p["base"], due=p["due_ts"])
             if not venue:
                 self._insert(**base, venue=None, symbol=None, status="skipped", usd=0, note=cnote or "no Bybit/Gate perp")

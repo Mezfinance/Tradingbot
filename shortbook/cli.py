@@ -8,6 +8,7 @@ market  every listing's price path: picks vs skips vs shorting every listing vs 
 check   which exchange endpoints answer from this machine (run it once after the first deploy)
 
 Live mirror (shortbook/live.py, REAL MONEY when SB_LIVE=1 and SB_LIVE_CONFIRM are set):
+live-test [SYMBOL] [--venue bybit] [--test-usd 6]  REAL tiny short + cover, prints the next short's size
 live-check   keys, equity and margin mode on Bybit / Gate (reads only, no orders)
 live-setup   put the Bybit unified account in ISOLATED_MARGIN (one-off, no orders)
 live-rehome  account switch: open Bybit live shorts are covered later with BYBIT_OLD_API_KEY (no orders now)
@@ -362,13 +363,14 @@ def serve(book: Book, port: int):
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(prog="shortbook")
     ap.add_argument("cmd", choices=["run", "status", "report", "market", "leverage", "check",
-                                    "live-check", "live-setup", "live-status", "live-stop", "live-resume", "live-close", "live-rehome", "live-transfer",
+                                    "live-check", "live-setup", "live-status", "live-stop", "live-resume", "live-close", "live-rehome", "live-transfer", "live-test",
                                     "vault-check", "vault-status"])
     ap.add_argument("base", nargs="?", default=None, help="live-close: the token, e.g. PREDICT")
     ap.add_argument("--json", action="store_true")
     ap.add_argument("--withdraw", type=float, default=0.0, help="live-transfer: USD taken out")
     ap.add_argument("--deposit", type=float, default=0.0, help="live-transfer: USD put back")
     ap.add_argument("--venue", default=None, help="live-transfer: which account")
+    ap.add_argument("--test-usd", type=float, default=6.0, help="live-test: test short size")
     ap.add_argument("--note", default=None, help="live-transfer: free text")
     ap.add_argument("--book", default=None, help="an extra paper book from SB_EXTRA_BOOKS, e.g. r3 (its own db, never live)")
     a = ap.parse_args(argv)
@@ -411,6 +413,15 @@ def main(argv=None) -> int:
             return 1
         print(json.dumps({k: out[k] for k in ("halt", "nav_usd", "nav_real_usd", "nav_offset_usd")}, indent=2, default=str))
         return 0
+    if a.cmd == "live-test":   # real ~$6 short + cover; prints the size the next real short would get
+        lb = livemod.LiveBook(cfg, Store(cfg.db_path))
+        try:
+            out = lb.test_trade(a.venue or "bybit", a.base or "DOGEUSDT", a.test_usd)
+        except Exception as e:
+            print(f"failed: {e}")
+            return 1
+        print(json.dumps(out, indent=2, default=str))
+        return 0 if not out.get("left_open_qty") else 2
     if a.cmd in ("live-status", "live-stop", "live-resume", "live-close", "live-rehome"):
         if a.cmd == "live-close" and not a.base:
             print("usage: python -m shortbook live-close BASE")
