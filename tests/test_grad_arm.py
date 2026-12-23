@@ -1353,6 +1353,33 @@ def test_ride_top10_over_cut_stays_final(tmp_path, monkeypatch):
     assert len([r for r in _rows(tmp_path, "garm") if "top10" in str(r.get("skip") or r.get("reason") or "")]) == 1
 
 
+def test_ride_top1_cut(tmp_path, monkeypatch):
+    """12-23 Jerome: buy only when top1 <= GRAD_RIDE_MAX_TOP1. Over the cut = final skip with its own reason;
+    exactly at the cut still passes the gate; off (0) never skips on top1."""
+    p, http, routes, mint, bal = _ride_armed(tmp_path, monkeypatch)
+    st = {"v": {"rts": 0.2, "top10": 0.45, "top1": 0.49, "rts_state": "ready"}}
+    p.rts = types.SimpleNamespace(watch=lambda c, r: None, value=lambda c: dict(st["v"]))
+    p.ride_max_top10, p.ride_max_rts, p.ride_max_top1 = 0.5, 0.35, 0.30
+    curve = ga.curve_of(mint)
+    rec = {}
+    assert p.rts_gate(curve, rec) == "top1 0.490 > GRAD_RIDE_MAX_TOP1 0.300" and rec["top1_cut"] == 0.30
+    st["v"]["top1"] = 0.30
+    assert p.rts_gate(curve, {}) is None
+    st["v"]["top1"] = None
+    st["v"]["rts_state"] = "hist"
+    assert p.rts_gate(curve, {}).startswith("top1 unknown")      # loading -> same retry path as top10 unknown
+    p.ride_max_top1 = 0.0
+    st["v"].update(top1=0.9, rts_state="ready")
+    assert p.rts_gate(curve, {}) is None
+    p.ride_max_top1 = 0.30
+    raw = _curve_raw(10 ** 11, 84 * 10 ** 9)
+    p.handle({"slot": 9, "curve": curve, "raw": raw}, None)
+    p.handle({"slot": 10, "curve": curve, "raw": raw}, None)
+    assert (curve, "ride") in p.fired
+    assert len([r for r in _rows(tmp_path, "garm") if "GRAD_RIDE_MAX_TOP1" in str(r.get("skip") or r.get("reason") or "")]) == 1
+    assert not _rows(tmp_path, "garm_trade")
+
+
 def _ride_shred_ws_setup(tmp_path, monkeypatch, rem_sol_target):
     p, http, routes, mint = _arm_split(tmp_path, monkeypatch)
     p.modes = ("ride",)

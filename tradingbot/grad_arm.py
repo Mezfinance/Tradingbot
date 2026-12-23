@@ -844,6 +844,7 @@ class Arm(gp.GradProbe):
         self.rts = None                  # 12-19 grad_rts.Tracker (ride mode): live round_trip_share per curve
         self.ride_max_rts = 0.0          # GRAD_RIDE_MAX_RTS: 0 = log only; > 0 = skip ride fires with rts above it
         self.rts_start_sol = 99.0         # GRAD_RTS_START_SOL: history load starts at <= this many SOL left
+        self.ride_max_top1 = 0.0         # GRAD_RIDE_MAX_TOP1 (12-23): 0 = off; 0.30 = skip when the top wallet holds > 30%
         self.ride_max_top10 = 0.0        # GRAD_RIDE_MAX_TOP10 (12-20): 0 = log only; e.g. 0.5 = skip when top 10 wallets hold >= 50%
         self.rts_unknown = "skip"        # GRAD_RIDE_RTS_UNKNOWN: gate on and rts not ready -> skip | fire
         self.sweep_max, self.sweep_max_curve_sol, self.sweep_last = SWEEP_MAX, MAX_CURVE_SOL, None
@@ -1530,6 +1531,16 @@ class Arm(gp.GradProbe):
                     return "top10 unknown (history %s, chunks %s)" % (rec.get("rts_state"), rec.get("rts_chunks"))
             elif rec["top10"] >= cut10:
                 return "top10 %.3f >= GRAD_RIDE_MAX_TOP10 %.3f" % (rec["top10"], cut10)
+        # 12-23 (Jerome): buy only when the biggest net curve holder has <= GRAD_RIDE_MAX_TOP1 of supply (same top1
+        # as the logged row, from grad_rts history); unknown is handled exactly like top10 (loading -> retry).
+        cut1 = getattr(self, "ride_max_top1", 0.0) or 0.0
+        rec["top1_cut"] = cut1 or None
+        if cut1 > 0:
+            if rec.get("top1") is None:
+                if self.rts_unknown != "fire":
+                    return "top1 unknown (history %s, chunks %s)" % (rec.get("rts_state"), rec.get("rts_chunks"))
+            elif rec["top1"] > cut1:
+                return "top1 %.3f > GRAD_RIDE_MAX_TOP1 %.3f" % (rec["top1"], cut1)
         if self.ride_max_rts <= 0:
             return None
         if rec.get("rts") is None:
@@ -3659,6 +3670,7 @@ class Arm(gp.GradProbe):
         p.ride_max_rts = _env("GRAD_RIDE_MAX_RTS", 0.0, float)
         p.rts_unknown = _env("GRAD_RIDE_RTS_UNKNOWN", "skip")
         p.ride_max_top10 = _env("GRAD_RIDE_MAX_TOP10", 0.0, float)
+        p.ride_max_top1 = _env("GRAD_RIDE_MAX_TOP1", 0.0, float)
         p.crew_on = _env("GRAD_CREW", 0, int) == 1
         p.crew_fire = _env("GRAD_CREW_FIRE", 0, int) == 1
         p.crew_paper = _env("GRAD_CREW_PAPER", 1, int) == 1
@@ -3755,7 +3767,8 @@ class Arm(gp.GradProbe):
                 "%d txs/page, tail within %.1f SOL after each WS push (>= %.1f s apart) | checkpoints %s" % (
                     ("SKIP ride fires with rts > %.3f (unknown -> %s)" % (p.ride_max_rts, p.rts_unknown)
                      if p.ride_max_rts > 0 else "LOG ONLY (GRAD_RIDE_MAX_RTS 0)")
-                    + (" | SKIP top10 >= %.2f" % p.ride_max_top10 if p.ride_max_top10 > 0 else " | top10 LOG ONLY"),
+                    + (" | SKIP top10 >= %.2f" % p.ride_max_top10 if p.ride_max_top10 > 0 else " | top10 LOG ONLY")
+                    + (" | SKIP top1 > %.2f" % p.ride_max_top1 if p.ride_max_top1 > 0 else " | top1 LOG ONLY"),
                     p.rts_start_sol,
                     p.rts.max_credits or "no", p.rts.day_credits or "no",
                     p.rts.threads, p.rts.nchunks, p.rts.limit, p.rts.tail_sol, p.rts.tail_s, p.rts.path))

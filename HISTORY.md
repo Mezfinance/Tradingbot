@@ -4,6 +4,11 @@ Full dated status history of this repo, moved verbatim out of CLAUDE.md on 2026-
 
 
 
+
+## 2026-12-23 ~12:25 UTC grad sniper: top1 gate (GRAD_RIDE_MAX_TOP1)
+
+Jerome first asked for top1 <= 30% to cut a 49%-top1 coin, then (a 41% top1 trade won +0.25%) chose <= 45%. grad_arm md5 8f7beb66: `rts_gate` adds GRAD_RIDE_MAX_TOP1 (default 0 = off) after the top10 check: top1 > cut -> skip 'top1 X > GRAD_RIDE_MAX_TOP1 C' (final, fired key kept); exactly at the cut passes; top1 unknown -> 'top1 unknown (history ...)' = same path as top10 unknown (loading states release the key and retry; GRAD_RIDE_RTS_UNKNOWN fire lets it through); rows carry top1_cut. top1 = biggest wallet's net curve tokens / supply from grad_rts (counting unchanged per Jerome's 12-23 decision). Start line '[garm] RTS ... | SKIP top1 > 0.45'. Context (filter thread): no backtest base trade above top1 0.201 at caps 3/4/6; live 5 landed trades >= 0.30 net -0.056 SOL. Test test_ride_top1_cut. Install: copy grad_arm + env-preserving restart with GRAD_RIDE_MAX_TOP1=0.45 (Jerome).
+
 ## 2026-12-23 ~11:30 UTC: grad sniper per-coin Block button
 
 Jerome (11:01 UTC): "Can you wire it in so that I can block a potential trade on the dashboard? I can see one that I don't want to enter that will be borderline and is almost in firing range." There was no per-coin block; the stopgap given at once was `touch /root/ls/prev2/grad.halt` (all new buys, ride + tester, skip 'halt file', no restart; open bags still sell; `rm` resumes).
