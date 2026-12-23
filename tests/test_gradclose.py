@@ -147,3 +147,57 @@ def test_worker_result_parsing_and_command():
     assert w.result_from(0, "no json at all\n")["state"] == "failed"
     assert w.result_from(-9, "timeout")["state"] == "failed"
     assert w.last_json('a\n{"x": 1}\n\n') == {"x": 1} and w.last_json("") == {}
+
+
+def test_block_button_end_to_end(tmp_path, monkeypatch):
+    """12-23 Block button: page queues -> box gradclose syncs + applies -> grad_arm watcher loads + heartbeats ->
+    dashboard shows confirmed only then; box down = refused at the page; unblock the same way."""
+    import shutil
+    import time as _t
+    monkeypatch.setenv("TB_BOXDIP_TOKEN", "tok")
+    srv, box = str(tmp_path / "srv"), str(tmp_path / "box")
+    os.makedirs(box)
+    shutil.copy(os.path.join(ROOT, "tradingbot", "grad_blocks.py"), box)
+    m = _load_worker()
+    monkeypatch.setattr(m, "log", lambda s: None)
+    curve, mint = OTHER, MINT
+    boxgrad._BLOCK_SYNC.update(rx=None, file={}, arm=None, err=None)
+    with pytest.raises(ValueError, match="not answering"):
+        boxgrad.block_request(srv, curve, mint, "ABC", now=_t.time())
+
+    def fake_post(url, tok, body):
+        b = json.dumps(body).encode()
+        code, reply = (boxgrad.block_sync(srv, tok, b) if url.endswith("/sync") else boxgrad.block_result(srv, tok, b))
+        assert code == 200, reply
+        return reply
+
+    assert m.block_step("http://x", "tok", box, post_fn=fake_post) == []
+    v = boxgrad.blocks(srv)
+    assert v["box_ok"] and not v["arm_ok"] and v["keys"] == {}
+    r = boxgrad.block_request(srv, curve, mint, "ABC")
+    with pytest.raises(ValueError, match="already pending"):
+        boxgrad.block_request(srv, curve, mint, "ABC")
+    assert m.block_step("http://x", "tok", box, post_fn=fake_post) == [r["id"]]
+    assert m.block_step("http://x", "tok", box, post_fn=fake_post) == []             # applied once
+    gbm = m._gblk(box)
+    assert gbm.load(os.path.join(box, gbm.BLOCK_FILE))[curve]["by"] == "dashboard"
+    v = boxgrad.blocks(srv)
+    assert v["file"] and v["keys"] == {} and v["requests"][0]["state"] == "done"   # on file, sniper not confirming
+    w = gbm.Watcher(box, log=lambda s: None)                                        # the running grad_arm
+    w.poll()
+    w.heartbeat(force=True)
+    m.block_step("http://x", "tok", box, post_fn=fake_post)
+    v = boxgrad.blocks(srv)
+    assert v["arm_ok"] and v["keys"][curve] == curve and v["keys"][mint] == curve and w.hit(mint)
+    r2 = boxgrad.block_request(srv, curve, None, None, action="unblock")
+    m.block_step("http://x", "tok", box, post_fn=fake_post)
+    w.poll()
+    w.heartbeat(force=True)
+    m.block_step("http://x", "tok", box, post_fn=fake_post)
+    v = boxgrad.blocks(srv)
+    assert v["keys"] == {} and v["requests"][0]["id"] == r2["id"] and w.hit(mint) is None
+    # live snapshot carries the view
+    boxgrad.live_ingest("tok", json.dumps({"curves": [], "open": []}).encode())
+    assert "blocks" in boxgrad.live(srv)[1]
+    with pytest.raises(ValueError, match="bad curve"):
+        boxgrad.block_request(srv, "0OIl" * 10)

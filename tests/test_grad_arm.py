@@ -1959,3 +1959,60 @@ def test_sender_lane_resends_at_most_4_per_s():
         t["v"] += 0.05
         ln.send("A")
     assert len(got) == 1 + 2 and ln.dropped == 8
+
+
+# -- 12-23 per-coin block list (dashboard Block button / box command) ------------------------------------------------
+def test_ride_block_skips_buy_and_unblock_refires(tmp_path, monkeypatch):
+    from tradingbot import grad_blocks as gb
+    p, http, routes, mint, bal = _ride_armed(tmp_path, monkeypatch)
+    p.blocks = gb.Watcher(str(tmp_path), log=lambda s: None)
+    curve = ga.curve_of(mint)
+    gb.apply(p.blocks.path, "block", curve, alt=mint, sym="ABC", by="dashboard")
+    assert p.blocks.poll()
+    for slot in (9, 10):                                  # two pushes inside the cap: one skip row, no buy
+        p.handle({"slot": slot, "curve": curve, "raw": _curve_raw(10 ** 11, 84 * 10 ** 9)}, None)
+    rows = [x for x in _rows(tmp_path, "garm") if x.get("mode") == "ride"]
+    assert len(rows) == 1 and rows[0]["skip"] == "blocked by Jerome (dashboard)" and rows[0]["blocked"]["key"] == curve
+    assert p.trades == 0 and not any(rt.sent or getattr(rt, "bundles", None) for rt in routes)
+    assert (curve, "ride") not in p.fired                 # key released
+    gb.apply(p.blocks.path, "unblock", mint)               # unblock by the other address
+    assert p.blocks.poll() and not p.blocks.entries
+    p.migs[curve] = {"t": 0.0, "slot": 13, "pos": 3, "payer": "B", "ms": 5, "by": "shred"}
+    p.handle({"slot": 11, "curve": curve, "raw": _curve_raw(9 * 10 ** 10, 84 * 10 ** 9 + 10 ** 7)}, None)
+    assert _rows(tmp_path, "garm_trade")
+
+
+def test_block_checked_again_right_before_send(tmp_path, monkeypatch):
+    from tradingbot import grad_blocks as gb
+    p, http, routes, mint, bal = _ride_armed(tmp_path, monkeypatch)
+    p.blocks = gb.Watcher(str(tmp_path), log=lambda s: None)
+    real = p._block_gate
+    p._block_gate = lambda *a: False                      # block lands after the early gate
+    gb.apply(p.blocks.path, "block", mint, by="box command")
+    p.blocks.poll()
+    p.handle({"slot": 9, "curve": ga.curve_of(mint), "raw": _curve_raw(10 ** 11, 84 * 10 ** 9)}, None)
+    r = [x for x in _rows(tmp_path, "garm") if x.get("mode") == "ride"][-1]
+    assert r["skip"] == "blocked by Jerome (box command)" and p.trades == 0
+    assert real is not None and not _rows(tmp_path, "garm_trade", wait=0.2)
+
+
+def test_crew_block_skips_tester_buy(tmp_path, monkeypatch):
+    from tradingbot import grad_blocks as gb
+    p, http, routes, mint, curve, info = _crew_setup(tmp_path, monkeypatch, fire=True, confirm="1")
+    p.crew_fire = True
+    p.start_bal = p._last_bal = 10 * 10 ** 9
+    p.blocks = gb.Watcher(str(tmp_path), log=lambda s: None)
+    gb.apply(p.blocks.path, "block", mint, by="dashboard")
+    p.blocks.poll()
+    _crew_bundle(p, curve, mint, info["acc"]["pool"])
+    r = [x for x in _rows(tmp_path, "garm_crew") if x["curve"] == curve][-1]
+    assert r["skip"] == "blocked by Jerome (dashboard)" and p.crew_trades == 0
+    assert not p.crew_busy.locked()
+
+
+def test_blocks_never_touch_sells():
+    import inspect
+    for fn in ("_ride_sell", "_trade_ride", "sellbag"):
+        f = getattr(ga.Arm, fn, None) or getattr(ga, fn, None)
+        if f is not None:
+            assert "_block_why" not in inspect.getsource(f) and "blocks" not in inspect.getsource(f)

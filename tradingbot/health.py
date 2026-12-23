@@ -283,6 +283,18 @@ def start_health_server(journal: Journal, cfg: Config, dashboard=None) -> Thread
                 code, reply = boxgrad.live_ingest(self.headers.get("X-Box-Token"), body)
                 self._send(code, json.dumps(reply).encode(), "application/json")
                 return
+            if path in ("/api/boxgrad/block/sync", "/api/boxgrad/block/result"):  # 12-23 box gradclose.py, box token
+                from tradingbot import boxgrad
+                length = int(self.headers.get("Content-Length") or 0)
+                if length > boxgrad.LIVE_MAX_BODY:
+                    self._send(413, b'{"error":"too large"}', "application/json")
+                    return
+                body = self.rfile.read(length) if length else b""
+                d, tok = boxgrad.data_dir(cfg), self.headers.get("X-Box-Token")
+                code, reply = (boxgrad.block_sync(d, tok, body) if path.endswith("sync")
+                               else boxgrad.block_result(d, tok, body))
+                self._send(code, json.dumps(reply).encode(), "application/json")
+                return
             if path in ("/api/boxgrad/close/pending", "/api/boxgrad/close/result"):  # 12-18 box gradclose.py, box token
                 from tradingbot import boxgrad
                 length = int(self.headers.get("Content-Length") or 0)
@@ -330,7 +342,7 @@ def start_health_server(journal: Journal, cfg: Config, dashboard=None) -> Thread
                             "/api/canary/settings", "/api/canary/journey", "/api/canary/probe-smoke",
                             "/api/canary/probe-one",
                             "/api/canary/probe-all", "/api/canary/abort", "/api/canary/abort-all",
-                            "/api/canary/enter", "/api/deploy", "/api/restart", "/api/boxgrad/close",
+                            "/api/canary/enter", "/api/deploy", "/api/restart", "/api/boxgrad/close", "/api/boxgrad/block",
                             "/api/auth/register/verify", "/api/auth/passkeys/remove"):
                 self.send_error(404)
                 return
@@ -360,6 +372,12 @@ def start_health_server(journal: Journal, cfg: Config, dashboard=None) -> Thread
                     d = json.loads(body or b"{}")
                     res = boxgrad.close_request(boxgrad.data_dir(cfg), d.get("mint"), d.get("confirm"))
                     log.info("dashboard grad close %s: %s", d.get("mint"), res.get("msg"))
+                elif path == "/api/boxgrad/block":  # 12-23 Block button: queue block / unblock of one curve
+                    from tradingbot import boxgrad
+                    d = json.loads(body or b"{}")
+                    res = boxgrad.block_request(boxgrad.data_dir(cfg), d.get("curve"), d.get("mint"), d.get("sym"),
+                                                d.get("action") or "block")
+                    log.info("dashboard grad %s %s: %s", d.get("action"), d.get("curve"), res.get("msg"))
                 elif path == "/api/restart":  # exit for Fly to restart (restart-bound canary settings apply)
                     res = dash.bot_restart(journal, json.loads(body or b"{}").get("confirm"))
                 elif path == "/api/canary/settings":

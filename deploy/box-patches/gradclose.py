@@ -14,7 +14,10 @@ each request ONCE:
   4. posts 'done' / 'failed' with the exit code, the output tail and, if the command's last stdout line is JSON,
      its sig / sol_out / where.
 
-It never buys, never transfers, never touches grad_arm.py or its files. One copy (flock /tmp/gradclose.lock).
+12-23 also syncs the per-coin block list (Block button): every BLOCK_POLL_S it posts grad-blocks.json + grad_arm's
+heartbeat (grad-blocks.active.json) and applies each queued block / unblock once via grad_blocks.apply (own thread).
+
+It never buys, never transfers, never touches grad_arm.py; the only sniper file it writes is grad-blocks.json. One copy (flock /tmp/gradclose.lock).
 
     cd /root/ls/prev2 && set -a; . ~/.shredenv; set +a; nohup ~/sv/bin/python -u gradclose.py run > gradclose.log 2>&1 & echo started
     ~/sv/bin/python -u gradclose.py check          # token, wallet, sellbag present, one poll; sells nothing
@@ -195,6 +198,80 @@ def log(msg):
     print(time.strftime("%Y-%m-%d %H:%M:%S", time.gmtime()), msg, flush=True)
 
 
+# -- 12-23 Block button: block list sync (Jerome: "block a potential trade on the dashboard") -------------------------
+BLOCK_POLL_S = 1.0
+BLOCK_DONE_FILE = "grad-blocks-req.jsonl"
+
+
+def _gblk(d):
+    """grad_blocks.py from the sniper dir (flat copy beside grad_arm.py)."""
+    if d not in sys.path:
+        sys.path.insert(0, d)
+    import grad_blocks  # noqa: E402
+    return grad_blocks
+
+
+def block_step(base, tok, d, post_fn=None, now=None):
+    """One sync: send the box block file + grad_arm's heartbeat, apply each pending request ONCE (claimed in
+    BLOCK_DONE_FILE first), post the result. Returns the applied / refused request ids."""
+    post_fn = post_fn or post
+    gb = _gblk(d)
+    path = os.path.join(d, gb.BLOCK_FILE)
+    try:
+        entries, err = gb.load(path), None
+    except (OSError, ValueError) as e:
+        entries, err = {}, "block file unreadable: %r" % (e,)
+    body = {"file": entries, "arm": gb.read_active(d), "box_t": time.time() if now is None else now, "err": err}
+    pend = post_fn(base + "/api/boxgrad/block/sync", tok, body).get("pending") or []
+    done_path = os.path.join(d, BLOCK_DONE_FILE)
+    done = load_done(done_path)
+    out = []
+    for req in pend:
+        rid = req.get("id")
+        if not rid or rid in done:
+            continue
+        t = time.time() if now is None else now
+        with open(done_path, "a") as fh:                  # claim before applying: never applied twice
+            fh.write(json.dumps({"id": rid, "action": req.get("action"), "curve": req.get("curve"), "t": t}) + "\n")
+        why = None
+        if t - (req.get("t") or t) > MAX_AGE_S:
+            why = "request older than %.0f s" % MAX_AGE_S
+        if why is None:
+            try:
+                changed, _ = gb.apply(path, req.get("action"), req.get("curve"), alt=req.get("mint"),
+                                      sym=req.get("sym"), by="dashboard")
+                msg = "%s %s on the box" % (req.get("action"), "done" if changed else "already in place")
+                res = {"id": rid, "state": "done", "msg": msg}
+            except (OSError, ValueError) as e:
+                res = {"id": rid, "state": "failed", "msg": "apply failed: %r" % (e,)}
+        else:
+            res = {"id": rid, "state": "refused", "msg": why}
+        log("BLOCK %s %s %s: %s" % (rid, req.get("action"), req.get("curve"), res["msg"]))
+        for _ in range(3):
+            try:
+                post_fn(base + "/api/boxgrad/block/result", tok, res)
+                break
+            except Exception as e:  # noqa: BLE001
+                log("block result post failed: %r" % (e,))
+                time.sleep(1)
+        out.append(rid)
+    return out
+
+
+def block_loop(base, tok, d):  # pragma: no cover - box I/O
+    """Own thread so a Close sell (up to 120 s) never stalls a block."""
+    errs = 0
+    while True:
+        try:
+            block_step(base, tok, d)
+            errs = 0
+        except Exception as e:  # noqa: BLE001
+            errs += 1
+            if errs in (1, 10) or errs % 60 == 0:
+                log("block sync failed (%d in a row): %r" % (errs, e))
+        time.sleep(BLOCK_POLL_S if not errs else min(10, BLOCK_POLL_S * errs))
+
+
 def main(argv=None):  # pragma: no cover - box I/O
     a = list(sys.argv[1:] if argv is None else argv)
     if not a or a[0] not in ("run", "check"):
@@ -215,6 +292,15 @@ def main(argv=None):  # pragma: no cover - box I/O
     done_path = os.path.join(d, DONE_FILE)
     if a[0] == "check":
         print("pending:", post(base + "/api/boxgrad/close/pending", tok, {}))
+        try:
+            gb = _gblk(d)
+            act = gb.read_active(d)
+            print("block list: grad_blocks.py found | file %d coin(s) | sniper heartbeat %s" % (
+                len(gb.load(os.path.join(d, gb.BLOCK_FILE))),
+                "none" if not act else "%.0f s old, %d loaded" % (time.time() - act.get("t", 0),
+                                                                 len(act.get("entries") or {}))))
+        except Exception as e:  # noqa: BLE001
+            print("block list: FAIL %r (copy grad_blocks.py next to grad_arm.py)" % (e,))
         return 0
     lk = open("/tmp/gradclose.lock", "w")
     try:
@@ -222,6 +308,13 @@ def main(argv=None):  # pragma: no cover - box I/O
     except OSError:
         print("gradclose already running")
         return 1
+    try:
+        _gblk(d)
+        import threading
+        threading.Thread(target=block_loop, args=(base, tok, d), daemon=True, name="blocks").start()
+        log("block sync on: %s every %.0f s" % (os.path.join(d, "grad-blocks.json"), BLOCK_POLL_S))
+    except ImportError as e:
+        log("block sync OFF: %r (copy grad_blocks.py next to grad_arm.py)" % (e,))
     errs = 0
     while True:
         try:

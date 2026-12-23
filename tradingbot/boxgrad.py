@@ -126,6 +126,7 @@ def live(d: str | None = None) -> tuple[int, dict | None]:
         ver = _LIVE["ver"]
     if d:
         out["closes"] = closes(d)
+        out["blocks"] = blocks(d)
     return ver, out
 
 
@@ -242,6 +243,153 @@ def closes(d: str, now: float | None = None) -> list[dict]:
         rows = _close_rows(d)
     _close_expire(rows, now)
     return rows[-10:][::-1]
+
+
+# -- 12-23 Block button (Jerome: "block a potential trade on the dashboard ... one I don't want to enter") ---------------
+# Same request pattern as Close: the page queues block / unblock here, box gradclose.py posts /api/boxgrad/block/sync
+# every ~1 s with the box's block file (grad-blocks.json) + grad_arm's heartbeat (grad-blocks.active.json = what the
+# sniper has LOADED IN MEMORY) and gets the pending requests back, applies each once, posts the result. The page shows a
+# coin as BLOCKED only when the newest sync lists it in a fresh grad_arm heartbeat.
+BLOCK_FILE = "block.json"
+BLOCK_TTL_S = 120.0
+BLOCK_KEEP = 60
+BLOCK_SYNC_FRESH_S = 15.0    # older box sync = "box not answering" (button disabled)
+ARM_BEAT_FRESH_S = 15.0      # older grad_arm heartbeat = "sniper not confirming"
+_block_lock = threading.Lock()
+_BLOCK_SYNC: dict = {"rx": None, "file": {}, "arm": None, "err": None}
+
+
+def _b58(a) -> bool:
+    return isinstance(a, str) and 32 <= len(a) <= 44 and set(a) <= B58
+
+
+def _block_rows(d: str) -> list[dict]:
+    try:
+        with open(os.path.join(d, BLOCK_FILE)) as f:
+            rows = json.load(f)
+        return rows if isinstance(rows, list) else []
+    except (OSError, ValueError):
+        return []
+
+
+def _block_save(d: str, rows: list[dict]) -> None:
+    os.makedirs(d, exist_ok=True)
+    p = os.path.join(d, BLOCK_FILE)
+    with open(p + ".tmp", "w") as f:
+        json.dump(rows[-BLOCK_KEEP:], f)
+    os.replace(p + ".tmp", p)
+
+
+def _block_expire(rows: list[dict], now: float) -> None:
+    for r in rows:
+        if r.get("state") == "pending" and now - r.get("t", now) > BLOCK_TTL_S:
+            r.update(state="expired", t_done=now, msg="the box did not pick it up within %.0f s" % BLOCK_TTL_S)
+
+
+def block_request(d: str, curve, mint=None, sym=None, action="block", now: float | None = None) -> dict:
+    """Page -> queue one block / unblock of a curve (and its mint when known). Never touches an open bag."""
+    now = time.time() if now is None else now
+    if action not in ("block", "unblock"):
+        raise ValueError("action must be block or unblock")
+    if not _b58(curve):
+        raise ValueError("bad curve address")
+    if mint is not None and mint != "" and not _b58(mint):
+        raise ValueError("bad mint address")
+    mint = mint or None
+    sym = (str(sym)[:24] if sym else None)
+    with _block_lock:
+        rx = _BLOCK_SYNC["rx"]
+        if rx is None or now - rx > BLOCK_SYNC_FRESH_S:
+            raise ValueError("the box is not answering (gradclose.py block sync %s): nothing queued" %
+                             ("never seen" if rx is None else "%.0f s old" % (now - rx)))
+        rows = _block_rows(d)
+        _block_expire(rows, now)
+        for r in rows:
+            if r.get("curve") == curve and r.get("state") in ("pending", "running"):
+                raise ValueError("a %s for this coin is already %s" % (r.get("action"), r["state"]))
+        rid = "%d-%s-%s" % (int(now * 1000), action[0], curve[:8])
+        rows.append({"id": rid, "action": action, "curve": curve, "mint": mint, "sym": sym, "t": now,
+                     "state": "pending"})
+        _block_save(d, rows)
+    return {"ok": True, "id": rid, "msg": "%s queued: the box applies it within ~2 s" % action}
+
+
+def block_sync(d: str, tok: str | None, body: bytes, now: float | None = None) -> tuple[int, dict]:
+    """Box -> its block file + grad_arm heartbeat; reply = pending requests to apply."""
+    bad = _box_ok(tok)
+    if bad:
+        return bad
+    if len(body) > LIVE_MAX_BODY:
+        return 413, {"error": "too large"}
+    try:
+        b = json.loads(body or b"{}")
+    except ValueError:
+        return 400, {"error": "bad json"}
+    if not isinstance(b, dict) or not isinstance(b.get("file") or {}, dict):
+        return 400, {"error": "bad sync"}
+    now = time.time() if now is None else now
+    arm = b.get("arm") if isinstance(b.get("arm"), dict) else None
+    with _block_lock:
+        box_t = b.get("box_t") if isinstance(b.get("box_t"), (int, float)) else None
+        _BLOCK_SYNC.update(rx=now, file=b.get("file") or {}, arm=arm, err=b.get("err"), box_t=box_t)
+        rows = _block_rows(d)
+        before = [r.get("state") for r in rows]
+        _block_expire(rows, now)
+        if [r.get("state") for r in rows] != before:
+            _block_save(d, rows)
+    return 200, {"pending": [{k: r.get(k) for k in ("id", "action", "curve", "mint", "sym", "t")}
+                             for r in rows if r.get("state") == "pending"], "now": now}
+
+
+def block_result(d: str, tok: str | None, body: bytes, now: float | None = None) -> tuple[int, dict]:
+    bad = _box_ok(tok)
+    if bad:
+        return bad
+    try:
+        res = json.loads(body or b"{}")
+    except ValueError:
+        return 400, {"error": "bad json"}
+    if not isinstance(res, dict) or res.get("state") not in ("running", "done", "failed", "refused"):
+        return 400, {"error": "bad result"}
+    now = time.time() if now is None else now
+    with _block_lock:
+        rows = _block_rows(d)
+        for r in rows:
+            if r.get("id") == res.get("id"):
+                r.update(state=res["state"], t_done=now if res["state"] != "running" else None,
+                         msg=str(res.get("msg") or "")[:500])
+                _block_save(d, rows)
+                return 200, {"ok": True}
+    return 404, {"error": "no such request"}
+
+
+def blocks(d: str | None, now: float | None = None) -> dict:
+    """Dashboard view: box sync age, sniper heartbeat age, entries the sniper has loaded (confirmed), entries only on
+    the box file, last requests."""
+    now = time.time() if now is None else now
+    with _block_lock:
+        s = dict(_BLOCK_SYNC)
+        rows = _block_rows(d) if d else []
+    _block_expire(rows, now)
+    arm = s.get("arm") or {}
+    sync_age = None if s.get("rx") is None else now - s["rx"]
+    # heartbeat age on the BOX clock (box_t - arm t) plus how old the sync itself is
+    arm_age = None
+    if arm.get("t") is not None and s.get("box_t") is not None:
+        arm_age = max(0.0, s["box_t"] - arm["t"]) + (sync_age or 0.0)
+    fresh = sync_age is not None and sync_age <= BLOCK_SYNC_FRESH_S
+    arm_ok = fresh and arm_age is not None and arm_age <= ARM_BEAT_FRESH_S
+    loaded = arm.get("entries") if arm_ok and isinstance(arm.get("entries"), dict) else {}
+    keys = {}
+    for k, e in loaded.items():
+        keys[k] = k
+        if isinstance(e, dict) and e.get("alt"):
+            keys[e["alt"]] = k
+    return {"sync_age_s": None if sync_age is None else round(sync_age, 1), "box_ok": fresh,
+            "arm_age_s": None if arm_age is None else round(arm_age, 1), "arm_ok": arm_ok,
+            "arm_pid": arm.get("pid"), "arm_err": arm.get("err") or s.get("err"),
+            "loaded": loaded, "keys": keys, "file": s.get("file") or {},
+            "requests": rows[-10:][::-1]}
 
 
 NOBAG_MAX_GAIN_SOL = 0.005   # a no-bag trade can't gain; above this the wallet moved outside it

@@ -94,6 +94,13 @@ except ImportError:
         from tradingbot import leader_send as lsend  # type: ignore
     except ImportError:
         lsend = None
+try:  # 12-23 per-coin block list (dashboard Block button / box command); optional so an old box copy still runs
+    import grad_blocks as gblk  # type: ignore
+except ImportError:
+    try:
+        from tradingbot import grad_blocks as gblk  # type: ignore
+    except ImportError:
+        gblk = None
 try:  # 12-17 local mainnet fork (LiteSVM): curve tx then crank tx, sequentially
     import grad_fork as gfork  # type: ignore
 except ImportError:  # pragma: no cover - repo
@@ -1299,6 +1306,8 @@ class Arm(gp.GradProbe):
             info = self._info(curve, None, rec)
             if info is None:
                 return
+            if self._block_gate(curve, key or mode, rec, info):
+                return
             if mode == "ride":
                 why = self.rts_gate(curve, rec)
                 if why:
@@ -1461,6 +1470,8 @@ class Arm(gp.GradProbe):
             rec["trigger"] = "ws"
             info = self._info(ev["curve"], ev["raw"], rec)
             if info is None:
+                return
+            if self._block_gate(ev["curve"], mode, rec, info):
                 return
             if mode == "race":
                 t_o = self.clock()
@@ -1643,6 +1654,10 @@ class Arm(gp.GradProbe):
             # 12-17 first live ride: a dust completion (15k tokens) lost -0.0047 SOL in fees, no upside
             return self._skip(rec, "ride: completion costs %.4f < GRAD_RIDE_MIN_SOL %.3f (dust)" % (
                 meta.get("curve_max_cost", 0.0), self.ride_min_sol))
+        why = self._block_why(rec, info)      # 12-23: again right before the send (a block can land meanwhile)
+        if why:
+            self.fired.pop((info["curve"], mode), None)
+            return self._skip(rec, why)
         if not self.fire:
             return self._dry_bundle(mode, info, rec, variants[0], c)
         if mode == "ride" and not self.ride_fire:
@@ -1951,6 +1966,10 @@ class Arm(gp.GradProbe):
                     "nonce": bool(self.nonce_bh), "pool": info["acc"]["pool"]})
         if not variants:
             return self._skip(rec, "no route fits %d bytes" % gc.TX_LIMIT)
+        why = self._block_why(rec, info)
+        if why:
+            self.fired.pop((info["curve"], mode), None)
+            return self._skip(rec, why)
         if not self.fire:
             return self._dry(mode, c, info, rec, variants)
         why = self._armed_block(rec, meta["need_sol"] + fee_sol + self.reserve_sol)
@@ -2223,6 +2242,38 @@ class Arm(gp.GradProbe):
             if sol_spent:
                 out["open_net_pct"] = round(100 * (ov - sol_spent) / sol_spent, 2)
         return out
+
+    # -- 12-23 per-coin block list (Jerome: 'block a potential trade on the dashboard') -----------------------------
+    def _block_why(self, rec, info=None):
+        """Skip reason if this curve / mint is on the block list (in memory, grad_blocks.Watcher), else None.
+        Checked only before BUYS (ride WS + shred triggers, right before the send, bundle tester); sells never."""
+        w = getattr(self, "blocks", None)
+        if w is None:
+            return None
+        keys = [rec.get("curve"), rec.get("mint")]
+        if info:
+            keys += [info.get("curve"), info.get("mint")]
+        e = w.hit(*keys)
+        if not e:
+            return None
+        rec["blocked"] = {"key": e.get("key"), "by": e.get("by"), "t": e.get("t")}
+        self.sn["blocked_skip"] = self.sn.get("blocked_skip", 0) + 1
+        return "blocked by Jerome (%s)" % (e.get("by") or "block list")
+
+    def _block_gate(self, curve, fkey, rec, info):
+        """True = blocked: the fired key is released (an Unblock lets the next push fire) and one skip row is
+        written per curve per block (every later push would write another)."""
+        why = self._block_why(rec, info)
+        if not why:
+            return False
+        self.fired.pop((curve, fkey), None)
+        seen = self.__dict__.setdefault("_block_logged", set())
+        tag = (curve, (rec.get("blocked") or {}).get("t"))
+        if tag not in seen:
+            seen.add(tag)
+            self.log("[garm] BLOCKED %s %s: %s, no buy" % (curve[:8], (info.get("mint") or "")[:8], why))
+            self._skip(rec, why)
+        return True
 
     # -- armed --------------------------------------------------------------------------------------------------
     def _armed_block(self, rec, need_sol):
@@ -2799,8 +2850,10 @@ class Arm(gp.GradProbe):
             th.join(CREW_POOL_AGE_WAIT_S)
             rec["pool_age"] = dict(age) if age else {"unread": "read not back in time"}
         armed = self.fire and self.crew_fire
-        why = None
-        if not armed:
+        why = self._block_why(rec, info)      # 12-23 dashboard / box block list (paper still records it)
+        if why:
+            pass
+        elif not armed:
             why = "dry (GRAD_CREW_FIRE 0 or no --fire)"
         elif self.crew_trades >= self.crew_max_trades:
             why = "crew max trades %d reached" % self.crew_max_trades
@@ -3736,6 +3789,13 @@ class Arm(gp.GradProbe):
 def run(fire, out, log=print, stop=None):  # pragma: no cover - box I/O
     import dip_feed  # type: ignore
     p = Arm.from_env_arm(fire=fire, out=out, log=log)
+    if gblk is not None:
+        p.blocks = gblk.Watcher(HERE, log=log)
+        p.blocks.start(stop)
+        log("[garm] BLOCK LIST: %s (reread every %.1f s; checked before every buy, never before a sell) | %d coin(s) "
+            "blocked now" % (p.blocks.path, gblk.POLL_S, len(p.blocks.entries)))
+    else:
+        log("[garm] WARNING: grad_blocks.py not beside grad_arm.py: the dashboard Block button has no effect")
     threading.Thread(target=p.prep_worker, daemon=True, name="garm-prep").start()
     port = _env("GRAD_SHRED_PORT", SHRED_PORT_DEFAULT, int)
     if port:

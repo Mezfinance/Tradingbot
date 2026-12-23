@@ -4,6 +4,18 @@ Full dated status history of this repo, moved verbatim out of CLAUDE.md on 2026-
 
 
 
+## 2026-12-23 ~11:30 UTC: grad sniper per-coin Block button
+
+Jerome (11:01 UTC): "Can you wire it in so that I can block a potential trade on the dashboard? I can see one that I don't want to enter that will be borderline and is almost in firing range." There was no per-coin block; the stopgap given at once was `touch /root/ls/prev2/grad.halt` (all new buys, ride + tester, skip 'halt file', no restart; open bags still sell; `rm` resumes).
+
+Built:
+- `tradingbot/grad_blocks.py` (md5 9a64306c, stdlib, flat on the box beside grad_arm.py): grad-blocks.json (wanted list, key curve or mint + alt, edited only under flock, atomic) and `Watcher` (stat 0.5 s, reload on change, corrupt file keeps the previous list, heartbeat grad-blocks.active.json every 1 s with the list loaded in memory). CLI `block ADDR [--sym S]` / `unblock ADDR` (waits 4 s for the sniper to confirm) / `list`.
+- grad_arm md5 9c606a1c: watcher started in run() (log "[garm] BLOCK LIST ..."); `_block_why` before every buy: WS and shred ride triggers (`_block_gate` releases the fired key so an Unblock lets the next push fire; one skip row per block), again right before the send on both signing paths, and in the bundle tester's skip chain (paper still runs). Skip text "blocked by Jerome (dashboard)" / "(box command)", row `blocked`. Sells never read it.
+- Dashboard: boxgrad md5 97f5990c (`block_request`, `block_sync`, `block_result`, `blocks` view in the live snapshot), health routes (signed-in POST /api/boxgrad/block; box token /api/boxgrad/block/sync + /result), page Block / Unblock in the watching table token column and a "Blocked coins" list under Close requests. A coin shows BLOCKED only when the box's latest sync carries a grad_arm heartbeat (<= 15 s, box clock) listing it; "Blocking... waiting for the box" while pending; button disabled "box not answering" when the sync is older than 15 s (request refused server-side too).
+- Box gradclose.py md5 4f98f0ca: own thread every 1 s posts the block file + heartbeat, applies each pending request once (claimed in grad-blocks-req.jsonl first), posts the result.
+
+Tests: tests/test_grad_blocks.py, block tests in test_grad_arm.py (ride skip + unblock refires, check right before send, tester skip, sells untouched) and test_gradclose.py (end to end page -> box -> sniper heartbeat -> confirmed). Install = supermeme deploy + copy grad_arm.py, grad_blocks.py, gradclose.py + restart gradclose and grad_arm with the running env (Jerome).
+
 ## 2026-12-23 ~10:10 UTC crewexit.py: bundle tester exit replay (hold 120 / SL 30)
 
 - Jerome (09:54 UTC, after screenshots of the paper trades since the 0.35 change): 'replay those for me. I'm considering two things: hold of 120 and 30% SL or a combination of both.' Coordinator: cells A 300 no SL (current) / B 120 no SL / C 300 + SL 30 / D 120 + SL 30, plus 60 and 180 s; stop fill at the next real pool state, armed from +2 s; check A vs booked paper; top10 < 0.30 apart; same cells on the backtest bundled set. Bundle trader stays on measure.
