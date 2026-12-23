@@ -170,6 +170,39 @@ def test_transfer_offset_keeps_book_nav_and_free_margin_caps_size():
     assert lb.offset() == 0
 
 
+def test_bybit_available_in_isolated_margin_uses_usdt_row():
+    acct = {"totalEquity": "944", "totalAvailableBalance": "", "coin": [
+        {"coin": "USDT", "walletBalance": "830", "totalPositionIM": "111", "totalOrderIM": "0"}]}
+
+    def handler(req):
+        return httpx.Response(200, json={"retCode": 0, "result": {"list": [acct]}})
+
+    b = BybitLive("K", "S", client=httpx.Client(transport=httpx.MockTransport(handler)))
+    assert b.available() == 719.0                               # 12-23 DIA: '' had read as $0
+    acct["totalAvailableBalance"] = "650"
+    assert b.available() == 650.0
+
+
+def test_zero_or_failed_free_margin_read_is_logged_not_sized_to_zero():
+    c = Clock()
+    by = FakeVenue("bybit", equity=1000)
+    by.available = lambda: 0.0
+    lb, s = live(c, {"bybit": by}, live_max_trade_usd=0)
+    c.t += 10
+    paper(s, 1, "DIA", c.t, {"bybit": {"symbol": "DIAUSDT"}})
+    lb.sync()
+    assert by.opens == [("DIAUSDT", 100.0, "sb1o")]
+    ev = s.q("SELECT data FROM events WHERE kind='live_error'")
+    assert ev and "free_margin" in ev[0]["data"]
+
+    def boom():
+        raise LiveError("timeout")
+    by.available = boom
+    paper(s, 2, "EEE", c.t, {"bybit": {"symbol": "EEEUSDT"}})
+    lb.sync()
+    assert by.opens[-1][0] == "EEEUSDT" and "unread" in lb.rows()[-1]["note"]
+
+
 def test_floor_step():
     assert floor_step(12.3456, 0.01) == 12.34 and floor_step(7, 1) == 7 and floor_step(0.3, 0.1) == 0.3
 
@@ -455,3 +488,15 @@ def test_venues_from_env_builds_the_old_bybit_account():
     v = venues_from_env({"BYBIT_API_KEY": "a", "BYBIT_API_SECRET": "b", "BYBIT_OLD_API_KEY": "c",
                          "BYBIT_OLD_API_SECRET": "d"})
     assert set(v) == {"bybit", "bybit_old"} and v["bybit_old"].name == "bybit_old"
+
+
+def test_live_test_prints_real_sizing_and_never_leaves_short_open():
+    c = Clock()
+    by = FakeVenue("bybit", equity=1000)
+    by.available = lambda: 698.0
+    lb, s = live(c, {"bybit": by}, live_max_trade_usd=0)
+    out = lb.test_trade("bybit", "DOGEUSDT", 6.0)
+    assert out["next_short_usd"] == 100.0 and not out["would_skip"]
+    assert out["left_open_qty"] == 0 and lb.rows() == []
+    by.available = lambda: 0.0
+    assert lb.test_trade("bybit", "DOGEUSDT", 6.0)["next_short_usd"] == 100.0

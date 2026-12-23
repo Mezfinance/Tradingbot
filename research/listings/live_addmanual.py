@@ -10,6 +10,7 @@ ap.add_argument("paper_id", type=int); ap.add_argument("venue"); ap.add_argument
 ap.add_argument("qty", type=float); ap.add_argument("px", type=float)
 ap.add_argument("--fee-pct", type=float, default=0.055); ap.add_argument("--ts", type=float)
 ap.add_argument("--db", default="/data/shortbook.db"); ap.add_argument("--apply", action="store_true")
+ap.add_argument("--replace-skipped", action="store_true", help="replace a live row whose status is skipped (bot never opened it)")
 a = ap.parse_args()
 db = sqlite3.connect(a.db, timeout=30); db.row_factory = sqlite3.Row
 p = db.execute("SELECT * FROM positions WHERE id=?", (a.paper_id,)).fetchone()
@@ -18,15 +19,19 @@ if not p or p["status"] != "open":
 if not a.symbol.upper().startswith(p["base"].upper()):
     raise SystemExit(f"STOP: symbol {a.symbol} doesn't match paper base {p['base']}")
 r = db.execute("SELECT * FROM live_positions WHERE paper_id=?", (a.paper_id,)).fetchone()
-if r:
+if r and a.replace_skipped and r["status"] == "skipped":
+    print("will replace skipped live row:", dict(r))
+elif r:
     raise SystemExit(f"STOP: live row already exists for paper #{a.paper_id}: {dict(r)}")
 usd = a.qty * a.px
 row = dict(paper_id=a.paper_id, base=p["base"], venue=a.venue, symbol=a.symbol, status="open", usd=usd,
            qty=a.qty, units=a.qty, entry_px=a.px, entry_fee=usd * a.fee_pct / 100, entry_ts=a.ts or time.time(),
-           due_ts=p["due_ts"], link_open=f"sb{a.paper_id}manual", note="opened by hand (bot was halted)")
+           due_ts=p["due_ts"], link_open=f"sb{a.paper_id}manual", note="opened by hand (bot skipped: free-margin read bug)" if r else "opened by hand (bot was halted)")
 print("row:", row)
 if not a.apply:
     raise SystemExit("DRY RUN: add --apply to write")
+if r:
+    db.execute("DELETE FROM live_positions WHERE id=? AND status='skipped'", (r["id"],))
 db.execute(f"INSERT INTO live_positions ({','.join(row)}) VALUES ({','.join('?' * len(row))})", list(row.values()))
 db.execute("INSERT INTO events (ts, kind, data) VALUES (?, 'live_open_manual', ?)",
            (time.time(), '{"base": "%s", "venue": "%s", "px": %s, "units": %s}' % (p["base"], a.venue, a.px, a.qty)))
