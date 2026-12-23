@@ -4,6 +4,10 @@ Full dated status history of this repo, moved verbatim out of CLAUDE.md on 2026-
 
 
 
+## 2026-12-23 ~12:00 UTC: top1 results + live-vs-backtest top1 gap check (box top1check.py)
+
+top1bt (reachable, rts <= 0.35, top10 < 0.5, hold 120, SL 30 from +2 s): cap 3 n61 +11.7%, no top1 cut beats the best-of-cuts control (28%); cap 4 19%; cap 6 n110 skip top1 >= 0.10 kept +18.0% vs +13.8% (+12.2 SOL, both halves, per-cut p 0.01, best-of 1%; skipped n13 -16.9%). The base set never exceeds top1 ~0.20 at any cap. top1live: 34 landed ride trades with top1; 63 triggers with top1 >= 0.25 and top10 < 0.5 (20 fired, 5 landed; top1 ~= top10 on 4: 8eEgUmv9 0.391/0.397, HSfDFzkv 0.322/0.326, 23mu9EN6 0.385/0.406, 9eYDyech 0.370/0.376; D5foSgtU 0.413/0.499 rts 0). Same parser and holders maths in both, so the suspect is the sniper's input: grad_rts pages chunks in parallel and requeues chunks on retry under a new generation while an older-generation page of the same chunk can still be in flight; that page then pushes its next page with the CURRENT generation, so the chunk is read twice from there on (every tx in it counted twice, which inflates the wallets in that slot range). A restart between a page's add and its checkpoint save would do the same for one page. Unconfirmed. `deploy/box-patches/top1check.py` (md5 2e0de5a2) checks it: Part A free conservation test on the sniper's own checkpoints (sum of all wallets' net tokens vs 793.1M sold), Part B paid refetch with the study's fetch (--refetch estimate, --go). No gate built; grad_arm / grad_rts untouched (sniper thread owns them).
+
 ## 2026-12-23 ~11:50 UTC: top1 holder rule check (gradfilter top1 + box gradtop1.py)
 
 Jerome (11:41 UTC): a coin with top1 49% / top10 50% sat just under the ride's top10 < 0.5 cut; 'check the backtest and live trades for a top1 rule'.
