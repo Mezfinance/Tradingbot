@@ -76,7 +76,9 @@ def test_parallel_send_and_warm():
 
 def test_sender_url_env(monkeypatch):
     monkeypatch.delenv("GRAD_SENDER_URL", raising=False)
-    assert ga.sender_url_from_env() == "http://fra-sender.helius-rpc.com/fast?swqos_only=true"
+    monkeypatch.delenv("HELIUS_MAIN_KEY", raising=False)
+    monkeypatch.delenv("HELIUS_API_KEY", raising=False)
+    assert ga.sender_url_from_env() == "http://fra-sender.helius-rpc.com/fast?swqos_only=true"   # no key: regional
     monkeypatch.setenv("GRAD_SENDER_URL", "ams")
     assert ga.sender_url_from_env() == "http://ams-sender.helius-rpc.com/fast?swqos_only=true"
     monkeypatch.setenv("GRAD_SENDER_URL", "off")

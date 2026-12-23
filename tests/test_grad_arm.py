@@ -1,5 +1,6 @@
 import base64
 import json
+import threading
 import time
 import types
 
@@ -1741,3 +1742,220 @@ def test_crew_paper_refuses_like_the_real_order(tmp_path, monkeypatch):
     r = _rows(tmp_path, "garm_crew_paper", wait=0.05)[-1]
     assert r["paper_refused"].startswith("failed migrate") and r.get("paper_pct") is None
     assert r["would_pct"] is not None
+
+
+# -- 12-23 fast curve sell-back + crew late / old-pool refusals ----------------------------------------------------
+def test_bail_timing_pure():
+    b = ga.bail_timing({"slot": 100, "seen": 10.0}, {"t_first_send": 10.012, "t_landed_seen": 10.5,
+                                                    "send_slot_real": 101, "sell_slot": 102}, 10.0, True)
+    assert b["ms_seen_to_send"] == 12.0 and b["ms_seen_to_sell_seen"] == 500.0
+    assert b["slots_land_to_send"] == 1 and b["slots_land_to_sell"] == 2 and b["fast"]
+    assert "slots_land_to_sell" not in ga.bail_timing(None, {}, 1.0, False)
+
+
+def test_ride_fast_read_waits_for_landing_slot(tmp_path, monkeypatch):
+    """One getMultipleAccounts at minContextSlot = our landing slot; a node not there yet errors -> retry."""
+    p, http, routes, mint, bal = _ride_armed(tmp_path, monkeypatch)
+    curve = ga.curve_of(mint)
+    calls = []
+
+    def rpc(m, params, *a, **k):
+        calls.append(params[1].get("minContextSlot"))
+        if len(calls) < 3:
+            raise RuntimeError("getMultipleAccounts: Minimum context slot has not been reached")
+        tok = bytearray(165)
+        tok[64:72] = (7_000_000).to_bytes(8, "little")
+        import base64 as b64
+        return {"context": {"slot": 10}, "value": [
+            {"data": [b64.b64encode(_curve_raw(10 ** 11, 84 * 10 ** 9)).decode(), "base64"]},
+            {"data": [b64.b64encode(bytes(tok)).decode(), "base64"], "lamports": 2_039_280}]}
+    p.rpc = rpc
+    p.sleep = lambda s: None
+    f = p._ride_fast_read({"curve": curve}, "TOK", 10)
+    assert calls == [10, 10, 10] and f["reads"] == 3 and f["tokens"] == 7_000_000 and f["rent"] == 2_039_280
+    assert f["complete"] is False and f["slot"] == 10
+    p.rpc = lambda *a, **k: (_ for _ in ()).throw(RuntimeError("down"))
+    p.ride_fast_read_s = 0.0
+    assert p._ride_fast_read({"curve": curve}, "TOK", 10)["timeout"]
+
+
+def test_ride_fast_bail_sells_from_the_landing_read(tmp_path, monkeypatch):
+    """Jerome 12-23: buy landed, curve still open -> curve sell at once from the read at our landing slot: no
+    cost read, no curve re-reads, the bag read is passed into the first sell; timing logged."""
+    p, http, routes, mint, bal = _ride_armed(tmp_path, monkeypatch)
+    p.pump_g["buyback_recipients"] = [str(Keypair().pubkey()) for _ in range(8)]
+    p._ride_fast_read = lambda info, tok, slot: {"slot": slot, "complete": False, "rq": 80 * 10 ** 9,
+                                                 "rt": 5 * 10 ** 12, "tokens": 7_000_000, "rent": 2_039_280,
+                                                 "reads": 1, "ms": 30.0, "fast": True}
+    p._ride_curve_after = lambda *a, **k: (_ for _ in ()).throw(AssertionError("no re-read before the sell"))
+    cost_reads = []
+    p._ride_cost = lambda *a, **k: cost_reads.append(1)
+    p._crew_tx_delta = lambda sig, wait_s=None: -800_000_000
+    p.shred_slot_hi = 11
+    p.handle({"slot": 9, "curve": ga.curve_of(mint), "raw": _curve_raw(10 ** 11, 84 * 10 ** 9)}, None)
+    t = _rows(tmp_path, "garm_trade")[-1]
+    assert t["exit"] == "curve_not_complete" and t["sell"]["sold_by"] == "curve_sell", t.get("error")
+    assert t["sell"]["tries"][0]["qty"] == 7_000_000 and t["curve_after_buy"]["fast"]
+    assert t["bail"]["fast"] and t["bail"]["land_slot"] == 10 and t["bail"]["send_slot"] == 11
+    assert t["bail"]["sell_slot"] == 12 and t["bail"]["slots_land_to_sell"] == 2 and "ms_seen_to_send" in t["bail"]
+    assert t["cost_lam"] == 800_000_000 - 2_039_280 and not cost_reads
+
+
+def test_ride_fast_read_complete_rides_on(tmp_path, monkeypatch):
+    """Our buy completed the curve (read at our landing slot) -> no curve sell, normal ride."""
+    p, http, routes, mint, bal = _ride_armed(tmp_path, monkeypatch)
+    p._ride_fast_read = lambda info, tok, slot: {"slot": slot, "complete": True, "rq": 85 * 10 ** 9, "rt": 0,
+                                                 "tokens": 7_000_000, "reads": 1, "fast": True}
+    curve = ga.curve_of(mint)
+    p.migs[curve] = {"t": 0.0, "slot": 11, "pos": 3, "payer": "B", "ms": 5, "by": "shred"}
+    p.handle({"slot": 9, "curve": curve, "raw": _curve_raw(10 ** 11, 84 * 10 ** 9)}, None)
+    t = _rows(tmp_path, "garm_trade")[-1]
+    assert t["exit"] == "bot_migrated" and not t["sell"]["on_curve"] and "bail" not in t, t.get("error")
+
+
+def test_curve_sell_stops_when_curve_completes_meanwhile(tmp_path, monkeypatch):
+    """Curve sells fail once someone completes the curve: stop resending, then ride on (bag never unmanaged)."""
+    p, http, routes, mint, bal = _ride_armed(tmp_path, monkeypatch, sell_ok_after=10 ** 9)
+    p.pump_g["buyback_recipients"] = [str(Keypair().pubkey()) for _ in range(8)]
+    slot = {"n": 0}
+
+    def slot_now():
+        slot["n"] += 1
+        return slot["n"]
+    p.slot_now = slot_now
+    seen = {"n": 0}
+
+    def curve_seen(c):
+        seen["n"] += 1
+        return {"slot": 20, "complete": seen["n"] >= 2, "rq": 85 * 10 ** 9, "rt": 0}
+    p.curve_seen = curve_seen
+    p.ride_sell_max_s = 5.0
+    p._lanes = lambda: []
+    n = {"i": 0}
+
+    def sell_tx(info, qty, micro, jr, i, on_curve=False):
+        n["i"] += 1
+        return "raw%d" % n["i"], "sig%d" % n["i"]
+    p._ride_sell_tx = sell_tx
+    p.sleep = lambda s: None
+    out = p._ride_sell({"acc": {"pool": "P"}, "curve": "C", "mint": mint}, "TOK", on_curve=True, qty0=7_000_000)
+    assert out["curve_completed_during_sell"] and out["tries"][0]["qty"] == 7_000_000
+    assert len(out["tries"]) <= 3 and out.get("sell_sig") is None
+
+
+def test_crew_resend_stops_at_lag_and_late_fill_sold_at_once(tmp_path, monkeypatch):
+    """12-23: crew buy resends stop once the shred slot passes migration + GRAD_CREW_MAX_LAG_SLOTS; a buy that
+    still lands later is logged LATE FILL and sold at once (no 300 s hold)."""
+    p, http, routes, mint, curve, info = _crew_setup(tmp_path, monkeypatch, fire=True, confirm="1")
+    p.crew_fire, p.crew_max_lag = True, 2
+    p.start_bal = p._last_bal = 10 * 10 ** 9
+    bal = {"tok": 5_000_000}
+    sends = []
+    real_bs = p._ride_buy_send
+
+    def bs(v, done, stop, until_slot=None):
+        sends.append(until_slot)
+        return real_bs(v, done, stop, until_slot=until_slot)
+    p._ride_buy_send = bs
+    p._await_land = lambda variants, poll=0.05: {"route": "fanout", "sig": variants[0]["sig"], "slot": 55,
+                                                 "err": None, "seen": 0.0}
+    p._token_balance = lambda acct: bal["tok"]
+    p.latest_blockhash = lambda: str(Keypair().pubkey())
+    p._close_token = lambda acct, prog: {"sig": "close"}
+
+    def statuses(sigs):
+        bal["tok"] = 0
+        return [{"slot": 56, "err": None}] + [None] * (len(sigs) - 1)
+    p._statuses = statuses
+    p.crew_hold_s = 300.0
+    slept = []
+    p.sleep = lambda s: slept.append(s)
+    p._crew_tx_delta = lambda sig, wait_s=None: -502_000_000
+    p._rent_of = lambda acct: 2_039_280
+    _crew_bundle(p, curve, mint, info["acc"]["pool"])
+    for _ in range(300):
+        if _rows(tmp_path, "garm_trade"):
+            break
+        time.sleep(0.01)
+    t = _rows(tmp_path, "garm_trade")[-1]
+    assert sends == [52] and t["resend_until_slot"] == 52, t.get("error")
+    assert t["late_fill"] and t["exit"] == "late_fill" and 300.0 not in slept
+    assert t["land_slots_after_mig"] == 5 and t["fill_pool_in_sol"] == 1.0 and "fill_vs_lag0_pct" in t
+
+
+def test_crew_buy_resend_loop_honours_until_slot(tmp_path, monkeypatch):
+    p, http, routes, mint, curve, info = _crew_setup(tmp_path, monkeypatch)
+    sent = []
+
+    class L:
+        def send(self, raw, done=None):
+            sent.append(raw)
+    p._send_lanes = [L()]
+    p._tpu = None
+    p.shred_slot_hi = 60
+    stop = threading.Event()
+    p._ride_buy_send({"raw": "R"}, None, stop, until_slot=52)
+    time.sleep(0.3)
+    assert len(sent) == 1           # first send only: the slot is already past 52
+    sent.clear()
+    p.shred_slot_hi = 50
+    p._ride_buy_send({"raw": "R"}, None, stop, until_slot=52)
+    time.sleep(0.2)
+    stop.set()
+    assert len(sent) > 1
+
+
+def test_crew_refuses_older_pool(tmp_path, monkeypatch):
+    p, http, routes, mint, curve, info = _crew_setup(tmp_path, monkeypatch, fire=True, confirm="1")
+    p.crew_fire, p.crew_shred_fire = True, True
+    p._crew_pool_age = lambda pool, slot, out: out.update({"slot": slot - 5, "exists": True, "older": True})
+    started = []
+    p._trade_crew = lambda *a: started.append(1)
+    _crew_bundle(p, curve, mint, info["acc"]["pool"])
+    r = [x for x in _rows(tmp_path, "garm_crew") if x["curve"] == curve][-1]
+    assert r["skip"].startswith("pool older than this migration") and not started
+    # the pool-age rule itself
+    out = {}
+    p.rpc = lambda m, params, *a, **k: {"context": {"slot": 49}, "value": {"lamports": 1}}
+    ga.Arm._crew_pool_age(p, "P", 50, out)
+    assert out["older"]
+    out = {}
+    p.rpc = lambda m, params, *a, **k: {"context": {"slot": 50}, "value": {"lamports": 1}}
+    ga.Arm._crew_pool_age(p, "P", 50, out)
+    assert not out["older"]
+
+
+def test_sender_url_default_is_global_with_key(monkeypatch):
+    monkeypatch.delenv("GRAD_SENDER_URL", raising=False)
+    monkeypatch.setenv("HELIUS_MAIN_KEY", "K1")
+    assert ga.sender_url_from_env() == "https://beta.helius-rpc.com/fast?api-key=K1&swqos_only=true"
+    monkeypatch.setenv("GRAD_SENDER_URL", "fra")
+    assert ga.sender_url_from_env().startswith("http://fra-sender.helius-rpc.com/fast")
+    monkeypatch.setenv("GRAD_SENDER_URL", "off")
+    assert ga.sender_url_from_env() is None
+
+
+def test_lane_logs_status_and_body_on_non_json():
+    ln = ga.Lane.__new__(ga.Lane)
+    ln.name, ln.poster, ln.clock, ln.sends, ln.path = "sender", None, time.time, 0, "/fast"
+    ln._req = lambda m, path, body=None: (429, b"Too Many Requests")
+    out = []
+    ln._post("AAAA", out.append, time.time())
+    assert out[0]["http"] == 429 and out[0]["body"] == "Too Many Requests" and "non-JSON" in out[0]["error"]
+    ln._req = lambda m, path, body=None: (200, b'{"jsonrpc":"2.0","result":"SIG","id":1}')
+    out = []
+    ln._post("AAAA", out.append, time.time())
+    assert out[0]["sig"] == "SIG" and out[0]["error"] is None
+
+
+def test_sender_lane_resends_at_most_4_per_s():
+    ln = ga.Lane("sender", "http://x.invalid/fast", 0, poster=lambda u, p: {"result": "S"})
+    t = {"v": 100.0}
+    ln.clock = lambda: t["v"]
+    got = []
+    ln.poster = lambda u, p: got.append(1) or {"result": "S"}
+    ln.send("A", lambda o: None)               # first send always
+    for i in range(10):
+        t["v"] += 0.05
+        ln.send("A")
+    assert len(got) == 1 + 2 and ln.dropped == 8

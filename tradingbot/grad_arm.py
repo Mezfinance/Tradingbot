@@ -160,6 +160,8 @@ RIDE_TRAIL_PCT = 0.0
 RIDE_SL_DELAY_S = 0.0   # 12-19 Jerome (gradfilter sldelay D 2 s): SL checked only from this many s into the hold
 RIDE_TP_POLL_S = 0.15
 RIDE_BAG_WAIT_S = 6.0      # 12-18 H7Y2: our buy landed but the first balance read said 0 (node behind) -> bag never sold
+RIDE_FAST_READ_S = 1.5        # 12-23 bail: one curve + bag read at minContextSlot = our landing slot, retried this long
+RIDE_FAST_READ_STEP_S = 0.03  # retry step while the node has not processed our landing slot yet
 RIDE_SELL_MAX_S = 20.0         # fan-out sell: resend 50 ms, fresh tx + Jito each new slot at 2x fee (cap 8x)
 RIDE_CRANK_MAX_S = 30.0        # self-crank bundle resent each slot for this long, then plain fan-out sells
 RIDE_JITO_GAP_S = 1.0          # Jito default rate limit ~1 req/s per IP
@@ -187,6 +189,8 @@ CREW_SETTLE_WAIT_S = 20.0                       # ride P&L waits this long for c
 CREW_TX_WAIT_S = 20.0                           # crew ledger: getTransaction polled this long per landed tx
 CREW_SLOTS_KEPT = 6                            # slots of forwarded curve buys kept for the crew check
 RIDE_SENDER_TIP = 5_000        # lamports, Helius Sender swqos_only minimum
+CREW_LATE_WATCH_S = 90.0       # 12-23 crew buy never seen landing: watch its status this long (blockhash life ~150 slots)
+CREW_POOL_AGE_WAIT_S = 0.08    # 12-23 shred-fire crew: wait at most this long (after signing) for the pool-age read
 RIDE_BUY_RESEND_S = 3.0        # ride curve buy resent to staked + Sender every 50 ms until it lands or this long
 # 12-21 Jerome (crewlat1: we sign ~2 ms after the migration shred but land ~145-545 ms later; bots ~90 ms ahead):
 # the buy went to staked, waited for its reply (~30 ms), only then to Sender; and the send thread's keep-alive
@@ -199,6 +203,7 @@ SENDER_REGIONS = {"fra": "fra-sender", "ams": "ams-sender", "lon": "lon-sender",
                   "slc": "slc-sender", "sg": "sg-sender", "tyo": "tyo-sender"}
 WARM_STAKED_S = 15.0
 WARM_SENDER_S = 4.0
+SENDER_RESEND_GAP_S = 0.25     # 12-23: Helius Sender default limit 5 sendTransaction/s per project
 _LANES_LOCK = threading.Lock()
 
 
@@ -221,6 +226,8 @@ class Lane:
         self.warms = self.warm_errs = self.sends = self.dropped = 0
         self.last_warm_ms = None
         self.poster = poster
+        self.min_gap_s = SENDER_RESEND_GAP_S if name == "sender" else 0.0
+        self.last_resend = 0.0
         if poster is None:
             threading.Thread(target=self._run, daemon=True, name="lane-" + name).start()
 
@@ -258,11 +265,16 @@ class Lane:
             self.warm_errs += 1
 
     def send(self, raw, done=None):
+        if done is None:
+            if self.min_gap_s and self.clock() - self.last_resend < self.min_gap_s:
+                self.dropped += 1   # 12-23: Sender starts at 5 sendTransaction/s per project: resend <= 4/s
+                return
+            if self.poster is None and self.q.qsize() > 0:
+                self.dropped += 1
+                return
+            self.last_resend = self.clock()
         if self.poster is not None:
             return self._post(raw, done, self.clock())
-        if done is None and self.q.qsize() > 0:
-            self.dropped += 1
-            return
         self.q.put((raw, done, self.clock()))
 
     def _post(self, raw, done, t_put):
@@ -274,8 +286,16 @@ class Lane:
             if self.poster is not None:
                 res = self.poster(self.url, json.loads(body))
             else:
-                _, data = self._req("POST", self.path, body.encode())
-                res = json.loads(data) if data else {}
+                status, data = self._req("POST", self.path, body.encode())
+                out["http"] = status
+                try:
+                    res = json.loads(data) if data else {}
+                except ValueError:
+                    # 12-23: Sender answered with a non-JSON body: keep the status and the text
+                    out["body"] = (data or b"")[:200].decode("utf-8", "replace")
+                    raise ValueError("HTTP %s non-JSON body: %s" % (status, out["body"][:120]))
+                if status != 200 and not (res or {}).get("error"):
+                    res = dict(res or {}, error="HTTP %s" % status)
             err = (res or {}).get("error")
             out.update({"sig": (res or {}).get("result"),
                         "error": err.get("message") if isinstance(err, dict) else err})
@@ -299,9 +319,13 @@ class Lane:
 
 
 def sender_url_from_env():
+    """12-23: default back to the global Sender endpoint with our key (beta.helius-rpc.com/fast, the URL that
+    worked 12-17..12-21); every send to the regional http://fra-sender.../fast since 12-22 came back as a non-JSON
+    body. GRAD_SENDER_URL fra / ams / ... = regional, 'beta' = global, a full URL as given, off = no Sender."""
     v = os.environ.get("GRAD_SENDER_URL", "").strip()
-    if not v:
-        return SENDER_URL_DEFAULT
+    if not v or v.lower() == "beta":
+        k = os.environ.get("HELIUS_MAIN_KEY") or os.environ.get("HELIUS_API_KEY")
+        return ("https://beta.helius-rpc.com/fast?api-key=%s&swqos_only=true" % k) if k else SENDER_URL_DEFAULT
     if v.lower() in ("off", "0", "none"):
         return None
     if v in SENDER_REGIONS:
@@ -334,6 +358,24 @@ def curve_of(mint):
 def token_amount(raw):
     """SPL / Token-2022 token account amount (u64 at 64)."""
     return int.from_bytes(raw[64:72], "little") if raw and len(raw) >= 72 else None
+
+
+def bail_timing(landed, sell, t_land, fast):
+    """12-23 curve_not_complete bail timing (pure): ms from our buy's landing seen to the first sell sent and to the
+    sell seen landed, and the same in slots (landing slot -> sell sent slot / sell landed slot)."""
+    landed, sell = landed or {}, sell or {}
+    seen = landed.get("seen") or t_land
+    out = {"fast": bool(fast), "land_slot": landed.get("slot"), "send_slot": sell.get("send_slot_real"),
+           "sell_slot": sell.get("sell_slot")}
+    if sell.get("t_first_send") is not None and seen is not None:
+        out["ms_seen_to_send"] = round((sell["t_first_send"] - seen) * 1000, 1)
+    if sell.get("t_landed_seen") is not None and seen is not None:
+        out["ms_seen_to_sell_seen"] = round((sell["t_landed_seen"] - seen) * 1000, 1)
+    if out["land_slot"] and out["sell_slot"]:
+        out["slots_land_to_sell"] = out["sell_slot"] - out["land_slot"]
+    if out["land_slot"] and out["send_slot"]:
+        out["slots_land_to_send"] = out["send_slot"] - out["land_slot"]
+    return out
 
 
 def decide(c, fired, modes, complete_max_sol, curve, min_curve_sol=0.0):
@@ -774,6 +816,7 @@ class Arm(gp.GradProbe):
         self.ride_trail_pct = RIDE_TRAIL_PCT
         self.shred_slot_hi = 0           # 12-19 highest slot in any forwarded shred message (measures RPC read lag)
         self.ride_bag_wait_s = RIDE_BAG_WAIT_S
+        self.bag_left_wait_s = 8.0       # GRAD_BAG_LEFT_WAIT_S (12-23): re-read a bag left after the sell loop
         self.ride_min_sol = RIDE_MIN_SOL
         self.ride_fire = True            # 12-21 GRAD_RIDE_FIRE=0: ride triggers logged + skipped, tester stays armed
         self.ride_headroom_pct = 0.0     # GRAD_RIDE_HEADROOM_PCT (env default RIDE_HEADROOM_PCT)
@@ -789,6 +832,8 @@ class Arm(gp.GradProbe):
         self.slot_pred: dict[str, tuple] = {}    # curve -> (shred slot, curve predicted after that slot's buys)
         self.seen_sol = 2.0              # GRAD_SHRED_SEEN_SOL: log every shred buy / touch at <= cap + this SOL left
         self.ride_open_wait_s = 0.0      # GRAD_RIDE_OPEN_WAIT_S: our buy left the curve open -> wait for completion
+        self.ride_fast_bail = 1          # GRAD_RIDE_FAST_BAIL (12-23): decide + sell back from one read at our landing slot
+        self.ride_fast_read_s = RIDE_FAST_READ_S
         self.rts = None                  # 12-19 grad_rts.Tracker (ride mode): live round_trip_share per curve
         self.ride_max_rts = 0.0          # GRAD_RIDE_MAX_RTS: 0 = log only; > 0 = skip ride fires with rts above it
         self.rts_start_sol = 99.0         # GRAD_RTS_START_SOL: history load starts at <= this many SOL left
@@ -2264,10 +2309,11 @@ class Arm(gp.GradProbe):
             self.busy.release()
 
     # -- ride (armed) -------------------------------------------------------------------------------------------
-    def _ride_buy_send(self, v, done, stop):
+    def _ride_buy_send(self, v, done, stop, until_slot=None):
         """Curve / pool buy to staked RPC + Sender (no Jito: Jerome 12-17), queued on every route's lane AT ONCE
         (12-21: was staked, wait for its reply, then Sender), resent every 50 ms until it lands or
-        RIDE_BUY_RESEND_S. done() gets each route's first reply (route, ms = HTTP round trip, q_ms = queue wait)."""
+        RIDE_BUY_RESEND_S. done() gets each route's first reply (route, ms = HTTP round trip, q_ms = queue wait).
+        until_slot (12-23 crew): no resend on any route once the shred feed's slot passes it."""
         lanes = self._lanes()
         tpu = getattr(self, "_tpu", None)
         if tpu is not None:                 # 12-22 Jerome: direct QUIC to the current + next leader, first of all
@@ -2287,6 +2333,8 @@ class Arm(gp.GradProbe):
             while not stop.is_set() and self.clock() - t0 < RIDE_BUY_RESEND_S:
                 self.sleep(0.05)
                 n += 1
+                if until_slot and (getattr(self, "shred_slot_hi", 0) or 0) > until_slot:
+                    return
                 if tpu is not None and n % 2 == 0:     # leaders roll every 4 slots: resend there every 100 ms
                     try:
                         tpu.send(v["raw"])
@@ -2347,7 +2395,7 @@ class Arm(gp.GradProbe):
             return None
         return next(((t, s) for t, s in zip(tries, ss) if s and not s.get("err")), None)
 
-    def _ride_sell(self, info, tok_acct, self_crank=False, on_curve=False):
+    def _ride_sell(self, info, tok_acct, self_crank=False, on_curve=False, qty0=None):
         """Sell the whole bag. self_crank: ONE Jito bundle [MigrateV2 tx, sell tx + tips] rebuilt each new slot (the
         sell can't go out alone before the pool exists: a failed landing of that signature would kill the bundle),
         until it lands or the pool shows up (a bot migrated meanwhile) or GRAD_RIDE_CRANK_MAX_S. Then the fan-out:
@@ -2393,8 +2441,10 @@ class Arm(gp.GradProbe):
         t0, last_slot, cur = self.clock(), None, None
         while self.clock() - t0 < self.ride_sell_max_s:
             slot = self.slot_now()
+            fresh = False
             if cur is None or (slot is not None and slot != last_slot and self.clock() - cur["t"] >= gp.SLOT_S * 0.75):
-                qty = self._token_balance(tok_acct)
+                # 12-23: the bail passes the bag it just read at our landing slot (no extra read before the first sell)
+                qty = qty0 if (cur is None and qty0) else self._token_balance(tok_acct)
                 if not qty:
                     if cur is None:
                         self.sleep(0.1)
@@ -2405,7 +2455,9 @@ class Arm(gp.GradProbe):
                 raw, sig = self._ride_sell_tx(info, qty, micro, jr, n, on_curve=on_curve)
                 n += 1
                 cur = {"raw": raw, "sig": sig, "t": self.clock()}
-                out["tries"].append({"sig": sig, "qty": qty, "micro": micro, "slot": slot, "route": "fanout"})
+                out["tries"].append({"sig": sig, "qty": qty, "micro": micro, "slot": slot, "route": "fanout",
+                                     "t": round(self.clock(), 3)})
+                fresh = True
                 if jr and self.clock() - out.get("_jito_t", -9.0) >= RIDE_JITO_GAP_S:
                     jr.send(raw, None)
                     out["_jito_t"] = self.clock()
@@ -2413,13 +2465,26 @@ class Arm(gp.GradProbe):
                 mult, last_slot = min(mult * 2, 8), slot
             for ln in self._lanes():       # 12-21: all routes at once on their warm lanes
                 ln.send(cur["raw"])
+            if "t_first_send" not in out:
+                # real chain slot from the shred feed (slot_now() is the 0.4 s pseudo clock)
+                out["t_first_send"] = round(self.clock(), 3)
+                out["send_slot_real"] = getattr(self, "shred_slot_hi", 0) or None
             self.sleep(0.05)
             hit = self._ride_landed(out["tries"])
             if hit:
                 out.update({"sell_sig": hit[0]["sig"], "sell_slot": hit[1].get("slot"),
-                            "sold_by": "curve_sell" if on_curve else "fanout"})
+                            "sold_by": "curve_sell" if on_curve else "fanout", "t_landed_seen": round(self.clock(), 3)})
                 out.pop("_jito_t", None)
                 return out
+            if on_curve and fresh and len(out["tries"]) > 1:
+                # 12-23: the curve completed while our curve sell was in flight -> every curve sell fails (fee only):
+                # stop resending, the caller rides on with the usual exits
+                try:
+                    if self.curve_seen(info["curve"]).get("complete"):
+                        out["curve_completed_during_sell"] = True
+                        break
+                except Exception:  # noqa: BLE001
+                    pass
         if out["tries"]:
             # 12-17 Jerome's DHXQW3xD bail: the loop stops as soon as the balance reads 0, which can be before the
             # status of the landed sell is visible ('sold None' with the bag gone): look once more before giving up
@@ -2436,6 +2501,47 @@ class Arm(gp.GradProbe):
         out.setdefault("sell_slot", None)
         out.pop("_jito_t", None)
         return out
+
+    def _bag_left_check(self, info, rec, tok_acct, tag):
+        """12-23 Jerome's 7B3xKjBM: 'BAG LEFT 5.5e12 tokens' was logged and the bag was gone a few minutes later (a
+        sell sent before the loop gave up landed late), and '0 tokens unsold' lines came from two separate reads.
+        Now: one read; if tokens are left, re-read for GRAD_BAG_LEFT_WAIT_S (a late landing of any sell try is
+        booked in rec['late_sell'] and the trade settles after it, so its proceeds count); still left -> one more
+        full sell (pool if the curve is complete, else the curve), then 'BAG LEFT' only with a real balance."""
+        m8 = (info.get("mint") or "")[:8]
+        left = self._token_balance(tok_acct)
+        if not left:
+            return 0
+        tries = list(((rec.get("sell") or {}).get("tries")) or [])
+        t0, n = self.clock(), 1
+        while left and self.clock() - t0 < self.bag_left_wait_s:
+            self.sleep(0.5)
+            left = self._token_balance(tok_acct)
+            n += 1
+        if not left:
+            hit = self._ride_landed(tries) if tries else None
+            rec["late_sell"] = {"sell_sig": hit[0]["sig"] if hit else None, "sell_slot": hit[1].get("slot") if hit
+                                else None, "after_s": round(self.clock() - t0, 2), "reads": n}
+            self.log("[garm] %s %s a sell landed late (bag gone after %.1f s): booked in this trade" % (
+                tag, m8, rec["late_sell"]["after_s"]))
+            return 0
+        try:
+            on_curve = not self.curve_seen(info["curve"]).get("complete")
+        except Exception:  # noqa: BLE001
+            on_curve = False
+        self.log("[garm] %s %s %s tokens still held after %.0f s: selling again (%s)" % (
+            tag, m8, left, self.bag_left_wait_s, "curve" if on_curve else "pool"))
+        rec["sell_retry"] = self._ride_sell(info, tok_acct, on_curve=on_curve)
+        left = self._token_balance(tok_acct)
+        t1 = self.clock()
+        while left and self.clock() - t1 < 3.0:
+            self.sleep(0.5)
+            left = self._token_balance(tok_acct)
+        if left:
+            rec["bag_left"] = left
+            self.log("[garm] %s BAG LEFT %s: %s tokens unsold after a second sell (grad_arm.py sellbag %s)" % (
+                tag, m8, left, info.get("mint")))
+        return left
 
     def _ride_bag_landed(self, tok_acct, landed, rec):
         """12-18 Jerome's H7Y2KbTN: the buy landed (status seen) but ONE balance read right after said 0 (the RPC node
@@ -2490,7 +2596,17 @@ class Arm(gp.GradProbe):
                             "landed_slot": landed["slot"], "landed_err": landed["err"]})
             else:
                 rec["landed"] = None
-            tokens = self._ride_bag_landed(tok_acct, landed, rec)
+            fast = None
+            if (self.ride_fast_bail and self.ride_open_wait_s <= 0 and landed is not None and not landed.get("err")
+                    and landed.get("slot")):
+                fast = self._ride_fast_read(info, tok_acct, landed["slot"])
+                rec["fast_read"] = {k: fast.get(k) for k in ("slot", "complete", "rt", "tokens", "reads", "ms",
+                                                              "error", "timeout") if fast.get(k) is not None}
+            fast_bail = bool(fast and fast.get("complete") is False and fast.get("tokens"))
+            if fast_bail:
+                tokens = fast["tokens"]
+            else:
+                tokens = self._ride_bag_landed(tok_acct, landed, rec)
             rec["tokens"] = tokens
             if not tokens:
                 # 12-17 Jerome's live run: ride trades that land with no bag (e.g. 6002: the shred buy we predicted
@@ -2515,8 +2631,12 @@ class Arm(gp.GradProbe):
                     return
             if tokens:
                 t_land = self.clock()
-                rec["cost_lam"] = self._ride_cost(bal0, tok_acct, flow0)
-                cab = self._ride_curve_after(info, rec.get("landed_slot"))
+                if fast_bail:
+                    # 12-23: decided from the read at our landing slot; cost is read from our buy tx after the sell
+                    cab = {k: fast[k] for k in ("slot", "complete", "rq", "rt", "fast")}
+                else:
+                    rec["cost_lam"] = self._ride_cost(bal0, tok_acct, flow0)
+                    cab = self._ride_curve_after(info, rec.get("landed_slot"))
                 rec["curve_after_buy"] = cab
                 if cab.get("complete") is False and self.ride_open_wait_s > 0:
                     # 12-20 GRAD_RIDE_OPEN_WAIT_S: a cap-sized shred buy can leave the curve open when the shred buy
@@ -2535,7 +2655,19 @@ class Arm(gp.GradProbe):
                     rec["exit"] = "curve_not_complete"
                     self.log("[garm] RIDE %s curve NOT complete after our buy (%s tokens left): selling back on the curve" % (
                         (info.get("mint") or "")[:8], cab.get("rt")))
-                    rec["sell"] = self._ride_sell(info, tok_acct, on_curve=True)
+                    rec["sell"] = self._ride_sell(info, tok_acct, on_curve=True, qty0=tokens if fast_bail else None)
+                    rec["bail"] = bail_timing(landed, rec["sell"], t_land, fast_bail)
+                    self.log("[garm] RIDE %s bail: sell sent %s ms after landing seen (land slot %s, sell sent slot %s, "
+                             "sell landed slot %s = +%s slots)" % (
+                                 (info.get("mint") or "")[:8], rec["bail"].get("ms_seen_to_send"),
+                                 rec["bail"].get("land_slot"), rec["bail"].get("send_slot"),
+                                 rec["bail"].get("sell_slot"), rec["bail"].get("slots_land_to_sell")))
+                    if fast_bail and landed:
+                        d = self._crew_tx_delta(landed["sig"], 10.0)
+                        if d is not None:
+                            rec["cost_lam"] = -int(d) - int(fast.get("rent") or 0)
+                        if not rec.get("cost_lam"):
+                            rec["cost_lam"] = self._ride_cost(bal0, tok_acct, flow0) if self._token_balance(tok_acct) else None
                     if rec.get("trigger") == "shred" and rec.get("exit") == "curve_not_complete":
                         # 12-20: the shred buy we fired on never landed and we bailed: no more shred fires on this
                         # curve (FDNzW9nZ fired twice in 40 s), but the WS push can still fire the real completion
@@ -2550,10 +2682,7 @@ class Arm(gp.GradProbe):
                         self._ride_hold_and_sell(info, rec, tok_acct, t_land)
                 else:
                     self._ride_hold_and_sell(info, rec, tok_acct, t_land)
-                if self._token_balance(tok_acct):
-                    rec["bag_left"] = self._token_balance(tok_acct)
-                    self.log("[garm] RIDE BAG LEFT %s: %s tokens unsold (sell by hand or rerun)" % (
-                        (info.get("mint") or "")[:8], rec["bag_left"]))
+                self._bag_left_check(info, rec, tok_acct, "RIDE")
             rec["close"] = self._close_token(tok_acct, prog)
             self.sleep(1.0)
             self._settle_trade(rec, bal0, flow0)
@@ -2619,6 +2748,9 @@ class Arm(gp.GradProbe):
         if cs is not None:
             rec["ws_slot"] = cs[0]
             rec["ws_complete_before_mig"] = bool(cs[1].get("complete")) and (cs[0] or 0) < (slot or 0)
+            # 12-23: complete with its SOL already gone before this slot = migrated earlier (this is a retry
+            # on an old pool)
+            rec["ws_migrated_before"] = rec["ws_complete_before_mig"] and not cs[1].get("real_quote")
             if not cs[1].get("complete"):
                 rec["ws_rem_sol"] = round(gc.complete_cost(cs[1], CURVE_FEE_BPS)["with_fee"] / 1e9, 4)
         rec["mig_payer_bought"] = (m.get("p") or "") in users
@@ -2653,9 +2785,19 @@ class Arm(gp.GradProbe):
                 self.sn["crew_pool_skip"] = self.sn.get("crew_pool_skip", 0) + 1
                 self.write(rec)
                 return
+        age = None
+        if rec["pool_match"] and rec["shred_fire"]:
+            # 12-23: shred fire has no pool read; refuse a pool that existed before this migration slot (a migrate
+            # attempt on an old pool). The read runs while we sign and gets CREW_POOL_AGE_WAIT_S more after that.
+            age = {}
+            th = threading.Thread(target=self._crew_pool_age, args=(info["acc"]["pool"], slot, age), daemon=True)
+            th.start()
         v, meta = self._crew_variant(info)
         rec.update(meta)
         rec["ms_signed"] = round(1000 * (self.clock() - t0), 1)
+        if age is not None:
+            th.join(CREW_POOL_AGE_WAIT_S)
+            rec["pool_age"] = dict(age) if age else {"unread": "read not back in time"}
         armed = self.fire and self.crew_fire
         why = None
         if not armed:
@@ -2666,6 +2808,11 @@ class Arm(gp.GradProbe):
             why = "crew max loss %.3f SOL reached (%.4f)" % (self.crew_max_loss_sol, self.crew_net_sol)
         elif not rec["pool_match"]:
             why = "pool mismatch (derived %s vs shred %s)" % (info["acc"]["pool"][:8], (m.get("pool") or "")[:8])
+        elif rec.get("ws_migrated_before"):
+            why = "pool older than this migration (curve already migrated at WS slot %s)" % rec.get("ws_slot")
+        elif (rec.get("pool_age") or {}).get("older"):
+            why = "pool older than this migration (exists at slot %s < migration slot %s)" % (
+                rec["pool_age"].get("slot"), slot)
         else:
             why = self._crew_block(rec, meta["need_sol"] + meta["fee_sol"])
         self.log("[garm] CREW %s %s slot %s: curve buys %d (%.2f SOL), rts %s top10 %s, pool in %+.2f SOL, read "
@@ -2681,6 +2828,36 @@ class Arm(gp.GradProbe):
             return
         rec["armed"] = True
         threading.Thread(target=self._trade_crew, args=(info, rec, v), daemon=True).start()
+
+    def _crew_fill_view(self, info, rec, landed, tokens):
+        """12-23 live crew fill: entry lag (landing slot - migration slot), pool SOL in (quote + boost - 85.005)
+        read at our landing slot, and our tokens vs the lag-0 seed price (exp_tokens = what paper entered at)."""
+        try:
+            st = self._ride_tp_read(info, (landed or {}).get("slot"))
+            if st.get("quote") is not None:
+                rec["fill_pool_in_sol"] = round((st["quote"] + (st.get("vq") or 0)) / 1e9 - POOL_OPEN_SOL, 3)
+                rec["fill_read_slot"] = st.get("slot")
+        except Exception as e:  # noqa: BLE001
+            rec["fill_pool_error"] = repr(e)[:120]
+        if rec.get("exp_tokens") and tokens:
+            rec["fill_vs_lag0_pct"] = round(100.0 * (float(tokens) / float(rec["exp_tokens"]) - 1.0), 2)
+        self.log("[garm] CREW FILL %s lag %s slots, pool in %s SOL, tokens vs lag-0 price %s%%" % (
+            (info.get("mint") or "")[:8], rec.get("land_slots_after_mig"), rec.get("fill_pool_in_sol"),
+            rec.get("fill_vs_lag0_pct")))
+
+    def _crew_pool_age(self, pool, mig_slot, out):
+        """12-23: the pool account at processed: present at a node slot BEFORE the migration slot = an older pool
+        (older True). Absent, or present at >= the migration slot (created now, or unknown) = fire."""
+        try:
+            t = self.clock()
+            r = self.rpc("getAccountInfo", [pool, {"encoding": "base64", "commitment": "processed",
+                                                   "dataSlice": {"offset": 0, "length": 0}}]) or {}
+            slot = (r.get("context") or {}).get("slot")
+            exists = r.get("value") is not None
+            out.update({"slot": slot, "exists": exists, "ms": round(1000 * (self.clock() - t), 1),
+                        "older": bool(exists and slot is not None and mig_slot and slot < mig_slot)})
+        except Exception as e:  # noqa: BLE001
+            out["error"] = repr(e)[:120]
 
     def _crew_gates(self, curve, rec):
         """Live ride gates on the bundled curve (Jerome 12-21: rts <= 0.35, top10 < 0.5). Unknown = skip (the
@@ -2788,14 +2965,25 @@ class Arm(gp.GradProbe):
             self._bal_epoch += 1
             sent, ev = [], threading.Event()
             self._crew_begin()
+            until = (int(rec["slot"]) + self.crew_max_lag) if (self.crew_max_lag > 0 and rec.get("slot")) else None
+            rec["resend_until_slot"] = until
             try:
-                self._ride_buy_send(v, sent.append, ev)
+                self._ride_buy_send(v, sent.append, ev, until_slot=until)
                 self.crew_trades += 1
                 rec.update({"kind": "garm_trade", "crew": True, "ride": False, "bal_before": self._last_bal,
                             "variants": [{"route": v["route"], "sig": v["sig"], "tip_sol": v["tip_sol"]}]})
                 rec.pop("skip", None)
                 landed = self._await_land([v])
                 ev.set()
+                if landed is None:
+                    # 12-23: a buy already sent stays valid ~150 slots (recent blockhash): keep watching its status
+                    # so a late landing is never left as an unmanaged bag
+                    saved, self.land_wait_s = self.land_wait_s, CREW_LATE_WATCH_S
+                    try:
+                        landed = self._await_land([v], poll=0.5)
+                    finally:
+                        self.land_wait_s = saved
+                    rec["late_watch"] = True
                 rec["send_results"] = list(sent)
                 buy_d = self._crew_tx_delta(landed["sig"]) if landed is not None else 0
                 led.append({"what": "buy", "sig": landed and landed["sig"], "lam": buy_d})
@@ -2822,7 +3010,16 @@ class Arm(gp.GradProbe):
                 ex = self.crew_exit()
                 watch = ex["tp"] > 0 or ex["sl"] > 0 or ex["trail"] > 0
                 rec["crew_exit"] = dict(ex, hold_s=self.crew_hold_s)
-                if self.crew_hold_s > 0 and watch and rec.get("cost_lam"):
+                self._crew_fill_view(info, rec, landed, tokens)
+                late = bool(until and landed and landed.get("slot") and landed["slot"] > until)
+                if late:
+                    # 12-23: paper refuses entries > GRAD_CREW_MAX_LAG_SLOTS after the migration; a live buy that
+                    # still landed late (sent before the stop) is sold at once, never held
+                    rec["late_fill"] = True
+                    rec["exit"] = "late_fill"
+                    self.log("[garm] CREW LATE FILL %s landed slot %s > migration %s + %d: selling at once" % (
+                        m8, landed["slot"], rec.get("slot"), self.crew_max_lag))
+                elif self.crew_hold_s > 0 and watch and rec.get("cost_lam"):
                     tpr = self._ride_tp_watch(info, rec, tokens, rec["cost_lam"], self.crew_hold_s, ex=ex)
                     rec["tp"] = tpr
                     rec["exit"] = tpr["which"] if tpr["hit"] else "hold_backstop"
@@ -2843,8 +3040,18 @@ class Arm(gp.GradProbe):
                 finally:
                     self._crew_end(d)
                 if self._token_balance(tok_acct):
-                    rec["bag_left"] = self._token_balance(tok_acct)
-                    self.log("[garm] CREW BAG LEFT %s: %s tokens unsold (sellbag MINT)" % (m8, rec["bag_left"]))
+                    self._crew_begin()
+                    d = 0
+                    try:
+                        self._bag_left_check(info, rec, tok_acct, "CREW")
+                        sigs = [x["sell_sig"] for x in (rec.get("late_sell"), rec.get("sell_retry")) if x and
+                                x.get("sell_sig")]
+                        for t in sigs:
+                            dd = self._crew_tx_delta(t)
+                            led.append({"what": "sell (late)", "sig": t, "lam": dd})
+                            d += dd or 0
+                    finally:
+                        self._crew_end(d)
             self._crew_begin()
             d = 0
             try:
@@ -3092,6 +3299,32 @@ class Arm(gp.GradProbe):
                 first, mig_slot))
         return dict(out, mig_ok=False, mig_why="failed migrate attempt: pool created at slot %s > shred slot %s" % (
             first, mig_slot))
+
+    def _ride_fast_read(self, info, tok_acct, landed_slot):
+        """12-23 Jerome ('sell back onto the curve immediately if we miss'): the curve and our token account in ONE
+        getMultipleAccounts at processed with minContextSlot = our landing slot, so the answer always includes our
+        buy (never a stale read). A node that has not processed that slot yet answers with an error: retried every
+        GRAD_RIDE_FAST_READ_STEP_S up to GRAD_RIDE_FAST_READ_S, then None (the old reads take over)."""
+        t0, n, err = self.clock(), 0, None
+        while True:
+            n += 1
+            try:
+                r = self.rpc("getMultipleAccounts", [[info["curve"], tok_acct], {
+                    "encoding": "base64", "commitment": "processed", "minContextSlot": int(landed_slot)}]) or {}
+                v = r.get("value") or [None, None]
+                slot = (r.get("context") or {}).get("slot")
+                c = gc.parse_curve(base64.b64decode(v[0]["data"][0])) if v[0] else None
+                if c is not None and slot is not None and slot >= landed_slot:
+                    raw = base64.b64decode(v[1]["data"][0]) if v[1] else None
+                    return {"slot": slot, "complete": c["complete"], "rq": c["real_quote"], "rt": c["real_token"],
+                            "tokens": token_amount(raw) or 0, "rent": int((v[1] or {}).get("lamports") or 0),
+                            "reads": n, "ms": round((self.clock() - t0) * 1000, 1), "fast": True}
+            except Exception as e:  # noqa: BLE001
+                err = repr(e)[:120]
+            if self.clock() - t0 >= self.ride_fast_read_s:
+                return {"reads": n, "ms": round((self.clock() - t0) * 1000, 1), "error": err, "fast": True,
+                        "timeout": True}
+            self.sleep(RIDE_FAST_READ_STEP_S)
 
     def _ride_curve_after(self, info, landed_slot):
         """The curve right after our buy landed, read from a node at or past our landing slot (re-read up to ~2 s:
@@ -3355,6 +3588,7 @@ class Arm(gp.GradProbe):
         p.ride_trail_pct = _env("GRAD_RIDE_TRAIL_PCT", RIDE_TRAIL_PCT, float)
         p.ride_sl_delay_s = _env("GRAD_RIDE_SL_DELAY_S", RIDE_SL_DELAY_S, float)
         p.ride_bag_wait_s = _env("GRAD_RIDE_BAG_WAIT_S", RIDE_BAG_WAIT_S, float)
+        p.bag_left_wait_s = _env("GRAD_BAG_LEFT_WAIT_S", 8.0, float)
         p.ride_min_sol = _env("GRAD_RIDE_MIN_SOL", RIDE_MIN_SOL, float)
         p.ride_fire = _env("GRAD_RIDE_FIRE", 1, int) == 1
         p.ride_headroom_pct = _env("GRAD_RIDE_HEADROOM_PCT", RIDE_HEADROOM_PCT, float)
@@ -3365,6 +3599,8 @@ class Arm(gp.GradProbe):
         p.ride_shred_chain = _env("GRAD_RIDE_SHRED_CHAIN", 1, int) == 1
         p.seen_sol = _env("GRAD_SHRED_SEEN_SOL", 2.0, float)
         p.ride_open_wait_s = _env("GRAD_RIDE_OPEN_WAIT_S", 0.0, float)
+        p.ride_fast_bail = _env("GRAD_RIDE_FAST_BAIL", 1, int)
+        p.ride_fast_read_s = _env("GRAD_RIDE_FAST_READ_S", RIDE_FAST_READ_S, float)
         p.ride_sell_max_s = _env("GRAD_RIDE_SELL_MAX_S", RIDE_SELL_MAX_S, float)
         p.ride_crank_max_s = _env("GRAD_RIDE_CRANK_MAX_S", RIDE_CRANK_MAX_S, float)
         p.ride_max_rts = _env("GRAD_RIDE_MAX_RTS", 0.0, float)
@@ -3441,6 +3677,13 @@ class Arm(gp.GradProbe):
                 "buy priced on the predicted post-buy curve: fails 6002 (fee only) if the shred buy didn't land first",
                 ("wait up to %.0f s for a completion, then sell back on the curve" % p.ride_open_wait_s)
                 if p.ride_open_wait_s > 0 else "sell back on the curve at once"))
+        if "ride" in p.modes:
+            log("[garm] RIDE CURVE BAIL: %s" % (
+                ("FAST: one read at our landing slot, curve open -> curve sell sent at once (read retried up to "
+                 "%.1f s while the node catches up)" % p.ride_fast_read_s)
+                if p.ride_fast_bail and p.ride_open_wait_s <= 0 else
+                ("wait %.0f s for a completion first (GRAD_RIDE_OPEN_WAIT_S)" % p.ride_open_wait_s
+                 if p.ride_open_wait_s > 0 else "old path (GRAD_RIDE_FAST_BAIL=0)")))
         if "ride" in p.modes:      # 12-17 Jerome read the gprobe banner's 'landed+N slots' as the ride hold
             log("[garm] RIDE: wait up to %.0f s for a bot migration | HOLD %.0f s after a bot's migration before the "
                 "sell (GRAD_RIDE_HOLD_S; self-crank sells at once) | TP %s | STOP LOSS %s | TRAIL %s | pool read every %.2f s | dust "
@@ -3464,6 +3707,8 @@ class Arm(gp.GradProbe):
                     p.rts.max_credits or "no", p.rts.day_credits or "no",
                     p.rts.threads, p.rts.nchunks, p.rts.limit, p.rts.tail_sol, p.rts.tail_s, p.rts.path))
         if p.crew_on:
+            log("[garm] CREW LATE-FILL GUARD: buy resends stop past migration + %d slots, a later landing is sold at "
+                "once (exit late_fill), older pools refused, no-land watched %.0f s" % (p.crew_max_lag, CREW_LATE_WATCH_S))
             log("[garm] CREW tester: %s %.3f SOL on the pool after a migration (rule %s; gates rts <= %s, top10 < %s, "
                 "skip pool in >= %.1f SOL, read <= +%d slots%s), max %d trades / %.2f SOL loss, slip %d bps | exit: "
                 "hold %.0f s from landing, SL %s, trail %s, TP %s | paper on untraded matches %s | OWN lock (never blocks "
@@ -4255,8 +4500,21 @@ def sellbag_cli(mint, apply=False, log=print):  # pragma: no cover - box I/O
     if not on_curve and not pool_live:
         return done(ok=False, error="curve complete but pool not created yet (not migrated): nothing to sell into",
                     mint=mint, tokens=qty)
+    quote = None
+    try:        # 12-23: what a full sell returns now, before fees of the tx itself
+        if on_curve:
+            vt, vq_ = int(c["virtual_token"]), int(c["virtual_quote"])
+            gross = vq_ * qty // (vt + qty)
+            quote = gross * (10000 - CURVE_FEE_BPS) // 10000
+        elif "st" in info:
+            st = p._ride_tp_read(info)
+            quote = tp_value(qty, st["base"], st["quote"], st["vq"], info["st"]["fee_bps"], None)[0]
+    except Exception as e:  # noqa: BLE001
+        log("[sellbag] quote unavailable: %r" % (e,))
+    exp_sol = round(quote / 1e9, 6) if quote is not None else None
+    log("[sellbag] expected SOL out now (pool / curve fee included, tx fee not): %s" % exp_sol)
     if not fire:
-        return done(ok=True, dry=True, mint=mint, tokens=qty, where=where)
+        return done(ok=True, dry=True, mint=mint, tokens=qty, where=where, expected_sol=exp_sol)
     bal0 = p.balance()
     sell = p._ride_sell(info, tok_acct, self_crank=False, on_curve=on_curve)
     p.sleep(1.0)
@@ -4654,6 +4912,66 @@ def sendping_cli(n=10):
     return 0
 
 
+def senderprobe_cli(send=False, url=None):  # pragma: no cover - box I/O
+    """12-23: post through the LIVE Sender lane (same Lane class, URL from GRAD_SENDER_URL / default, or --url
+    fra|beta|full). Always: one sendTransaction of a junk tx -> HTTP status + raw body (a JSON error = the
+    endpoint speaks JSON-RPC). --send + CONFIRM=1: a real self-transfer of 1 lamport + the 5,000-lamport Sender
+    tip + CU price from the sniper wallet (~0.00001 SOL), then its landing slot. The key never prints."""
+    from solders.compute_budget import set_compute_unit_limit, set_compute_unit_price
+    from solders.hash import Hash
+    from solders.pubkey import Pubkey
+    from solders.system_program import TransferParams, transfer
+    from solders.transaction import Transaction
+    if url:
+        os.environ["GRAD_SENDER_URL"] = url
+    su = sender_url_from_env()
+    shown = (su or "").split("api-key=")[0] + ("api-key=<env>" if "api-key=" in (su or "") else "")
+    print("sender url: %s" % shown)
+    ln = Lane("sender", su, 0)
+    time.sleep(1.0)
+    res = []
+    ln.send(base64.b64encode(b"\x00" * 64).decode(), res.append)
+    t0 = time.time()
+    while not res and time.time() - t0 < 6:
+        time.sleep(0.05)
+    print("junk tx -> %s" % json.dumps(res[0] if res else "no reply"))
+    if not send:
+        return 0
+    if os.environ.get("CONFIRM") != "1":
+        print("live send needs CONFIRM=1")
+        return 1
+    k = os.environ.get("HELIUS_MAIN_KEY") or os.environ.get("HELIUS_API_KEY")
+    rpc_url = "https://mainnet.helius-rpc.com/?api-key=" + k
+    kp = gp.load_keypair(_env("GRAD_KEY", "/root/grad_key.json"))
+    http = cp.Http()
+
+    def call(m, params):
+        r = http.post(rpc_url, {"jsonrpc": "2.0", "id": 1, "method": m, "params": params})
+        return r.get("result")
+    bh = Hash.from_string(call("getLatestBlockhash", [{"commitment": "confirmed"}])["value"]["blockhash"])
+    ixs = [set_compute_unit_limit(1400), set_compute_unit_price(2_000_000),
+           transfer(TransferParams(from_pubkey=kp.pubkey(), to_pubkey=kp.pubkey(), lamports=1)),
+           transfer(TransferParams(from_pubkey=kp.pubkey(), to_pubkey=Pubkey.from_string(cp.SENDER_TIPS[0]),
+                                   lamports=RIDE_SENDER_TIP))]
+    tx = Transaction.new_signed_with_payer(ixs, kp.pubkey(), [kp], bh)
+    sig = str(tx.signatures[0])
+    res = []
+    t0 = time.time()
+    ln.send(base64.b64encode(bytes(tx)).decode(), res.append)
+    while not res and time.time() - t0 < 6:
+        time.sleep(0.02)
+    print("real tx %s -> %s" % (sig[:16], json.dumps(res[0] if res else "no reply")))
+    while time.time() - t0 < 15:
+        st = (call("getSignatureStatuses", [[sig]]) or {}).get("value") or [None]
+        if st[0]:
+            print("LANDED slot %s err %s after %.2f s (sent only via Sender)" % (
+                st[0].get("slot"), st[0].get("err"), time.time() - t0))
+            return 0
+        time.sleep(0.1)
+    print("NOT LANDED in 15 s (Sender did not forward it)")
+    return 2
+
+
 def main(argv=None):
     a = list(sys.argv[1:] if argv is None else argv)
     if not a:
@@ -4698,6 +5016,8 @@ def main(argv=None):
         sendsplit_cli(a[1] if len(a) > 1 and not a[1].startswith("--") else os.path.join(HERE, "grad-ride.jsonl"),
                       float(opt("--hours", "24")), chain="--chain" in a)
         return 0
+    if a[0] == "senderprobe":     # 12-23: does the live Sender lane get a JSON reply / land a real tx?
+        return senderprobe_cli(send="--send" in a, url=opt("--url", None))
     if a[0] == "sendping":        # 12-21: round trip to each Sender region + staked RPC from this box
         return sendping_cli(int(opt("--n", "10")))
     if a[0] == "summary":
