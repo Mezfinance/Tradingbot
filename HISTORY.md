@@ -5,6 +5,10 @@ Full dated status history of this repo, moved verbatim out of CLAUDE.md on 2026-
 
 
 
+## 2026-12-23 ~21:50 UTC grad sniper: bundle trader live read
+
+Jerome is taking the bundle trader live (GRAD_CREW=1 FIRE=1, 0.5 SOL, hold 300, SL 30 from +2 s, top10 0.30, caps 10 trades / 1 SOL) on grad_arm d76eec62. Live path re-read: buy resend stops at migration + GRAD_CREW_MAX_LAG_SLOTS, late fills sold at once, late landings watched, P&L from the crew ledger, SL watch polls the pool every 0.15 s from landing and sells with min_out 1 (fills after the tripping read, can be worse than the trip on a gap). New `deploy/box-patches/crewlive.py` (md5 7c94db1e, read-only): one line per live crew trade (lag, vs lag-0 %, pool in, exit, trip %, realised % = true_net_sol / cost, slots from trip to sell landing, net SOL, notes for no bag / late watch / unread ledger / errors).
+
 ## 2026-12-23 ~21:40 UTC grad sniper: bundle trader SL 30 paper fill + plain result
 
 Jerome (crewexit2, 28 filled paper trades since 12-22 13:23 UTC): 300 s hold + SL 30 from +2 s = +17.9% mean / 90% [+7.7, +27.3] vs plain 300 s +13.0% [-0.5, +25.3]; top10 < 0.30 n26 +22.7% vs +16.9%; stops cut F8kjYM2N / 5LAXUKtQ / BGPfFPWp from ~-73% to ~-36%, MrWqVpun -60% (gap at 15 s), 3KHHP43q stopped at 211 s (-35.6% vs -71% plain). Backtest bundled top10 < 0.35: SL 30 lowers the mean (+17.1 vs +26.3), top10 < 0.30 ~same.
