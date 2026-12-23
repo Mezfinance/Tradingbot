@@ -194,6 +194,7 @@ def crew_big_guard(st, lam, big_sol):
 POOL_OPEN_SOL = 85.005                          # pool quote + boost right after a standard migration (curve real SOL)
 CREW_SETTLE_WAIT_S = 20.0                       # ride P&L waits this long for crew txs to be booked
 CREW_TX_WAIT_S = 20.0                           # crew ledger: getTransaction polled this long per landed tx
+CREW_FILL_WAIT_S = 2.0                         # paper stop fill: wait up to this for a pool read past the trip slot
 CREW_SLOTS_KEPT = 6                            # slots of forwarded curve buys kept for the crew check
 RIDE_SENDER_TIP = 5_000        # lamports, Helius Sender swqos_only minimum
 CREW_LATE_WATCH_S = 90.0       # 12-23 crew buy never seen landing: watch its status this long (blockhash life ~150 slots)
@@ -3314,6 +3315,7 @@ class Arm(gp.GradProbe):
                 self.log("[garm] CREW PAPER %s REFUSED %s" % ((info.get("mint") or "")[:8], refused))
                 return self.write(out)
             ex = self.crew_exit()
+            t0_hold = self.clock()
             if ex["tp"] > 0 or ex["sl"] > 0 or ex["trail"] > 0:
                 tpr = self._ride_tp_watch(info, out, tokens, lam, self.crew_hold_s, ex=ex)
             else:     # plain hold (Jerome 12-21): one read at the end, no 0.15 s polling
@@ -3323,6 +3325,10 @@ class Arm(gp.GradProbe):
             out["tp"] = tpr
             out["exit"] = tpr["which"] if tpr.get("hit") else "hold_end"
             pct = tpr.get("hit_pct") if tpr.get("hit") else tpr.get("last_pct")
+            if tpr.get("hit"):
+                # 12-23 coordinator: book the stop at the NEXT pool state after the tripping read (as the crewexit
+                # replay does; a real sell lands after the read), and keep the plain-hold result of the same bag
+                pct = self._crew_paper_after_hit(info, out, tpr, tokens, lam, t0_hold)
             out["would_pct"] = pct
             mv = self._crew_mig_verify(info, mig_slot)
             out.update(mv)
@@ -3334,11 +3340,48 @@ class Arm(gp.GradProbe):
                 return self.write(out)
             out["paper_pct"] = pct
             out["paper_net_sol"] = round(lam / 1e9 * (pct or 0) / 100.0, 6) if pct is not None else None
-            self.log("[garm] CREW PAPER %s exit %s %s%% (pool in %+.2f SOL, +%s slots)" % (
-                (info.get("mint") or "")[:8], out["exit"], pct, out["pool_in_sol"], out.get("entry_slots_after_mig")))
+            self.log("[garm] CREW PAPER %s exit %s %s%%%s (pool in %+.2f SOL, +%s slots)" % (
+                (info.get("mint") or "")[:8], out["exit"], pct,
+                (" (trip %s%%, plain hold %s%%)" % (tpr.get("hit_pct"), out.get("plain_pct"))) if tpr.get("hit") else "",
+                out["pool_in_sol"], out.get("entry_slots_after_mig")))
         except Exception as e:   # noqa: BLE001
             out["error"] = repr(e)[:300]
         self.write(out)
+
+    def _crew_paper_after_hit(self, info, out, tpr, tokens, lam, t0_hold):
+        """Paper exit hit (SL / TP / trail): (1) fill = first pool read whose slot is past the tripping read's slot
+        (up to CREW_FILL_WAIT_S; else the newest read), booked as the paper result; hit_pct stays as the trip;
+        (2) sleep to the end of GRAD_CREW_HOLD_S and read once more = plain_pct (what the plain hold would have
+        booked), so stopped and plain results compare on the same trades. Returns the booked %."""
+        fee = info["st"]["fee_bps"]
+        fill, t1 = None, self.clock()
+        while self.clock() - t1 < CREW_FILL_WAIT_S:
+            try:
+                st = self._ride_tp_read(info)
+                _v, pc = tp_value(tokens, st["base"], st["quote"], st["vq"], fee, lam)
+                if pc is not None:
+                    fill = (st.get("slot"), round(pc, 2))
+                    if not tpr.get("hit_slot") or (st.get("slot") or 0) > tpr["hit_slot"]:
+                        break
+            except Exception:   # noqa: BLE001
+                pass
+            self.sleep(self.ride_tp_poll_s)
+        if fill:
+            out["fill_slot"], out["fill_pct"] = fill
+            out["fill_s_after_hit"] = round(self.clock() - t1, 3)
+        pct = fill[1] if fill else tpr.get("hit_pct")
+        out["fill_rule"] = "next_state" if fill else "trip_state (no later read)"
+        try:
+            rest = self.crew_hold_s - (self.clock() - t0_hold)
+            if rest > 0:
+                self.sleep(rest)
+            st = self._ride_tp_read(info)
+            _v, pc = tp_value(tokens, st["base"], st["quote"], st["vq"], fee, lam)
+            out["plain_pct"] = round(pc, 2) if pc is not None else None
+            out["plain_slot"] = st.get("slot")
+        except Exception as e:   # noqa: BLE001
+            out["plain_error"] = repr(e)[:120]
+        return pct
 
     def _crew_mig_verify(self, info, mig_slot):
         """Did THIS migration create the pool? The pool's oldest successful tx must sit in the migration slot:

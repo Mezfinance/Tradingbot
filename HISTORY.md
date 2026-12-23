@@ -5,6 +5,12 @@ Full dated status history of this repo, moved verbatim out of CLAUDE.md on 2026-
 
 
 
+## 2026-12-23 ~21:40 UTC grad sniper: bundle trader SL 30 paper fill + plain result
+
+Jerome (crewexit2, 28 filled paper trades since 12-22 13:23 UTC): 300 s hold + SL 30 from +2 s = +17.9% mean / 90% [+7.7, +27.3] vs plain 300 s +13.0% [-0.5, +25.3]; top10 < 0.30 n26 +22.7% vs +16.9%; stops cut F8kjYM2N / 5LAXUKtQ / BGPfFPWp from ~-73% to ~-36%, MrWqVpun -60% (gap at 15 s), 3KHHP43q stopped at 211 s (-35.6% vs -71% plain). Backtest bundled top10 < 0.35: SL 30 lowers the mean (+17.1 vs +26.3), top10 < 0.30 ~same.
+
+Code check: GRAD_CREW_SL_PCT / GRAD_CREW_SL_DELAY_S existed (crew_exit -> _ride_tp_watch, 0.15 s getMultipleAccounts polling at processed, both live _trade_crew and _crew_paper). Paper booked the stop at the tripping read. grad_arm md5 d76eec62: `_crew_paper_after_hit` = fill at the first read whose slot is past the trip slot (CREW_FILL_WAIT_S 2.0, else trip state), booked as paper_pct (fill_pct / fill_slot / fill_rule), then sleeps to the end of the hold and reads plain_pct / plain_slot. Live stop path unchanged: sell min_out 1 sent after the tripping read, so in a dump it lands 1-3 slots later at whatever state (can be worse than next state). Credits: ~1-2k per watched trade (300 s / ~0.2 s per read). Test test_crew_paper_stop_books_next_state_and_keeps_plain.
+
 ## 2026-12-23 ~12:25 UTC grad sniper: top1 gate (GRAD_RIDE_MAX_TOP1)
 
 Jerome first asked for top1 <= 30% to cut a 49%-top1 coin, then (a 41% top1 trade won +0.25%) chose <= 45%. grad_arm md5 8f7beb66: `rts_gate` adds GRAD_RIDE_MAX_TOP1 (default 0 = off) after the top10 check: top1 > cut -> skip 'top1 X > GRAD_RIDE_MAX_TOP1 C' (final, fired key kept); exactly at the cut passes; top1 unknown -> 'top1 unknown (history ...)' = same path as top10 unknown (loading states release the key and retry; GRAD_RIDE_RTS_UNKNOWN fire lets it through); rows carry top1_cut. top1 = biggest wallet's net curve tokens / supply from grad_rts (counting unchanged per Jerome's 12-23 decision). Start line '[garm] RTS ... | SKIP top1 > 0.45'. Context (filter thread): no backtest base trade above top1 0.201 at caps 3/4/6; live 5 landed trades >= 0.30 net -0.056 SOL. Test test_ride_top1_cut. Install: copy grad_arm + env-preserving restart with GRAD_RIDE_MAX_TOP1=0.45 (Jerome).

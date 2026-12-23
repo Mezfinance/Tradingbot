@@ -1771,6 +1771,33 @@ def test_crew_paper_refuses_like_the_real_order(tmp_path, monkeypatch):
     assert r["would_pct"] is not None
 
 
+def test_crew_paper_stop_books_next_state_and_keeps_plain(tmp_path, monkeypatch):
+    """12-23 coordinator: a paper stop books the NEXT pool state after the tripping read (fill_pct), keeps the trip
+    (tp.hit_pct) and the plain-hold result of the same bag (plain_pct, read at the end of GRAD_CREW_HOLD_S)."""
+    p, http, routes, mint, curve, info = _crew_setup(tmp_path, monkeypatch)
+    p.crew_hold_s, p.crew_tp_pct, p.crew_sl_pct, p.crew_trail_pct, p.crew_sl_delay_s = 300.0, 0.0, 30.0, 0.0, 2.0
+    monkeypatch.setattr(ga.gc, "oldest_sigs", lambda rpc, addr, max_pages=20: ([{"slot": 50, "err": None}], 1, True))
+    t = [0.0]
+    p.clock, p.sleep = (lambda: t[0]), (lambda s: t.__setitem__(0, t[0] + s))
+    # quote side over time: entry 80 SOL, crash to 40 at 10 s (trip, slot 60), slot 61 = 35 SOL, end of hold 120 SOL
+    def rd(info_, *a):
+        el = t[0]
+        if el < 10:
+            return {"slot": 51 + int(el), "base": 10 ** 15, "quote": int(80e9), "vq": int(5.005e9)}
+        if el < 10.3:
+            return {"slot": 60, "base": 2 * 10 ** 15, "quote": int(40e9), "vq": int(5.005e9)}
+        if el < 250:
+            return {"slot": 61, "base": 2 * 10 ** 15, "quote": int(35e9), "vq": int(5.005e9)}
+        return {"slot": 900, "base": 10 ** 15, "quote": int(120e9), "vq": int(5.005e9)}
+    p._ride_tp_read = rd
+    p._crew_paper(info, {"slot": 50, "skip": "dry", "min_out": 1})
+    r = _rows(tmp_path, "garm_crew_paper", wait=0.05)[-1]
+    assert r["exit"] == "sl" and r["tp"]["hit_slot"] == 60 and r["fill_slot"] == 61
+    assert r["paper_pct"] == r["fill_pct"] < r["tp"]["hit_pct"] <= -30
+    assert r["fill_rule"] == "next_state" and r["plain_slot"] == 900 and r["plain_pct"] > 0
+    assert r["paper_net_sol"] < 0
+
+
 # -- 12-23 fast curve sell-back + crew late / old-pool refusals ----------------------------------------------------
 def test_bail_timing_pure():
     b = ga.bail_timing({"slot": 100, "seen": 10.0}, {"t_first_send": 10.012, "t_landed_seen": 10.5,
