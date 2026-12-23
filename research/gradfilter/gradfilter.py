@@ -2027,6 +2027,137 @@ def cmd_retune(a) -> None:
         block("cap:", [("cap %g" % c, _retune_nets(_retune_set(raw, c, a, mid_bt), a)) for c in flist(a.cap_list)])
 
 
+def cmd_top1(a) -> None:
+    """12-23 Jerome (a coin with top1 49% / top10 50% sat just under the live top10 < 0.5 cut): 'check the backtest
+    and live trades for a top1 rule'. Live ride set per --caps (reachable entry, no-big, rts <= --rts with unknown
+    skipped, top10 < --max-top10 with unknown kept), live exit (--hold / --sl from +--sl-delay / --trail / --tp,
+    next-read fill). top1 = largest single wallet's net curve tokens / 1e9 supply at entry, the same definition as
+    grad_rts.holders_of (curve trades only, creator INCLUDED, transfers invisible, the curve itself is not a trader).
+    Blocks: (1) skip top1 >= X for X in --top1-list: kept / skipped stats + shuffled-top1 control; (2) top10 sweep on
+    the same exits (top1 off); (3) the corner top1 >= --corner with top10 < the cut, every trade listed."""
+    raw = [p for p in latest_rows(read_jsonl(os.path.join(a.dir, "pools.jsonl"))).values() if p.get("trades")]
+    raw.sort(key=lambda p: p["mig_bt"])
+    if not raw:
+        print("no pools")
+        return
+    evs = {r["pool"] for r in read_jsonl(os.path.join(a.dir, "events.jsonl")) if is_real(r, a)}
+    scale = max(len(evs) / len(raw), 1.0) if evs else 1.0
+    days = max((raw[-1]["mig_bt"] - raw[0]["mig_bt"]) / 86400, 1e-9)
+    mid_bt = raw[len(raw) // 2]["mig_bt"]
+    flist = lambda s: [float(x) for x in s.split(",") if x.strip()]
+    print("TOP1 RULE (reachable entry). Base gates as live: no-big, rts <= %.2f (unknown skipped), top10 < %s (unknown "
+          "kept). Exit hold %d s, SL %s from +%g s, trail %s, TP %s, fill at the %s read, pool fee %g bps, fixed %.4f "
+          "SOL. %d pools over %.1f d (x%.2f to live); half = before / after %s UTC." % (
+              a.rts, a.max_top10 or "off", a.hold, a.sl or "off", a.sl_delay, a.trail or "off", a.tp or "off",
+              "NEXT" if a.fill == "next" else "tripping", a.fee_bps, a.fixed, len(raw), days, scale,
+              time.strftime("%m-%d %H:%M", time.gmtime(mid_bt))))
+    print("  top1 / top10 = net curve tokens per wallet at entry (creator included, transfers not seen) = the sniper's "
+          "grad_rts figure; the dashboard's top holder % is token ACCOUNTS (getTokenLargestAccounts minus the curve's "
+          "own account), so transfers show there and not here.")
+    pc = lambda rr: [r[1] / r[0] * 100 for r in rr]
+
+    def line(rr, label):
+        if not rr:
+            return "   %-20s n   0" % label
+        h = [[r for r in rr if r[2] == k] for k in (0, 1)]
+        m = lambda q: "%+6.1f%%" % statistics.mean(pc(q)) if q else "    n/a"
+        x = pc(rr)
+        return ("   %-20s n %3d (%5.1f/d live)  mean %+6.1f%%  med %+6.1f%%  win %3.0f%%  SOL %+7.3f (%+6.2f/d live)  "
+                "h1 %s SOL %+.3f | h2 %s SOL %+.3f  worst %+6.1f%%" % (
+                    label, len(rr), len(rr) / days * scale, statistics.mean(x), statistics.median(x),
+                    100 * sum(1 for v in x if v > 0) / len(rr), sum(r[1] for r in rr), sum(r[1] for r in rr) / days * scale,
+                    m(h[0]), sum(r[1] for r in h[0]), m(h[1]), sum(r[1] for r in h[1]), min(x)))
+
+    def net(S, path):
+        i, kind = _exit_walk(path, S, a.hold, a.sl, a.trail, a.sl_delay, a.tp)
+        if i is None:
+            return None
+        v = path[i][1]
+        if a.fill == "next" and kind != "hold" and i + 1 < len(path):
+            v = path[i + 1][1]
+        return v - S - a.fixed, kind
+
+    rng = random.Random(a.seed)
+    cuts = flist(a.top1_list)
+    for cap in flist(a.caps):
+        cands = []
+        for p in raw:
+            if not (p.get("marks") or {}).get(str(a.hold)):
+                continue
+            w = window_rows(p, cap, a)
+            if w is None or w[1][1]["big_c"] >= a.big_sol:
+                continue
+            S = w[1][0]
+            path = ride_path(p, S, a.fee_bps)
+            if not path:
+                continue
+            o = net(S, path)
+            if o is None:
+                continue
+            f = w[0]
+            cands.append({"S": S, "net": o[0], "kind": o[1], "h": int(p["mig_bt"] >= mid_bt), "rts": f.get("round_trip_share"),
+                          "top10": f.get("top10"), "top1": f.get("top1"), "bt": p["mig_bt"],
+                          "mint": p.get("mint") or "", "pool": p.get("pool") or ""})
+        rts_ok = [c for c in cands if c["rts"] is not None and c["rts"] <= a.rts]
+        base = [c for c in rts_ok if not (a.max_top10 > 0 and c["top10"] is not None and c["top10"] >= a.max_top10)]
+        tup = lambda cc: [(c["S"], c["net"], c["h"]) for c in cc]
+        print("\n== CAP %.1f SOL: %d candidates, %d pass rts, %d pass top10 too (base set; top1 unknown %d)" % (
+            cap, len(cands), len(rts_ok), len(base), sum(1 for c in base if c["top1"] is None)))
+        t1 = sorted(c["top1"] for c in base if c["top1"] is not None)
+        if t1:
+            q = lambda f_: t1[min(len(t1) - 1, int(f_ * len(t1)))]
+            print("  top1 in the base set: p10 %.3f  p25 %.3f  med %.3f  p75 %.3f  p90 %.3f  max %.3f; >= 0.10: %d, >= 0.20: "
+                  "%d, >= 0.30: %d" % (q(0.1), q(0.25), q(0.5), q(0.75), q(0.9), t1[-1], sum(1 for v in t1 if v >= 0.1),
+                                       sum(1 for v in t1 if v >= 0.2), sum(1 for v in t1 if v >= 0.3)))
+        print(line(tup(base), "BASE (no top1 rule)"))
+        print("  skip top1 >= X (unknown kept). Each X: KEPT line, then the SKIPPED group on its own; dSOL = kept SOL - "
+              "base SOL; p = share of %d shuffles (top1 values shuffled across the base set) where the same X gains "
+              ">= dSOL." % a.shuffles_t1)
+        base_sol = sum(c["net"] for c in base)
+        vals = [c["top1"] for c in base]
+        nets = [c["net"] for c in base]
+        sh = []
+        for _ in range(a.shuffles_t1):
+            v = vals[:]
+            rng.shuffle(v)
+            sh.append(v)
+        gains_by_cut = {}
+        for X in cuts:
+            kept = [c for c in base if c["top1"] is None or c["top1"] < X]
+            skip = [c for c in base if c["top1"] is not None and c["top1"] >= X]
+            d = sum(c["net"] for c in kept) - base_sol
+            sim_d = []
+            for v in sh:
+                sim_d.append(sum(n for n, t in zip(nets, v) if t is None or t < X) - base_sol)
+            gains_by_cut[X] = (d, sim_d)
+            p = sum(1 for z in sim_d if z >= d - 1e-12) / len(sim_d) if sim_d and skip else float("nan")
+            print(line(tup(kept), "top1 < %.2f KEPT" % X) + "  dSOL %+.3f  p %.2f" % (d, p))
+            print(line(tup(skip), "   skipped >= %.2f" % X))
+        if gains_by_cut and a.shuffles_t1:
+            obs = max(d for d, _s in gains_by_cut.values())
+            simmax = [max(gains_by_cut[X][1][k] for X in cuts) for k in range(a.shuffles_t1)]
+            pm = sum(1 for z in simmax if z >= obs - 1e-12) / len(simmax)
+            print("  BEST-OF-CUTS control: best dSOL %+.3f; shuffled top1 reaches that with its own best cut in %.0f%% of %d "
+                  "runs (<= 5%% = more than luck)." % (obs, 100 * pm, len(simmax)))
+        print("  top10 sweep on the same exits (rts gate on, top1 off, top10 unknown kept; 0 = off):")
+        for X in flist(a.top10_list):
+            kept = [c for c in rts_ok if not (X > 0 and c["top10"] is not None and c["top10"] >= X)]
+            print(line(tup(kept), "top10 < %s" % ("off" if not X else "%.2f" % X)))
+        corner = [c for c in base if c["top1"] is not None and c["top1"] >= a.corner]
+        print("  CORNER top1 >= %.2f inside the base set (top10 < %s): %d trades" % (a.corner, a.max_top10 or "off", len(corner)))
+        print(line(tup(corner), "corner"))
+        for c in sorted(corner, key=lambda c: c["bt"]):
+            print("     %s  %-10s top1 %.3f top10 %s rts %.3f rem %.2f  net %+6.1f%% (%s)  h%d" % (
+                time.strftime("%m-%d %H:%M", time.gmtime(c["bt"])), c["mint"][:10], c["top1"],
+                "%.3f" % c["top10"] if c["top10"] is not None else "?", c["rts"], c["S"] / (1 + a.fee_bps / 1e4),
+                c["net"] / c["S"] * 100, c["kind"], c["h"] + 1))
+        if a.top1_dump:
+            print("  base set by top1 (highest %d): top1, top10, net %%, exit, half" % a.top1_dump)
+            for c in sorted((c for c in base if c["top1"] is not None), key=lambda c: -c["top1"])[:a.top1_dump]:
+                print("     %.3f  %s  %+6.1f%%  %-5s h%d  %s" % (c["top1"], "%.3f" % c["top10"] if c["top10"] is not None else "  ?  ",
+                                                         c["net"] / c["S"] * 100, c["kind"], c["h"] + 1, c["mint"][:10]))
+
+
 def cmd_filters(a) -> None:
     """12-21 Jerome: 'this is a pretty crazy mean% per trade, comparable to Shortbook really. Could you think about any
     more filters we could apply to increase mean and overall SOL profitability?' On top of the live ride gate (cap,
@@ -3450,7 +3581,7 @@ def cmd_rival(a) -> None:
 
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("cmd", choices=("events", "fetch", "report", "windows", "sizing", "exits", "slgap", "drawdown", "names", "copycat", "rugsign", "completer", "speed", "trails", "filters", "rtssweep", "clusters", "reach", "retune", "bundled", "rival"))
+    ap.add_argument("cmd", choices=("events", "fetch", "report", "windows", "sizing", "exits", "slgap", "drawdown", "names", "copycat", "rugsign", "completer", "speed", "trails", "filters", "rtssweep", "clusters", "reach", "retune", "bundled", "rival", "top1"))
     ap.add_argument("--dir", default="gradfilter")
     ap.add_argument("--days", type=float, default=10.0)
     ap.add_argument("--authority", help="pump withdraw authority (default: read from pump Global byte 113)")
@@ -3550,12 +3681,16 @@ def main(argv=None):
     ap.add_argument("--rival-size", type=float, default=1.0, help="rival: pool buy SOL behind the rival after the migration")
     ap.add_argument("--fast-s", type=float, default=2.0, help="rival: completed by another wallet within this many s of our entry = taken first")
     ap.add_argument("--rival-target", choices=("taken", "rival"), default="taken", help="rival: what the feature / rule search predicts: taken by anyone first, or 38nr only")
+    ap.add_argument("--top1-list", default="0.05,0.10,0.15,0.20,0.25,0.30,0.40", help="top1: skip top1 >= X values")
+    ap.add_argument("--corner", type=float, default=0.25, help="top1: corner = top1 >= this inside the base set")
+    ap.add_argument("--shuffles-t1", type=int, default=1000, help="top1: shuffled-top1 control runs")
+    ap.add_argument("--top1-dump", type=int, default=25, help="top1: list the base set's N highest top1 trades (0 = off)")
     ap.add_argument("--rival-dump", type=int, default=1, help="rival: list every ride trade with its group (0 = off)")
     a = ap.parse_args(argv)
     {"events": cmd_events, "fetch": cmd_fetch, "report": cmd_report, "windows": cmd_windows, "sizing": cmd_sizing,
      "exits": cmd_exits, "slgap": cmd_slgap, "drawdown": cmd_drawdown, "names": cmd_names, "copycat": cmd_copycat,
      "rugsign": cmd_rugsign, "completer": cmd_completer, "speed": cmd_speed, "trails": cmd_trails,
-     "filters": cmd_filters, "rtssweep": cmd_rtssweep, "clusters": cmd_clusters, "reach": cmd_reach, "retune": cmd_retune, "bundled": cmd_bundled, "rival": cmd_rival}[a.cmd](a)
+     "filters": cmd_filters, "rtssweep": cmd_rtssweep, "clusters": cmd_clusters, "reach": cmd_reach, "retune": cmd_retune, "bundled": cmd_bundled, "rival": cmd_rival, "top1": cmd_top1}[a.cmd](a)
 
 
 if __name__ == "__main__":

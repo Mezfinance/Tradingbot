@@ -593,3 +593,19 @@ def test_rival(tmp_path, capsys):
     gf.main(["rival", "--dir", str(d), "--caps", "6", "--rts", "1", "--shuffles", "2", "--rival-target", "rival",
              "--rival-dump", "0"])
     assert "PICK = 38nr completed" in capsys.readouterr().out
+
+
+def test_top1(tmp_path, capsys):
+    rng = random.Random(77)
+    d = tmp_path / "gf"
+    d.mkdir()
+    with open(d / "pools.jsonl", "w") as fh:
+        for i in range(240):
+            fh.write(json.dumps(synth_pool(i, rng, i % 2 == 0)) + "\n")
+    gf.main(["top1", "--dir", str(d), "--caps", "6,3", "--hold", "120", "--sl", "30", "--sl-delay", "2",
+             "--max-top10", "0.5", "--rts", "1", "--top10-list", "0.3,0.35,0.4,0.45,0.5,0", "--shuffles-t1", "50",
+             "--corner", "0.05"])
+    out = capsys.readouterr().out
+    for k in ("TOP1 RULE", "== CAP 6.0", "== CAP 3.0", "BASE (no top1 rule)", "top1 < 0.05 KEPT", "skipped >= 0.40",
+              "BEST-OF-CUTS control", "top10 sweep", "top10 < 0.35", "CORNER top1 >= 0.05", "base set by top1"):
+        assert k in out, k

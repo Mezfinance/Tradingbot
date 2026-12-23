@@ -4,6 +4,16 @@ Full dated status history of this repo, moved verbatim out of CLAUDE.md on 2026-
 
 
 
+## 2026-12-23 ~11:50 UTC: top1 holder rule check (gradfilter top1 + box gradtop1.py)
+
+Jerome (11:41 UTC): a coin with top1 49% / top10 50% sat just under the ride's top10 < 0.5 cut; 'check the backtest and live trades for a top1 rule'.
+
+- Definition check (code): gradfilter.features top1 = largest wallet's net curve tokens (buys minus sells, > 1 token) / 1e9; grad_rts.holders_of uses the identical rule, and its output goes onto every ride trigger / garm_trade row via rts.value (rows since 12-20). Creator included in both; the bonding curve is never a trader; wallet-to-wallet transfers are invisible. The dashboard (gradlive.top_holders) instead reads getTokenLargestAccounts minus the curve's own token account, over the mint's real supply: token ACCOUNTS, so transfers and pool / program accounts can show there and not in the sniper's figure.
+- grad_arm has NO top1 gate (only GRAD_RIDE_MAX_TOP10 / GRAD_CREW_MAX_TOP10); a gate would be a few lines in rts_gate beside top10, sniper thread's file.
+- `gradfilter.py top1` (md5 5aa3bc9b): reachable ride set, live gates, exits as live now (hold 120, SL 30 from +2 s, no trail / TP); skip top1 >= 0.05..0.40 kept/skipped with halves, worst, shuffled-top1 control per cut + best-of-cuts; top10 sweep 0.30..0.50 on the same exits; corner top1 >= 0.25 with top10 < 0.5 listed. Free.
+- `deploy/box-patches/gradtop1.py` (md5 9d7c77ed): live landed ride trades by top1 per exit-settings group, trigger rows by top1. Free.
+- Results pending.
+
 ## 2026-12-23 ~11:30 UTC: grad sniper per-coin Block button
 
 Jerome (11:01 UTC): "Can you wire it in so that I can block a potential trade on the dashboard? I can see one that I don't want to enter that will be borderline and is almost in firing range." There was no per-coin block; the stopgap given at once was `touch /root/ls/prev2/grad.halt` (all new buys, ride + tester, skip 'halt file', no restart; open bags still sell; `rm` resumes).
