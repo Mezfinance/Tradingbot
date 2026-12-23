@@ -4,6 +4,12 @@ Full dated status history of this repo, moved verbatim out of CLAUDE.md on 2026-
 
 
 
+## 2026-12-23 ~03:35 UTC bundle tester paper read + live-switch review (crewread 90f0b31f)
+
+Jerome (12-23 03:27 UTC): turn the bundle trader on for real; read the paper first. `deploy/box-patches/crewread.py` (read-only, stdlib, no RPC): garm_crew_paper rows with paper_v 2 joined to their garm_crew decision, decisions since `--since` (default 2026-12-22T13:23 UTC) made under `--top10-cut` (0.35, from the row's crew_top10_cut); funnel, filled / refused (by reason) / no result, win, mean, median, 90% bootstrap range on the mean, ex-best mean, total SOL and after `--fixed` 0.004 SOL per trade, halves, worst 5, every trade, refused rows with would_pct, armed crew trades apart. Tested on synthetic rows.
+
+grad_arm read (ddbed357, unchanged) for GRAD_CREW_FIRE=1 (+ --fire + CONFIRM=1): buy GRAD_CREW_SOL on the shred migration (shred fire: seed-state price, min_out = crew_big_guard so >= GRAD_CREW_BIG_SOL in ahead reverts it), sent via TPU (GRAD_TPU) + staked + Sender resent every 50 ms up to 3 s; plain GRAD_CREW_HOLD_S 300 from landing, sell via the ride fan-out (staked + Sender + Jito); own lock crew_busy (beside the ride), shared wallet; own caps GRAD_CREW_MAX_TRADES / GRAD_CREW_MAX_LOSS_SOL (in memory, reset on restart) AND the shared GRAD_MAX_LOSS_SOL wallet check (tester losses count toward the ride's cap); skips unless the wallet keeps the ride's full-cap need after its buy. Gaps vs paper v2: no lag refusal live (a buy resent for 3 s lands late), a failed migrate attempt can still fill late once the real migration lands within the resend window, an older pool can fill if its price passes min_out; only the >= 5 SOL guard matches paper. Fix belongs to the sniper thread (stop resending past migration slot + GRAD_CREW_MAX_LAG_SLOTS).
+
 ## 2026-12-22 ~22:10 UTC feed timing check + 4-route race (leader_send 19cc6299, gradfeedlat 81d3ef2f)
 
 - Jerome's `slots` read: rpc poll median -2 (to -5) vs a fresh getSlot, ws +1, tracker +1 -> the stale tracker was the race's slot error. 66 slots in 14.6 s = ~0.22 s/slot (code assumed 0.4). Race 2 (from a fresh getSlot): tpu 409 ms / 2 slots median, staked 372 ms / 1 slot, n 10 each; tpu always in a targeted leader's window. Too few to call; Jerome: 'staked is faster. Now check jito'.
