@@ -120,9 +120,15 @@ def live_check(env=None) -> dict:
                 out[f"{name}_unified_status"] = a.get("unifiedMarginStatus")
                 out[f"{name}_btc_price"] = v.last_price("BTCUSDT")
                 out[f"{name}_btc_copytrading"] = v.copy_flag("BTCUSDT")
+                w = v.wallet_raw()
+                out[f"{name}_raw_totalAvailableBalance"] = w.get("totalAvailableBalance")
+                out[f"{name}_raw_usdt"] = {k: c.get(k) for c in w.get("coin") or [] if c.get("coin") == "USDT"
+                                           for k in ("walletBalance", "totalPositionIM", "totalOrderIM", "equity")}
             else:
                 out["gate_btc_price"] = float(v.contract("BTC_USDT").get("last_price") or 0)
                 out["gate_dual_mode"] = v.dual_mode()
+            if hasattr(v, "available"):
+                out[f"{name}_free_margin_bot"] = v.available()   # what live sizing caps each new short at (x0.97)
         except Exception as e:
             out[f"{name}_error"] = str(e)[:300]
     return out
