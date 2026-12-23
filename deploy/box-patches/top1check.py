@@ -18,10 +18,20 @@ Part B (PAID, --refetch --go): reread the history of the flagged curves with the
 (gradfilter.fetch_curve, up to the ride row's time) and recompute top1 / top10 / trades at the row, next to the
 live row's values. Cost ~ the live history cost (rts_credits on the row), printed first; --max-credits caps it.
 
+12-23 ~12:15 result of part A: no double counting on flagged coins (0 of 57 > 1.02, median 0.459): HALF the sold
+tokens have no owner. Cause found in code: curve_trade credits ONE trader per tx (largest token change), so a tx
+where several wallets buy (launch bundle) loses every buyer but the biggest. Part B rereads with the same parser,
+so it shows the same gap; use part D instead.
+Part C (FREE): live ride trades with a bag: coverage at the trigger (estimate), top10 with the unaccounted tokens as
+one holder, and what guard A (that top10 >= 0.5) / guard B (coverage < 0.9) would have skipped.
+Part D (PAID, small, --why --go): every tx on a few flagged curves that lost > 1% of supply: sig, slot after
+launch, wallets that received tokens, top-level programs.
+
 Read-only. Helius key from env (. ~/.shredenv), main key only, never on the command line.
   ~/sv/bin/python /root/ls/prev2/top1check.py                      # part A
   ~/sv/bin/python /root/ls/prev2/top1check.py --refetch            # part B estimate only
   ~/sv/bin/python /root/ls/prev2/top1check.py --refetch --go       # part B
+  ~/sv/bin/python /root/ls/prev2/top1check.py --why [--go]         # part D
 """
 from __future__ import annotations
 
@@ -208,6 +218,166 @@ def part_b(a, trig, d):
     print("  total credits %d" % rpc.credits)
 
 
+def pct_of(r):
+    tp = r.get("tp") if isinstance(r.get("tp"), dict) else {}
+    cost = tp.get("cost_sol") or ((r.get("cost_lam") or 0) / 1e9) or None
+    net = r.get("true_net_sol")
+    return (net / cost * 100) if (net is not None and cost) else None
+
+
+def live_cover(r, h):
+    """Estimated coverage AT THE TRIGGER from the final checkpoint: unaccounted tokens M = 793.1M - sum(pos) (the
+    curve completed), taken to be lost BEFORE the trigger (launch bundles); tokens sold at the trigger from rem_sol.
+    Returns (cov_t, miss share of supply, top10_adj, top1_adj) or None."""
+    if not h or (h.get("state") != "ready"):
+        return None
+    pos = h.get("pos") or {}
+    miss = max(RT0 - sum(pos.values()), 0.0)
+    st = sold_at(r.get("rem_sol") or 0.0)
+    cov = max(0.0, 1.0 - miss / st) if st > 0 else None
+    t10, t1 = r.get("top10"), r.get("top1")
+    t10a = None if t10 is None else min(1.0, t10 + miss / SUPPLY)
+    t1a = None if t1 is None else max(t1, miss / SUPPLY)
+    return cov, miss / SUPPLY, t10a, t1a
+
+
+def part_c(a, trig, trades, d):
+    """Free: what each guard would have done to the LIVE ride trades with a bag."""
+    names = [x for x in (a.mints or "").split(",") if x]
+    print("\nPART C (free): live ride trades with a bag, estimated coverage at the trigger. cov_t = 1 - unaccounted / "
+          "tokens sold at the trigger (unaccounted = 793.1M - sum of the final checkpoint, assumed lost before the "
+          "trigger, e.g. a launch tx where several wallets bought and only the biggest was credited). t10a = row top10 "
+          "+ unaccounted as one holder.")
+    rows = []
+    for c, r in trades.items():
+        if r.get("true_net_sol") is None:
+            continue
+        h = None
+        f = os.path.join(d, c + ".json") if d else None
+        if f and os.path.exists(f):
+            try:
+                h = json.load(open(f))
+            except (OSError, ValueError):
+                h = None
+        rows.append((r, h, live_cover(r, h)))
+    rows.sort(key=lambda x: x[0].get("t") or 0)
+    print("  %-11s %-8s %-8s %5s %5s %5s %6s %5s %5s %7s %8s  %s" % (
+        "time", "curve", "mint", "top1", "top10", "rem", "cov_t", "miss", "t10a", "net %", "net SOL", "guards (A t10a>=0.5, B cov<0.9)"))
+    for r, h, cv in rows:
+        p = pct_of(r)
+        ga = cv is not None and cv[2] is not None and cv[2] >= 0.5
+        gb = cv is not None and cv[0] is not None and cv[0] < 0.9
+        hit = any((r.get("mint") or "").startswith(n) or r["curve"].startswith(n) for n in names)
+        print("  %-11s %-8s %-8s %5s %5s %5.2f %6s %5s %5s %7s %+8.4f  %s%s" % (
+            time.strftime("%m-%d %H:%M", time.gmtime(r.get("t") or 0)), r["curve"][:8], (r.get("mint") or "")[:8],
+            "%.3f" % r["top1"] if r.get("top1") is not None else "  ?", "%.3f" % r["top10"] if r.get("top10") is not None else "  ?",
+            r.get("rem_sol") or 0, "%.3f" % cv[0] if cv and cv[0] is not None else "  ?",
+            "%.3f" % cv[1] if cv else "  ?", "%.3f" % cv[2] if cv and cv[2] is not None else "  ?",
+            "%+6.1f%%" % p if p is not None else "   ?", r.get("true_net_sol") or 0.0,
+            ("A " if ga else "  ") + ("B" if gb else " "), "   <-- named" if hit else ""))
+
+    def summ(sel, label):
+        x = [pct_of(r) for r, _h, _c in sel if pct_of(r) is not None]
+        sol = sum(r.get("true_net_sol") or 0.0 for r, _h, _c in sel)
+        if not x:
+            return "   %-34s n %3d  SOL %+.4f" % (label, len(sel), sol)
+        return "   %-34s n %3d  mean %+6.1f%%  med %+6.1f%%  win %3.0f%%  SOL %+.4f" % (
+            label, len(sel), sum(x) / len(x), sorted(x)[len(x) // 2], 100 * sum(1 for v in x if v > 0) / len(x), sol)
+    print(summ(rows, "ALL"))
+    print(summ([x for x in rows if x[2] is None], "coverage unknown (no ready checkpoint)"))
+    for lab, test in (("A skips (t10a >= 0.5)", lambda c: c[2] is not None and c[2] >= 0.5),
+                      ("B skips (cov_t < 0.9)", lambda c: c[0] is not None and c[0] < 0.9),
+                      ("B skips (cov_t < 0.8)", lambda c: c[0] is not None and c[0] < 0.8),
+                      ("B skips (cov_t < 0.95)", lambda c: c[0] is not None and c[0] < 0.95)):
+        sk = [x for x in rows if x[2] is not None and test(x[2])]
+        print(summ(sk, lab))
+        print(summ([x for x in rows if x not in sk], "   kept"))
+    print("  rows above 1.02 (Part A) with the curve's mayhem flag from the sniper rows:")
+    for c, r in trig.items():
+        f = os.path.join(d, c + ".json") if d else None
+        if not f or not os.path.exists(f):
+            continue
+        try:
+            h = json.load(open(f))
+        except (OSError, ValueError):
+            continue
+        ratio = sum((h.get("pos") or {}).values()) / RT0
+        if ratio > 1.02:
+            mx = max((h.get("pos") or {}).values() or [0])
+            print("     %-8s sum/sold %.3f  top wallet %.3f of supply  mayhem %s  cashback %s  trades %s" % (
+                c[:8], ratio, mx / SUPPLY, r.get("mayhem"), r.get("cashback"), h.get("trades")))
+
+
+def part_d(a, trig, trades):
+    """Paid, small: page the history of a few flagged curves and print every tx whose curve token change is not
+    matched by the credited trader (> 1% of supply lost): signature, slot, wallets with a positive token change and
+    their shares, top-level programs."""
+    flagged = [r for r in trig.values() if (r.get("top1") or 0) >= a.flag and (r.get("top10") or 1) < 0.5]
+    flagged.sort(key=lambda r: (-(r.get("kind") == "garm_trade"), r.get("rts_credits") or 999))
+    flagged = flagged[:a.n]
+    est = sum(int(r.get("rts_credits") or 200) for r in flagged)
+    print("\nPART D (paid): lost-token txs on %d flagged curves, estimate ~%d credits (cap %d)." % (len(flagged), est, a.max_credits))
+    if not a.go:
+        print("  estimate only: add --go to run")
+        return
+    gf = load_gradfilter(a.gradfilter)
+    rpc = gf.RPC(rps=a.rps, credits_cap=a.max_credits)
+    for r in flagged:
+        c, m = r["curve"], r.get("mint")
+        if not m:
+            continue
+        print("  curve %s mint %s (row top1 %.3f top10 %.3f rem %.2f)" % (c[:10], m[:10], r.get("top1") or 0,
+                                                                          r.get("top10") or 0, r.get("rem_sol") or 0))
+        tok, pages, txs = None, 0, []
+        try:
+            while pages < 60:
+                opts = {"sortOrder": "asc", "filters": {"status": "succeeded"}}
+                if tok:
+                    opts["paginationToken"] = tok
+                res = rpc.gtfa(c, opts)
+                pages += 1
+                data = (res or {}).get("data") or []
+                txs.extend(data)
+                tok = (res or {}).get("paginationToken")
+                if not data or not tok or (data and (data[-1].get("blockTime") or 0) > (r.get("t") or 9e18)):
+                    break
+        except Exception as e:  # noqa: BLE001
+            print("    fetch failed: %r" % (e,))
+            if type(e).__name__ == "CapReached":
+                break
+            continue
+        slot0 = txs[0].get("slot") if txs else None
+        shown = 0
+        for tx in txs:
+            pre, post = gf.balances(tx, "preTokenBalances"), gf.balances(tx, "postTokenBalances")
+            c0, c1 = pre.get((c, m)), post.get((c, m))
+            if c1 is None:
+                continue
+            dc = c1 - (c0 if c0 is not None else SUPPLY)
+            t = gf.curve_trade(tx, c, m)
+            cred = abs(t[2]) if t else 0.0
+            if abs(dc) - cred <= 0.01 * SUPPLY:
+                continue
+            ups = sorted(((v - pre.get((o, mm), 0.0), o) for (o, mm), v in post.items() if mm == m and o != c
+                          and v - pre.get((o, mm), 0.0) > 1.0), reverse=True)
+            keys = gf.keys_of(tx)
+            msg = ((tx.get("transaction") or {}).get("message") or {})
+            progs = []
+            for ins in msg.get("instructions") or []:
+                pi = ins.get("programIdIndex")
+                pid = ins.get("programId") or (keys[pi] if isinstance(pi, int) and pi < len(keys) else None)
+                if pid and pid not in progs:
+                    progs.append(pid)
+            sig = ((tx.get("transaction") or {}).get("signatures") or [""])[0]
+            print("    slot +%s  curve -%.3f of supply, credited %.3f to %s; %d wallets got tokens: %s" % (
+                (tx.get("slot") or 0) - (slot0 or 0), -dc / SUPPLY, cred / SUPPLY, (t[0] or "?")[:8] if t else "-",
+                len(ups), "  ".join("%s %.3f" % (o[:6], v / SUPPLY) for v, o in ups[:6])))
+            print("      sig %s  programs %s" % (sig, " ".join(x[:6] for x in progs)))
+            shown += 1
+        print("    %d txs read (%d pages), %d with lost tokens" % (len(txs), pages, shown))
+    print("  total credits %d" % rpc.credits)
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--rows", default="/root/ls/prev2/grad-ride.jsonl")
@@ -222,6 +392,8 @@ def main():
     ap.add_argument("--max-credits", type=int, default=15000)
     ap.add_argument("--rps", type=float, default=6.0)
     ap.add_argument("--gradfilter", default=None)
+    ap.add_argument("--mints", default="3KHHP43q,8U4XNuWg", help="part C: mark these curve / mint prefixes")
+    ap.add_argument("--why", action="store_true", help="part D (paid): print the txs that lost tokens")
     a = ap.parse_args()
     since = None
     if a.since:
@@ -232,6 +404,9 @@ def main():
         print("no grad-rts checkpoint dir found (--dir)")
     else:
         part_a(a, trig, trades, d)
+        part_c(a, trig, trades, d)
+    if a.why:
+        part_d(a, trig, trades)
     if a.refetch:
         part_b(a, trig, d)
 

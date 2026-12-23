@@ -2158,6 +2158,134 @@ def cmd_top1(a) -> None:
                                                          c["net"] / c["S"] * 100, c["kind"], c["h"] + 1, c["mint"][:10]))
 
 
+def cover_at(p: dict, cap: float):
+    """12-23 (top1check: flagged live coins sum/sold ~0.46): curve_trade credits ONE trader per tx (the largest token
+    delta), so a tx where several wallets buy (launch bundles: create + dev buy + other wallets) loses the others'
+    tokens. Per pool at the ride entry (same cut as features): tokens the curve had sold (1e9 - curve account),
+    tokens credited to traders, the unaccounted share, the number of txs that lost > 1% of supply, and top1 / top10
+    with the unaccounted tokens counted as ONE extra holder. None if not reachable / history not complete."""
+    tr = p.get("trades") or []
+    if not tr or not p.get("reached_start"):
+        return None
+    cut = next((i for i, r in enumerate(tr) if REAL_END - real_sol_from_ata(r[5]) <= cap), None)
+    if cut is None:
+        return None
+    reach = REAL_END - real_sol_from_ata(tr[cut][5]) > 0.005
+    pre = tr[:cut + 1] if reach else tr[:cut]
+    if not pre:
+        return None
+    sold = SUPPLY - pre[-1][5]
+    cred = sum(r[4] for r in pre)
+    lossy, prev, first_lossy = 0, SUPPLY, None
+    for r in pre:
+        d = prev - r[5]
+        if abs(d) - abs(r[4]) > 0.01 * SUPPLY:
+            lossy += 1
+            if first_lossy is None:
+                first_lossy = r[1] - pre[0][1]
+        prev = r[5]
+    hold = {}
+    for r in pre:
+        hold[r[2]] = hold.get(r[2], 0.0) + r[4]
+    v = sorted((x for x in hold.values() if x > 1.0), reverse=True)
+    miss = max(sold - cred, 0.0)
+    va = sorted(v + ([miss] if miss > 1.0 else []), reverse=True)
+    return {"sold": sold, "cov": cred / sold if sold > 0 else None, "miss": miss / SUPPLY, "lossy": lossy,
+            "lossy_slot": first_lossy, "top1": v[0] / SUPPLY if v else 0.0, "top10": sum(v[:10]) / SUPPLY,
+            "top1_adj": va[0] / SUPPLY if va else 0.0, "top10_adj": sum(va[:10]) / SUPPLY}
+
+
+def cmd_cover(a) -> None:
+    """12-23 (coordinator after top1check): does the backtest lose the same tokens as the live sniper (one trader per
+    tx), how often, since when, and what would each guard cost on the ride set? Guards: A = top10 with the
+    unaccounted tokens as one holder < --max-top10; B = skip when coverage < X (--cov-list). Free, saved pools.jsonl."""
+    raw = [p for p in latest_rows(read_jsonl(os.path.join(a.dir, "pools.jsonl"))).values() if p.get("trades")]
+    raw.sort(key=lambda p: p["mig_bt"])
+    if not raw:
+        print("no pools")
+        return
+    days = max((raw[-1]["mig_bt"] - raw[0]["mig_bt"]) / 86400, 1e-9)
+    mid_bt = raw[len(raw) // 2]["mig_bt"]
+    flist = lambda s: [float(x) for x in s.split(",") if x.strip()]
+    print("COVERAGE (tokens credited to a trader / tokens the curve had sold, at the ride entry). %d pools %s .. %s "
+          "UTC; hold %d s, SL %s from +%g s, trail %s, next-read fill; rts <= %.2f, top10 < %s." % (
+              len(raw), time.strftime("%m-%d", time.gmtime(raw[0]["mig_bt"])),
+              time.strftime("%m-%d", time.gmtime(raw[-1]["mig_bt"])), a.hold, a.sl or "off", a.sl_delay,
+              a.trail or "off", a.rts, a.max_top10 or "off"))
+    allc = [c for c in (cover_at(p, 3.0) for p in raw) if c]
+    if allc:
+        cv = sorted(c["cov"] for c in allc if c["cov"] is not None)
+        q = lambda f_: cv[min(len(cv) - 1, int(f_ * len(cv)))]
+        print("  ALL pools with full history at 3 SOL left: n %d  coverage p05 %.3f p25 %.3f med %.3f; < 0.95 %d, < 0.9 "
+              "%d, < 0.7 %d; pools with a tx losing > 1%% of supply %d" % (
+                  len(cv), q(0.05), q(0.25), q(0.5), sum(1 for x in cv if x < 0.95), sum(1 for x in cv if x < 0.9),
+                  sum(1 for x in cv if x < 0.7), sum(1 for c in allc if c["lossy"])))
+        byday = {}
+        for p in raw:
+            c = cover_at(p, 3.0)
+            if c:
+                k = time.strftime("%m-%d", time.gmtime(p["mig_bt"]))
+                byday.setdefault(k, []).append(c["cov"] < 0.9)
+        print("  pools with coverage < 0.9 by day: " + "  ".join("%s %d/%d" % (k, sum(v), len(v)) for k, v in sorted(byday.items())))
+    for cap in flist(a.caps):
+        cands = []
+        for p in raw:
+            if not (p.get("marks") or {}).get(str(a.hold)):
+                continue
+            w = window_rows(p, cap, a)
+            if w is None or w[1][1]["big_c"] >= a.big_sol:
+                continue
+            S = w[1][0]
+            path = ride_path(p, S, a.fee_bps)
+            if not path:
+                continue
+            i, kind = _exit_walk(path, S, a.hold, a.sl, a.trail, a.sl_delay, a.tp)
+            if i is None:
+                continue
+            v = path[i][1]
+            if a.fill == "next" and kind != "hold" and i + 1 < len(path):
+                v = path[i + 1][1]
+            c = cover_at(p, cap) or {}
+            f = w[0]
+            cands.append({"S": S, "net": v - S - a.fixed, "h": int(p["mig_bt"] >= mid_bt), "rts": f.get("round_trip_share"),
+                          "top10": f.get("top10"), "top1": f.get("top1"), "c": c, "bt": p["mig_bt"], "mint": p.get("mint") or ""})
+        rts_ok = [c for c in cands if c["rts"] is not None and c["rts"] <= a.rts]
+        g10 = a.max_top10 or 0.5
+        base = [c for c in rts_ok if c["top10"] is None or c["top10"] < g10]
+
+        def line(rr, label):
+            if not rr:
+                return "   %-28s n   0" % label
+            x = [r["net"] / r["S"] * 100 for r in rr]
+            hs = [[r for r in rr if r["h"] == k] for k in (0, 1)]
+            return "   %-28s n %3d  mean %+6.1f%%  med %+6.1f%%  SOL %+7.3f (%+6.2f/d)  h1 SOL %+.3f | h2 SOL %+.3f" % (
+                label, len(rr), statistics.mean(x), statistics.median(x), sum(r["net"] for r in rr),
+                sum(r["net"] for r in rr) / days, sum(r["net"] for r in hs[0]), sum(r["net"] for r in hs[1]))
+        cvb = [c["c"]["cov"] for c in base if c["c"].get("cov") is not None]
+        print("\n== CAP %.1f: %d candidates, %d pass rts, %d base (top10 < %.2f). Base coverage: known %d, < 0.95 %d, "
+              "< 0.9 %d, < 0.7 %d" % (cap, len(cands), len(rts_ok), len(base), g10, len(cvb),
+                                     sum(1 for x in cvb if x < 0.95), sum(1 for x in cvb if x < 0.9), sum(1 for x in cvb if x < 0.7)))
+        print(line(base, "BASE (as live today)"))
+        ga = [c for c in rts_ok if (c["c"].get("top10_adj") if c["c"] else c["top10"]) is None
+              or (c["c"].get("top10_adj") if c["c"] else c["top10"]) < g10]
+        print(line(ga, "A: top10_adj < %.2f" % g10))
+        print(line([c for c in base if c not in ga], "   A skips from base"))
+        print(line([c for c in ga if c not in base], "   A adds to base"))
+        for X in flist(a.cov_list):
+            gb = [c for c in base if c["c"].get("cov") is None or c["c"]["cov"] >= X]
+            print(line(gb, "B: skip coverage < %.2f" % X))
+            print(line([c for c in base if c not in gb], "   B skips"))
+        low = sorted((c for c in rts_ok if c["c"].get("cov") is not None and c["c"]["cov"] < 0.95), key=lambda c: c["bt"])
+        print("  rts-passing trades with coverage < 0.95 (date, mint, cov, unaccounted, lossy txs, slots after launch of the "
+              "first, top1 / top10 as booked -> adjusted, net %, in base?):")
+        for c in low:
+            k = c["c"]
+            print("     %s %-10s cov %.3f miss %.3f lossy %d @%s  t1 %.3f t10 %s -> t1 %.3f t10 %.3f  %+6.1f%%  %s" % (
+                time.strftime("%m-%d %H:%M", time.gmtime(c["bt"])), c["mint"][:10], k["cov"], k["miss"], k["lossy"],
+                k["lossy_slot"], c["top1"] or 0, "%.3f" % c["top10"] if c["top10"] is not None else "?", k["top1_adj"],
+                k["top10_adj"], c["net"] / c["S"] * 100, "base" if c in base else "-"))
+
+
 def cmd_filters(a) -> None:
     """12-21 Jerome: 'this is a pretty crazy mean% per trade, comparable to Shortbook really. Could you think about any
     more filters we could apply to increase mean and overall SOL profitability?' On top of the live ride gate (cap,
@@ -3581,7 +3709,7 @@ def cmd_rival(a) -> None:
 
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("cmd", choices=("events", "fetch", "report", "windows", "sizing", "exits", "slgap", "drawdown", "names", "copycat", "rugsign", "completer", "speed", "trails", "filters", "rtssweep", "clusters", "reach", "retune", "bundled", "rival", "top1"))
+    ap.add_argument("cmd", choices=("events", "fetch", "report", "windows", "sizing", "exits", "slgap", "drawdown", "names", "copycat", "rugsign", "completer", "speed", "trails", "filters", "rtssweep", "clusters", "reach", "retune", "bundled", "rival", "top1", "cover"))
     ap.add_argument("--dir", default="gradfilter")
     ap.add_argument("--days", type=float, default=10.0)
     ap.add_argument("--authority", help="pump withdraw authority (default: read from pump Global byte 113)")
@@ -3681,6 +3809,7 @@ def main(argv=None):
     ap.add_argument("--rival-size", type=float, default=1.0, help="rival: pool buy SOL behind the rival after the migration")
     ap.add_argument("--fast-s", type=float, default=2.0, help="rival: completed by another wallet within this many s of our entry = taken first")
     ap.add_argument("--rival-target", choices=("taken", "rival"), default="taken", help="rival: what the feature / rule search predicts: taken by anyone first, or 38nr only")
+    ap.add_argument("--cov-list", default="0.95,0.9,0.8", help="cover: skip coverage < X values")
     ap.add_argument("--top1-list", default="0.05,0.10,0.15,0.20,0.25,0.30,0.40", help="top1: skip top1 >= X values")
     ap.add_argument("--corner", type=float, default=0.25, help="top1: corner = top1 >= this inside the base set")
     ap.add_argument("--shuffles-t1", type=int, default=1000, help="top1: shuffled-top1 control runs")
@@ -3690,7 +3819,7 @@ def main(argv=None):
     {"events": cmd_events, "fetch": cmd_fetch, "report": cmd_report, "windows": cmd_windows, "sizing": cmd_sizing,
      "exits": cmd_exits, "slgap": cmd_slgap, "drawdown": cmd_drawdown, "names": cmd_names, "copycat": cmd_copycat,
      "rugsign": cmd_rugsign, "completer": cmd_completer, "speed": cmd_speed, "trails": cmd_trails,
-     "filters": cmd_filters, "rtssweep": cmd_rtssweep, "clusters": cmd_clusters, "reach": cmd_reach, "retune": cmd_retune, "bundled": cmd_bundled, "rival": cmd_rival, "top1": cmd_top1}[a.cmd](a)
+     "filters": cmd_filters, "rtssweep": cmd_rtssweep, "clusters": cmd_clusters, "reach": cmd_reach, "retune": cmd_retune, "bundled": cmd_bundled, "rival": cmd_rival, "top1": cmd_top1, "cover": cmd_cover}[a.cmd](a)
 
 
 if __name__ == "__main__":

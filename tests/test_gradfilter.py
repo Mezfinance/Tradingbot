@@ -609,3 +609,28 @@ def test_top1(tmp_path, capsys):
     for k in ("TOP1 RULE", "== CAP 6.0", "== CAP 3.0", "BASE (no top1 rule)", "top1 < 0.05 KEPT", "skipped >= 0.40",
               "BEST-OF-CUTS control", "top10 sweep", "top10 < 0.35", "CORNER top1 >= 0.05", "base set by top1"):
         assert k in out, k
+
+
+def test_cover(tmp_path, capsys):
+    rng = random.Random(78)
+    d = tmp_path / "gf"
+    d.mkdir()
+    pools = [synth_pool(i, rng, i % 2 == 0) for i in range(240)]
+    # drop the credited tokens of the first trade on 30 pools: a tx where several wallets bought, one credited
+    lossy = 0
+    for p in pools[:60:2]:
+        if p.get("trades") and p.get("reached_start"):
+            p["trades"][0][4] *= 0.3
+            lossy += 1
+    with open(d / "pools.jsonl", "w") as fh:
+        for p in pools:
+            fh.write(json.dumps(p) + "\n")
+    c = gf.cover_at(pools[0], 3.0) if pools[0].get("reached_start") else None
+    if c:
+        assert c["cov"] < 1.0 and c["top10_adj"] >= c["top10"]
+    gf.main(["cover", "--dir", str(d), "--caps", "6,3", "--hold", "120", "--sl", "30", "--sl-delay", "2",
+             "--max-top10", "0.5", "--rts", "1"])
+    out = capsys.readouterr().out
+    for k in ("COVERAGE", "ALL pools with full history", "== CAP 6.0", "BASE (as live today)", "A: top10_adj",
+              "B: skip coverage < 0.90", "rts-passing trades with coverage"):
+        assert k in out, k
