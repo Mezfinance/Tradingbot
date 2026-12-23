@@ -378,6 +378,71 @@ def part_d(a, trig, trades):
     print("  total credits %d" % rpc.credits)
 
 
+def part_e(a, trig, trades):
+    """Paid, small (12-23, coordinator: is DY3qzeTQ really >= 0.50, is 8U4XNuWg really ~0.79?): page each named
+    curve from creation to the ride row's time and recount holders with gradfilter.curve_trades (every wallet in a
+    tx credited, the parser fix) -> true top1 / top10 / holders / rts at the trigger next to the row's values."""
+    want = [x.strip() for x in a.true.split(",") if x.strip()]
+    rows = []
+    for w in want:
+        r = next((r for r in list(trades.values()) + list(trig.values())
+                  if (r.get("mint") or "").startswith(w) or (r.get("curve") or "").startswith(w)), None)
+        if r is None:
+            print("  %s: no ride row with top1 found" % w)
+        else:
+            rows.append(r)
+    est = sum(int(r.get("rts_credits") or 200) for r in rows)
+    print("\nPART E (paid): true holders at the trigger with every wallet credited, %d curves, estimate ~%d credits "
+          "(cap %d)." % (len(rows), est, a.max_credits))
+    if not a.go or not rows:
+        print("  estimate only: add --go to run")
+        return
+    gf = load_gradfilter(a.gradfilter)
+    if not hasattr(gf, "curve_trades"):
+        sys.exit("gradfilter has no curve_trades: copy the 12-23 gradfilter.py as gradfilter.new first")
+    rpc = gf.RPC(rps=a.rps, credits_cap=a.max_credits)
+    for r in rows:
+        c, m, t = r["curve"], r.get("mint"), r.get("t") or 9e18
+        tok, pages, txs = None, 0, []
+        try:
+            while pages < 200:
+                opts = {"sortOrder": "asc", "filters": {"status": "succeeded"}}
+                if tok:
+                    opts["paginationToken"] = tok
+                res = rpc.gtfa(c, opts)
+                pages += 1
+                data = (res or {}).get("data") or []
+                txs.extend(x for x in data if (x.get("blockTime") or 0) <= t)
+                tok = (res or {}).get("paginationToken")
+                if not data or not tok or (data[-1].get("blockTime") or 0) > t:
+                    break
+        except Exception as e:  # noqa: BLE001
+            print("  %s fetch failed: %r" % (c[:8], e))
+            if type(e).__name__ == "CapReached":
+                break
+            continue
+        pos, old, bits, lost = {}, {}, {}, 0
+        for tx in txs:
+            legs = gf.curve_trades(tx, c, m)
+            for who, sol, tk, _c1 in legs:
+                pos[who] = pos.get(who, 0.0) + tk
+                bits[who] = bits.get(who, 0) | (1 if tk > 0 else 2)
+            if legs:
+                who, _s, tk, _c = legs[0]
+                old[who] = old.get(who, 0.0) + tk
+                lost += len(legs) > 1
+        top, t10, t1, nh = tops(pos)
+        _o, o10, o1, _on = tops(old)
+        both = sum(1 for b in bits.values() if b == 3)
+        print("  %s mint %s  %d txs (%d pages, %d multi-wallet)  row top1 %.3f top10 %.3f rts %s  | recount old way "
+              "top1 %.3f top10 %.3f | ALL WALLETS top1 %.3f top10 %.3f holders %d rts %.3f  net %s" % (
+                  c[:8], (m or "")[:8], len(txs), pages, lost, r.get("top1") or 0, r.get("top10") or 0,
+                  r.get("rts"), o1, o10, t1, t10, nh, both / max(len(bits), 1),
+                  ("%+.1f%%" % pct_of(r)) if pct_of(r) is not None else "?"))
+        print("      top holders: " + "  ".join("%s %.3f" % (w[:6], x / SUPPLY) for x, w in top))
+    print("  total credits %d" % rpc.credits)
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--rows", default="/root/ls/prev2/grad-ride.jsonl")
@@ -394,6 +459,8 @@ def main():
     ap.add_argument("--gradfilter", default=None)
     ap.add_argument("--mints", default="3KHHP43q,8U4XNuWg", help="part C: mark these curve / mint prefixes")
     ap.add_argument("--why", action="store_true", help="part D (paid): print the txs that lost tokens")
+    ap.add_argument("--true", default="", help="part E (paid): curve / mint prefixes to recount with every wallet "
+                                                "credited, e.g. DY3qzeTQ,8U4XNuWg")
     a = ap.parse_args()
     since = None
     if a.since:
@@ -407,6 +474,8 @@ def main():
         part_c(a, trig, trades, d)
     if a.why:
         part_d(a, trig, trades)
+    if a.true:
+        part_e(a, trig, trades)
     if a.refetch:
         part_b(a, trig, d)
 

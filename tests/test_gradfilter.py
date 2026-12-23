@@ -634,3 +634,25 @@ def test_cover(tmp_path, capsys):
     for k in ("COVERAGE", "ALL pools with full history", "== CAP 6.0", "BASE (as live today)", "A: top10_adj",
               "B: skip coverage < 0.90", "rts-passing trades with coverage"):
         assert k in out, k
+
+
+def test_curve_trades_every_wallet():
+    """12-23: a launch tx where three wallets buy: curve_trade (live / default) credits only the biggest,
+    curve_trades (fetch --all-legs) credits all three with SOL split by tokens."""
+    tx = curve_tx(1, 1, "Dev", 3.0, None, 1e9 - 7.5e8, None, 3.75e8, create=True)
+    tx["meta"]["postTokenBalances"] += [tb("W2", MINT, 2.5e8), tb("W3", MINT, 1.25e8)]
+    one = gf.curve_trade(tx, CURVE, MINT)
+    assert one[0] == "Dev" and abs(one[2] - 3.75e8) < 1 and abs(one[1] - 3.0) < 1e-9
+    legs = gf.curve_trades(tx, CURVE, MINT)
+    assert [l[0] for l in legs] == ["Dev", "W2", "W3"]
+    assert abs(sum(l[2] for l in legs) - 7.5e8) < 1
+    assert abs(sum(l[1] for l in legs) - 3.0) < 1e-6 and abs(legs[1][1] - 1.0) < 1e-6
+    # single-wallet tx: same as curve_trade
+    t = curve_tx(1, 1, "W1", 1.0, 5e8, 4.9e8, 0, 1e7)
+    l1 = gf.curve_trades(t, CURVE, MINT)
+    assert len(l1) == 1 and l1[0][0] == "W1" and abs(l1[0][1] - 1.0) < 1e-9
+    # mixed tx: one buys 2e7, one sells 1e7 -> net curve -1e7
+    t = curve_tx(1, 1, "W1", 0.1, 5e8, 4.9e8, 0, 2e7)
+    t["meta"]["preTokenBalances"].append(tb("W4", MINT, 1e7))
+    legs = {l[0]: l for l in gf.curve_trades(t, CURVE, MINT)}
+    assert legs["W1"][2] > 0 and legs["W4"][2] < 0 and legs["W4"][1] < 0

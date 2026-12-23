@@ -4,6 +4,14 @@ Full dated status history of this repo, moved verbatim out of CLAUDE.md on 2026-
 
 
 
+## 2026-12-23 ~12:20 UTC: cover1 + top1check part C read; parser fix kept OPT-IN (Jerome: don't install)
+
+- cover1 (backtest, saved pools): same bug as live. 1,115 full-history pools at 3 SOL left: coverage median 1.000, p25 0.919, p05 0.462; 344 pools have a tx losing > 1% of supply; < 0.9 coverage on 13-37 pools every day 12-09..12-18. Cap 3 base n61 (+7.57 SOL): 21 under 0.95. Guard A (unaccounted as one holder, top10_adj < 0.5) n49 +8.24 SOL, skips 12 (-0.67 SOL, incl. DKNjazWS48 +344%); guard B (cov < 0.9/0.95) loses most SOL. Cap 6 base n110 +69.6: A +74.7 (skips 16, -5.0 SOL), B 0.8 +80.1 (skips 30, -10.4), B 0.9/0.95 lower.
+- top1check part C (81 live ride rows with a bag; 25WKKkk7 +2.9985 = Jerome's deposit, not a trade): on the 34 trades with a net %, A would skip 15 (-5.21 SOL, 5 winners), keep 19 (-2.19). Coverage at the trigger of the big losses: DY3qzeTQ 0.520 (t10a 0.502), 7Fbis2Px 0.266 (0.772), 6vSinFvH 0.922 (0.108), 647pCMQj 0.919 (0.333). 8U4XNuWg (+1.99 SOL) cov 0.429 t10a 0.793.
+- Rows > 1.02: 3 mayhem coins with one wallet > 100% of supply (J6YoJkTZ, GcZ6eKGm, C18bLGu9) + 4 non-mayhem 1.03-1.33 (top wallet 0.04-0.16): mayhem alone doesn't explain them; small top10 effect, not chased.
+- Jerome 12:10 UTC: don't install the fix: the backtest had the same counting, so live trades the backtest's scenario (hold 120 / SL 30). Nothing sent to the sniper thread; grad_rts / grad_arm untouched. gradfilter md5 c50ab2da: `curve_trades` (every wallet) only behind `fetch --all-legs` (parser 2 rows, separate --dir); default `curve_trade` byte-identical to before. top1check md5 586aeb4a part E (`--true MINTS --go`, paid) recounts named curves both ways. No refetch spent. Plan: rerun top1check PART C at ~20 ride trades on the current settings and compare guard-A skip vs kept.
+- Open (hypothesis): live's top1 ~0.43 / top10 ~0.43 rows (one wallet credited, rest lost) repeat from 12-20 on, after the backtest window (12-09..12-19): possibly a newer launch script, which would explain the empty backtest corner.
+
 ## 2026-12-23 ~12:15 UTC: top1 gap = tokens MISSING from multi-buyer txs (not double counting)
 
 Coordinator relayed Jerome's top1check part A: 57 live curves with row top1 >= 0.25 and top10 < 0.5 have sum/sold median 0.459 (p90 0.982, none > 1.02); rest median 0.924, 7 > 1.02. So half the sold tokens on the flagged coins have no owner. Many flagged ck1 values repeat exactly across unrelated coins (0.375, 0.352, 0.343, 0.295, 0.429), and where a second wallet was credited it holds ~0.31-0.38 too: scripted launches with fixed-size dev buy + other wallets.

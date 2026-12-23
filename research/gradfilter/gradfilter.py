@@ -299,8 +299,57 @@ def is_real(r: dict, a) -> bool:
 
 
 # -- fetch ---------------------------------------------------------------------------------------------------------
+def curve_trades(tx: dict, curve: str, mint: str):
+    """One curve tx -> list of (trader, sol_in_to_curve, tokens_to_trader, curve_ata_after), one per wallet whose token
+    balance moved, biggest first (12-23: the old curve_trade credited only the biggest wallet, so a launch tx where
+    several wallets bought lost every buyer but one: live top10 read ~0.1-0.4 on curves whose real top10 was ~0.8).
+    SOL is split by token share at the tx's net price (signed like the tokens: + = bought). Tokens the curve gave out
+    that no wallet's token balance shows (sum of legs off by > 1% of the curve change) go to the fee payer, as before.
+    [] when the tx is not a curve trade."""
+    meta = tx.get("meta") or {}
+    if meta.get("err") is not None:
+        return []
+    keys = keys_of(tx)
+    sol = 0.0
+    if curve in keys:
+        i = keys.index(curve)
+        pre, post = meta.get("preBalances") or [], meta.get("postBalances") or []
+        if i < len(pre) and i < len(post):
+            sol += (post[i] - pre[i]) / 1e9
+    pre, post = balances(tx, "preTokenBalances"), balances(tx, "postTokenBalances")
+    sol += post.get((curve, WSOL), 0.0) - pre.get((curve, WSOL), 0.0)
+    if find_migrate(tx):
+        return []
+    c0, c1 = pre.get((curve, mint)), post.get((curve, mint))
+    if c1 is None:
+        return []
+    d_curve = c1 - (c0 if c0 is not None else SUPPLY)     # create+dev buy: the curve account starts with the supply
+    if abs(d_curve) < 1e-6:
+        return []
+    legs = {}
+    for (owner, m), v in post.items():
+        if m != mint or owner == curve:
+            continue
+        d = v - pre.get((owner, m), 0.0)
+        if abs(d) >= 1e-6:
+            legs[owner] = legs.get(owner, 0.0) + d
+    for (owner, m), v in pre.items():          # a seller whose token account closed
+        if m == mint and owner != curve and (owner, m) not in post and v >= 1e-6:
+            legs[owner] = legs.get(owner, 0.0) - v
+    rest = -d_curve - sum(legs.values())
+    if not legs or abs(rest) > 0.01 * abs(d_curve):
+        who = (keys or [None])[0]
+        legs[who] = legs.get(who, 0.0) + rest
+    px = sol / -d_curve                                    # SOL into the curve per token out of it (> 0)
+    out = [(w, round(px * t, 9), round(t, 3), round(c1, 3)) for w, t in legs.items() if abs(t) >= 1e-3]
+    out.sort(key=lambda x: -abs(x[2]))
+    return out
+
+
 def curve_trade(tx: dict, curve: str, mint: str):
-    """One curve tx -> (trader, sol_in_to_curve, tokens_to_trader, curve_ata_after) or None."""
+    """One curve tx -> (trader, sol_in_to_curve, tokens_to_trader, curve_ata_after) or None. ONE trader per tx (the biggest
+    token move): same as the live sniper's grad_rts copy and every saved pools.jsonl (12-23 Jerome keeps it; the
+    every-wallet count is curve_trades, only behind fetch --all-legs)."""
     meta = tx.get("meta") or {}
     if meta.get("err") is not None:
         return None
@@ -337,7 +386,7 @@ def curve_trade(tx: dict, curve: str, mint: str):
     return who, round(sol, 9), round(best, 3), round(c1, 3)
 
 
-def fetch_curve(rpc: RPC, curve: str, mint: str, mig_bt: int, max_pages: int):
+def fetch_curve(rpc: RPC, curve: str, mint: str, mig_bt: int, max_pages: int, all_legs: bool = False):
     """Curve txs newest-first from the migration back to creation (or max_pages). Returns (rows asc, reached start,
     creator, created_bt, pages)."""
     rows, tok, pages, reached, first = [], None, 0, False, None
@@ -352,8 +401,8 @@ def fetch_curve(rpc: RPC, curve: str, mint: str, mig_bt: int, max_pages: int):
         data = res.get("data") or []
         for tx in data:
             first = tx
-            t = curve_trade(tx, curve, mint)
-            if t:
+            legs = curve_trades(tx, curve, mint) if all_legs else [t for t in [curve_trade(tx, curve, mint)] if t]
+            for t in legs:
                 rows.append([tx.get("blockTime"), tx.get("slot")] + list(t))
         tok = res.get("paginationToken")
         if not data or not tok:
@@ -379,7 +428,8 @@ def pool_point(rpc: RPC, pool: str, mint: str, ts: int):
 def fetch_pool(rpc: RPC, ev: dict, a) -> dict:
     curve, mint, pool, bt = ev["curve"], ev["mint"], ev["pool"], int(ev["bt"])
     c0 = rpc.credits
-    trades, reached, creator, created, pages = fetch_curve(rpc, curve, mint, bt, a.curve_pages)
+    trades, reached, creator, created, pages = fetch_curve(rpc, curve, mint, bt, a.curve_pages,
+                                                           bool(getattr(a, "all_legs", False)))
     wallets, widx, rows = [], {}, []
     for r in trades:
         w = r[2]
@@ -418,7 +468,8 @@ def fetch_pool(rpc: RPC, ev: dict, a) -> dict:
             "cranker": ev.get("cranker"), "seed_sol": ev["seed_sol"], "seed_tok": ev["seed_tok"],
             "creator": creator, "created_bt": created, "reached_start": reached, "curve_pages": pages,
             "wallets": wallets, "trades": rows, "early": early, "marks": marks, "boost": boost,
-            "curve_flags": flags, "credits": rpc.credits - c0, "fetched": int(time.time())}
+            "curve_flags": flags, "credits": rpc.credits - c0, "fetched": int(time.time()),
+            "parser": 2 if getattr(a, "all_legs", False) else 1}
 
 
 def order_key(pool: str) -> str:
@@ -3719,6 +3770,8 @@ def main(argv=None):
     ap.add_argument("--curve-pages", type=int, default=1000,
                     help="curve history pages of 100 (10 credits each); 1000 = full history in practice")
     ap.add_argument("--partial-only", action="store_true", help="fetch only pools whose saved history was cut off")
+    ap.add_argument("--all-legs", action="store_true", help="fetch: credit EVERY wallet in a curve tx (curve_trades, "
+                    "12-23 parser fix; live grad_rts does NOT do this). Use a separate --dir: never mix with saved rows")
     ap.add_argument("--seed-lo", type=float, default=50.0)
     ap.add_argument("--seed-hi", type=float, default=100.0)
     ap.add_argument("--tok-lo", type=float, default=1.9e8)
