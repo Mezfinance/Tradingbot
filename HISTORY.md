@@ -4,6 +4,12 @@ Full dated status history of this repo, moved verbatim out of CLAUDE.md on 2026-
 
 
 
+## 2026-12-23 ~10:10 UTC crewexit.py: bundle tester exit replay (hold 120 / SL 30)
+
+- Jerome (09:54 UTC, after screenshots of the paper trades since the 0.35 change): 'replay those for me. I'm considering two things: hold of 120 and 30% SL or a combination of both.' Coordinator: cells A 300 no SL (current) / B 120 no SL / C 300 + SL 30 / D 120 + SL 30, plus 60 and 180 s; stop fill at the next real pool state, armed from +2 s; check A vs booked paper; top10 < 0.30 apart; same cells on the backtest bundled set. Bundle trader stays on measure.
+- Code check: `_crew_paper` with the plain hold sleeps 300 s and reads once; the watch path is popped before the row is written, so paper rows hold NO price path. The pools must be fetched.
+- `research/gradfilter/crewexit.py` (md5 61d1f589): `fetch` (paid, estimate printed first, ~150 credits/pool est, cap 6000) -> crewexit/paths.jsonl; `report` (free) = check, cells, per trade, `--dir d` backtest block (backtest path = first ~100 pool txs then marks, so its stops are coarse). Tests tests/test_crewexit.py (synthetic: replay matches booked paper exactly, D stops dumps near -39% vs -90%). Results pending.
+
 ## 2026-12-23 ~09:50 UTC gradskips.py (no ride trades since the 06:53 restart?)
 
 - `deploy/box-patches/gradskips.py` (md5 aec920d6, read-only, no RPC): ride triggers (kind garm mode ride = a WS state inside the cap) and skips by reason since a restart vs the 3 h before and the same hours on the two days before, ride buys sent, one line per trigger; then every completion in gradlive's grad-completions.jsonl with no ride row explained from garm_shred_seen (rem_ws = SOL left on the last WS state before each forwarded buy), garm_ws_lag (first push slot vs complete push slot) and garm_shred_mig: NEVER SEEN / FIRST PUSH COMPLETE / JUMPED PAST CAP / INSIDE CAP, NO ROW (possible bug); grad_rts cap / budget lines. Minute line: 'fired complete / race' count only those modes' keys (never ride); 'trades' = landed ride/complete trades with a bag since start. 4a82847b left rts_gate, decide, _armed_block unchanged.
