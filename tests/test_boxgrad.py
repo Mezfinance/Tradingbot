@@ -340,3 +340,39 @@ def test_grad_subsection_wrappers_shrink_on_mobile():
     assert '.gl-sec{display:grid;gap:24px;min-width:0}' in p
     assert '<div class="gl-sec" id="bg-ride-sec">' in p
     assert '<div class="gl-sec" id="bg-crew-sec" hidden>' in p
+
+
+def test_hold_total_joins_marks_sell_and_hold_after():
+    from tradingbot import boxgrad as bg
+    # sold 20 s after the migration for +0.10 on a 1.0 SOL cost; marks before, hold-after after
+    a = {"net_sol": 0.10, "cost_sol": 1.0, "mig_to_sell_s": 20,
+         "marks": [{"s": 0, "net_sol": 0.0}, {"s": 5, "net_sol": 0.05}, {"s": 10, "net_sol": 0.08},
+                   {"s": 15, "net_sol": None, "err": "x"}],
+         "hold_after": [{"d": 5, "net_if_held_sol": 0.12}, {"d": 15, "net_if_held_sol": 0.20},
+                        {"d": 30, "net_if_held_sol": -0.40}, {"d": 60, "net_if_held_sol": -0.10},
+                        {"d": 120, "net_if_held_sol": 0.0}, {"d": 300, "net_if_held_sol": 0.5}]}
+    pts, why = bg.total_hold_path(a)
+    assert why is None and pts[0] == (0, 0.0, "mark") and (20, 0.10, "sell") in pts and (50, -0.40, "after") in pts
+    assert bg.hold_total_value(pts, 20, 10) == (0.08, "exact")
+    assert bg.hold_total_value(pts, 20, 20) == (0.10, "sell")
+    assert bg.hold_total_value(pts, 20, 15) == (None, "mark missing / unreadable")
+    assert bg.hold_total_value(pts, 20, 35) == (0.20, "exact")               # sell + 15
+    n, how = bg.hold_total_value(pts, 20, 30)                                # between sell+5 (0.12) and sell+15 (0.20)
+    assert how == "interp" and abs(n - 0.16) < 1e-9
+    assert bg.hold_total_value(pts, 20, 320)[0] == 0.5
+    assert bg.hold_total_value(pts, 20, 400) == (None, "beyond hold-after (sell + 300 s)")
+    assert bg._stop_exit(pts, 60, 1.0) == (-0.40, True)                      # -40% at +50 s trips the -30% stop
+    assert bg._stop_exit(pts, 45, 1.0) == (None, False)
+    b = {"net_sol": -0.2, "cost_sol": 1.0, "mig_to_sell_s": 400, "marks": [{"s": s, "net_sol": -0.01} for s in bg.HOLD_TOTAL_S]}
+    c = {"net_sol": 0.3, "cost_sol": 1.0}                                    # no marks row
+    h = bg.hold_total([a, b, c])
+    r = {x["s"]: x for x in h["rows"]}
+    assert h["trades"] == 3 and h["with_marks"] == 2
+    assert r[60]["n"] == 2 and r[60]["of"] == 3 and r[60]["interp"] == 1     # a interp (sell+40), b exact mark
+    assert abs(r[60]["net_sol"] - (-0.30 - 0.01)) < 1e-6                      # a: -0.40 + (-0.10+0.40)*10/30
+    assert r[60]["stopped"] == 1 and abs(r[60]["net_stop_sol"] - (-0.40 - 0.01)) < 1e-6
+    assert abs(r[60]["net_sold_sol"] - (0.10 - 0.2)) < 1e-6
+    assert dict(r[60]["missing"]) == {"no marks row (gradmarks has not priced this trade)": 1}
+    assert r[15]["n"] == 1 and dict(r[15]["missing"])["mark missing / unreadable"] == 1
+    assert h["common_n"] == 2 and [x["s"] for x in h["common"]] == [60, 120, 300]
+    assert "bg-htot" in dash.PAGE and "Return if held N s from the migration" in dash.PAGE

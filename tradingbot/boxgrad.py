@@ -446,7 +446,108 @@ def _trade_view(r: dict, after: dict | None, hold: dict | None, marks: dict | No
         v["marks_sell"] = marks.get("sell")
         v["marks_error"] = marks.get("error")
         v["mig_to_sell_s"] = marks.get("hold_s")
+        v["marks_cost_sol"] = marks.get("cost_sol")
     return v
+
+
+HOLD_TOTAL_S = (5, 10, 15, 20, 30, 45, 60, 90, 120, 180, 240, 300)   # total hold from the migration (gradmarks MARKS)
+HOLD_STOP_PCT, HOLD_STOP_FROM_S = -30.0, 2                          # Jerome's live ride stop: SL 30 from +2 s
+
+
+def total_hold_path(t: dict) -> tuple[list, str | None]:
+    """12-24 (Jerome: the hold-after table measured from OUR SELL mixes different total holds, so you can't read the
+    best hold off it): one trade's net SOL at points in time measured from the WINNING MIGRATION, joined from
+    gradmarks (marks before our sell), our real sell, and hold-after (delays after our sell, priced with our sell
+    undone). Returns ([(s, net_sol, source)], why-not) sorted by s; source mark / sell / after."""
+    s_sell = t.get("mig_to_sell_s")
+    if s_sell is None or t.get("net_sol") is None:
+        return [], ("no marks row (gradmarks has not priced this trade)" if not t.get("marks") and
+                    t.get("mig_to_sell_s") is None else "no migration -> sell time")
+    pts = [(x["s"], x["net_sol"], "mark") for x in t.get("marks") or []
+           if x.get("net_sol") is not None and x.get("s") is not None and x["s"] < s_sell]
+    pts.append((s_sell, t["net_sol"], "sell"))
+    pts += [(s_sell + x["d"], x["net_if_held_sol"], "after") for x in t.get("hold_after") or []
+            if x.get("net_if_held_sol") is not None and x.get("d")]
+    return sorted(pts), None
+
+
+def hold_total_value(pts: list, s_sell: float, T: float) -> tuple[float | None, str]:
+    """Net SOL had we held T s from the migration. Exact when a point sits at T; between two points AFTER our sell
+    (hold-after grid 5/15/30/60/120/300) the value is linearly interpolated ('interp', an estimate); before our
+    sell only a mark at exactly T counts (gradmarks prices every HOLD_TOTAL_S mark). Else (None, reason)."""
+    for s, n, src in pts:
+        if abs(s - T) < 1e-9:
+            return n, ("sell" if src == "sell" else "exact")
+    if T < s_sell:
+        return None, "mark missing / unreadable"
+    after = [(s, n) for s, n, src in pts if s >= s_sell]
+    lo = [p for p in after if p[0] < T]
+    hi = [p for p in after if p[0] > T]
+    if not hi:
+        return None, ("beyond hold-after (sell + 300 s)" if len(after) > 1 else "no hold-after row")
+    (s0, n0), (s1, n1) = lo[-1], hi[0]
+    return n0 + (n1 - n0) * (T - s0) / (s1 - s0), "interp"
+
+
+def _stop_exit(pts: list, T: float, cost: float | None) -> tuple[float | None, bool]:
+    """With the live stop (SL 30 from +2 s): first known point at or after +2 s, up to T, at <= -30% of cost ends
+    the trade at that point's value. Rough: points are 5-60 s apart, so a trip between them is missed and the fill
+    is the point's value, not the trip."""
+    if not cost:
+        return None, False
+    for s, n, _ in pts:
+        if s > T:
+            break
+        if s >= HOLD_STOP_FROM_S and 100 * n / cost <= HOLD_STOP_PCT:
+            return n, True
+    return None, False
+
+
+def hold_total(bag: list, holds=HOLD_TOTAL_S, common=(60, 120, 300)) -> dict:
+    """Rows per total hold T: n covered, exact / interpolated, mean / median % of cost, win, net SOL if held T
+    (plain, and with the live stop), net as sold for the SAME trades, and why the rest are not covered; plus the
+    same columns on the trades covered at every 'common' hold so 60 vs 120 vs 300 compare like for like."""
+    per = []
+    for t in bag:
+        pts, why = total_hold_path(t)
+        cost = t.get("cost_sol") or t.get("marks_cost_sol")       # real buy cost = the live stop's base
+        vals = {}
+        for T in holds:
+            if why:
+                vals[T] = (None, why, None, False)
+                continue
+            n, how = hold_total_value(pts, t["mig_to_sell_s"], T)
+            sn, hit = _stop_exit(pts, T, cost) if n is not None else (None, False)
+            vals[T] = (n, how, sn if hit else n, hit)
+        per.append((t, cost, vals))
+
+    def row(T, items):
+        got = [(t, c, v[T]) for t, c, v in items if v[T][0] is not None]
+        miss: dict = {}
+        for _, _, v in items:
+            if v[T][0] is None:
+                miss[v[T][1]] = miss.get(v[T][1], 0) + 1
+        nets = [x[2][0] for x in got]
+        snets = [x[2][2] for x in got]
+        pcts = [100 * x[2][0] / x[1] for x in got if x[1]]
+        spcts = [100 * x[2][2] / x[1] for x in got if x[1]]
+        return {"s": T, "n": len(got), "of": len(items),
+                "exact": sum(1 for x in got if x[2][1] in ("exact", "sell")),
+                "interp": sum(1 for x in got if x[2][1] == "interp"),
+                "at_sell": sum(1 for x in got if x[2][1] == "sell"),
+                "mean_pct": statistics.fmean(pcts) if pcts else None,
+                "median_pct": statistics.median(pcts) if pcts else None,
+                "win_pct": 100 * sum(n > 0 for n in nets) / len(nets) if nets else None,
+                "net_sol": round(sum(nets), 6), "net_stop_sol": round(sum(snets), 6),
+                "stop_mean_pct": statistics.fmean(spcts) if spcts else None,
+                "stopped": sum(1 for x in got if x[2][3]),
+                "net_sold_sol": round(sum(x[0]["net_sol"] for x in got), 6),
+                "missing": sorted(miss.items(), key=lambda kv: -kv[1])}
+    rows = [row(T, per) for T in holds]
+    both = [x for x in per if all(x[2][T][0] is not None for T in common)]
+    return {"rows": rows, "common_holds": list(common), "common_n": len(both),
+            "common": [row(T, both) for T in common] if both else [],
+            "trades": len(bag), "with_marks": sum(1 for t in bag if t.get("mig_to_sell_s") is not None)}
 
 
 CREW_TRADE_KEYS = ("slot", "landed_slot", "land_slots_after_mig", "pool_read_lag", "pool_in_sol", "rts", "top10",
@@ -574,6 +675,7 @@ def _stats(ts: list[dict]) -> dict:
                      "mean_pct": statistics.fmean(b["pcts"]) if b["pcts"] else None,
                      "median_pct": statistics.median(b["pcts"]) if b["pcts"] else None,
                      "win_pct": 100 * sum(n > 0 for n in b["nets"]) / len(b["nets"])} for s, b in sorted(mk.items())]
+    out["hold_total"] = hold_total(bag)      # 12-24: return at each TOTAL hold from the migration
     out["hold_after"] = [{"d": d, "n": len(b["pcts"]), "mean_pct": statistics.fmean(b["pcts"]),
                           "median_pct": statistics.median(b["pcts"]), "up_pct": 100 * sum(p > 0 for p in b["pcts"])
                           / len(b["pcts"]), "net_if_held_sol": round(b["held"], 6), "net_sold_sol": round(b["sold"], 6)}
