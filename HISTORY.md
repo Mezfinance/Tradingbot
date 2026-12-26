@@ -5,6 +5,23 @@ Full dated status history of this repo, moved verbatim out of CLAUDE.md on 2026-
 
 
 
+## 2026-12-26 ~02:00 UTC Grad sniper: free-plan limiter, dashboard-close hold end, blind sell, 900 s path
+
+Jerome restarted the ride live on the backup Helius key (free plan: 1M credits, 10 RPC req/s, 1 sendTransaction/s) with hold 900 s, trail 25, SL 25 (from +2 s), cap 1.5, top10 < 0.30, top1 <= 0.10, rts 0.35.
+
+Code read: on a 429 the hold watch counted an error and retried, SL / trail only checked on good reads, so a 429 burst left the bag unwatched up to the 900 s backstop. Load during a hold: pool polls ~5/s, grad_rts history up to 6 threads + 3 s tails (can pass 10/s alone), gradlive ~2-4/s (1 s curve read, holders every 30 s per curve, gPA holder count every 120 s), bundle paper ~5/s per paper trade. Sell: staked resends every 50 ms (mostly refused at 1/s), Sender carries it (own 0.25 s gap); landing checks every 50 ms are RPC reads.
+
+grad_arm md5 9aab39c2:
+- `RateGate` (GRAD_RPC_RPS, 0 = off): token bucket over every grad_arm RPC read and grad_rts posts; trade reads take any token, background reads (`@rpc_lo`: transfer_loop, sweep_loop, _ride_dry, _after, _crew_pool_age, _crew_paper, _ride_after_trade incl. hold-after; grad_rts) only above a 50% reserve while a trade (ride or tester) is open.
+- GRAD_STAKED_RESEND_GAP_S: staked lane resend spacing (first send always goes).
+- Hold: `_bag_read` every GRAD_RIDE_BAG_CHECK_S 2 (strict; failed read = None, never zero; 'could not find account' = 0); two zero reads in a row -> exit closed_outside, `_outside_sale` takes the dashboard sellbag row (grad-sellbag.jsonl, same mint, after the hold began) else the newest successful tx on our token account, trade settles on the wallet (sale proceeds in true_net), hold-after runs on that sale, lock freed. Same check in the plain-sleep hold branch.
+- GRAD_RIDE_BLIND_S 5: pool reads failing that long in a row -> exit blind (sell now).
+- Path: every read kept until RIDE_PATH_MAX 2000 rows, then thinned to every 2nd / 4th read (path_stride), hit read always appended.
+- HOLD_AFTER_S default + 600, 900 (two more reads + a longer count window, ~20-40 credits per trade).
+- Start line "[garm] RPC gate ...".
+
+Credits estimate (free plan): 900 s hold ~4,500-5,000 (+~450 bag checks), paper trade ~1,500, gradlive ~100-250k/day (gPA holder counts dominate), grad_rts up to its day cap. Advised meanwhile: GRAD_CREW_PAPER=0, GRAD_RTS_THREADS=2, GRAD_RTS_DAY_CREDITS=100000, gradlive stopped. Tests: tests/test_grad_arm.py (bag exit, blind, thinning, SL with trail, RateGate priority, strict read, outside sale).
+
 ## 2026-12-26 ~00:40 UTC Grad sniper: Helius main key capped, backup key switch
 
 Jerome: main Helius account at its cap. Code map: grad_arm (grad_probe.from_env) uses HELIUS_MAIN_KEY for all RPC reads, the 0.15 s pool polling, grad_rts history, staked send and the Sender URL; its WS uses WS_ENDPOINT; leader_send reads RPC; gradlive and gradclose use HELIUS_API_KEY first, else MAIN; gradmarks uses grad_arm's rpc (MAIN); gradship uses public RPC. While MAIN is capped an open ride bag can be stuck: the bail sell goes staked + Sender (both keyed), polling fails so SL / trail can't trip; only the post-migration sell also has Jito. Switch is env only (no code): HELIUS_BACKUP_KEY added to ~/.shredenv with `read -rs`, restarts export the keyed variables from it. Splitting reads from sends or automatic failover would need code (not built). New `deploy/box-patches/heliuscheck.py` (md5 3ab22939, read-only): key fingerprints (sha256 8 hex + length) in the shell env, ~/.bashrc and each running box process, per-key probes with HTTP / JSON error text, burst rate test, Helius error words per log.

@@ -2070,3 +2070,119 @@ def test_blocks_never_touch_sells():
         f = getattr(ga.Arm, fn, None) or getattr(ga, fn, None)
         if f is not None:
             assert "_block_why" not in inspect.getsource(f) and "blocks" not in inspect.getsource(f)
+
+
+def _watch_fake(quotes, bag=None, fail_after=None):
+    clock = [0.0]
+
+    class F:
+        ride_tp_pct, ride_sl_pct, ride_trail_pct, ride_tp_poll_s, ride_sl_delay_s = 0.0, 25.0, 25.0, 0.15, 2.0
+        ride_bag_check_s, ride_blind_s = 2.0, 5.0
+        n = 0
+
+        def clock(self):
+            return clock[0]
+
+        def sleep(self, s):
+            clock[0] += s
+
+        def _ride_tp_read(self, info):
+            F.n += 1
+            if fail_after is not None and F.n > fail_after:
+                raise RuntimeError("429")
+            return {"slot": 1, "base": 1, "quote": quotes(clock[0]), "vq": 0}
+
+        def _bag_read(self, acct):
+            return bag(clock[0]) if bag else 5
+    f = F()
+    f._tp_close = ga.Arm._tp_close
+    return f
+
+
+def test_hold_ends_when_bag_sold_outside(monkeypatch):
+    """12-26: two zero bag reads in a row end the hold ('closed_outside'); a failed read (None) never counts."""
+    monkeypatch.setattr(ga, "tp_value", lambda tok, b, q, vq, fee, cost: (q, q - 100.0))
+    seq = {}
+
+    def bag(t):        # 5, None (failed), 0, None, 0 -> second zero at the 5th check
+        k = int(round(t / 2.0))
+        return {1: 5, 2: None, 3: 0, 4: None, 5: 0}.get(k, 5)
+    f = _watch_fake(lambda t: 100, bag=bag)
+    out = ga.Arm._ride_tp_watch(f, {"st": {"fee_bps": 0}}, {}, 1, 100, 900.0, tok_acct="acct")
+    assert out["hit"] and out["which"] == "closed_outside" and 9.0 < out["s_to_hit"] < 11.0
+    assert out["bag_read_fails"] == 2
+    # one zero then a real balance: no exit
+    f = _watch_fake(lambda t: 100, bag=lambda t: 0 if int(round(t / 2.0)) == 2 else 5)
+    out = ga.Arm._ride_tp_watch(f, {"st": {"fee_bps": 0}}, {}, 1, 100, 30.0, tok_acct="acct")
+    assert not out["hit"]
+    # no tok_acct (crew tester): no bag reads
+    f = _watch_fake(lambda t: 100, bag=lambda t: 0)
+    out = ga.Arm._ride_tp_watch(f, {"st": {"fee_bps": 0}}, {}, 1, 100, 10.0)
+    assert not out["hit"]
+
+
+def test_hold_blind_sell_and_path_thinning(monkeypatch):
+    """12-26: pool reads failing >= GRAD_RIDE_BLIND_S -> 'blind' exit; a 900 s hold keeps a thinned full path."""
+    monkeypatch.setattr(ga, "tp_value", lambda tok, b, q, vq, fee, cost: (q, q - 100.0))
+    f = _watch_fake(lambda t: 100, fail_after=10)
+    out = ga.Arm._ride_tp_watch(f, {"st": {"fee_bps": 0}}, {}, 1, 100, 900.0, tok_acct="acct")
+    assert out["hit"] and out["which"] == "blind" and out["s_to_hit"] < 8.0
+    f = _watch_fake(lambda t: 100)
+    out = ga.Arm._ride_tp_watch(f, {"st": {"fee_bps": 0}}, {}, 1, 100, 900.0, tok_acct="acct")
+    assert not out["hit"] and len(out["path"]) < ga.RIDE_PATH_MAX
+    assert out["path"][0][0] == 0.0 and out["path"][-1][0] > 850 and out["path_stride"] >= 2
+    # SL still fires with trail on (SL checked first)
+    f = _watch_fake(lambda t: 100 if t < 3 else 70)
+    out = ga.Arm._ride_tp_watch(f, {"st": {"fee_bps": 0}}, {}, 1, 100, 900.0, tok_acct="acct")
+    assert out["hit"] and out["which"] == "sl"
+
+
+def test_rate_gate_priority():
+    """12-26 free plan: total capped at rps; background reads keep the reserve free for the open trade."""
+    t = [0.0]
+    open_ = [True]
+    g = ga.RateGate(8, trade_open=lambda: open_[0], clock=lambda: t[0], sleep=lambda d: t.__setitem__(0, t[0] + d))
+    for _ in range(4):                 # lo may take only down to the reserve (4 of 8 tokens)
+        g.take(hi=False)
+    assert g.take(hi=False) > 0        # 5th lo waits
+    w = sum(g.take(hi=True) for _ in range(3))
+    assert w < 0.5                     # hi gets the reserve at once
+    t0 = t[0]
+    for _ in range(80):
+        g.take(hi=True)
+    assert t[0] - t0 >= 80 / 8 - 1.5   # never faster than rps
+    off = ga.RateGate(0)
+    assert off.take() == 0.0
+
+
+def test_bag_read_strict():
+    class P:
+        def __init__(self, r):
+            self.r = r
+
+        def rpc(self, m, params):
+            if isinstance(self.r, Exception):
+                raise self.r
+            return self.r
+    br = ga.Arm._bag_read
+    assert br(P({"value": {"amount": "0"}}), "a") == 0
+    assert br(P({"value": {"amount": "12"}}), "a") == 12
+    assert br(P(RuntimeError("getTokenAccountBalance: 429 Too Many Requests")), "a") is None
+    assert br(P(RuntimeError("Invalid param: could not find account")), "a") == 0
+    assert br(P({}), "a") is None
+
+
+def test_outside_sale_finds_sellbag_row(tmp_path, monkeypatch):
+    monkeypatch.setattr(ga, "HERE", str(tmp_path))
+    rows = [{"kind": "garm_sellbag", "mint": "M", "t": 50.0, "sell": {"sell_sig": "old"}},
+            {"kind": "garm_sellbag", "mint": "M", "t": 150.0, "sell": {"sell_sig": "S1", "sell_slot": 9}, "sol_out": 1.2},
+            {"kind": "garm_sellbag", "mint": "X", "t": 160.0, "sell": {"sell_sig": "S2"}}]
+    (tmp_path / "grad-sellbag.jsonl").write_text("\n".join(json.dumps(r) for r in rows) + "\n")
+
+    class P:
+        def rpc(self, m, params):
+            return [{"signature": "H1", "slot": 3, "err": None}]
+    out = ga.Arm._outside_sale(P(), {"mint": "M"}, "acct", 100.0)
+    assert out["sell_sig"] == "S1" and out["sell_slot"] == 9 and out["found_by"] == "sellbag row"
+    out = ga.Arm._outside_sale(P(), {"mint": "Z"}, "acct", 100.0)
+    assert out["sell_sig"] == "H1" and out["found_by"] == "token account history"

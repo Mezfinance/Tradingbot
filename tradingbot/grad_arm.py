@@ -141,7 +141,8 @@ RECENT_S = 30.0
 # GRAD_RIDE_WATCH_S for the migration (shreds, else the pool account appearing), then prices our bag on the pool's
 # first post-migration states (vault + boost virtual quote).
 RIDE_WATCH_S = float(os.environ.get("GRAD_RIDE_WATCH_S", "900"))
-HOLD_AFTER_S = tuple(float(x) for x in os.environ.get("GRAD_HOLD_AFTER_S", "5,15,30,60,120,300").split(","))
+HOLD_AFTER_S = tuple(float(x) for x in os.environ.get("GRAD_HOLD_AFTER_S", "5,15,30,60,120,300,600,900").split(","))
+# 12-26 (Jerome, hold 900 s): hold-after also at +600 / +900 s (two more reads, ~20-40 credits per trade)
 # 12-17 Jerome: 'stats to see what would have happened after we sell our bag' (hold-after, info only)
 RIDE_SETTLE_S = 20.0           # wait after the migration is seen before reading its txs (confirmed)
 RIDE_BUNDLE_MAX = 4            # txs right behind the migration in the block counted as its bundle
@@ -166,6 +167,14 @@ RIDE_SL_PCT = 20.0
 RIDE_TRAIL_PCT = 0.0
 RIDE_SL_DELAY_S = 0.0   # 12-19 Jerome (gradfilter sldelay D 2 s): SL checked only from this many s into the hold
 RIDE_TP_POLL_S = 0.15
+# 12-26 (Jerome, hold 900 s + dashboard Close): during the hold, read our bag every RIDE_BAG_CHECK_S; two zero reads
+# in a row (a failed read never counts) = the bag was sold outside (dashboard Close / sellbag) -> end the hold, book
+# that sale, free the ride lock. 0 = off. 1 credit per read (~450 per 900 s hold at 2 s).
+RIDE_BAG_CHECK_S = 2.0
+# 12-26 free plan: pool reads failing this long in a row during the hold (429s) -> sell now instead of riding
+# blind to the backstop (which "blind"). 0 = off.
+RIDE_BLIND_S = 5.0
+RIDE_PATH_MAX = 2000     # price path rows kept per hold; past it the path is thinned to every 2nd, 4th... read
 RIDE_BAG_WAIT_S = 6.0      # 12-18 H7Y2: our buy landed but the first balance read said 0 (node behind) -> bag never sold
 RIDE_FAST_READ_S = 1.5        # 12-23 bail: one curve + bag read at minContextSlot = our landing slot, retried this long
 RIDE_FAST_READ_STEP_S = 0.03  # retry step while the node has not processed our landing slot yet
@@ -213,6 +222,62 @@ WARM_STAKED_S = 15.0
 WARM_SENDER_S = 4.0
 SENDER_RESEND_GAP_S = 0.25     # 12-23: Helius Sender default limit 5 sendTransaction/s per project
 _LANES_LOCK = threading.Lock()
+
+
+_LOCAL = threading.local()      # 12-26: per-thread RPC priority ('lo' = background reads)
+
+
+class RateGate:
+    """12-26 (Jerome on the Helius free plan, 10 RPC requests/s): one token bucket for every RPC read grad_arm makes
+    (grad_rts history included). Trade reads ('hi': pool polls, bag checks, sell status) take any token; background
+    reads ('lo': history loads, paper trades, after-trade stats, sweeps, wallet watch) only while the bucket holds
+    more than `reserve` tokens when a trade is open (trade_open()), so they never starve the open trade.
+    rps <= 0 = off (no waits). Sends (staked / Sender lanes) are not gated here."""
+
+    def __init__(self, rps, trade_open=lambda: False, reserve_frac=0.5, clock=time.monotonic, sleep=time.sleep):
+        self.rps = float(rps)
+        self.cap = max(1.0, self.rps)
+        self.tokens = self.cap
+        self.reserve = self.cap * reserve_frac
+        self.trade_open, self.clock, self.sleep = trade_open, clock, sleep
+        self.t = clock()
+        self.lock = threading.Lock()
+        self.waits = {"hi": 0, "lo": 0}
+        self.taken = {"hi": 0, "lo": 0}
+
+    def take(self, hi=True):
+        if self.rps <= 0:
+            return 0.0
+        k, waited = ("hi" if hi else "lo"), 0.0
+        while True:
+            with self.lock:
+                now = self.clock()
+                self.tokens = min(self.cap, self.tokens + (now - self.t) * self.rps)
+                self.t = now
+                floor = 0.0 if hi or not self.trade_open() else self.reserve
+                if self.tokens - 1.0 >= floor:
+                    self.tokens -= 1.0
+                    self.taken[k] += 1
+                    if waited:
+                        self.waits[k] += 1
+                    return waited
+                need = (floor + 1.0 - self.tokens) / self.rps
+            d = min(max(need, 0.005), 0.25)
+            self.sleep(d)
+            waited += d
+
+
+def rpc_lo(fn):
+    """Decorator: RPC calls made inside fn (in that thread) take the background lane of the RateGate."""
+    def w(*a, **kw):
+        prev = getattr(_LOCAL, "lo", False)
+        _LOCAL.lo = True
+        try:
+            return fn(*a, **kw)
+        finally:
+            _LOCAL.lo = prev
+    w.__name__, w.__doc__ = fn.__name__, fn.__doc__
+    return w
 
 
 class Lane:
@@ -784,6 +849,17 @@ def slot_position(rpc, curve, mig_sig, mig_slot):
 class Arm(gp.GradProbe):
     """GradProbe's wallet / nonce / routes / sell, driven by curve pushes instead of the shred stream."""
 
+    gate = None          # 12-26 RateGate (GRAD_RPC_RPS > 0), set in from_env_arm
+
+    def rpc(self, method, params, timeout_ok=True):
+        g = self.gate
+        if g is not None:
+            g.take(hi=not getattr(_LOCAL, "lo", False))
+        return super().rpc(method, params, timeout_ok)
+
+    def trade_open(self):
+        return self.busy.locked() or bool(self._crew_open())
+
     def setup(self, modes=("complete", "race"), complete_max_sol=0.5, complete_slip_bps=500, hold_s=300.0,
               reserve_sol=0.01, cu_complete=600_000, cu_crank=450_000, alt=None, pump_g=None, amm_reserved=(),
               split=False, cu_buy=200_000, cu_curve=200_000, min_curve_sol=0.0):
@@ -822,6 +898,9 @@ class Arm(gp.GradProbe):
         self.ride_tp_pct, self.ride_tp_poll_s = RIDE_TP_PCT, RIDE_TP_POLL_S
         self.ride_sl_pct = RIDE_SL_PCT
         self.ride_trail_pct = RIDE_TRAIL_PCT
+        self.ride_bag_check_s = RIDE_BAG_CHECK_S
+        self.ride_blind_s = RIDE_BLIND_S
+        self.staked_resend_gap_s = 0.0
         self.shred_slot_hi = 0           # 12-19 highest slot in any forwarded shred message (measures RPC read lag)
         self.ride_bag_wait_s = RIDE_BAG_WAIT_S
         self.bag_left_wait_s = 8.0       # GRAD_BAG_LEFT_WAIT_S (12-23): re-read a bag left after the sell loop
@@ -1038,6 +1117,7 @@ class Arm(gp.GradProbe):
         self._last_bal = int(bal)
         return d
 
+    @rpc_lo
     def transfer_loop(self, every=TRANSFER_S, stop=None):  # pragma: no cover - box I/O
         while not (stop and stop.is_set()):
             time.sleep(every)
@@ -1046,6 +1126,7 @@ class Arm(gp.GradProbe):
             except Exception as e:      # noqa: BLE001
                 self.log("[garm] transfer check failed: %r" % (e,))
 
+    @rpc_lo
     def sweep_loop(self, nb, every, stop=None, rts_sol=None):  # pragma: no cover - box I/O
         first = True
         while stop is None or not stop.is_set():
@@ -2046,6 +2127,7 @@ class Arm(gp.GradProbe):
             self.sleep(0.25)
         return None
 
+    @rpc_lo
     def _ride_dry(self, info, rec):
         """12-17 Jerome ride: we'd complete the curve (plain buy, no crank), holders are frozen until someone
         migrates, and we sell the moment the migration shows. Dry: wait for the real migration, then price our bag
@@ -2189,6 +2271,7 @@ class Arm(gp.GradProbe):
                                                   "noop" if t.get("crank_noop") else (t.get("err") or "OK"))
             for t in tries)))
 
+    @rpc_lo
     def _after(self, mode, info, rec, our_sig=None):
         """HOLD_S later: pool reserves, would-be sell value of the simulated bag, the pool's first txs."""
         self.sleep(self.hold_s)
@@ -2416,6 +2499,9 @@ class Arm(gp.GradProbe):
                 if ls is None:
                     fake = None if isinstance(self.http, cp.Http) else self.http.post    # tests: their fake Http
                     ls = [Lane("staked", self.rpc_url, _env("GRAD_WARM_STAKED_S", WARM_STAKED_S, float), poster=fake)]
+                    # 12-26 free plan (1 sendTransaction/s): GRAD_STAKED_RESEND_GAP_S spaces staked RESENDS (first
+                    # sends always go); Sender keeps its own 0.25 s gap
+                    ls[0].min_gap_s = getattr(self, "staked_resend_gap_s", 0.0) or 0.0
                     if self.sender_swqos_url:
                         ls.append(Lane("sender", self.sender_swqos_url, _env("GRAD_WARM_SENDER_S", WARM_SENDER_S, float),
                                        poster=fake))
@@ -2910,6 +2996,7 @@ class Arm(gp.GradProbe):
             (info.get("mint") or "")[:8], rec.get("land_slots_after_mig"), rec.get("fill_pool_in_sol"),
             rec.get("fill_vs_lag0_pct")))
 
+    @rpc_lo
     def _crew_pool_age(self, pool, mig_slot, out):
         """12-23: the pool account at processed: present at a node slot BEFORE the migration slot = an older pool
         (older True). Absent, or present at >= the migration slot (created now, or unknown) = fire."""
@@ -3263,6 +3350,7 @@ class Arm(gp.GradProbe):
             return "tester busy (a tester bag is open)"
         return None
 
+    @rpc_lo
     def _crew_paper(self, info, rec):
         """Paper version for every crew match we did not trade: entry = GRAD_CREW_SOL at the first readable pool
         state at or after the migration slot (vaults + boost, pool fee), then the same exit watch on that bag.
@@ -3486,7 +3574,7 @@ class Arm(gp.GradProbe):
         return {"slot": (r.get("context") or {}).get("slot"), "base": token_amount(raw[0]),
                 "quote": token_amount(raw[1]), "vq": gc_pool_virtual_quote(raw[2]) or 0}
 
-    def _ride_tp_watch(self, info, rec, tokens, cost_lam, limit_s, ex=None):
+    def _ride_tp_watch(self, info, rec, tokens, cost_lam, limit_s, ex=None, tok_acct=None):
         """12-18 Jerome TP / SL (12-19 trail): poll the pool every GRAD_RIDE_TP_POLL_S until the bag is worth >= cost x
         (1 + TP) (TP > 0), <= cost x (1 - SL) (SL > 0), TRAIL % under the peak of earlier reads (armed above cost), or
         limit_s passes. Returns the row (hit, which, best / worst / last %, reads, s_to_hit) + 12-19 poll check
@@ -3502,8 +3590,26 @@ class Arm(gp.GradProbe):
                "errors": 0, "best_pct": None, "worst_pct": None, "last_pct": None, "poll_s": self.ride_tp_poll_s,
                "path": [], "gap_s": [], "rpc_ms": [], "lag_slots": []}
         prev = None
+        stride, nread = 1, 0          # 12-26 path thinning: keep every read until RIDE_PATH_MAX rows, then every 2nd...
+        bag_s = getattr(self, "ride_bag_check_s", 0.0) if tok_acct else 0.0
+        bag = {"next": t0 + bag_s, "zeros": 0, "reads": 0, "fails": 0}
+        blind_s = getattr(self, "ride_blind_s", 0.0) if tok_acct else 0.0
+        t_good = t0                   # last successful pool read (blind rule)
         while True:
             el = self.clock() - t0
+            if bag_s > 0 and self.clock() >= bag["next"]:
+                bag["next"] = self.clock() + bag_s
+                q = self._bag_read(tok_acct)
+                if q is None:
+                    bag["fails"] += 1
+                else:
+                    bag["reads"] += 1
+                    bag["zeros"] = bag["zeros"] + 1 if q == 0 else 0
+                    if bag["zeros"] >= 2:
+                        out.update(hit=True, which="closed_outside", s_to_hit=round(el, 3), bag_reads=bag["reads"],
+                                   bag_read_fails=bag["fails"], path_stride=stride)
+                        return self._tp_close(out)
+            r0 = self.clock()
             r0 = self.clock()
             if prev is not None:
                 out["gap_s"].append(round(r0 - prev, 4))
@@ -3516,10 +3622,15 @@ class Arm(gp.GradProbe):
                     out["lag_slots"].append(hi - st["slot"])
                 val, pct = tp_value(tokens, st["base"], st["quote"], st["vq"], fee, cost_lam)
                 out["reads"] += 1
+                t_good = self.clock()
                 if pct is not None:
                     out["last_pct"] = round(pct, 2)
-                    if len(out["path"]) < 2000:
+                    if nread % stride == 0:
                         out["path"].append([round(el, 3), st.get("slot"), round(pct, 2)])
+                        if len(out["path"]) >= RIDE_PATH_MAX:
+                            out["path"] = out["path"][::2]
+                            stride *= 2
+                    nread += 1
                     trail_hit = bool(tr > 0 and peak is not None and peak > 0
                                      and (1 + pct / 100.0) <= (1 + peak / 100.0) * (1 - tr / 100.0))
                     peak = pct if peak is None else max(peak, pct)
@@ -3530,6 +3641,8 @@ class Arm(gp.GradProbe):
                     which = ("sl" if sl > 0 and el >= sl_delay and pct <= -sl else "tp" if tp > 0 and pct >= tp
                              else "trail" if trail_hit else None)
                     if which:
+                        if out["path"] and out["path"][-1][0] != round(el, 3):
+                            out["path"].append([round(el, 3), st.get("slot"), round(pct, 2)])
                         out.update(hit=True, which=which, s_to_hit=round(el, 3), hit_slot=st["slot"], hit_val_sol=round(val / 1e9, 6),
                                    hit_pct=round(pct, 2), hit_quote_sol=round(st["quote"] / 1e9, 4),
                                    hit_boost_sol=round(st["vq"] / 1e9, 4))
@@ -3537,9 +3650,60 @@ class Arm(gp.GradProbe):
             except Exception as e:  # noqa: BLE001
                 out["errors"] += 1
                 out["last_error"] = repr(e)[:120]
+                if blind_s > 0 and self.clock() - t_good >= blind_s:
+                    out.update(hit=True, which="blind", s_to_hit=round(el, 3), blind_s=round(self.clock() - t_good, 2),
+                               path_stride=stride, bag_reads=bag["reads"], bag_read_fails=bag["fails"])
+                    return self._tp_close(out)
             if el >= limit_s:
+                out.update(path_stride=stride, bag_reads=bag["reads"], bag_read_fails=bag["fails"])
                 return self._tp_close(out)
             self.sleep(self.ride_tp_poll_s)
+
+    def _bag_read(self, acct):
+        """12-26 strict bag read for the hold: token amount (int), 0 only when the node answers with a zero balance
+        or says the account no longer exists; None on any other failure (never counted as zero)."""
+        try:
+            v = (self.rpc("getTokenAccountBalance", [acct, {"commitment": "confirmed"}]) or {}).get("value")
+        except Exception as e:      # noqa: BLE001
+            return 0 if "could not find account" in str(e).lower() else None
+        if not isinstance(v, dict) or v.get("amount") is None:
+            return None
+        try:
+            return int(v["amount"])
+        except (TypeError, ValueError):
+            return None
+
+    def _outside_sale(self, info, tok_acct, t_from):
+        """12-26: the sale that emptied our bag outside grad_arm. First the dashboard's sellbag row
+        (grad-sellbag.jsonl, same mint, written after t_from), else the newest successful tx on our token account."""
+        out = {"sold_by": "outside (dashboard close / sellbag)", "outside": True, "tries": []}
+        try:
+            path = os.path.join(HERE, "grad-sellbag.jsonl")
+            best = None
+            if os.path.exists(path):
+                with open(path) as fh:
+                    for line in fh.readlines()[-200:]:
+                        try:
+                            r = json.loads(line)
+                        except ValueError:
+                            continue
+                        if (r.get("kind") == "garm_sellbag" and r.get("mint") == info.get("mint")
+                                and (r.get("t") or 0) >= t_from and (r.get("sell") or {}).get("sell_sig")):
+                            best = r
+            if best:
+                out.update(sell_sig=best["sell"]["sell_sig"], sell_slot=best["sell"].get("sell_slot"),
+                           sellbag_sol_out=best.get("sol_out"), found_by="sellbag row")
+                return out
+        except Exception as e:      # noqa: BLE001
+            out["sellbag_error"] = repr(e)[:120]
+        try:
+            sigs = self.rpc("getSignaturesForAddress", [tok_acct, {"limit": 10, "commitment": "confirmed"}]) or []
+            ok = [x for x in sigs if not x.get("err")]
+            if ok:
+                out.update(sell_sig=ok[0]["signature"], sell_slot=ok[0].get("slot"), found_by="token account history")
+        except Exception as e:      # noqa: BLE001
+            out["sig_error"] = repr(e)[:120]
+        return out
 
     @staticmethod
     def _tp_close(out):
@@ -3572,12 +3736,21 @@ class Arm(gp.GradProbe):
                         if self.ride_sl_pct > 0 else "off",
                         ("%.0f%% off peak" % self.ride_trail_pct) if self.ride_trail_pct > 0 else "off",
                         rec["cost_lam"] / 1e9))
-                    tpr = self._ride_tp_watch(info, rec, rec.get("tokens"), rec["cost_lam"], self.ride_hold_s)
+                    t_hold = time.time()
+                    tpr = self._ride_tp_watch(info, rec, rec.get("tokens"), rec["cost_lam"], self.ride_hold_s,
+                                              tok_acct=tok_acct)
                     rec["tp"] = tpr
+                    if tpr.get("which") == "closed_outside":
+                        rec["exit"] = "closed_outside"
+                        rec["sell"] = self._outside_sale(info, tok_acct, t_hold - 5)
+                        self.log("[garm] RIDE %s bag sold OUTSIDE grad_arm (dashboard Close?) at +%.1f s into the hold: "
+                                 "ending the hold, booking that sale (%s)" % (
+                                     m8, tpr["s_to_hit"], rec["sell"].get("found_by") or "sale tx not found"))
+                        return
                     if tpr["hit"]:
                         rec["exit"] = tpr["which"]
                         self.log("[garm] RIDE %s HIT %s %+.1f%% at +%.1f s (slot %s, value %s SOL): selling" % (
-                            tpr["which"].upper(), m8, tpr["hit_pct"], tpr["s_to_hit"],
+                            tpr["which"].upper(), m8, tpr.get("hit_pct", tpr.get("last_pct")) or 0.0, tpr["s_to_hit"],
                             tpr.get("hit_slot"), tpr.get("hit_val_sol")))
                     else:
                         rec["exit"] = "hold_backstop"
@@ -3588,12 +3761,24 @@ class Arm(gp.GradProbe):
                     if watch:
                         rec["tp"] = {"skipped": "buy cost unreadable"}
                     self.log("[garm] RIDE HOLD %s %.0f s after the migration before selling" % (m8, self.ride_hold_s))
-                    self.sleep(self.ride_hold_s)
+                    t_hold, t_end, zeros = time.time(), self.clock() + self.ride_hold_s, 0
+                    step = self.ride_bag_check_s if self.ride_bag_check_s > 0 else self.ride_hold_s
+                    while self.clock() < t_end:
+                        self.sleep(max(0.0, min(step, t_end - self.clock())))
+                        if self.ride_bag_check_s > 0 and self.clock() < t_end:
+                            q = self._bag_read(tok_acct)
+                            zeros = zeros + 1 if q == 0 else (zeros if q is None else 0)
+                            if zeros >= 2:
+                                rec["exit"] = "closed_outside"
+                                rec["sell"] = self._outside_sale(info, tok_acct, t_hold - 5)
+                                self.log("[garm] RIDE %s bag sold OUTSIDE grad_arm during the hold: booking that sale" % m8)
+                                return
             rec["sell"] = self._ride_sell(info, tok_acct, self_crank=False)
         else:
             rec["exit"] = "self_crank"
             rec["sell"] = self._ride_sell(info, tok_acct, self_crank=True)
 
+    @rpc_lo
     def _ride_after_trade(self, info, rec):
         """Where our sell sat vs the migration bundle (ride_states needs the confirmed txs: wait first)."""
         try:
@@ -3694,6 +3879,17 @@ class Arm(gp.GradProbe):
         p.ride_sl_pct = _env("GRAD_RIDE_SL_PCT", RIDE_SL_PCT, float)
         p.ride_trail_pct = _env("GRAD_RIDE_TRAIL_PCT", RIDE_TRAIL_PCT, float)
         p.ride_sl_delay_s = _env("GRAD_RIDE_SL_DELAY_S", RIDE_SL_DELAY_S, float)
+        p.ride_bag_check_s = _env("GRAD_RIDE_BAG_CHECK_S", RIDE_BAG_CHECK_S, float)
+        p.ride_blind_s = _env("GRAD_RIDE_BLIND_S", RIDE_BLIND_S, float)
+        rps = _env("GRAD_RPC_RPS", 0.0, float)
+        p.gate = RateGate(rps, trade_open=p.trade_open) if rps > 0 else None
+        log("[garm] RPC gate %s | staked resend gap %s | hold: bag check every %s s (sold outside -> end hold), blind "
+            "sell after %s s of failed pool reads" % ("%.1f req/s (open trade first)" % rps if rps > 0 else "off",
+                                                    ("%.2f s" % gap) if gap > 0 else "off",
+                                                    p.ride_bag_check_s or "off", p.ride_blind_s or "off"))
+        gap = _env("GRAD_STAKED_RESEND_GAP_S", 0.0, float)
+        if gap > 0:
+            p.staked_resend_gap_s = gap
         p.ride_bag_wait_s = _env("GRAD_RIDE_BAG_WAIT_S", RIDE_BAG_WAIT_S, float)
         p.bag_left_wait_s = _env("GRAD_BAG_LEFT_WAIT_S", 8.0, float)
         p.ride_min_sol = _env("GRAD_RIDE_MIN_SOL", RIDE_MIN_SOL, float)
@@ -3739,7 +3935,13 @@ class Arm(gp.GradProbe):
         p.crew_sl_delay_s = _env("GRAD_CREW_SL_DELAY_S", p.ride_sl_delay_s, float)
         p.crew_wallets = tuple(w.strip() for w in _env("GRAD_CREW_WALLETS", CREW_WALLETS).split(",") if w.strip())
         if "ride" in p.modes and _env("GRAD_RTS", 1, int) == 1:
-            p.rts = grts.Tracker(cp.Http(timeout=90.0).post, p.rpc_url, lambda c: p.find_mint(c)[0], log=log,
+            _post = cp.Http(timeout=90.0).post
+
+            def rts_post(url, payload, _post=_post):     # 12-26: history loads take the RateGate's background lane
+                if p.gate is not None:
+                    p.gate.take(hi=False)
+                return _post(url, payload)
+            p.rts = grts.Tracker(rts_post, p.rpc_url, lambda c: p.find_mint(c)[0], log=log,
                                  threads=_env("GRAD_RTS_THREADS", grts.THREADS, int),
                                  chunks=_env("GRAD_RTS_CHUNKS", grts.CHUNKS, int),
                                  limit=_env("GRAD_RTS_LIMIT", grts.LIMIT, int),
