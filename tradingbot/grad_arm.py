@@ -209,6 +209,8 @@ CREW_FILL_WAIT_S = 2.0                         # paper stop fill: wait up to thi
 CREW_SLOTS_KEPT = 6                            # slots of forwarded curve buys kept for the crew check
 RIDE_SENDER_TIP = 5_000        # lamports, Helius Sender swqos_only minimum
 CREW_LATE_WATCH_S = 90.0       # 12-23 crew buy never seen landing: watch its status this long (blockhash life ~150 slots)
+CREW_HOLD_AGE_S = 45.0        # 12-26 crew top10 / top1 from balances: newest read taken BEFORE the migration, at most this old
+CREW_POLL_S = 0.5             # 12-26 crew SL / trail poll (the ride keeps GRAD_RIDE_TP_POLL_S: both share GRAD_RPC_RPS)
 CREW_POOL_AGE_WAIT_S = 0.08    # 12-23 shred-fire crew: wait at most this long (after signing) for the pool-age read
 RIDE_BUY_RESEND_S = 3.0        # ride curve buy resent to staked + Sender every 50 ms until it lands or this long
 # 12-21 Jerome (crewlat1: we sign ~2 ms after the migration shred but land ~145-545 ms later; bots ~90 ms ahead):
@@ -1011,6 +1013,10 @@ class Arm(gp.GradProbe):
         self.crew_slip_bps = 3000
         self.crew_hold_s, self.crew_sl_pct, self.crew_trail_pct, self.crew_tp_pct = 300.0, 0.0, 0.0, 0.0
         self.crew_sl_delay_s = 2.0
+        self.crew_max_top1 = 0.0          # GRAD_CREW_MAX_TOP1 (12-26): 0 = off; 0.10 = skip when the top wallet holds > 10%
+        self.crew_hold_age_s = CREW_HOLD_AGE_S   # GRAD_CREW_HOLD_AGE_S
+        self.crew_hist_fallback = False   # GRAD_CREW_HIST_FALLBACK: no balance read before the migration -> history figures
+        self.crew_poll_s = CREW_POLL_S    # GRAD_CREW_POLL_S
         # 12-21 Jerome: the tester has its OWN lock ('if we fire at a bundle and it migrates, we may miss the
         # opportunity to hit the migration'): a tester bag never blocks a ride fire, a ride bag never blocks the
         # tester. The tester books its P&L from its own txs (crew ledger); ride trades take those out of their
@@ -3146,7 +3152,7 @@ class Arm(gp.GradProbe):
             self.write(rec)
             return
         self.sn["crew_match"] = self.sn.get("crew_match", 0) + 1
-        why = self._crew_gates(curve, rec)
+        why = self._crew_gates(curve, rec, t)
         if why:
             rec["skip"] = why
             self.sn["crew_gate_skip"] = self.sn.get("crew_gate_skip", 0) + 1
@@ -3247,25 +3253,66 @@ class Arm(gp.GradProbe):
         except Exception as e:  # noqa: BLE001
             out["error"] = repr(e)[:120]
 
-    def _crew_gates(self, curve, rec):
-        """Live ride gates on the bundled curve (Jerome 12-21: rts <= 0.35, top10 < 0.5). Unknown = skip (the
-        curve was never watched / history not loaded): the study scored only curves with a known rts."""
+    def _crew_gates(self, curve, rec, t_mig=None):
+        """Live gates on the bundled curve (Jerome 12-21: rts <= 0.35, top10 < 0.5; 12-26 'same settings as the ride
+        trader': top10 / top1 from real balances when GRAD_HOLDERS=bal, top1 cut GRAD_CREW_MAX_TOP1). Unknown = skip
+        (the curve was never watched / history not loaded): the study scored only curves with a known rts."""
+        cut1 = getattr(self, "crew_max_top1", 0.0) or 0.0
         if self.rts is None:
-            return "no rts tracker (GRAD_RTS off)" if (self.crew_max_rts > 0 or self.crew_max_top10 > 0) else None
+            return "no rts tracker (GRAD_RTS off)" if (self.crew_max_rts > 0 or self.crew_max_top10 > 0 or cut1 > 0) \
+                else None
         v = self.rts.value(curve)
         rec.update(v)
         rec["crew_rts_cut"], rec["crew_top10_cut"] = self.crew_max_rts or None, self.crew_max_top10 or None
+        rec["crew_top1_cut"] = cut1 or None
+        if getattr(self, "holders", None) is not None and getattr(self, "holders_mode", "off") == "bal":
+            Arm._crew_balances(self, curve, rec, t_mig)
         if self.crew_max_rts > 0:
-            if v.get("rts") is None:
-                return "rts unknown (history %s, chunks %s)" % (v.get("rts_state"), v.get("rts_chunks"))
-            if v["rts"] > self.crew_max_rts:
-                return "rts %.3f > GRAD_CREW_MAX_RTS %.3f" % (v["rts"], self.crew_max_rts)
+            if rec.get("rts") is None:
+                return "rts unknown (history %s, chunks %s)" % (rec.get("rts_state"), rec.get("rts_chunks"))
+            if rec["rts"] > self.crew_max_rts:
+                return "rts %.3f > GRAD_CREW_MAX_RTS %.3f" % (rec["rts"], self.crew_max_rts)
+        src = rec.get("top_src") or "history %s" % rec.get("rts_state")
         if self.crew_max_top10 > 0:
-            if v.get("top10") is None:
-                return "top10 unknown (history %s)" % v.get("rts_state")
-            if v["top10"] >= self.crew_max_top10:
-                return "top10 %.3f >= GRAD_CREW_MAX_TOP10 %.3f" % (v["top10"], self.crew_max_top10)
+            if rec.get("top10") is None:
+                return "top10 unknown (%s)" % src
+            if rec["top10"] >= self.crew_max_top10:
+                return "top10 %.3f >= GRAD_CREW_MAX_TOP10 %.3f" % (rec["top10"], self.crew_max_top10)
+        if cut1 > 0:
+            if rec.get("top1") is None:
+                return "top1 unknown (%s)" % src
+            if rec["top1"] > cut1:
+                return "top1 %.3f > GRAD_CREW_MAX_TOP1 %.3f" % (rec["top1"], cut1)
         return None
+
+    def _crew_balances(self, curve, rec, t_mig):
+        """12-26 crew top10 / top1 from balances (GRAD_HOLDERS=bal): the newest balance read of this curve that
+        FINISHED BEFORE the migration shred reached us (a later read can see the new pool's token vault, ~20.7% of
+        supply, as a holder), at most GRAD_CREW_HOLD_AGE_S old. None -> unknown (skip), unless
+        GRAD_CREW_HIST_FALLBACK=1 (history figures, top_src says so). History figures stay as top10_hist / top1_hist."""
+        rec["top10_hist"], rec["top1_hist"] = rec.get("top10"), rec.get("top1")
+        cur = self.holders.value(curve)
+        age = cur.get("hold_age_s")
+        since_mig = (self.clock() - t_mig) if t_mig is not None else 0.0
+        rec["top_bal_age_s"], rec["top_bal_reads"] = age, cur.get("hold_checks")
+        rec["top_bal_holders"] = cur.get("hold_holders")
+        max_age = getattr(self, "crew_hold_age_s", CREW_HOLD_AGE_S)
+        if cur.get("hold_top10") is not None and age is not None and since_mig <= age <= max_age + since_mig:
+            rec["top10"], rec["top1"] = cur["hold_top10"], cur["hold_top1"]
+            rec["top_src"] = "balances"
+            rec["top_bal_before_mig_s"] = round(age - since_mig, 2)
+            return
+        if age is None:
+            why = "no balance read (%s)" % cur.get("hold_state")
+        elif age < since_mig:
+            why = "balance read after the migration"
+        else:
+            why = "balance read %.0f s before the migration > %.0f" % (age - since_mig, max_age)
+        if getattr(self, "crew_hist_fallback", False) and rec.get("top10") is not None:
+            rec["top_src"] = "history (%s)" % why
+            return
+        rec["top10"] = rec["top1"] = None
+        rec["top_src"] = "balances: %s" % why
 
     def _crew_pool_check(self, info, rec):
         """One pool read before the buy: SOL already bought into the pool since it opened = vault quote + boost -
@@ -3311,7 +3358,7 @@ class Arm(gp.GradProbe):
 
     def crew_exit(self):
         return {"tp": self.crew_tp_pct, "sl": self.crew_sl_pct, "trail": self.crew_trail_pct,
-                "sl_delay": self.crew_sl_delay_s}
+                "sl_delay": self.crew_sl_delay_s, "poll": getattr(self, "crew_poll_s", CREW_POLL_S)}
 
     def _crew_variant(self, info):
         """Pool buy of GRAD_CREW_SOL (min_out = seed-price tokens - GRAD_CREW_SLIP_BPS) + Sender tip, one tx."""
@@ -3408,23 +3455,37 @@ class Arm(gp.GradProbe):
                     self.log("[garm] CREW LATE FILL %s landed slot %s > migration %s + %d: selling at once" % (
                         m8, landed["slot"], rec.get("slot"), self.crew_max_lag))
                 elif self.crew_hold_s > 0 and watch and rec.get("cost_lam"):
-                    tpr = self._ride_tp_watch(info, rec, tokens, rec["cost_lam"], self.crew_hold_s, ex=ex)
+                    t_hold = time.time()
+                    tpr = self._ride_tp_watch(info, rec, tokens, rec["cost_lam"], self.crew_hold_s, ex=ex,
+                                              tok_acct=tok_acct)
                     rec["tp"] = tpr
                     rec["exit"] = tpr["which"] if tpr["hit"] else "hold_backstop"
+                    if tpr.get("which") == "closed_outside":
+                        # 12-26: dashboard Close / sellbag sold the bag: end the hold, book that sale in the ledger
+                        rec["sell"] = self._outside_sale(info, tok_acct, t_hold - 5)
+                        self.log("[garm] CREW %s bag sold OUTSIDE grad_arm (dashboard Close?) at +%.1f s: ending the "
+                                 "hold (%s)" % (m8, tpr["s_to_hit"], rec["sell"].get("found_by") or "sale tx not found"))
                 else:
                     if watch and not rec.get("cost_lam"):
                         rec["tp"] = {"skipped": "buy cost unreadable"}
                     self.sleep(self.crew_hold_s)
                     rec["exit"] = "hold_end"
-                self.log("[garm] CREW %s exit %s: selling" % (m8, rec["exit"]))
                 self._crew_begin()
                 d = 0
                 try:
-                    rec["sell"] = self._ride_sell(info, tok_acct, self_crank=False)
-                    for t in self._crew_landed_tries(rec["sell"].get("tries") or []):
-                        dd = self._crew_tx_delta(t)
-                        led.append({"what": "sell", "sig": t, "lam": dd})
-                        d += dd or 0
+                    if rec["exit"] == "closed_outside":
+                        sig = (rec.get("sell") or {}).get("sell_sig")
+                        if sig:
+                            dd = self._crew_tx_delta(sig)
+                            led.append({"what": "sell (outside)", "sig": sig, "lam": dd})
+                            d += dd or 0
+                    else:
+                        self.log("[garm] CREW %s exit %s: selling" % (m8, rec["exit"]))
+                        rec["sell"] = self._ride_sell(info, tok_acct, self_crank=False)
+                        for t in self._crew_landed_tries(rec["sell"].get("tries") or []):
+                            dd = self._crew_tx_delta(t)
+                            led.append({"what": "sell", "sig": t, "lam": dd})
+                            d += dd or 0
                 finally:
                     self._crew_end(d)
                 if self._token_balance(tok_acct):
@@ -3462,6 +3523,30 @@ class Arm(gp.GradProbe):
                 (" | ledger unread: %s" % ",".join(rec["crew_ledger_unread"])) if rec["crew_ledger_unread"] else ""))
         except Exception as e:      # noqa: BLE001
             rec["error"] = repr(e)[:300]
+            self.log("[garm] CREW TRADE ERROR %s: %s" % ((info.get("mint") or "")[:8], rec["error"][:160]))
+            if self.fire:
+                # 12-26: never leave the tester's bag unsold after an error (e.g. a 429 left after retries)
+                try:
+                    self._crew_begin()
+                    d = 0
+                    try:
+                        tok_acct = cp.ata(self.b.me, info["prog"], info["mint"])
+                        Arm._rescue_bag(self, info, rec, tok_acct)
+                        for sl_ in rec.get("rescue_sells") or []:
+                            for t in self._crew_landed_tries((sl_ or {}).get("tries") or []):
+                                dd = self._crew_tx_delta(t)
+                                led.append({"what": "sell (rescue)", "sig": t, "lam": dd})
+                                d += dd or 0
+                    finally:
+                        self._crew_end(d)
+                    if led:
+                        rec["true_net_sol"] = sum(x["lam"] or 0 for x in led) / 1e9
+                        rec["pnl_basis"] = "crew ledger (own txs, after an error)"
+                        rec["crew_ledger_unread"] = [x["what"] for x in led if x["lam"] is None and x["sig"]]
+                        self.crew_net_sol += rec["true_net_sol"]
+                        rec["crew_net_sol"] = round(self.crew_net_sol, 6)
+                except Exception as e2:  # noqa: BLE001
+                    rec["rescue_error"] = repr(e2)[:200]
             self.write(rec)
         finally:
             self._bal_epoch += 1
@@ -3822,8 +3907,9 @@ class Arm(gp.GradProbe):
         sl_delay = getattr(self, "ride_sl_delay_s", 0.0)
         if ex:           # 12-21 crew tester: its own exit (Jerome: 120 s, SL 15, trail 15)
             tp, sl, tr, sl_delay = ex["tp"], ex["sl"], ex["trail"], ex["sl_delay"]
+        poll = (ex or {}).get("poll") or self.ride_tp_poll_s
         out = {"tp_pct": tp, "sl_pct": sl, "trail_pct": tr, "sl_delay_s": sl_delay, "cost_sol": round(cost_lam / 1e9, 6), "hit": False, "reads": 0,
-               "errors": 0, "best_pct": None, "worst_pct": None, "last_pct": None, "poll_s": self.ride_tp_poll_s,
+               "errors": 0, "best_pct": None, "worst_pct": None, "last_pct": None, "poll_s": poll,
                "path": [], "gap_s": [], "rpc_ms": [], "lag_slots": []}
         prev = None
         stride, nread = 1, 0          # 12-26 path thinning: keep every read until RIDE_PATH_MAX rows, then every 2nd...
@@ -3893,7 +3979,7 @@ class Arm(gp.GradProbe):
             if el >= limit_s:
                 out.update(path_stride=stride, bag_reads=bag["reads"], bag_read_fails=bag["fails"])
                 return self._tp_close(out)
-            self.sleep(self.ride_tp_poll_s)
+            self.sleep(poll)
 
     def _bag_read(self, acct):
         """12-26 strict bag read for the hold: token amount (int), 0 only when the node answers with a zero balance
@@ -4173,6 +4259,10 @@ class Arm(gp.GradProbe):
         p.crew_trail_pct = _env("GRAD_CREW_TRAIL_PCT", 0.0, float)
         p.crew_tp_pct = _env("GRAD_CREW_TP_PCT", 0.0, float)
         p.crew_sl_delay_s = _env("GRAD_CREW_SL_DELAY_S", p.ride_sl_delay_s, float)
+        p.crew_max_top1 = _env("GRAD_CREW_MAX_TOP1", 0.0, float)
+        p.crew_hold_age_s = _env("GRAD_CREW_HOLD_AGE_S", CREW_HOLD_AGE_S, float)
+        p.crew_hist_fallback = _env("GRAD_CREW_HIST_FALLBACK", 0, int) == 1
+        p.crew_poll_s = _env("GRAD_CREW_POLL_S", CREW_POLL_S, float)
         p.crew_wallets = tuple(w.strip() for w in _env("GRAD_CREW_WALLETS", CREW_WALLETS).split(",") if w.strip())
         if "ride" in p.modes and _env("GRAD_RTS", 1, int) == 1:
             _post = cp.Http(timeout=90.0, strict=True).post   # 12-26: non-2xx raises with its status -> backoff
@@ -4285,6 +4375,13 @@ class Arm(gp.GradProbe):
         if p.crew_on:
             log("[garm] CREW LATE-FILL GUARD: buy resends stop past migration + %d slots, a later landing is sold at "
                 "once (exit late_fill), older pools refused, no-land watched %.0f s" % (p.crew_max_lag, CREW_LATE_WATCH_S))
+            log("[garm] CREW GATES: rts <= %s (history) | top10 < %s, top1 <= %s from %s | SL / trail poll %.2f s "
+                "(ride %.2f s, shared GRAD_RPC_RPS) | dashboard Close ends the hold | bag rescued after a trade error" % (
+                    p.crew_max_rts or "off", p.crew_max_top10 or "off", p.crew_max_top1 or "off",
+                    ("BALANCES (newest read before the migration, <= %.0f s old%s)" % (
+                        p.crew_hold_age_s, "; else history" if p.crew_hist_fallback else "; else skip"))
+                    if (p.holders is not None and p.holders_mode == "bal") else "HISTORY",
+                    p.crew_poll_s, p.ride_tp_poll_s))
             log("[garm] CREW tester: %s %.3f SOL on the pool after a migration (rule %s; gates rts <= %s, top10 < %s, "
                 "skip pool in >= %.1f SOL, read <= +%d slots%s), max %d trades / %.2f SOL loss, slip %d bps | exit: "
                 "hold %.0f s from landing, SL %s, trail %s, TP %s | paper on untraded matches %s | OWN lock (never blocks "

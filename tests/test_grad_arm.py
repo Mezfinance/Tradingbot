@@ -1626,7 +1626,7 @@ def test_crew_uses_its_own_exit(tmp_path, monkeypatch):
     p, http, routes, mint, curve, info = _crew_setup(tmp_path, monkeypatch)
     p.crew_sl_pct, p.crew_trail_pct = 15.0, 15.0
     p.ride_sl_pct, p.ride_trail_pct, p.ride_tp_pct, p.ride_tp_poll_s = 0.0, 0.0, 0.0, 0.0
-    p.crew_sl_delay_s = 0.0
+    p.crew_sl_delay_s, p.crew_poll_s = 0.0, 0.0
     q = iter([10 ** 12, 4 * 10 ** 11] + [4 * 10 ** 11] * 50)
     p._ride_tp_read = lambda info_: {"slot": 30, "base": 10 ** 7, "quote": next(q), "vq": 0}
     out = p._ride_tp_watch(info, {}, 5_000_000, 10 ** 12 * 5 // 15, 120.0, ex=p.crew_exit())
@@ -2376,3 +2376,109 @@ def test_ride_trade_error_rescues_bag(tmp_path, monkeypatch):
     p.rescue_s = 10.0
     rec = {}
     assert p._rescue_bag(info, rec, "T") is False and rec["rescue"]["ok"] is False
+
+
+def test_crew_gates_balances_top1_like_the_ride(tmp_path, monkeypatch):
+    """12-26 Jerome 'same settings as the ride trader': GRAD_HOLDERS=bal -> crew top10 / top1 from the newest balance
+    read taken BEFORE the migration (a later read can count the new pool's vault), <= GRAD_CREW_HOLD_AGE_S old;
+    top1 cut GRAD_CREW_MAX_TOP1; no usable read = skip unless GRAD_CREW_HIST_FALLBACK."""
+    p, http, routes, mint, curve, info = _crew_setup(tmp_path, monkeypatch)
+    hist = {"rts": 0.2, "top10": 0.6, "top1": 0.3, "rts_state": "ready"}
+    bal = {"hold_top10": 0.25, "hold_top1": 0.08, "hold_age_s": 12.0, "hold_checks": 3, "hold_holders": 20}
+
+    class R:
+        def value(self, c):
+            return dict(hist)
+
+    class H:
+        def value(self, c):
+            return dict(bal)
+    now = {"t": 1000.0}
+    p.clock = lambda: now["t"]
+    p.rts, p.holders, p.holders_mode = R(), H(), "bal"
+    p.crew_max_rts, p.crew_max_top10, p.crew_max_top1 = 0.35, 0.30, 0.10
+    rec = {}
+    assert p._crew_gates(curve, rec, 998.0) is None           # read 12 s old, migration seen 2 s ago -> before it
+    assert rec["top_src"] == "balances" and rec["top10"] == 0.25 and rec["top10_hist"] == 0.6
+    assert rec["top_bal_before_mig_s"] == 10.0
+    bal["hold_top1"] = 0.11
+    assert p._crew_gates(curve, {}, 998.0).startswith("top1 0.110 > GRAD_CREW_MAX_TOP1")
+    bal.update(hold_top1=0.08, hold_top10=0.30)
+    assert p._crew_gates(curve, {}, 998.0).startswith("top10 0.300 >=")
+    bal["hold_top10"] = 0.25
+    r = {}
+    assert p._crew_gates(curve, r, 987.0) == "top10 unknown (balances: balance read after the migration)"
+    p.crew_hold_age_s = 5.0
+    assert "before the migration > 5" in p._crew_gates(curve, {}, 998.0)
+    bal["hold_age_s"] = None
+    assert "no balance read" in p._crew_gates(curve, {}, 998.0)
+    p.crew_hist_fallback = True                               # history figures then: 0.6 -> top10 skip
+    r = {}
+    assert p._crew_gates(curve, r, 998.0).startswith("top10 0.600 >=") and r["top_src"].startswith("history")
+    p.holders_mode = "log"                                    # not bal: history figures, as before
+    assert p._crew_gates(curve, {}, 998.0).startswith("top10 0.600 >=")
+
+
+def test_crew_trade_error_rescues_bag_and_books_it(tmp_path, monkeypatch):
+    """12-26: an error inside an armed crew trade never leaves the bag: rescue sells it, the ledger books it."""
+    p, http, routes, mint, curve, info = _crew_setup(tmp_path, monkeypatch, fire=True, confirm="1")
+    p.crew_fire = True
+    p.start_bal = p._last_bal = 10 * 10 ** 9
+    bal = {"tok": 5_000_000}
+    p._await_land = lambda variants, poll=0.05: {"route": "fanout", "sig": variants[0]["sig"], "slot": 52,
+                                                 "err": None, "seen": 0.0}
+    p._token_balance = lambda acct: bal["tok"]
+    p._rent_of = lambda acct: 2_039_280
+    p.sleep = lambda s: None
+    p._crew_tx_delta = lambda sig, wait_s=None: {"rs": 540_000_000}.get(sig, -502_000_000)
+    p.crew_sl_pct, p.crew_hold_s = 25.0, 900.0
+
+    def boom(*a, **k):
+        raise RuntimeError("HTTP 429 after retries")
+    p._ride_tp_watch = boom
+    p.curve_seen = lambda c: {"complete": True}
+    p.account = lambda a, c=None: b"x"
+
+    def sell(info_, tok, **k):
+        bal["tok"] = 0
+        return {"tries": ["rs"]}
+    p._ride_sell = sell
+    p._crew_landed_tries = lambda tries: list(tries)
+    _crew_bundle(p, curve, mint, info["acc"]["pool"])
+    t = [r for r in _rows(tmp_path, "garm_trade") if r.get("crew")][-1]
+    assert "429" in t["error"] and t["rescue"]["ok"] and bal["tok"] == 0
+    assert abs(t["true_net_sol"] - (-0.502 + 0.54)) < 1e-9 and not p._crew_open() and not p.crew_busy.locked()
+
+
+def test_crew_dashboard_close_ends_hold(tmp_path, monkeypatch):
+    """12-26: the crew hold watches the bag; two zero reads (dashboard Close / sellbag) end it, that sale is booked,
+    no second sell is sent."""
+    p, http, routes, mint, curve, info = _crew_setup(tmp_path, monkeypatch, fire=True, confirm="1")
+    p.crew_fire = True
+    p.start_bal = p._last_bal = 10 * 10 ** 9
+    p._await_land = lambda variants, poll=0.05: {"route": "fanout", "sig": variants[0]["sig"], "slot": 52,
+                                                 "err": None, "seen": 0.0}
+    tok = {"n": 5_000_000}
+    p._token_balance = lambda acct: tok["n"]
+    p._rent_of = lambda acct: 2_039_280
+    p.sleep = lambda s: None
+    p._close_token = lambda acct, prog: {"sig": None}
+    p._crew_tx_delta = lambda sig, wait_s=None: {"out": 530_000_000}.get(sig, -502_000_000)
+    p.crew_sl_pct, p.crew_trail_pct, p.crew_hold_s, p.crew_poll_s, p.ride_bag_check_s = 25.0, 25.0, 900.0, 0.0, 0.0001
+    reads = iter([5_000_000, 0, 0] + [0] * 50)
+
+    def bag_read(acct):
+        q = next(reads)
+        if q == 0:
+            tok["n"] = 0          # the outside sale emptied the wallet's bag
+        return q
+    p._bag_read = bag_read
+    p._ride_tp_read = lambda info_, *a: {"slot": 51, "base": 10 ** 15, "quote": int(85e9), "vq": int(0.005e9)}
+    p._outside_sale = lambda info_, acct, t: {"sold_by": "outside", "outside": True, "sell_sig": "out", "tries": []}
+    sent = []
+    p._ride_sell = lambda *a, **k: sent.append(1) or {"tries": []}
+    _crew_bundle(p, curve, mint, info["acc"]["pool"])
+    t = [r for r in _rows(tmp_path, "garm_trade") if r.get("crew")][-1]
+    assert t["exit"] == "closed_outside" and not sent, t.get("error")
+    assert [x["what"] for x in t["crew_ledger"]] == ["buy", "sell (outside)"]
+    assert abs(t["true_net_sol"] - 0.028) < 1e-9
