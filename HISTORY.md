@@ -6,6 +6,10 @@ Full dated status history of this repo, moved verbatim out of CLAUDE.md on 2026-
 
 
 
+## 2026-12-26 ~23:30 UTC: grad sniper open-curve read (DAMIEN)
+
+Coordinator: DAMIEN (mint 7SqL35iV, curve Ab68YCHa) was skipped at 23:02:25 'rts unknown (history hist, chunks 4/6)', then fired at 23:03:02 on a WS push with 3.885 SOL left (rts 0.4648, max cost 4.5031 SOL, cost 4.011 SOL); the buy landed but the curve stayed open, so the bail sold it back (curve_not_complete, -0.2236 SOL); the bot migration came at 23:03:12. Hypothesis, unverified: sells between the push and our landing put back more tokens than the 10% headroom (the remainder rose 3.33 -> 3.885 SOL between pushes), or the push was stale. `deploy/box-patches/gradopen.py` (md5 905362ca, read-only) prints the row and every successful curve tx in the window with tokens left after each, so the read shows which. No wait or top-up built (Jerome's decision).
+
 ## 2026-12-26 ~23:15 UTC: grad sniper stale migration fix (coordinator, after rtslag1)
 
 - rtslag1 (Jerome, since 21:18 UTC): coins graded "history new" began loading 0-5 s before the gate (they jumped into the 20 SOL window late); 3NKgUcUa / 4M8yJogN / CvYSBrVV / A5SeTu4x were > 25,000 txs (capped anyway); GfAEdBi1 (12,596 txs) and Ab68YCHa (16,295, judged 17 s into a 45 s load) are the real late loads. Loads stalled at 0/6 chunks (GfAEdBi1, 4b9WugeB) stop by design once the curve completes and leaves the watch list. 429s cluster in minutes running ~2.5-3 history calls/s: GRAD_RTS_RPS stays 2 (inferred limit; Helius gives no per-second figure for getTransactionsForAddress).
