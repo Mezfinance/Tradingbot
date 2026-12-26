@@ -344,8 +344,9 @@ FILTERS = [("top10 corrected", "<", "fewer big holders who can dump"), ("top10",
            ("top1", "<", "no single whale"), ("rts", "<", "fewer wallets that already flip this coin"),
            ("holders", ">=", "widely held"), ("rts_trades", ">=", "a busy curve"),
            ("rem_sol", "<", "less left to buy: easier to complete, smaller bag to sell"),
-           ("rem_sol", ">=", "our own buy is a bigger share of the finish"),
-           ("ms_queue", "<", "we react faster: fewer curves left open")]
+           ("rem_sol", ">=", "our own buy is a bigger share of the finish")]
+# ms_queue was dropped 12-26 after leading at 2 s: it is the time a push waits inside our own program before we read it
+# (cut at 0.4 ms, a slot is hundreds of ms), so it cannot move a trade and only gives luck another try.
 
 
 def filter_cuts(xs, idx):
