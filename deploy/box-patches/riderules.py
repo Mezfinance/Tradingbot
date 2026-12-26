@@ -22,7 +22,8 @@ usage (box, /root/ls/prev2): riderules.py [--dir .] [--draws 400] [--top 20] [--
        riderules.py --holders [--rts-dir D]   free, needs top1check.py beside it (12-26 Jerome: would the real holder %
                                 change the outcome?): the same trades split by the corrected top10 < --gate 0.5
        riderules.py --filters [--hold 2]      free (12-26 Jerome: 'choose a hold time and then do a study for filters
-                                that work for that hold'): the short list FILTERS below, fixed before any result
+                                that work for that hold'): the short list FILTERS below, fixed before any result.
+                                Both print ALL SIZES, then only trades of --min-sol 0.5 or more (same date split)
 """
 import argparse
 import json
@@ -78,7 +79,8 @@ class Sim:
                 v = self.t.netp
             else:
                 v = self.t.at(s + self.lag)
-                if v is not None and s + self.lag < self.t.t_sell:
+                # fetched states are already scaled to what our own sell really got: the cut is for our own reads only
+                if v is not None and s + self.lag < self.t.t_sell and self.t.path:
                     v += self.cut
             self.memo[s] = v
         return self.memo[s]
@@ -136,11 +138,12 @@ def exit_rules():
 class Book:
     """All landed trades in time order: held ones (a Sim) and never-held ones (their booked %)."""
 
-    def __init__(self, held, nohold, lag, cut):
+    def __init__(self, held, nohold, lag, cut, split_t=None):
         rows = [(t.t, t, Sim(t, lag, cut)) for t in held] + [(t.t, t, None) for t in nohold]
         rows.sort(key=lambda r: r[0])
         self.tr, self.sim = [r[1] for r in rows], [r[2] for r in rows]
-        self.n, self.half = len(rows), len(rows) // 2
+        self.n = len(rows)
+        self.half = len(rows) // 2 if split_t is None else sum(r[0] < split_t for r in rows)
         self.booked = [t.netp if s else 100.0 * t.net / t.cost for t, s in zip(self.tr, self.sim)]
         self.cost = [t.cost for t in self.tr]
 
@@ -436,7 +439,16 @@ def filter_study(book, a):
     return 0
 
 
-def holders(book, a):
+def plain_table(book, a, hs):
+    print(HEAD)
+    for h in hs:
+        r = evaluate(book, [(name((h, None, None, None, None)), (h, None, None, None, None), None)], a.min_half)
+        if r:
+            print(line(book, r[0]) + ("   <- both halves +" if both(r[0]["so"]) else
+                                      "   <- both halves + on held only" if both(r[0]["sh"]) else ""))
+
+
+def holders(book, a, every=True):
     corr, d = corrected_all(book, a)
     print("\n== HOLDER %%: would top10 < %.2f with the lost tokens counted have changed the result? (free, checkpoints in %s)" % (a.gate, d))
     grp, tag = {k: [] for k in ("KEEP", "SKIP", "BORDER", "UNKNOWN")}, []
@@ -467,6 +479,8 @@ def holders(book, a):
                 hit += st.mean(pool[:len(k)]) - st.mean(pool[len(k):]) >= gap
             print("      keep minus skip %+.1f pts; skipping the same number at random does as well in %.0f%% of tries" % (
                 gap, hit / 20.0))
+    if not every:
+        return 0
     print("\n   every trade: top10 as traded -> corrected (low..high), what we really made, 2 s hold, 300 s with SL 30")
     for i, t in enumerate(book.tr):
         g, c = tag[i]
@@ -498,6 +512,7 @@ def main(argv=None):
     p.add_argument("--holders", action="store_true")
     p.add_argument("--filters", action="store_true")
     p.add_argument("--hold", type=int, default=2)
+    p.add_argument("--min-sol", type=float, default=0.5, help="--filters / --holders: also show trades of this size or more")
     p.add_argument("--rts-dir", default=None)
     p.add_argument("--gate", type=float, default=0.5)
     a = p.parse_args(argv)
@@ -526,18 +541,23 @@ def main(argv=None):
             len(got), a.see_slots, "; fetched vs our own reads at the same slot: n %d, median gap %.2f pts, worst %.1f" % (
                 len(d), st.median(d), max(d)) if d else "; no own reads to check them against"))
 
-    if a.holders:
-        return holders(book, a)
-    if a.filters:
-        return filter_study(book, a)
+    if a.holders or a.filters:
+        big = Book([t for t in held if t.cost >= a.min_sol], [t for t in nohold if t.cost >= a.min_sol], a.lag_used, cut,
+                   book.tr[book.half].t)
+        for bk, lab in ((book, "ALL SIZES"), (big, "ONLY TRADES OF %g SOL OR MORE" % a.min_sol)):
+            print("\n######## %s: %d landed trades (%d in half 1, %d in half 2) ########" % (
+                lab, bk.n, bk.half, bk.n - bk.half))
+            if bk.n < 3:
+                continue
+            plain_table(bk, a, HOLDS[:5])
+            if a.filters:
+                filter_study(bk, a)
+            if a.holders:
+                holders(bk, a, bk is book)
+        return 0
 
     print("\n== 1. PLAIN HOLD, no stop, every second that matters first")
-    print(HEAD)
-    for h in (HOLDS[:5] if a.short else HOLDS):
-        r = evaluate(book, [(name((h, None, None, None, None)), (h, None, None, None, None), None)], a.min_half)
-        if r:
-            print(line(book, r[0]) + ("   <- both halves +" if both(r[0]["so"]) else
-                                      "   <- both halves + on held only" if both(r[0]["sh"]) else ""))
+    plain_table(book, a, HOLDS[:5] if a.short else HOLDS)
     print("   stress on the short holds, +open, half1 / half2:")
     for lab, lag, c in (("sell lands 1.0 s after the decision", 1.0, cut), ("sell lands 1.5 s after", 1.5, cut),
                         ("2 pts worse fill", a.lag_used, cut - 2), ("4 pts worse fill", a.lag_used, cut - 4)):

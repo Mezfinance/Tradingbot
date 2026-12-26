@@ -5,6 +5,11 @@ Full dated status history of this repo, moved verbatim out of CLAUDE.md on 2026-
 
 
 
+## 2026-12-26 ~01:20 UTC Grad sniper: 1-5 s holds on REAL prices (fetch done): about breakeven
+
+Jerome ran the fetch: all 50 held trades now priced at 1-5 s (22 from fetched pool states), + 15 open-curve losses. Fetched vs own reads at the same slot: constant ~1.05 pt offset (worst 1.3) = the known gap between our reads and real sells, so the pricing agrees. Plain hold incl. open curves, half 1 / half 2: 1 s -0.2 / +1.1%, 2 s -0.6 / +1.2% (mean +0.3%, -0.6% ex-best), 3 s -1.5 / +1.7%, 4 s -2.5 / +1.3%, 5 s -6.1 / +0.3%. 2 pts worse fill: 2 s -2.1 / -0.2%. Supersedes the ~01:06 'both halves positive at 1-2 s'.
+Bug in that print: the 1 pt cut was applied to the 11 no-reads trades although fetched prices already include it; fixed in riderules md5 07c93e5da8d4339b4a9db11258bb6817. By hand 2 s becomes -0.4 / +1.4% (mean +0.5%), same reading. By hand, trades of 0.5 SOL or more: 2 s +4.4% (20) / +0.9% (31), mean +2.3%, +1.2% ex-best, half 2 still negative with a 2 pt worse fill. `--filters` / `--holders` now print ALL SIZES then ONLY TRADES OF 0.5 SOL OR MORE (same split date). Filter + holder results pending.
+
 ## 2026-12-26 ~01:25 UTC Grad sniper: filters for a fixed hold + corrected holder % split
 
 - Jerome: "Choose a hold time and then do a study for filters that work for that hold." `riderules.py --filters --hold 2` (md5 2e0359e27f2e4f5292d6a83300a73c98, free, live trades only): 9 figure / direction pairs fixed in advance x 3 cuts (corrected top10, top10, top1, rts, holders, curve trades, size both ways, ms_queue); curve_not_complete trades counted; kept / skipped by half, whole-list shuffled control, pick on one half -> other half. Hold is a parameter (2 s unless Jerome picks another; holds over 5 s run with SL 30 from +2 s). A gradfilter backtest check is only a second, separate look at whatever the live trades pick; not built.

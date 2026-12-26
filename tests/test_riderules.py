@@ -121,6 +121,28 @@ def test_holder_split(tmp_path, capsys):
     assert "of the 8 skip / borderline trades: ~800 credits" in out
 
 
+def test_size_block_keeps_the_same_split_date(tmp_path, capsys):
+    rows = []
+    for i in range(1, 25):
+        rows += trade(i, lambda x, i=i: -9 if i <= 6 else 4, 120, cost=0.2 if i <= 6 else 2.0)
+    write(tmp_path, rows)
+    rr.main(["--dir", str(tmp_path), "--filters", "--holders", "--rts-dir", str(tmp_path)])
+    out = capsys.readouterr().out
+    assert "ALL SIZES: 24 landed trades (12 in half 1, 12 in half 2)" in out
+    big = out.split("ONLY TRADES OF 0.5 SOL OR MORE: 18 landed trades (6 in half 1, 12 in half 2)")[1]
+    assert re.search(r"no filter: mean \+3\.8%, half 1 \+3\.8% \(6\)", big)
+
+
+def test_fetched_prices_are_not_cut_twice(tmp_path):
+    from test_ridehold import blind
+    write(tmp_path, blind(1, lambda x: 10, 60))
+    (tmp_path / rh.EARLY).write_text('{"sell_sig":"S1","val0":100,"gross_sol":2.2,"mig_slot":2000,"from_slot":2000,'
+                                     '"to_slot":2028,"full":true,"pages":1,"states":[[2000,100]]}\n')
+    a = args(tmp_path)
+    t = rh.prep(a)[0][0]
+    assert rr.Sim(t, a.lag_used, -1.0).run((2, None, None, None, None))[0] == pytest.approx(t.netp)
+
+
 def filter_rows(tmp_path, link):
     rnd, rows = random.Random(2), []
     for i in range(1, 49):
@@ -141,7 +163,7 @@ def test_filters_find_a_planted_one(tmp_path, capsys):
     top = next(x for x in out.splitlines() if "<- both halves +" in x)
     assert "rts < " in top
     assert int(re.search(r"scores this high in (\d+)%", out).group(1)) <= 2
-    assert out.count("alone: rts <") == 2
+    assert out.count("alone: rts <") == 4           # both halves, both size blocks
 
 
 def test_filters_call_noise_noise(tmp_path, capsys):
