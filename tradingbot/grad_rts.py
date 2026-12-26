@@ -595,6 +595,13 @@ HOLD_PAGES = 3           # token-account history pages (100 txs each) read per h
 HOLD_REFRESH_S = 60.0    # re-check a capped curve near the cap when the last check is older than this
 HOLD_MAX_CHECKS = 10     # checks per curve per process
 HOLD_THREADS = 2
+# 12-26 balances mode (Jerome: 'fix the live version so it counts top holders properly'): top10 / top1 from real token
+# balances for EVERY gated curve, no per-holder history reads.
+BAL_START_SOL = 3.0       # extra SOL above the cap where balance reads start
+BAL_REFRESH_S = 5.0       # re-read every 5 s within near_sol (cap + 1)
+BAL_FAR_S = 30.0          # re-read every 30 s between near_sol and start_sol
+BAL_MAX_AGE_S = 15.0      # a read older than this is not trusted at the gate
+BAL_MAX_CHECKS = 120
 
 
 def holder_bits(txs, owner: str, mint: str, curve: str) -> int:
@@ -651,8 +658,9 @@ class Holders:
 
     def __init__(self, tr: "Tracker", log=print, write=None, threads=HOLD_THREADS, pages=HOLD_PAGES,
                  refresh_s=HOLD_REFRESH_S, max_checks=HOLD_MAX_CHECKS, compare=True, near_sol=4.0,
-                 start_sol=20.0, clock=None):
+                 start_sol=20.0, clock=None, mode="rts", far_s=BAL_FAR_S):
         self.tr, self.log, self.write = tr, log, write
+        self.mode, self.far_s = mode, far_s
         self.threads, self.pages, self.refresh_s, self.max_checks = threads, pages, refresh_s, max_checks
         self.compare, self.near_sol, self.start_sol = compare, near_sol, start_sol
         self.clock = clock or tr.clock
@@ -671,9 +679,16 @@ class Holders:
         st = h.state
         with self.lock:
             r = self.r.get(curve)
+            if r is not None and rem_sol > 0:
+                r["rem"] = rem_sol          # bal mode: the ticker keeps refreshing quiet curves at this remainder
             if r is not None and r["state"] in ("queued", "loading"):
                 return
-            if st == "capped" and rem_sol <= self.start_sol:
+            if self.mode == "bal":
+                # every curve the gate can judge; capped / budget curves skip on rts anyway, so no reads for them
+                due = st not in ("capped", "budget") and rem_sol <= self.start_sol and (
+                    r is None or (r["n"] < self.max_checks and self.clock() - (r.get("t") or 0) >= (
+                        self.refresh_s if rem_sol <= self.near_sol else self.far_s)))
+            elif st == "capped" and rem_sol <= self.start_sol:
                 due = r is None or (rem_sol <= self.near_sol and r["n"] < self.max_checks
                                     and self.clock() - (r.get("t") or 0) >= self.refresh_s)
             elif st == "ready" and self.compare and rem_sol <= self.near_sol:
@@ -684,6 +699,8 @@ class Holders:
                 return
             r = self.r.setdefault(curve, {"n": 0, "t": None, "res": None})
             r["state"], r["why"] = "queued", st
+            if rem_sol > 0:
+                r["rem"] = rem_sol
             heapq.heappush(self.heap, (rem_sol, next(self.seq), curve))
             self.cv.notify()
 
@@ -697,9 +714,26 @@ class Holders:
                 _, _, curve = heapq.heappop(self.heap)
             self.check(curve)
 
+    def tick(self):
+        """bal mode: re-queue due refreshes for curves with no new WS push (an idle curve inside the cap would otherwise
+        only be re-read on the push that triggers it, too late for that gate)."""
+        for curve, r in list(self.r.items()):
+            rem = r.get("rem")
+            if rem is not None and rem <= self.start_sol and self.tr.active(curve):
+                self.want(curve, rem)
+
     def start(self):  # pragma: no cover - threads
         for i in range(self.threads):
             threading.Thread(target=self.worker, daemon=True, name="ghold-%d" % i).start()
+        if self.mode == "bal":
+            def loop():
+                while True:
+                    time.sleep(1.0)
+                    try:
+                        self.tick()
+                    except Exception as e:  # noqa: BLE001
+                        self.log("[gbal] tick error %r" % e)
+            threading.Thread(target=loop, daemon=True, name="gbal-tick").start()
 
     def _call(self, method, params, credits_fn=lambda r: 1):
         c0 = self.tr.credits
@@ -728,11 +762,21 @@ class Holders:
             with self.lock:
                 r.update(state="ready", res=res, t=self.clock(), n=r["n"] + 1, err=None)
             self.checks += 1
+            if self.mode == "bal" and r["n"] > 1:
+                return      # balance refreshes are quiet; the gated row carries the figures
             hv = self.tr.value(curve)
             row = {"kind": "garm_holders", "t": round(time.time(), 3), "curve": curve, "mint": mint,
                    "why": r.get("why"), "n_check": r["n"], **{k: v for k, v in res.items() if k != "bitmap"},
                    "hist_state": hv.get("rts_state"), "hist_rts": hv.get("rts"), "hist_top10": hv.get("top10"),
                    "hist_top1": hv.get("top1"), "hist_wallets": hv.get("rts_wallets")}
+            if self.mode == "bal":
+                self.log("[gbal] %s first balance read: top10 %.3f top1 %.3f (%d holders in the top %d accounts) | "
+                         "history top10 %s top1 %s (%s) | %d credits %d ms" % (
+                             curve[:8], res["top10"], res["top1"], res["holders"], res.get("accounts") or 0,
+                             hv.get("top10"), hv.get("top1"), hv.get("rts_state"), res["credits"], res["ms"]))
+                if self.write:
+                    self.write(row)
+                return
             self.log("[ghold] %s %s: top10 %.3f top1 %.3f rts %s (%d of %d traded, %d transfer-only, %d partial) | "
                      "hist rts %s top10 %s | %d credits %d ms" % (
                          curve[:8], r.get("why"), res["top10"], res["top1"],
@@ -762,7 +806,17 @@ class Holders:
                     owners[a] = v["data"]["parsed"]["info"]["owner"]
                 except (TypeError, KeyError):
                     pass
+        if self.mode == "bal":
+            # a failed read must never look like 'no big holders' (top10 0 would pass the gate)
+            if not lg:
+                raise RuntimeError("getTokenLargestAccounts empty / failed")
+            if len(owners) < len(accts):
+                raise RuntimeError("owners read %d of %d accounts" % (len(owners), len(accts)))
         th = top_holders(lg, owners, curve)
+        if self.mode == "bal":
+            return {"top10": th["top10"], "top1": th["top1"], "holders": th["n"], "traded": 0, "both": 0, "rts": None,
+                    "transfer_only": 0, "partial": 0, "bitmap": {}, "accounts": len(lg),
+                    "owners_read": len(owners)}
         bitmap, partial = dict(known or {}), 0
         for own, acs in th["accts"].items():
             b = bitmap.get(own, 0)

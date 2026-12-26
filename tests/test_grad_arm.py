@@ -2237,3 +2237,30 @@ def test_ride_holders_log_vs_live(tmp_path, monkeypatch):
     st["v"] = {"hold_state": "loading"}
     rec = {}
     assert p.rts_gate(curve, rec).startswith("top10 unknown") and rec["hold_retry"]
+
+
+def test_ride_balances_mode_replaces_top_holders(tmp_path, monkeypatch):
+    """12-26 Jerome: GRAD_HOLDERS=bal = top10 / top1 from balances for every gated curve, history kept as
+    top10_hist / top1_hist; stale / missing read = unknown skip with retry; capped curves untouched."""
+    p, http, routes, mint, bal = _ride_armed(tmp_path, monkeypatch)
+    hv = {"v": {"rts": 0.2, "top10": 0.12, "top1": 0.04, "rts_state": "ready", "rts_chunks": "3/3"}}
+    p.rts = types.SimpleNamespace(watch=lambda c, r: None, value=lambda c: dict(hv["v"]))
+    st = {"v": {"hold_state": "ready", "hold_top10": 0.45, "hold_top1": 0.05, "hold_age_s": 3.0, "hold_checks": 4}}
+    p.holders = types.SimpleNamespace(value=lambda c: dict(st["v"]), want=lambda c, r: None)
+    p.holders_mode, p.holders_max_age_s = "bal", 15.0
+    p.ride_max_top10, p.ride_max_rts, p.ride_max_top1 = 0.30, 0.35, 0.10
+    curve = ga.curve_of(mint)
+    rec = {}
+    assert p.rts_gate(curve, rec) == "top10 0.450 >= GRAD_RIDE_MAX_TOP10 0.300"
+    assert rec["top10_hist"] == 0.12 and rec["top_src"] == "balances"
+    st["v"].update(hold_top10=0.2)
+    rec = {}
+    assert p.rts_gate(curve, rec) is None and rec["top10"] == 0.2 and rec["top1_hist"] == 0.04
+    st["v"]["hold_age_s"] = 40.0
+    rec = {}
+    assert p.rts_gate(curve, rec) == "top10 unknown (balances stale 40s)" and rec["hold_retry"]
+    st["v"] = {"hold_state": "none"}
+    assert p.rts_gate(curve, {}) == "top10 unknown (balances none)"
+    hv["v"] = {"rts": None, "top10": None, "top1": None, "rts_state": "capped", "rts_chunks": "0/0"}
+    rec = {}
+    assert p.rts_gate(curve, rec).startswith("top10 unknown (history capped") and "hold_retry" not in rec
