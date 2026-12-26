@@ -350,3 +350,52 @@ def test_http_status_counted_and_non_json_names_status(monkeypatch):
         assert e.status == 503
     replies[:] = [R(200, b'{"result": 5}')]
     assert cp.Http().post("https://x/", {}) == {"result": 5}
+
+
+def test_http_strict_retries_once_on_a_stale_kept_alive_socket(monkeypatch):
+    """12-26 (grad_rts: 148 RemoteDisconnected in 76 min): a reused connection the server closed while idle gets one
+    immediate retry on a fresh one; a fresh connection that fails still raises at once in strict mode."""
+    import http.client
+    made, plan = [], []
+
+    class R:
+        status = 200
+
+        def read(self):
+            return b'{"result": 1}'
+
+    class C:
+        def __init__(self, *a, **k):
+            made.append(self)
+
+        def request(self, *a):
+            if plan.pop(0):
+                raise http.client.RemoteDisconnected("Remote end closed connection without response")
+
+        def getresponse(self):
+            return R()
+
+        def close(self):
+            pass
+    monkeypatch.setattr(http.client, "HTTPSConnection", C)
+    cp.Http.stats.clear()
+    h = cp.Http(strict=True)
+    plan[:] = [False]
+    assert h.post("https://x/", {}) == {"result": 1} and len(made) == 1
+    plan[:] = [True, False]                 # kept-alive socket dropped, fresh one works
+    assert h.post("https://x/", {}) == {"result": 1} and len(made) == 2
+    assert cp.Http.stats["conn_stale"] == 1 and cp.Http.stats["conn_err"] == 0
+    plan[:] = [True, True]                  # stale, then the fresh one fails too -> raises
+    try:
+        h.post("https://x/", {})
+        raise AssertionError
+    except http.client.RemoteDisconnected:
+        pass
+    assert cp.Http.stats["conn_err"] == 1
+    h2 = cp.Http(strict=True)
+    plan[:] = [True]                        # brand-new connection failing: no retry in strict
+    try:
+        h2.post("https://x/", {})
+        raise AssertionError
+    except http.client.RemoteDisconnected:
+        pass

@@ -1340,6 +1340,7 @@ def test_ride_rts_loading_skip_retries_next_push(tmp_path, monkeypatch):
     fired = [r for r in rows if r.get("rts_wait_pushes")]
     assert fired and fired[-1]["rts_wait_pushes"] == 2
     assert p.sn["ride_rts_wait"] == 2
+    assert "tail" in ga.Arm.RTS_RETRY_STATES      # 12-26: ready but tail not caught up = loading, retried
 
 
 def test_ride_top10_over_cut_stays_final(tmp_path, monkeypatch):
@@ -1601,6 +1602,14 @@ def test_crew_gates_and_pool_checks(tmp_path, monkeypatch):
     assert p._crew_gates(curve, {}).startswith("top10 0.550 >=")
     vals.update(rts=None, top10=None, rts_state="untracked")
     assert p._crew_gates(curve, {}).startswith("rts unknown")
+    # 12-26: ready but the tail never caught up (bundled jump): default uses the stale rts, flagged on the row
+    vals.update(rts=None, rts_stale=0.2, top10=0.3, rts_state="tail", rts_fresh=False)
+    rec0 = {}
+    assert p._crew_gates(curve, rec0) is None and rec0["rts"] == 0.2 and rec0["rts_state"] == "ready (stale)"
+    p.crew_rts_fresh = True
+    assert p._crew_gates(curve, {}).startswith("rts unknown (history tail")
+    p.crew_rts_fresh = False
+    vals.pop("rts_stale")
     p.crew_big_sol, p.crew_max_lag = 5.0, 2
     rec = {"slot": 50}
     assert p._crew_pool_check(info, rec) is None and rec["pool_in_sol"] == 1.0

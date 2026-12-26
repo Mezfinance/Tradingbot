@@ -171,12 +171,15 @@ class Hist:
         self.err = None
         self.t_err, self.retries, self.gen = None, 0, 0    # in memory only: retry clock / count, step generation
         self.t_start = self.t_ready = self.t_tail = None
+        self.t_watch = self.watch_sol = None  # 12-26: first watch() (time, SOL left) -> how long history took to load
+        self.tailed = False                   # 12-26 in memory only: a tail read finished in THIS process
+        self.read_sol = None                  # 12-26 in memory only: SOL left when the counted trades were last current
         self.state = "new"                    # new -> hist -> ready | capped | budget | error
 
     def to_json(self):
         return {k: getattr(self, k) for k in ("curve", "mint", "first_slot", "start_slot", "chunks", "tail_slot",
                                               "tail_seen", "w", "pos", "trades", "pages", "credits", "txs", "err", "t_start",
-                                              "t_ready", "t_tail", "state")}
+                                              "t_ready", "t_tail", "state", "t_watch", "watch_sol")}
 
     @classmethod
     def from_json(cls, d):
@@ -225,6 +228,10 @@ class Tracker:
         self.prio: dict[str, float] = {}
         self.credits = self.calls = self.errors = 0
         self.err_kinds = collections.Counter()
+        self.err_methods = collections.Counter()   # 12-26: errors by method + kind (which call gets the 429s)
+        self.hist_rps = 0.0                        # 12-26 GRAD_RTS_RPS: own pace for getTransactionsForAddress
+        self._hist_t = 0.0
+        self._hist_lock = threading.Lock()
         self.max_credits, self.day_credits = max_credits, day_credits
         self.day, self.day_used = None, 0
         self.dirty: dict[str, bool] = {}
@@ -239,6 +246,8 @@ class Tracker:
         wait, attempt, tries = 1.0, 0, MAX_RETRIES
         while True:
             self.calls += 1
+            if method == "getTransactionsForAddress" and self.hist_rps > 0:
+                self._pace()
             try:
                 r = self.post(self.url, {"jsonrpc": "2.0", "id": 1, "method": method, "params": params})
             except Exception as e:  # noqa: BLE001
@@ -261,6 +270,7 @@ class Tracker:
                 kind = "rpc_%s" % code
             self.errors += 1
             self.err_kinds[kind] += 1
+            self.err_methods["%s %s" % (method, kind)] += 1
             rate = kind in ("http_429", "rpc_-32429") or any(w in err.lower() for w in ("429", "rate limit",
                                                                                            "max usage", "too many"))
             if rate and tries == MAX_RETRIES:
@@ -270,6 +280,18 @@ class Tracker:
                 raise RuntimeError("%s failed: %s" % (method, err))
             self.sleep(wait)
             wait = min(wait * 2, 30 if rate else 16)
+
+    def _pace(self):
+        """12-26 (106 history 429s in 76 min at ~0.8 history calls/s on average): history calls are spaced at least
+        1 / hist_rps apart across all history threads, so the 6 threads can't burst several at once. Helius's free
+        plan lists 2/s for DAS + Enhanced and no figure for this method; the default 2/s is a guess, the rpc minute
+        line's method counts say whether it helps."""
+        with self._hist_lock:
+            now = self.clock()
+            at = max(now, self._hist_t)
+            self._hist_t = at + 1.0 / self.hist_rps
+        if at > now:
+            self.sleep(at - now)
 
     def gtfa(self, curve, opts):
         o = {"transactionDetails": "full", "limit": self.limit, "encoding": "jsonParsed",
@@ -330,6 +352,8 @@ class Tracker:
                 h = Hist(curve) if h is None or h.state == "error" else h
                 if h.state == "budget":
                     h.state = "hist" if h.chunks else "new"
+            if h.t_watch is None or h.state != "ready":
+                h.t_watch, h.watch_sol = self.clock(), rem_sol
             self.h[curve] = h
             self._queue(curve, h)
 
@@ -409,6 +433,8 @@ class Tracker:
         res = self.gtfa(h.curve, opts) or {}
         data = res.get("data") or []
         with self.lock:
+            if len(step) > 2 and step[2] != h.gen:
+                return   # 12-26: a retry re-queued this chunk while the page was in flight: its copy reads it
             for tx in data:
                 h.add(tx)
             h.pages += 1
@@ -504,6 +530,7 @@ class Tracker:
                                                                    "done": lo >= int(now), "pages": 0}]
         with self.lock:
             h.state = "hist"
+            h.read_sol = self.prio.get(h.curve)
             if all(c["done"] for c in h.chunks):
                 h.state, h.t_ready = "ready", self.clock()
             for i, c in enumerate(h.chunks):
@@ -539,6 +566,9 @@ class Tracker:
                 h.t_tail = self.clock()
             tok = res.get("paginationToken")
             if not data or not tok:
+                with self.lock:
+                    h.tailed = True      # caught up to now at least once in this process
+                    h.read_sol = self.prio.get(h.curve)
                 break
         self.save(h)
 
@@ -572,12 +602,25 @@ class Tracker:
         with self.lock:
             share, n, both = rts_of(h.w)
             done = sum(1 for c in h.chunks if c["done"])
-            out = {"rts": round(share, 4) if h.ready else None, "rts_state": h.state,
+            # 12-26 (coordinator: can a 'ready' rts be wrong?): the history chunks end at start_slot (when the load
+            # began, ~20 SOL out) and the tail only reads within tail_sol of completion, so a curve that went from
+            # outside the tail window to the gate in one push (or a ready checkpoint from an earlier run) had every
+            # trade since start_slot missing. rts now counts only once a tail read in this process caught up to the
+            # present; until then rts_state 'tail' = unknown, and the gate retries on the next push.
+            fresh = h.ready and getattr(h, "tailed", False)
+            st = "tail" if h.ready and not fresh else h.state
+            rs, now_sol = getattr(h, "read_sol", None), self.prio.get(curve)
+            out = {"rts": round(share, 4) if fresh else None, "rts_state": st, "rts_fresh": fresh,
+                   "rts_stale": round(share, 4) if h.ready and not fresh else None,
+                   "rts_unread_sol": round(rs - now_sol, 3) if rs is not None and now_sol is not None else None,
                    "rts_partial": round(share, 4), "rts_wallets": n, "rts_both": both, "rts_trades": h.trades,
                    "rts_pages": h.pages, "rts_credits": h.credits, "rts_txs": h.txs, "rts_chunks": "%d/%d" % (done, len(h.chunks)),
                    "rts_hist_s": round((h.t_ready or self.clock()) - h.t_start, 1) if h.t_start else None,
-                   "rts_age_s": round(self.clock() - h.t_tail, 2) if h.t_tail else None}
-            out.update(holders_of(h.pos, h.ready))
+                   "rts_age_s": round(self.clock() - h.t_tail, 2) if h.t_tail else None,
+                   "rts_watch_s": round(self.clock() - h.t_watch, 1) if h.t_watch else None,
+                   "rts_watch_sol": round(h.watch_sol, 3) if h.watch_sol is not None and h.watch_sol < 99 else None,
+                   "rts_wait_start_s": round(h.t_start - h.t_watch, 1) if h.t_start and h.t_watch else None}
+            out.update(holders_of(h.pos, fresh))
             if h.err:
                 out["rts_err"] = h.err
         return out

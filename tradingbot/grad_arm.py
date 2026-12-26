@@ -1270,19 +1270,21 @@ class Arm(gp.GradProbe):
                "http": dict(cp.Http.stats), "rts_calls": self.rts.calls if self.rts else 0,
                "rts_errors": self.rts.errors if self.rts else 0,
                "rts_kinds": dict(self.rts.err_kinds) if self.rts else {},
+               "rts_meth": dict(getattr(self.rts, "err_methods", {}) or {}) if self.rts else {},
                "rts_credits": self.rts.credits if self.rts else 0}
         row = None
         if prev:
             dt = max(1e-6, now - prev["t"])
             d = lambda a, b: {k: v - (b or {}).get(k, 0) for k, v in (a or {}).items() if v - (b or {}).get(k, 0)}  # noqa: E731
             http = d(cur["http"], prev["http"])
-            n = sum(v for k, v in http.items() if k != "conn_err")
+            n = sum(v for k, v in http.items() if k not in ("conn_err", "conn_stale"))
             row = {"kind": "garm_rpc_min", "proc": "grad_arm", "t": round(now, 1), "secs": round(dt, 1),
                    "requests": n, "rps": round(n / dt, 2), "http": {str(k): v for k, v in http.items()},
                    "gate_hi": (cur["hi"] - prev["hi"]) if g and prev["hi"] is not None else None,
                    "gate_lo": (cur["lo"] - prev["lo"]) if g and prev["lo"] is not None else None,
                    "rts_calls": cur["rts_calls"] - prev["rts_calls"], "rts_errors": cur["rts_errors"] - prev["rts_errors"],
                    "rts_err_kinds": d(cur["rts_kinds"], prev["rts_kinds"]),
+                   "rts_err_methods": d(cur.get("rts_meth"), prev.get("rts_meth")),
                    "rts_credits": cur["rts_credits"] - prev["rts_credits"],
                    "rts_state": self.rts.stats() if self.rts else {}, "trade_open": bool(self.trade_open())}
         return cur, row
@@ -1745,7 +1747,7 @@ class Arm(gp.GradProbe):
             rec["error"] = repr(e)[:300]
             self.write(rec)
 
-    RTS_RETRY_STATES = ("new", "hist", "error", "untracked")
+    RTS_RETRY_STATES = ("new", "hist", "error", "untracked", "tail")   # 12-26 'tail': ready, tail not caught up yet
 
     def _rts_skip_ws(self, curve, mode, rec, why):
         """12-20 Akame (GizwzhTj): its only WS trigger came with history 0.2 s into loading ('top10 unknown (history
@@ -3323,6 +3325,13 @@ class Arm(gp.GradProbe):
                 else None
         v = self.rts.value(curve)
         rec.update(v)
+        # 12-26: a bundled migration usually jumps from outside the history tail window (cap + 1 SOL) to complete,
+        # so its rts is 'ready' but counts trades only up to where the history load began (rts_state 'tail',
+        # rts_unread_sol = SOL traded since). GRAD_CREW_RTS_FRESH=1 = skip those as unknown (never on a stale rts);
+        # 0 (default, as before) = use that rts, the row says rts_fresh false.
+        if rec.get("rts") is None and rec.get("rts_stale") is not None and not getattr(self, "crew_rts_fresh", False):
+            rec["rts"] = rec["rts_stale"]
+            rec["rts_state"] = "ready (stale)"
         rec["crew_rts_cut"], rec["crew_top10_cut"] = self.crew_max_rts or None, self.crew_max_top10 or None
         rec["crew_top1_cut"] = cut1 or None
         if getattr(self, "holders", None) is not None and getattr(self, "holders_mode", "off") == "bal":
@@ -4334,6 +4343,7 @@ class Arm(gp.GradProbe):
         p.crew_hold_age_s = _env("GRAD_CREW_HOLD_AGE_S", CREW_HOLD_AGE_S, float)
         p.crew_hist_fallback = _env("GRAD_CREW_HIST_FALLBACK", 0, int) == 1
         p.crew_poll_s = _env("GRAD_CREW_POLL_S", CREW_POLL_S, float)
+        p.crew_rts_fresh = _env("GRAD_CREW_RTS_FRESH", 0, int) == 1
         p.crew_wallets = tuple(w.strip() for w in _env("GRAD_CREW_WALLETS", CREW_WALLETS).split(",") if w.strip())
         if "ride" in p.modes and _env("GRAD_RTS", 1, int) == 1:
             _post = cp.Http(timeout=90.0, strict=True).post   # 12-26: non-2xx raises with its status -> backoff
@@ -4353,6 +4363,7 @@ class Arm(gp.GradProbe):
                                  active=lambda c: c in p.cstate and not p.cstate[c][1]["complete"],
                                  max_credits=_env("GRAD_RTS_MAX_CREDITS", grts.MAX_CREDITS, int),
                                  day_credits=_env("GRAD_RTS_DAY_CREDITS", grts.DAY_CREDITS, int))
+            p.rts.hist_rps = _env("GRAD_RTS_RPS", 2.0, float)    # 12-26: own pace for history calls (0 = off)
             p.rts_start_sol = max(_env("GRAD_RTS_START_SOL", 3.0, float), p.complete_max_sol + 0.5)
             p.holders_mode = _env("GRAD_HOLDERS", "log").strip().lower()
             if p.holders_mode == "bal":     # 12-26 top10 / top1 from real balances on every gated curve
@@ -4449,6 +4460,11 @@ class Arm(gp.GradProbe):
                     p.rts_start_sol,
                     p.rts.max_credits or "no", p.rts.day_credits or "no",
                     p.rts.threads, p.rts.nchunks, p.rts.limit, p.rts.tail_sol, p.rts.tail_s, p.rts.path))
+            log("[garm] RTS CHECKS: history calls paced at %s (GRAD_RTS_RPS) | ride rts counts only once a tail read "
+                "caught up in this run (else 'rts unknown (history tail)', retry next push) | crew %s" % (
+                    ("%.1f/s" % p.rts.hist_rps) if p.rts.hist_rps > 0 else "off",
+                    "skips a stale rts (GRAD_CREW_RTS_FRESH 1)" if p.crew_rts_fresh else
+                    "uses a stale rts as before, row rts_fresh false (GRAD_CREW_RTS_FRESH 0)"))
         if p.crew_on:
             log("[garm] CREW LATE-FILL GUARD: buy resends stop past migration + %d slots, a later landing is sold at "
                 "once (exit late_fill), older pools refused, no-land watched %.0f s" % (p.crew_max_lag, CREW_LATE_WATCH_S))

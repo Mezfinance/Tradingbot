@@ -65,10 +65,16 @@ def _tracker(tmp_path, rpc, **kw):
                         sleep=lambda s: None, **kw)
 
 
-def _drain(t):
+def _drain(t, tail=True):
+    """Run every queued step; tail=True then lets each ready curve's tail catch up once (as the live tail loop
+    does within a few seconds), so rts counts (12-26: rts is unknown 'tail' until then)."""
     while t.heap:
         _, _, curve, step = __import__("heapq").heappop(t.heap)
         t.step(t.h[curve], step)
+    if tail:
+        for h in list(t.h.values()):
+            if h.state == "ready":
+                t.tail(h)
 
 
 def _study_rts(txs):
@@ -159,6 +165,7 @@ def test_errored_history_is_retried(tmp_path):
     while t.heap:
         _, _, c, step = __import__("heapq").heappop(t.heap)
         t.run_step(t.h[c], step)
+    t.tail(t.h[CURVE])
     v = t.value(CURVE)
     assert v["rts_state"] == "ready" and v["rts_trades"] == 10 and abs(v["rts"] - 2 / 6) < 1e-3
 
@@ -551,3 +558,67 @@ def test_holders_bal_marks_idle_and_owner_cache():
     t["now"] += 31
     h.want(CURVE, 4.0)
     assert h.r[CURVE]["state"] == "queued"           # idle_s
+
+
+def test_ready_rts_unknown_until_tail_catches_up(tmp_path):
+    """12-26: history chunks end where the load began; trades after that come only from the tail. A ready history
+    whose tail hasn't caught up in this run reads 'tail' (rts None), and the trades it would miss are counted
+    once the tail runs. A checkpoint loaded ready from an earlier run is 'tail' too."""
+    txs = _history()
+    rpc = FakeRPC(txs[:6], now=160)           # load begins at slot 160: first 6 trades in history
+    t = _tracker(tmp_path, rpc, chunks=2, limit=2)
+    t.watch(CURVE, 12.0)
+    _drain(t, tail=False)
+    v = t.value(CURVE)
+    assert v["rts_state"] == "tail" and v["rts"] is None and v["rts_stale"] is not None and v["rts_fresh"] is False
+    assert v["top10"] is None
+    rpc.txs, rpc.now = txs, 1000               # 4 more trades land after the load began
+    t.watch(CURVE, 3.0)
+    t.tail(t.h[CURVE])
+    v2 = t.value(CURVE)
+    assert v2["rts_state"] == "ready" and v2["rts_fresh"] and v2["rts_trades"] == 10 and abs(v2["rts"] - 2 / 6) < 1e-3
+    assert v["rts_stale"] != v2["rts"]          # the stale figure really was different
+    t2 = _tracker(tmp_path, rpc, chunks=2, limit=2)   # restart: ready checkpoint, no tail yet in this run
+    t2.watch(CURVE, 3.0)
+    assert t2.value(CURVE)["rts_state"] == "tail" and t2.value(CURVE)["rts"] is None
+    assert not t2.heap
+
+
+def test_stale_generation_page_not_counted_twice(tmp_path):
+    """12-26: a page in flight when a retry re-queued its chunk is dropped (the retry's copy reads it once)."""
+    rpc = FakeRPC(_history(), now=1000)
+    t = _tracker(tmp_path, rpc, chunks=1, limit=3)
+    t.watch(CURVE, 2.0)
+    _, _, c, step = __import__("heapq").heappop(t.heap)
+    t.step(t.h[c], step)                        # init -> chunk steps queued (gen 1)
+    _, _, c, old = __import__("heapq").heappop(t.heap)
+    with t.lock:
+        t._queue(CURVE, t.h[CURVE])             # a retry: gen 2 copy queued
+    t.step(t.h[c], old)                          # the gen-1 page returns late: dropped
+    assert t.h[CURVE].trades == 0
+    _drain(t)
+    assert t.h[CURVE].trades == 10
+
+
+def test_history_pace_and_error_methods(tmp_path):
+    """12-26: GRAD_RTS_RPS spaces history calls (not getSlot); errors are counted per method."""
+    clock, slept = [0.0], []
+
+    def sleep(s):
+        slept.append(round(s, 3))
+        clock[0] += s
+    rpc = FakeRPC(_history(), now=1000)
+    t = grts.Tracker(rpc.post, "https://rpc", lambda c: MINT, log=lambda *a: None, path=str(tmp_path),
+                     sleep=sleep, clock=lambda: clock[0], chunks=1, limit=100)
+    t.hist_rps = 2.0
+    for _ in range(3):
+        t.gtfa(CURVE, {"transactionDetails": "signatures"})
+    t.call("getSlot", [])
+    assert slept == [0.5, 0.5]
+    bad = grts.Tracker(lambda u, p: {"error": {"code": 429, "message": "rate limited"}}, "https://rpc",
+                       lambda c: MINT, log=lambda *a: None, path=str(tmp_path), sleep=lambda s: None)
+    try:
+        bad.gtfa(CURVE, {"transactionDetails": "signatures"})
+    except RuntimeError:
+        pass
+    assert bad.err_methods["getTransactionsForAddress rpc_429"] == grts.RATE_RETRIES

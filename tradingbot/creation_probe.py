@@ -327,6 +327,7 @@ class Http:
         self.tl.c = conns
         for attempt in (0, 1):
             c = conns.get(u.netloc)
+            reused = c is not None
             if c is None:
                 cls = http.client.HTTPSConnection if u.scheme == "https" else http.client.HTTPConnection
                 c = conns[u.netloc] = cls(u.netloc, timeout=self.timeout)
@@ -335,12 +336,19 @@ class Http:
                 r = c.getresponse()
                 data = r.read()
             except (http.client.HTTPException, OSError) as e:
-                self.count("conn_err")
                 conns.pop(u.netloc, None)
                 try:
                     c.close()
                 except Exception:
                     pass
+                # 12-26 (grad_rts: 148 RemoteDisconnected in 76 min): a kept-alive socket the server closed while it
+                # sat idle fails on its next request. strict mode raised that at once (counted error + backoff
+                # sleep); now a failure on a REUSED connection gets one immediate retry on a fresh one (counted
+                # conn_stale). A fresh connection that fails is still a real error (conn_err) and raises in strict.
+                if reused and not attempt:
+                    self.count("conn_stale")
+                    continue
+                self.count("conn_err")
                 if attempt or self.strict:
                     raise e
                 continue

@@ -6,6 +6,18 @@ Full dated status history of this repo, moved verbatim out of CLAUDE.md on 2026-
 
 
 
+## 2026-12-26 ~23:00 UTC: grad sniper RTS grading check (Jerome: 'check to make sure the helius feed is grading things properly')
+
+Coordinator's read-only check after the 21:18 UTC restart (77 min): WS no drops; history 3,646 calls, 255 errors (148 RemoteDisconnected, 106 http_429, 1 BrokenPipe); 6 ride coins judged, 4 with history 'new 0/0' at ~3.5 SOL left (3 passed top10 / top1 and skipped 'rts unknown (history new)'); balance top10 matched an independent count on 3 of 6 (others had fallen since). Code findings:
+- PROVEN wrong-rts path: history chunks end at start_slot (when the load began, ~20 SOL out); trades after that come only from the tail, which reads only within cap + 1 SOL and only after a push. A coin going from outside that window to the gate in one push, or a 'ready' checkpoint from an earlier run, was graded on trades up to the load start. Fix: rts counts only after a tail read caught up in this process (state 'tail' otherwise, ride retries on the next push); test shows the stale and caught-up figures differ.
+- Retry race: a page in flight when a retry re-queued its chunk was added twice (trades / net tokens doubled; rts unchanged because wallet bits are idempotent). Now dropped by generation.
+- Failed calls never mark a chunk done or advance its page token, so an error can't leave pages unread under 'ready'.
+- RemoteDisconnected: strict Http (history) raised on a stale kept-alive socket without reconnecting. Now one immediate retry on a reused connection (conn_stale).
+- 429s at ~0.8 history calls/s average: per-method limit or bursts suspected (Helius lists 2/s for DAS/Enhanced on Free, nothing for getTransactionsForAddress), unproven. GRAD_RTS_RPS (default 2/s) spaces history calls; errors now counted per method.
+- 'history new' at the gate: cause not yet proven (jump-in vs queue vs failed first calls); rows now carry rts_watch_s / rts_watch_sol / rts_wait_start_s, and `deploy/box-patches/rtslag.py` prints each coin's watch / load / gated timeline from the existing rows + checkpoints.
+- Day credit counter (GRAD_RTS_DAY_CREDITS) is in memory: resets on every restart. Jerome manages credits himself (500k left), not changed.
+md5: grad_rts a41fc725, grad_arm dd63449a, creation_probe ca977bcf, rtslag 2d9895ac.
+
 ## 2026-12-26 ~08:45 UTC: grad sniper trail arms at +40%
 
 Jerome: 'I want the trail to only be turned on once we'll be in profit from it' then 'Let's aim to turn it on at +40%'. Code check: `_ride_tp_watch` (shared by the ride and the bundle trader) armed the trail once the peak read was above cost (peak > 0), so a +3% peak with a 25% trail could exit near -23%. grad_arm md5 f6983b11: `GRAD_TRAIL_ARM_PCT` (default 0 = old rule) arms the trail only once a read reaches that % over buy cost (the % already prices the whole bag sold into the pool with impact and pool fee vs wallet SOL out); with trail 25 at +40% the earliest trail exit is ~+5% (before the one-read fill lag). Applies to ride and crew (live and paper). Rows: tp.trail_arm_pct, trail_armed_s, trail_armed_peak. Start lines: 'TRAIL 25% off the peak (armed at +40% over cost, earliest trail exit +5.0%)'. Tests: test_trail_armed_at_set_peak, test_ride_trail_arm_pct. Not in the gradfilter study (exit_rule arms above cost). Install = copy grad_arm + env-preserving restart with GRAD_TRAIL_ARM_PCT=40 (Jerome).
