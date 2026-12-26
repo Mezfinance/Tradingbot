@@ -21,6 +21,53 @@ grad_arm md5 9aab39c2:
 - Start line "[garm] RPC gate ...".
 
 Credits estimate (free plan): 900 s hold ~4,500-5,000 (+~450 bag checks), paper trade ~1,500, gradlive ~100-250k/day (gPA holder counts dominate), grad_rts up to its day cap. Advised meanwhile: GRAD_CREW_PAPER=0, GRAD_RTS_THREADS=2, GRAD_RTS_DAY_CREDITS=100000, gradlive stopped. Tests: tests/test_grad_arm.py (bag exit, blind, thinning, SL with trail, RateGate priority, strict read, outside sale).
+## 2026-12-26 ~01:35 UTC Grad sniper: filters at every hold, then a stop
+
+Jerome: "then also do a filter test at every hold level then just choose a stop". `riderules.py --all-holds` (md5 2f0964cf6f4251641dcba313deec6979, free): the short fixed filter list at every hold 1-300 s with no stop (best filter per hold, + / 1 / 2 / - map over holds), one pick whose neighbouring holds agree (a cell counts for its worst neighbour), then SL off / 15 / 20 / 30 / 40 from +2 s on that pick only, like for like. Luck check redraws the WHOLE search (holds x filters x stop), with no edge at any hold and with useless filters; everything also picked on one half and scored on the other. Holds where a third or more of the held trades exit after our own sell are marked SPARSE (stops between points missed; the dense paid fetch ~21,000 credits is not approved). No-reads trades are unpriced between ~6.5 s and their own sell, so the 6-30 s rows hold fewer trades. All sizes, then >= 0.5 SOL. Results pending.
+
+Fixed 2 s filter read (65 trades, run on 07c93e5d): 24 filters, best rts_trades >= 299 (+3.9 / +3.3% by half, 19 kept) and ms_queue < 0.4 (+3.4 / +2.7%); shuffled outcomes do as well in 26% of tries (35% on trades >= 0.5 SOL per the coordinator), picks on one half do not hold on the other. Corrected top10 no better than luck (30%) at 2 s and no help at 120 / 300 s (coordinator's read). >= 0.5 SOL trades at 2 s: +4.4 / +0.9% by half incl. open curves, +1.2% ex-best. ms_queue = milliseconds a WS push waits inside grad_arm before it is read (0.4 ms cut): cannot matter, dropped from the filter list.
+
+RESULT (Jerome's run 01:16 UTC, 65 landed live trades, open-curve losses counted): no hold + filter + stop beats luck.
+- All sizes: pick = hold 1 s, rts_trades >= 299, +3.8% mean (+2.6% ex-best) on 17 trades, +5.0 / +2.7% by half; a sniper with no edge finds one as good in 60% of tries, useless filters on the real holds in 34%.
+- >= 0.5 SOL (51 trades): hold 1 s, rts_trades >= 308, +4.8% on 15 trades; luck 37% / 55%.
+- Runs of both-halves-positive filters exist only at 1-4 s. At 5-60 s no filter is positive in both halves; from 90 s there are single cells (rts_trades >= 299 at 90-180 s, n 19), on SPARSE prices. No filter: 5 s -5.9 / +0.4%, 300 s -16.3 / -8.6%.
+- Stops: none changes a trade, the pick sells before a stop arms at +2 s.
+- Picked on one half, scored on the other: +8.6% (n 1) and -6.4% (n 19); >= 0.5 SOL +8.6% (n 1) and -8.5% (n 15).
+Coordinator recommended closing the ride (alternative: that one fixed rule on paper only). Jerome hasn't chosen; no live change, nothing more built.
+
+## 2026-12-26 ~01:20 UTC Grad sniper: 1-5 s holds on REAL prices (fetch done): about breakeven
+
+Jerome ran the fetch: all 50 held trades now priced at 1-5 s (22 from fetched pool states), + 15 open-curve losses. Fetched vs own reads at the same slot: constant ~1.05 pt offset (worst 1.3) = the known gap between our reads and real sells, so the pricing agrees. Plain hold incl. open curves, half 1 / half 2: 1 s -0.2 / +1.1%, 2 s -0.6 / +1.2% (mean +0.3%, -0.6% ex-best), 3 s -1.5 / +1.7%, 4 s -2.5 / +1.3%, 5 s -6.1 / +0.3%. 2 pts worse fill: 2 s -2.1 / -0.2%. Supersedes the ~01:06 'both halves positive at 1-2 s'.
+Bug in that print: the 1 pt cut was applied to the 11 no-reads trades although fetched prices already include it; fixed in riderules md5 07c93e5da8d4339b4a9db11258bb6817. By hand 2 s becomes -0.4 / +1.4% (mean +0.5%), same reading. By hand, trades of 0.5 SOL or more: 2 s +4.4% (20) / +0.9% (31), mean +2.3%, +1.2% ex-best, half 2 still negative with a 2 pt worse fill. `--filters` / `--holders` now print ALL SIZES then ONLY TRADES OF 0.5 SOL OR MORE (same split date). Filter + holder results pending.
+
+## 2026-12-26 ~01:25 UTC Grad sniper: filters for a fixed hold + corrected holder % split
+
+- Jerome: "Choose a hold time and then do a study for filters that work for that hold." `riderules.py --filters --hold 2` (md5 2e0359e27f2e4f5292d6a83300a73c98, free, live trades only): 9 figure / direction pairs fixed in advance x 3 cuts (corrected top10, top10, top1, rts, holders, curve trades, size both ways, ms_queue); curve_not_complete trades counted; kept / skipped by half, whole-list shuffled control, pick on one half -> other half. Hold is a parameter (2 s unless Jerome picks another; holds over 5 s run with SL 30 from +2 s). A gradfilter backtest check is only a second, separate look at whatever the live trades pick; not built.
+- Jerome: "Do you think the fix where we get the real holder % would change the outcome?" `riderules.py --holders` (free, needs top1check.py beside it): trades split by top10 with the tokens our parser lost counted as one extra holder (worst case), low..high because the final checkpoint may stop before completion; 1-5 s holds and 120 / 300 s with SL 30, by half; borderline and unknown apart; prints the cost of a true recount (paid, not approved). Earlier read (12-23, part C): the corrected gate skips 15 trades worth -5.21 SOL, keeps 19 worth -2.19 SOL. Parser fix still not installed live.
+- Results pending.
+
+## 2026-12-26 ~01:15 UTC Grad sniper: real prices for the first 5 s (paid fetch, approved)
+
+Jerome: "do we have the real 2s prices or do we have to fetch them?", then "let's do the fetch" (told ~7,000 credits or less). `ridehold.py early` (md5 fb4ee735591442cd11e47c573b11fc6c): for held trades whose first 5 s are not covered by the sniper's own reads (11 with no reads before our own sell, plus those sold before ~5 s) it reads every pool state from the migration slot to +6.5 s on the hold clock (slot filter, 12 credits per 100 txs, max 15 pages a pool), saved per pool in ridehold-early.jsonl, reruns skip saved pools, spends only with --go. Bag priced like the hold-after rows (our own sell undone after it lands). The hold clock of a trade with no reads = migration slot + the median slots until our first read on the other trades. Between the read's end and our own sell the price is unknown, never interpolated, and SL / TP / trail stay unpriced on those trades. `riderules.py --short` (md5 fa5b9e8f0a098b9eafe0293d861ce5ef) = the plain 1-5 s table + fill stress + every trade, with the fetched prices checked against our own reads. Results pending. Live unchanged (Jerome said no to a live 2 s restart).
+
+## 2026-12-26 ~01:06 UTC Grad sniper: both-halves rule search, RESULT: nothing proven
+
+Jerome's riderules run (1796d60e), live trades 12-18 06:31 to 12-24 05:13 UTC: 50 held + 15 never held, halves split at 12-21 19:52, 11 held trades unpriceable before our own sell (so 39 held on short holds).
+- Plain holds incl. the open-curve losses, half 1 / half 2: 1 s +1.1 / +1.1%, 2 s +1.0 / +1.5% (+2.82 / +0.39 SOL, mean +1.2%, only +0.2% without the best trade), 3 s -0.2 / +1.7%, 5 s -6.0 / +0.8%, 60 s -12.7 / -1.2%, 120 s -9.5 / +2.3%, 300 s -16.3 / -8.6% (held only -18.9 / -8.6%, no stop). From 4 s up, no plain hold is positive in both halves.
+- Fill stress, 2 s: sell lands 1.5 s after the decision -0.2 / +1.8%, 2 pts worse fill -0.3 / +0.1%, 4 pts worse -1.6 / -1.2%.
+- Exit rules: 4,994 tried, 187 positive in both halves incl. open curves; luck finds at least one in 96% of tries and one as good as the best in 65%. Best = hold 90 s, TP 20, at 2 s sell unless > +10%: +2.5 / +2.1%. Picked on half 1 -> +2.1% on half 2; picked on half 2 -> -12.6% on half 1. Winners are almost all 1-3 s exits.
+- Entry cuts: 1,336 tried, 70 positive, luck as good 78%.
+- Read: nothing proven. Coordinator recommended leaving hold 300 / SL 30 and offered a 2 s hold at a 1 SOL cap for ~20 trades; Jerome hasn't chosen. No live change.
+
+## 2026-12-26 ~01:20 UTC Grad sniper: any rule positive in both halves, live trades only
+
+Jerome after the first ridehold read: "is there any rule that would have made money in both halves?". First read (12-17..12-24, 47 held + 15 never held): with SL 30 every hold from 5 s to 300 s negative in at least one half; 300 s -9.1% mean on held trades.
+
+Bug found in that read: `Trade.at()` returned the first known price for any earlier time, so ~11 trades with no price before our own sell (early 12-18/19 runs, and 12-22/23 holds that ran with no SL / trail and so logged no reads) showed their FINAL result at 2-30 s (DY3qzeTQ -87.7%, 5vdz3Mp9 +67%). Short-hold rows were wrong. Hand-corrected from the print: 2 s hold about +5% on the ~36 priceable held trades, ~+1.5% with the open-curve losses, both halves positive. Unconfirmed until the rerun. ridehold.py fixed (md5 1ad47c93). Built riderules.py (md5 1796d60e, free): see LAYOUT. Results pending.
+
+## 2026-12-26 ~01:00 UTC Grad sniper: every hold with SL 30 on the live trades
+
+Jerome: "do me a study for all of our live completion trades for every hold with SL30 and see which hold would have been ev+", then "I'm not basing my decision on the backtest, only on live trades". Built `deploy/box-patches/ridehold.py` (md5 d17a2324, stdlib, read-only; tests/test_ridehold.py). Universe = garm_trade ride rows with a bag, no crew, no paper; curve_not_complete / self_crank shown apart (same net at any hold) and added in a second table; cost < 0.05 SOL = dust, left out. Hold counts from when the sniper saw the migration, as GRAD_RIDE_HOLD_S does. Price per trade: tp.path (0.15 s reads) until our sell, the booked net at our sell, then hold-after points (our sell undone), or the full pool path once `fetch` has saved it (ridehold-paths.jsonl). Exits fill at the price one median live decision -> landing lag later; a stop on the last live read = our real result. Booked nets that disagree with what the sell tx paid (wallet top-ups) use the tx. Free limit: hold-after points are 5-180 s apart, so a stop between them is missed, which flatters long holds; `report` prints how many trades are affected and the fetch cost from the logged tx counts. Results pending (Jerome runs it on the box).
 
 ## 2026-12-26 ~00:40 UTC Grad sniper: Helius main key capped, backup key switch
 
