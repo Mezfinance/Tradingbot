@@ -736,3 +736,30 @@ def test_truehold(tmp_path, capsys, monkeypatch):
 def types_ns(**kw):
     import types
     return types.SimpleNamespace(**kw)
+
+
+def test_coinsigns(tmp_path, capsys):
+    import importlib
+    import sys as _sys
+    _sys.path.insert(0, os.path.dirname(os.path.abspath(gf.__file__)))
+    cs = importlib.import_module("coinsigns")
+    rng = random.Random(82)
+    d = tmp_path / "gf"
+    d.mkdir()
+    with open(d / "pools.jsonl", "w") as fh:
+        for i in range(200):
+            fh.write(json.dumps(synth_pool(i, rng, i % 2 == 0)) + "\n")
+    ride = tmp_path / "ride.jsonl"
+    ride.write_text(json.dumps({"kind": "garm_ride_skip", "mint": "4FtqMINT", "curve": "CURVEX", "rem_sol": 1.96,
+                                "rts": 0.361, "top10": 0.22, "top1": 0.03}) + "\n")
+    rd = tmp_path / "rts"
+    rd.mkdir()
+    pos = {"w%d" % k: 3e6 * (k + 1) for k in range(40)}
+    pos.update({"x1": -4e6, "x2": -1e5})
+    w = {k: (3 if k.startswith("w1") else 1) for k in pos}
+    (rd / "CURVEX.json").write_text(json.dumps({"curve": "CURVEX", "mint": "4FtqMINT", "pos": pos, "w": w,
+                                                "trades": 300, "state": "ready"}))
+    cs.main(["4Ftq", "--ride", str(ride), "--rts-dir", str(rd), "--src", str(d), "--caps", "3"])
+    out = capsys.readouterr().out
+    for k in ("COIN 4Ftq", "xfer_n 2", "neg_top_n 1", "STUDY SET", "ADDED by loosening", "COIN SIGNS"):
+        assert k in out, k
