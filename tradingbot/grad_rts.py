@@ -587,3 +587,226 @@ class Tracker:
         for h in list(self.h.values()):
             st[h.state] = st.get(h.state, 0) + 1
         return st
+
+
+# -- 12-26 holder check for capped curves -------------------------------------------------------------------------
+HOLD_TOP = 20            # getTokenLargestAccounts returns the 20 biggest token accounts
+HOLD_PAGES = 3           # token-account history pages (100 txs each) read per holder before 'partial'
+HOLD_REFRESH_S = 60.0    # re-check a capped curve near the cap when the last check is older than this
+HOLD_MAX_CHECKS = 10     # checks per curve per process
+HOLD_THREADS = 2
+
+
+def holder_bits(txs, owner: str, mint: str, curve: str) -> int:
+    """One holder's token-account txs -> bits: 1 bought on the curve, 2 sold on the curve, 4 got/sent tokens outside
+    the curve (transfer). A curve trade = a successful tx that lists the curve and moves the owner's balance of the
+    mint (up = bought, down = sold); this counts every buyer of a multi-buyer tx, unlike curve_trade."""
+    b = 0
+    for tx in txs or []:
+        if (tx.get("meta") or {}).get("err") is not None:
+            continue
+        pre, post = balances(tx, "preTokenBalances"), balances(tx, "postTokenBalances")
+        d = post.get((owner, mint), 0.0) - pre.get((owner, mint), 0.0)
+        if abs(d) < 1e-6:
+            continue
+        if curve in keys_of(tx):
+            b |= 1 if d > 0 else 2
+        else:
+            b |= 4
+    return b
+
+
+def top_holders(largest: list, owners: dict, curve: str, supply: float = SUPPLY) -> dict:
+    """getTokenLargestAccounts value + token account -> owner -> per-owner bags (curve excluded), top1 / top10 of
+    supply. Accounts whose owner is unknown count as their own holder."""
+    bags: dict[str, float] = {}
+    accts: dict[str, list] = {}
+    for a in largest or []:
+        try:
+            amt = int(a.get("amount") or 0) / 10 ** int(a.get("decimals") or 0)
+        except (TypeError, ValueError):
+            amt = float(a.get("uiAmount") or 0.0)
+        acct = a.get("address")
+        own = owners.get(acct) or acct
+        if own == curve or amt <= 1.0:
+            continue
+        bags[own] = bags.get(own, 0.0) + amt
+        accts.setdefault(own, []).append(acct)
+    v = sorted(bags.values(), reverse=True)
+    return {"bags": bags, "accts": accts, "top10": round(sum(v[:10]) / supply, 4),
+            "top1": round(v[0] / supply, 4) if v else 0.0, "n": len(v)}
+
+
+class Holders:
+    """12-26 (Jerome: 'check the top holders another way that doesn't need the whole history', then 'just do the RTS
+    for the same wallets'). For a curve whose history is capped (too busy to load): the 20 largest token accounts of
+    the mint (getTokenLargestAccounts, ~1 credit), their owners (getMultipleAccounts, ~1 credit), grouped by owner
+    without the curve's own account -> top1 / top10 of supply; then each holder's own token-account history
+    (getTransactionsForAddress, full txs, 100 per page, 10 credits a page, up to HOLD_PAGES, newest first, stops once
+    the holder has both bought and sold) -> holder RTS = holders that both bought and sold on the curve / holders
+    that traded it at all. Holders that only received tokens outside the curve are counted apart (n_transfer_only).
+    Survivor caveat: these are wallets still holding, so the share is not the same measure as the whole-history rts.
+    Runs on its own threads through the tracker's call() (same RateGate lane, credit counters and day cap).
+    Also, with compare on, runs once on uncapped curves near the cap so both versions are logged side by side."""
+
+    def __init__(self, tr: "Tracker", log=print, write=None, threads=HOLD_THREADS, pages=HOLD_PAGES,
+                 refresh_s=HOLD_REFRESH_S, max_checks=HOLD_MAX_CHECKS, compare=True, near_sol=4.0,
+                 start_sol=20.0, clock=None):
+        self.tr, self.log, self.write = tr, log, write
+        self.threads, self.pages, self.refresh_s, self.max_checks = threads, pages, refresh_s, max_checks
+        self.compare, self.near_sol, self.start_sol = compare, near_sol, start_sol
+        self.clock = clock or tr.clock
+        self.r: dict[str, dict] = {}
+        self.lock = threading.Lock()
+        self.cv = threading.Condition(self.lock)
+        self.heap: list = []
+        self.seq = itertools.count()
+        self.credits = self.checks = self.errors = 0
+
+    def want(self, curve, rem_sol):
+        """Cheap, any thread: queue a check when the curve is capped (or ready and compare is on) and due."""
+        h = self.tr.h.get(curve)
+        if h is None:
+            return
+        st = h.state
+        with self.lock:
+            r = self.r.get(curve)
+            if r is not None and r["state"] in ("queued", "loading"):
+                return
+            if st == "capped" and rem_sol <= self.start_sol:
+                due = r is None or (rem_sol <= self.near_sol and r["n"] < self.max_checks
+                                    and self.clock() - (r.get("t") or 0) >= self.refresh_s)
+            elif st == "ready" and self.compare and rem_sol <= self.near_sol:
+                due = r is None
+            else:
+                due = False
+            if not due:
+                return
+            r = self.r.setdefault(curve, {"n": 0, "t": None, "res": None})
+            r["state"], r["why"] = "queued", st
+            heapq.heappush(self.heap, (rem_sol, next(self.seq), curve))
+            self.cv.notify()
+
+    def worker(self, stop=None):  # pragma: no cover - thread loop
+        while stop is None or not stop.is_set():
+            with self.lock:
+                while not self.heap:
+                    self.cv.wait(0.5)
+                    if stop is not None and stop.is_set():
+                        return
+                _, _, curve = heapq.heappop(self.heap)
+            self.check(curve)
+
+    def start(self):  # pragma: no cover - threads
+        for i in range(self.threads):
+            threading.Thread(target=self.worker, daemon=True, name="ghold-%d" % i).start()
+
+    def _call(self, method, params, credits_fn=lambda r: 1):
+        c0 = self.tr.credits
+        try:
+            return self.tr.call(method, params, credits_fn)
+        finally:
+            self.credits += self.tr.credits - c0
+
+    def check(self, curve):
+        h = self.tr.h.get(curve)
+        r = self.r.get(curve)
+        if h is None or r is None:
+            return
+        with self.lock:
+            r["state"] = "loading"
+        t0, c0 = self.clock(), self.credits
+        try:
+            if self.tr.over_day():
+                raise RuntimeError("day credit cap")
+            mint = h.mint or self.tr.mint_fn(curve)
+            if not mint:
+                raise RuntimeError("no mint")
+            res = self.measure(curve, mint, (r.get("res") or {}).get("bitmap") or {})
+            res["ms"] = round(1000 * (self.clock() - t0))
+            res["credits"] = self.credits - c0
+            with self.lock:
+                r.update(state="ready", res=res, t=self.clock(), n=r["n"] + 1, err=None)
+            self.checks += 1
+            hv = self.tr.value(curve)
+            row = {"kind": "garm_holders", "t": round(time.time(), 3), "curve": curve, "mint": mint,
+                   "why": r.get("why"), "n_check": r["n"], **{k: v for k, v in res.items() if k != "bitmap"},
+                   "hist_state": hv.get("rts_state"), "hist_rts": hv.get("rts"), "hist_top10": hv.get("top10"),
+                   "hist_top1": hv.get("top1"), "hist_wallets": hv.get("rts_wallets")}
+            self.log("[ghold] %s %s: top10 %.3f top1 %.3f rts %s (%d of %d traded, %d transfer-only, %d partial) | "
+                     "hist rts %s top10 %s | %d credits %d ms" % (
+                         curve[:8], r.get("why"), res["top10"], res["top1"],
+                         "%.3f" % res["rts"] if res["rts"] is not None else "-", res["both"], res["traded"],
+                         res["transfer_only"], res["partial"], hv.get("rts"), hv.get("top10"), res["credits"],
+                         res["ms"]))
+            if self.write:
+                self.write(row)
+        except Exception as e:  # noqa: BLE001
+            self.errors += 1
+            with self.lock:
+                r.update(state="error", err=repr(e)[:160], t=self.clock(), n=r["n"] + 1)
+            self.log("[ghold] %s check failed: %s" % (curve[:8], repr(e)[:160]))
+
+    def measure(self, curve, mint, known=None):
+        """-> top10 / top1 / rts among the top-20 holders. known = owner -> bits from an earlier check (owners that
+        already both bought and sold are not read again)."""
+        lg = (self._call("getTokenLargestAccounts", [mint, {"commitment": "confirmed"}]) or {}).get("value") or []
+        lg = lg[:HOLD_TOP]
+        accts = [a.get("address") for a in lg if a.get("address")]
+        owners = {}
+        if accts:
+            mm = (self._call("getMultipleAccounts", [accts, {"encoding": "jsonParsed", "commitment": "confirmed"}])
+                  or {}).get("value") or []
+            for a, v in zip(accts, mm):
+                try:
+                    owners[a] = v["data"]["parsed"]["info"]["owner"]
+                except (TypeError, KeyError):
+                    pass
+        th = top_holders(lg, owners, curve)
+        bitmap, partial = dict(known or {}), 0
+        for own, acs in th["accts"].items():
+            b = bitmap.get(own, 0)
+            if b & 3 == 3:
+                continue
+            for acct in acs:
+                tok, pages = None, 0
+                while pages < self.pages:
+                    o = {"transactionDetails": "full", "limit": 100, "encoding": "jsonParsed",
+                         "maxSupportedTransactionVersion": 1, "sortOrder": "desc", "filters": {"status": "succeeded"}}
+                    if tok:
+                        o["paginationToken"] = tok
+                    res = self._call("getTransactionsForAddress", [acct, o],
+                                     lambda x: max(10, 10 * -(-len((x or {}).get("data") or []) // 100))) or {}
+                    pages += 1
+                    b |= holder_bits(res.get("data") or [], own, mint, curve)
+                    tok = res.get("paginationToken")
+                    if b & 3 == 3 or not tok or not res.get("data"):
+                        break
+                else:
+                    if b & 3 != 3:
+                        partial += 1
+                if b & 3 == 3:
+                    break
+            bitmap[own] = b
+        cur = {o: bitmap.get(o, 0) for o in th["bags"]}
+        traded = [b for b in cur.values() if b & 3]
+        both = sum(1 for b in traded if b & 3 == 3)
+        return {"top10": th["top10"], "top1": th["top1"], "holders": th["n"], "traded": len(traded), "both": both,
+                "rts": round(both / len(traded), 4) if traded else None,
+                "transfer_only": sum(1 for b in cur.values() if b & 3 == 0 and b & 4),
+                "partial": partial, "bitmap": cur}
+
+    def value(self, curve):
+        r = self.r.get(curve)
+        if r is None:
+            return {"hold_state": "none"}
+        res = r.get("res") or {}
+        out = {"hold_state": r["state"] if r["state"] != "loading" or not res else "ready",
+               "hold_checks": r["n"], "hold_err": r.get("err")}
+        if res:
+            out.update(hold_top10=res["top10"], hold_top1=res["top1"], hold_rts=res["rts"],
+                       hold_holders=res["holders"], hold_traded=res["traded"], hold_both=res["both"],
+                       hold_transfer_only=res["transfer_only"], hold_partial=res["partial"],
+                       hold_credits=res.get("credits"),
+                       hold_age_s=round(self.clock() - r["t"], 1) if r.get("t") else None)
+        return out

@@ -5,6 +5,19 @@ Full dated status history of this repo, moved verbatim out of CLAUDE.md on 2026-
 
 
 
+## 2026-12-26 ~05:00 UTC Grad sniper: holder check for capped coins (log only by default)
+
+Jerome's direct count settled the capping question: all 11 capped coins had 26,000 unique successful signatures with more left, so the 384395ad pre-count change explains nothing (it ships with this install as a log aid). He then asked for a way to get top holders without reading the whole history, and RTS 'for the same wallets'.
+
+Built: grad_rts md5 de3c99af `Holders` and grad_arm md5 640b213a `GRAD_HOLDERS` (off / log / live, default log).
+- Top holders: getTokenLargestAccounts (20 token accounts) + getMultipleAccounts for owners, grouped by owner, the curve's own account dropped -> top10 / top1 of 1B supply. Includes tokens moved between wallets (the history parser misses those and undercounts multi-buyer txs), so it will often read higher.
+- Holder RTS: for each holder, its own token-account history (full txs, 100 per page, newest first, up to 3 pages, stops once it has both bought and sold). A tx that lists the curve and raises the owner's balance = buy, lowers = sell; other balance moves = transfer. RTS = holders that both bought and sold / holders that traded the curve. Transfer-only holders are counted apart.
+- Cost per check: ~2 credits + 10 per holder page, so roughly 30-200 credits (20 holders, most one page). First check when a capped curve is <= the rts start SOL (20) away; refreshed every 60 s within cap + 1 SOL, max 10 checks; holders already 'both' are not reread. All calls go through the RateGate background lane and the rts day credit cap.
+- Log mode: every ride trigger / skip row gets hold_* fields and, for a capped curve, hold_would = what the gate would say on the holder figures with the live cuts (top10 0.30, top1 0.10, rts 0.35). Live mode replaces top10 / top1 / rts for capped curves only; a check still loading = unknown with the key released (re-gated next push).
+- Compare: uncapped curves with ready history get one check within cap + 1 SOL, row garm_holders with hist_rts / hist_top10 / hist_top1 beside the holder figures, to measure the gap before live.
+
+Caveat: current holders are survivors (wallets that sold out are gone), so holder RTS should read lower than the whole-history RTS, which makes 0.35 looser. The compare rows will show by how much.
+
 ## 2026-12-26 ~04:50 UTC Grad sniper: 'history capped' jump after the 03:14 restart
 
 Jerome's count (rts_state of the last garm row per coin): before (3 days) 163 coins, 26% capped; after the restart 13 coins, 85% capped; capped coins stop at 240-270 credits in both, i.e. the signatures pre-count passing 25,000 txs (cap 3,000 credits / 30 per 250-tx page), or the full-load estimate just over 3,000. Checked: the pre-count code is unchanged from e123d8af (ba442d9d only changed call() retries); a retry resends the same token and a page is added only after it returns; the backup key honours `status: succeeded` (1,000 sigs, 0 failed on the latest capped coin). Not explained by code. grad_rts md5 384395ad: the count keeps a set of signatures, skips repeats and any with err, stops when a page adds nothing new, estimate uses this attempt's count calls; the 'too busy' line prints raw / dup / failed / pages. Test test_count_ignores_repeated_pages_and_failed_sigs.

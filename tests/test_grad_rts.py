@@ -371,3 +371,101 @@ def test_count_ignores_repeated_pages_and_failed_sigs(tmp_path):
     assert h.txs == 10 and h.state == "ready"
     assert h.count_info == {"raw": 22, "dup": 10, "failed": 2, "pages": 2}
     assert rpc.calls.count("sigs") == 2
+
+
+# -- 12-26 holder check for capped curves ----------------------------------------------------------------------
+def _htx(owner, d, on_curve=True, err=None):
+    keys = [{"pubkey": owner}] + ([{"pubkey": CURVE}] if on_curve else [{"pubkey": "Other" + "1" * 38}])
+    return {"transaction": {"signatures": ["s"], "message": {"accountKeys": keys, "instructions": []}},
+            "meta": {"err": err, "preBalances": [], "postBalances": [],
+                     "preTokenBalances": [{"owner": owner, "mint": MINT, "uiTokenAmount": {"amount": "5000000", "decimals": 0}}],
+                     "postTokenBalances": [{"owner": owner, "mint": MINT,
+                                            "uiTokenAmount": {"amount": str(5000000 + d), "decimals": 0}}]}}
+
+
+def test_holder_bits():
+    o = "Own" + "1" * 40
+    assert grts.holder_bits([_htx(o, 100)], o, MINT, CURVE) == 1
+    assert grts.holder_bits([_htx(o, 100), _htx(o, -50)], o, MINT, CURVE) == 3
+    assert grts.holder_bits([_htx(o, 100, on_curve=False)], o, MINT, CURVE) == 4
+    assert grts.holder_bits([_htx(o, -100, err={"x": 1})], o, MINT, CURVE) == 0
+
+
+def test_top_holders_groups_owners_and_drops_curve():
+    lg = [{"address": "acCurve", "amount": "500000000", "decimals": 0},
+          {"address": "a1", "amount": "60000000", "decimals": 0},
+          {"address": "a2", "amount": "40000000", "decimals": 0},
+          {"address": "a3", "amount": "30000000", "decimals": 0}]
+    th = grts.top_holders(lg, {"acCurve": CURVE, "a1": "W1", "a2": "W1", "a3": "W2"}, CURVE)
+    assert th["n"] == 2 and th["top1"] == 0.1 and th["top10"] == 0.13 and th["accts"]["W1"] == ["a1", "a2"]
+
+
+class HolderRPC:
+    """Fake tracker.call for Holders.measure: largest accounts, owners, per-account token history (2 pages max)."""
+
+    def __init__(self, hist):
+        self.hist, self.calls = hist, []
+        self.credits, self.h, self.mint_fn, self.clock = 0, {}, (lambda c: MINT), (lambda: 1000.0)
+
+    def over_day(self):
+        return False
+
+    def value(self, curve):
+        return {"rts_state": "capped", "rts": None, "top10": None, "top1": None}
+
+    def call(self, method, params, credits_fn=lambda r: 1):
+        self.calls.append((method, params[0]))
+        if method == "getTokenLargestAccounts":
+            r = {"value": [{"address": "acC", "amount": "600000000", "decimals": 0},
+                           {"address": "aA", "amount": "50000000", "decimals": 0},
+                           {"address": "aB", "amount": "30000000", "decimals": 0},
+                           {"address": "aT", "amount": "20000000", "decimals": 0}]}
+        elif method == "getMultipleAccounts":
+            own = {"acC": CURVE, "aA": "WA", "aB": "WB", "aT": "WT"}
+            r = {"value": [{"data": {"parsed": {"info": {"owner": own[a]}}}} for a in params[0]]}
+        else:
+            pages = self.hist[params[0]]
+            i = int(params[1].get("paginationToken") or 0)
+            r = {"data": pages[i], "paginationToken": str(i + 1) if i + 1 < len(pages) else None}
+        self.credits += credits_fn(r)
+        return r
+
+
+def test_holders_measure_rts_for_the_same_wallets():
+    hist = {"aA": [[_htx("WA", -10)], [_htx("WA", 100)]],      # sold on page 1, bought on page 2 -> both
+            "aB": [[_htx("WB", 100)]],                           # bought only
+            "aT": [[_htx("WT", 100, on_curve=False)]]}           # transfer only: not in the rts denominator
+    rpc = HolderRPC(hist)
+    rows = []
+    h = grts.Holders(rpc, log=lambda *a: None, write=rows.append, clock=rpc.clock)
+    rpc.h[CURVE] = types.SimpleNamespace(state="capped", mint=MINT)
+    h.want(CURVE, 3.0)
+    assert h.value(CURVE)["hold_state"] == "queued"
+    h.check(CURVE)
+    v = h.value(CURVE)
+    assert v["hold_state"] == "ready" and v["hold_top1"] == 0.05 and v["hold_top10"] == 0.1
+    assert v["hold_rts"] == 0.5 and v["hold_traded"] == 2 and v["hold_transfer_only"] == 1
+    assert rows and rows[0]["kind"] == "garm_holders" and rows[0]["why"] == "capped"
+    n = len(rpc.calls)
+    # refresh: due only near the cap and after refresh_s; WA (both) is not read again
+    h.want(CURVE, 3.0)
+    assert h.value(CURVE)["hold_state"] == "ready"           # not due yet (same clock)
+    rpc.clock = lambda: 2000.0
+    h.clock = rpc.clock
+    h.want(CURVE, 3.0)
+    h.check(CURVE)
+    read = [a for m, a in rpc.calls[n:] if m == "getTransactionsForAddress"]
+    assert "aA" not in read and "aB" in read
+
+
+def test_holders_want_skips_uncapped_unless_compare_near_cap():
+    rpc = HolderRPC({})
+    h = grts.Holders(rpc, log=lambda *a: None, near_sol=4.0, compare=False, clock=rpc.clock)
+    rpc.h[CURVE] = types.SimpleNamespace(state="ready", mint=MINT)
+    h.want(CURVE, 3.0)
+    assert h.value(CURVE)["hold_state"] == "none"
+    h.compare = True
+    h.want(CURVE, 6.0)
+    assert h.value(CURVE)["hold_state"] == "none"
+    h.want(CURVE, 3.0)
+    assert h.value(CURVE)["hold_state"] == "queued"

@@ -931,6 +931,8 @@ class Arm(gp.GradProbe):
         self.ride_max_top1 = 0.0         # GRAD_RIDE_MAX_TOP1 (12-23): 0 = off; 0.30 = skip when the top wallet holds > 30%
         self.ride_max_top10 = 0.0        # GRAD_RIDE_MAX_TOP10 (12-20): 0 = log only; e.g. 0.5 = skip when top 10 wallets hold >= 50%
         self.rts_unknown = "skip"        # GRAD_RIDE_RTS_UNKNOWN: gate on and rts not ready -> skip | fire
+        self.holders = None              # 12-26 grad_rts.Holders: top-20-holder check for capped curves
+        self.holders_mode = "off"        # GRAD_HOLDERS: off | log (fields + would-be verdict only) | live (gates capped curves)
         self.sweep_max, self.sweep_max_curve_sol, self.sweep_last = SWEEP_MAX, MAX_CURVE_SOL, None
         self.sweep_max_pages = 20000             # GRAD_SWEEP_MAX_PAGES safety cap per scan
         # 12-21 crew tester (GRAD_CREW*): shred curve buys per slot -> crew check on each shred migration
@@ -977,6 +979,8 @@ class Arm(gp.GradProbe):
             if (self.rts is not None and not c["complete"] and rem <= self.rts_start_sol
                     and c["real_quote"] / 1e9 + rem >= self.min_curve_sol):
                 self.rts.watch(curve, rem)      # 12-19: page the curve's whole history in the background
+                if self.holders is not None:
+                    self.holders.want(curve, rem)   # 12-26: capped (or compare) curves -> top-20-holder check
             if (not c["complete"] and curve not in self.curves and curve not in self.prep_pending
                     and rem <= self.prep_sol and c["real_quote"] / 1e9 + rem >= self.min_curve_sol):
                 self.prep_pending.add(curve)
@@ -1015,6 +1019,8 @@ class Arm(gp.GradProbe):
         rts_sol = self.rts_start_sol if rts_sol is None else rts_sol
         if self.rts is not None and rem <= rts_sol:
             self.rts.watch(curve, rem)
+            if self.holders is not None:
+                self.holders.want(curve, rem)
         if (curve not in self.curves and curve not in self.prep_pending and rem <= self.prep_sol):
             self.prep_pending.add(curve)
             self.prep_q.put((curve, raw))
@@ -1631,8 +1637,8 @@ class Arm(gp.GradProbe):
         untracked) releases the key, so the next WS push re-runs the gate once history is ready. Capped / budget /
         rts or top10 over the cut stay final. One skip row per curve while waiting (count on the fired row as
         rts_wait_pushes / rts_wait_s). GRAD_RIDE_RTS_RETRY=0 = old behaviour."""
-        if getattr(self, "rts_retry", True) and rec.get("rts_state") in self.RTS_RETRY_STATES \
-                and ("unknown" in why):
+        if getattr(self, "rts_retry", True) and (rec.get("rts_state") in self.RTS_RETRY_STATES
+                                                  or rec.get("hold_retry")) and ("unknown" in why):
             self.fired.pop((curve, mode), None)
             waits = self.__dict__.setdefault("_rts_wait", {})
             w = waits.get(curve)
@@ -1644,6 +1650,47 @@ class Arm(gp.GradProbe):
             rec["rts_retry"] = True
         return self._skip(rec, why)
 
+    def _holders_rec(self, curve, rec):
+        """12-26 (Jerome: 'just do the RTS for the same wallets'): holder-check fields on the row. A capped curve gets
+        hold_would = the verdict the gate would give on the top-20-holder figures. GRAD_HOLDERS live: those figures
+        REPLACE top10 / top1 / rts for a capped curve (rts_src 'holders'); a check still loading = unknown, and the key is
+        released so the next push re-gates (hold_retry). Uncapped curves keep the history figures."""
+        h = getattr(self, "holders", None)
+        if h is None:
+            return
+        cur = h.value(curve)
+        if cur.get("hold_state") == "none" and rec.get("rts_state") == "capped":
+            h.want(curve, 0.0)
+            cur = h.value(curve)
+        rec.update(cur)
+        if rec.get("rts_state") != "capped":
+            return
+        ready = cur.get("hold_top10") is not None
+        cut10, cut1 = getattr(self, "ride_max_top10", 0.0) or 0.0, getattr(self, "ride_max_top1", 0.0) or 0.0
+        if not ready:
+            would = "holders %s" % cur.get("hold_state")
+        elif cut10 > 0 and cur["hold_top10"] >= cut10:
+            would = "top10 %.3f >= %.3f" % (cur["hold_top10"], cut10)
+        elif cut1 > 0 and cur["hold_top1"] > cut1:
+            would = "top1 %.3f > %.3f" % (cur["hold_top1"], cut1)
+        elif self.ride_max_rts > 0 and cur.get("hold_rts") is None:
+            would = "rts unknown (no holder traded the curve)"
+        elif self.ride_max_rts > 0 and cur["hold_rts"] > self.ride_max_rts:
+            would = "rts %.3f > %.3f" % (cur["hold_rts"], self.ride_max_rts)
+        else:
+            would = "pass"
+        rec["hold_would"] = would
+        if getattr(self, "holders_mode", "off") != "live":
+            return
+        rec["rts_src"] = "holders"
+        if not ready:
+            rec["hold_retry"] = True
+            rec["rts_state"] = "capped/holders %s" % cur.get("hold_state")
+            return
+        rec["top10"], rec["top1"], rec["rts"] = cur["hold_top10"], cur["hold_top1"], cur.get("hold_rts")
+        if rec["rts"] is None:
+            rec["rts_state"] = "capped/holders none traded"
+
     def rts_gate(self, curve, rec):
         """12-19 (gradfilter lead: no-big-buy rides with round_trip_share <= ~0.30 made +11..15%): rts fields on the
         row; a skip reason when GRAD_RIDE_MAX_RTS > 0 and rts is above it (or unknown, GRAD_RIDE_RTS_UNKNOWN skip)."""
@@ -1651,6 +1698,8 @@ class Arm(gp.GradProbe):
             return None
         rec.update(self.rts.value(curve))
         rec["rts_cut"] = self.ride_max_rts or None
+        if getattr(self, "holders", None) is not None:
+            Arm._holders_rec(self, curve, rec)
         cut10 = getattr(self, "ride_max_top10", 0.0) or 0.0
         rec["top10_cut"] = cut10 or None
         if cut10 > 0:
@@ -4002,6 +4051,18 @@ class Arm(gp.GradProbe):
                                  max_credits=_env("GRAD_RTS_MAX_CREDITS", grts.MAX_CREDITS, int),
                                  day_credits=_env("GRAD_RTS_DAY_CREDITS", grts.DAY_CREDITS, int))
             p.rts_start_sol = max(_env("GRAD_RTS_START_SOL", 3.0, float), p.complete_max_sol + 0.5)
+            p.holders_mode = _env("GRAD_HOLDERS", "log").strip().lower()
+            if p.holders_mode not in ("off", "log", "live"):
+                log("[garm] GRAD_HOLDERS %r unknown: using log" % p.holders_mode)
+                p.holders_mode = "log"
+            if p.holders_mode != "off":
+                p.holders = grts.Holders(p.rts, log=log, write=p.write,
+                                         threads=_env("GRAD_HOLDERS_THREADS", grts.HOLD_THREADS, int),
+                                         pages=_env("GRAD_HOLDERS_PAGES", grts.HOLD_PAGES, int),
+                                         refresh_s=_env("GRAD_HOLDERS_REFRESH_S", grts.HOLD_REFRESH_S, float),
+                                         max_checks=_env("GRAD_HOLDERS_MAX_CHECKS", grts.HOLD_MAX_CHECKS, int),
+                                         compare=_env("GRAD_HOLDERS_COMPARE", 1, int) == 1,
+                                         near_sol=p.complete_max_sol + 1.0, start_sol=p.rts_start_sol)
             p.rts_retry = bool(_env("GRAD_RIDE_RTS_RETRY", 1, int))
         p._tpu = None
         if _env("GRAD_TPU", 0, int):                      # 12-22 direct leader send for ride buys (default off)
@@ -4121,6 +4182,16 @@ def run(fire, out, log=print, stop=None):  # pragma: no cover - box I/O
             "to >= %d" % (p.complete_max_sol, win, near_byte29_for(p.complete_max_sol + 1.0)))
     if p.rts is not None:
         p.rts.start()
+    if p.holders is not None:
+        p.holders.start()
+        log("[garm] HOLDER CHECK (capped curves): %s | top-20 token accounts by owner (curve excluded) -> top10 / "
+            "top1, holder RTS from each holder's token-account history (<= %d pages of 100, stops at bought+sold) | "
+            "first check at <= %.1f SOL left, refresh every %.0f s within %.1f SOL (max %d) | compare on uncapped "
+            "curves %s | ~2 + 10 per holder page credits per check" % (
+                "LIVE: replaces top10 / top1 / rts for capped curves" if p.holders_mode == "live"
+                else "LOG ONLY (hold_* fields + hold_would on rows, gate unchanged)", p.holders.pages,
+                p.holders.start_sol, p.holders.refresh_s, p.holders.near_sol, p.holders.max_checks,
+                "ON (once each, within %.1f SOL)" % p.holders.near_sol if p.holders.compare else "off"))
     sweep_s = _env("GRAD_SWEEP_S", SWEEP_S, float)
     p.sweep_max = _env("GRAD_SWEEP_MAX", SWEEP_MAX, int)
     p.sweep_max_curve_sol = _env("GRAD_SWEEP_MAX_CURVE_SOL", MAX_CURVE_SOL, float)

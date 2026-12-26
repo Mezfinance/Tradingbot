@@ -2211,3 +2211,29 @@ def test_rpc_minute_row():
     p.gate.take(hi=True)
     _, row = p.rpc_minute(prev)
     assert row["requests"] == 3 and row["http"] == {"200": 2, "429": 1} and row["gate_hi"] == 1
+
+
+def test_ride_holders_log_vs_live(tmp_path, monkeypatch):
+    """12-26 Jerome: capped curves get a top-20-holder check. log = fields + hold_would, gate unchanged (capped =
+    unknown skip); live = holder figures replace top10 / top1 / rts; loading = unknown with hold_retry."""
+    p, http, routes, mint, bal = _ride_armed(tmp_path, monkeypatch)
+    p.rts = types.SimpleNamespace(watch=lambda c, r: None,
+                                  value=lambda c: {"rts": None, "top10": None, "top1": None, "rts_state": "capped",
+                                                   "rts_chunks": "0/0"})
+    st = {"v": {"hold_state": "ready", "hold_top10": 0.2, "hold_top1": 0.05, "hold_rts": 0.3}}
+    p.holders = types.SimpleNamespace(value=lambda c: dict(st["v"]), want=lambda c, r: None)
+    p.ride_max_top10, p.ride_max_rts, p.ride_max_top1 = 0.30, 0.35, 0.10
+    curve = ga.curve_of(mint)
+    p.holders_mode = "log"
+    rec = {}
+    assert p.rts_gate(curve, rec).startswith("top10 unknown") and rec["hold_would"] == "pass"
+    p.holders_mode = "live"
+    rec = {}
+    assert p.rts_gate(curve, rec) is None and rec["rts_src"] == "holders" and rec["rts"] == 0.3
+    st["v"]["hold_rts"] = 0.5
+    assert p.rts_gate(curve, {}) == "rts 0.500 > GRAD_RIDE_MAX_RTS 0.350"
+    st["v"].update(hold_rts=0.3, hold_top1=0.2)
+    assert p.rts_gate(curve, {}) == "top1 0.200 > GRAD_RIDE_MAX_TOP1 0.100"
+    st["v"] = {"hold_state": "loading"}
+    rec = {}
+    assert p.rts_gate(curve, rec).startswith("top10 unknown") and rec["hold_retry"]
