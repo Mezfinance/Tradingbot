@@ -510,3 +510,44 @@ def test_holders_bal_mode_balances_only_every_curve():
     rpc.call = lambda m, p, f=None: {"value": []}
     h.check(CURVE)
     assert h.r[CURVE]["state"] == "error" and "empty" in h.r[CURVE]["err"]
+
+
+def test_holders_bal_marks_idle_and_owner_cache():
+    """12-26 ~06:20 (NISEAI skipped 'balances loading'): a read keeps the bought-tokens mark at its start; re-reads
+    only after a buy (near every refresh_s, far every far_s) or when idle_s passed; owners are read once."""
+    rpc = HolderRPC({})
+    t = {"now": 1000.0}
+    rpc.clock = lambda: t["now"]
+    rpc.active = lambda c: True
+    bought = {"v": 0.0}
+    h = grts.Holders(rpc, log=lambda *a: None, write=None, mode="bal", near_sol=5.0, start_sol=20.0,
+                     refresh_s=2.0, far_s=10.0, idle_s=30.0, max_checks=50, compare=False, clock=rpc.clock,
+                     mark_fn=lambda c: bought["v"])
+    rpc.h[CURVE] = types.SimpleNamespace(state="new", mint=MINT)    # history still loading: read anyway
+    h.want(CURVE, 18.0)
+    assert h.r[CURVE]["state"] == "queued"
+    h.heap.clear()
+    bought["v"] = 5e6
+    h.check(CURVE)
+    assert h.value(CURVE)["hold_mark"] == 5e6 and h.bought_since(CURVE) == 0
+    n_calls = len(rpc.calls)
+    t["now"] += 12
+    h.want(CURVE, 18.0)
+    assert h.r[CURVE]["state"] == "ready"           # far, nothing bought: wait for idle_s
+    bought["v"] = 6e6
+    h.want(CURVE, 15.0)
+    assert h.r[CURVE]["state"] == "queued"           # far, bought, >= far_s
+    h.heap.clear()
+    h.check(CURVE)
+    assert [m for m, _ in rpc.calls[n_calls:]] == ["getTokenLargestAccounts"]   # owners cached
+    t["now"] += 2.5
+    h.want(CURVE, 4.0)
+    assert h.r[CURVE]["state"] == "ready"            # near, nothing bought
+    bought["v"] = 9e6
+    h.want(CURVE, 4.0)
+    assert h.r[CURVE]["state"] == "queued"           # near, bought, >= 2 s
+    h.heap.clear()
+    h.check(CURVE)
+    t["now"] += 31
+    h.want(CURVE, 4.0)
+    assert h.r[CURVE]["state"] == "queued"           # idle_s

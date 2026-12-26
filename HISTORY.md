@@ -5,6 +5,16 @@ Full dated status history of this repo, moved verbatim out of CLAUDE.md on 2026-
 
 
 
+## 2026-12-26 ~06:25 UTC Grad sniper: faster top-holder reads
+
+NISEAI (8BcjdPrJ, completed 06:00:02 UTC) skipped 'top10 unknown (balances loading)': its first balance read was still running when it reached the buy range (reads started at cap + 3 = 7 SOL). grad_arm md5 15d3b86c / grad_rts md5 d4a072ac:
+- reads start at the rts start (20 SOL) so every watched curve has one before it can jump in;
+- re-reads only after tokens were bought since the last read (every 2 s within cap + 1, 10 s further out) or after 30 s idle; max 300 per curve; owners cached per token account (re-read = 1 getTokenLargestAccounts);
+- RateGate prio lane: balance reads go before history pages; the open-trade reserve applies to both;
+- ride gate: a read <= 15 s is used as is; a read <= 120 s is used with all tokens bought on the curve since its start (sum of real_token drops between WS pushes) added to top10 and top1, an upper bound (holders can only gain what was bought, transfers aside), so it is never looser than a fresh read;
+- crew gate unchanged (newest read finished before the migration, <= 45 s): the 30 s idle re-read keeps quiet curves inside it.
+Credits: estimate ~1 read/s with ~10 curves in the window (~75-90k calls/day vs ~25k before), unmeasured; the rpc minute line shows it.
+
 ## 2026-12-26 ~06:00 UTC Grad sniper: bundle trader live with the ride settings
 
 Jerome (05:43 / 05:46 UTC): "turn the bundle trader back on", "run the bundle trader live with the same settings as the ride trader. 0.5 sol trades, 25% SL, 25% trail, 900s backstop". Coordinator reading: also the ride's entry limits (rts 0.35, top10 0.30 / top1 0.10 from balances, SL from +2 s), caps 10 trades / 1 SOL kept.

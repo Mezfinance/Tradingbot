@@ -597,11 +597,13 @@ HOLD_MAX_CHECKS = 10     # checks per curve per process
 HOLD_THREADS = 2
 # 12-26 balances mode (Jerome: 'fix the live version so it counts top holders properly'): top10 / top1 from real token
 # balances for EVERY gated curve, no per-holder history reads.
-BAL_START_SOL = 3.0       # extra SOL above the cap where balance reads start
-BAL_REFRESH_S = 5.0       # re-read every 5 s within near_sol (cap + 1)
-BAL_FAR_S = 30.0          # re-read every 30 s between near_sol and start_sol
-BAL_MAX_AGE_S = 15.0      # a read older than this is not trusted at the gate
-BAL_MAX_CHECKS = 120
+BAL_START_SOL = 3.0       # extra SOL above the cap where balance reads start (grad_arm default since 12-26 ~06:20:
+                          # the rts start, 20 SOL, so every watched curve has a read before it can jump into range)
+BAL_REFRESH_S = 2.0       # re-read every 2 s within near_sol (cap + 1) once tokens were bought since the last read
+BAL_FAR_S = 10.0          # re-read every 10 s further out once tokens were bought since the last read
+BAL_IDLE_S = 30.0         # re-read even with nothing bought (transfers; keeps the crew's 45 s rule satisfied)
+BAL_MAX_AGE_S = 15.0      # a read older than this is not trusted at the gate as is (grad_arm adds what was bought since)
+BAL_MAX_CHECKS = 300
 
 
 def holder_bits(txs, owner: str, mint: str, curve: str) -> int:
@@ -658,9 +660,13 @@ class Holders:
 
     def __init__(self, tr: "Tracker", log=print, write=None, threads=HOLD_THREADS, pages=HOLD_PAGES,
                  refresh_s=HOLD_REFRESH_S, max_checks=HOLD_MAX_CHECKS, compare=True, near_sol=4.0,
-                 start_sol=20.0, clock=None, mode="rts", far_s=BAL_FAR_S):
+                 start_sol=20.0, clock=None, mode="rts", far_s=BAL_FAR_S, idle_s=BAL_IDLE_S, mark_fn=None):
         self.tr, self.log, self.write = tr, log, write
-        self.mode, self.far_s = mode, far_s
+        self.mode, self.far_s, self.idle_s = mode, far_s, idle_s
+        # 12-26 ~06:20 mark_fn(curve) = tokens bought on the curve so far (grad_arm, from WS pushes): a read stores the
+        # mark at its start, so the gate knows how much could have been bought since, and idle curves aren't re-read
+        self.mark_fn = mark_fn
+        self.owners: dict[str, str] = {}      # token account -> owner (fetched once per account)
         self.threads, self.pages, self.refresh_s, self.max_checks = threads, pages, refresh_s, max_checks
         self.compare, self.near_sol, self.start_sol = compare, near_sol, start_sol
         self.clock = clock or tr.clock
@@ -685,9 +691,17 @@ class Holders:
                 return
             if self.mode == "bal":
                 # every curve the gate can judge; capped / budget curves skip on rts anyway, so no reads for them
-                due = st not in ("capped", "budget") and rem_sol <= self.start_sol and (
-                    r is None or (r["n"] < self.max_checks and self.clock() - (r.get("t") or 0) >= (
-                        self.refresh_s if rem_sol <= self.near_sol else self.far_s)))
+                if st in ("capped", "budget") or rem_sol > self.start_sol:
+                    due = False
+                elif r is None or r.get("t") is None:
+                    due = r is None or r["n"] < self.max_checks
+                elif r.get("state") == "error":
+                    due = r["n"] < self.max_checks and self.clock() - r["t"] >= self.refresh_s
+                else:
+                    age = self.clock() - r["t"]
+                    bought = self.bought_since(curve, r)
+                    due = r["n"] < self.max_checks and (age >= self.idle_s or (bought is None or bought > 0) and age >= (
+                        self.refresh_s if rem_sol <= self.near_sol else self.far_s))
             elif st == "capped" and rem_sol <= self.start_sol:
                 due = r is None or (rem_sol <= self.near_sol and r["n"] < self.max_checks
                                     and self.clock() - (r.get("t") or 0) >= self.refresh_s)
@@ -703,6 +717,14 @@ class Holders:
                 r["rem"] = rem_sol
             heapq.heappush(self.heap, (rem_sol, next(self.seq), curve))
             self.cv.notify()
+
+    def bought_since(self, curve, r=None):
+        """Tokens bought on the curve since the start of the newest read (None = unknown: no mark_fn / no read)."""
+        r = r if r is not None else self.r.get(curve)
+        res = (r or {}).get("res") or {}
+        if self.mark_fn is None or res.get("mark") is None:
+            return None
+        return max(0.0, float(self.mark_fn(curve) or 0.0) - res["mark"])
 
     def worker(self, stop=None):  # pragma: no cover - thread loop
         while stop is None or not stop.is_set():
@@ -737,9 +759,14 @@ class Holders:
 
     def _call(self, method, params, credits_fn=lambda r: 1):
         c0 = self.tr.credits
+        tl = getattr(self.tr, "_tl", None)
+        if tl is not None:
+            tl.prio = self.mode == "bal"     # 12-26 ~06:20: balance reads go ahead of history pages at the RateGate
         try:
             return self.tr.call(method, params, credits_fn)
         finally:
+            if tl is not None:
+                tl.prio = False
             self.credits += self.tr.credits - c0
 
     def check(self, curve):
@@ -756,7 +783,9 @@ class Holders:
             mint = h.mint or self.tr.mint_fn(curve)
             if not mint:
                 raise RuntimeError("no mint")
+            mark = float(self.mark_fn(curve) or 0.0) if self.mark_fn is not None else None
             res = self.measure(curve, mint, (r.get("res") or {}).get("bitmap") or {})
+            res["mark"] = mark
             res["ms"] = round(1000 * (self.clock() - t0))
             res["credits"] = self.credits - c0
             with self.lock:
@@ -798,14 +827,22 @@ class Holders:
         lg = lg[:HOLD_TOP]
         accts = [a.get("address") for a in lg if a.get("address")]
         owners = {}
-        if accts:
-            mm = (self._call("getMultipleAccounts", [accts, {"encoding": "jsonParsed", "commitment": "confirmed"}])
+        # bal mode: a token account's owner is read once and kept (12-26 ~06:20: halves the calls of a re-read)
+        ask = [a for a in accts if not (self.mode == "bal" and a in self.owners)]
+        if ask:
+            mm = (self._call("getMultipleAccounts", [ask, {"encoding": "jsonParsed", "commitment": "confirmed"}])
                   or {}).get("value") or []
-            for a, v in zip(accts, mm):
+            for a, v in zip(ask, mm):
                 try:
                     owners[a] = v["data"]["parsed"]["info"]["owner"]
                 except (TypeError, KeyError):
                     pass
+        if self.mode == "bal":
+            for a in accts:
+                if a in owners:
+                    self.owners[a] = owners[a]
+                elif a in self.owners:
+                    owners[a] = self.owners[a]
         if self.mode == "bal":
             # a failed read must never look like 'no big holders' (top10 0 would pass the gate)
             if not lg:
@@ -861,6 +898,6 @@ class Holders:
             out.update(hold_top10=res["top10"], hold_top1=res["top1"], hold_rts=res["rts"],
                        hold_holders=res["holders"], hold_traded=res["traded"], hold_both=res["both"],
                        hold_transfer_only=res["transfer_only"], hold_partial=res["partial"],
-                       hold_credits=res.get("credits"),
+                       hold_credits=res.get("credits"), hold_mark=res.get("mark"),
                        hold_age_s=round(self.clock() - r["t"], 1) if r.get("t") else None)
         return out

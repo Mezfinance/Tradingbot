@@ -2482,3 +2482,49 @@ def test_crew_dashboard_close_ends_hold(tmp_path, monkeypatch):
     assert t["exit"] == "closed_outside" and not sent, t.get("error")
     assert [x["what"] for x in t["crew_ledger"]] == ["buy", "sell (outside)"]
     assert abs(t["true_net_sol"] - 0.028) < 1e-9
+
+
+def test_rate_gate_prio_goes_before_history():
+    """12-26 ~06:20: balance reads (prio) are served before plain background reads waiting at the same time."""
+    import threading
+    g = ga.RateGate(1000, clock=time.monotonic, sleep=time.sleep, burst=1)
+    g.tokens = 0.0
+    g.prio_wait = 1                       # a balance read is waiting
+    got = []
+    th = threading.Thread(target=lambda: got.append(g.take(hi=False)))
+    th.start()
+    time.sleep(0.05)
+    assert not got                        # history page yields while a prio read waits
+    g.take(hi=False, prio=True)
+    g.prio_wait -= 1
+    th.join(2)
+    assert got
+
+
+def test_balances_old_read_adds_bought_tokens(tmp_path, monkeypatch):
+    """12-26 ~06:20: a balance read older than GRAD_HOLDERS_MAX_AGE_S (<= _FAR_S) is used with every token bought on
+    the curve since its start added to top10 and top1 (upper bound)."""
+    p, http, routes, mint, bal = _ride_armed(tmp_path, monkeypatch)
+    hv = {"rts": 0.2, "top10": 0.12, "top1": 0.04, "rts_state": "ready", "rts_chunks": "3/3"}
+    p.rts = types.SimpleNamespace(watch=lambda c, r: None, value=lambda c: dict(hv))
+    st = {"hold_state": "ready", "hold_top10": 0.20, "hold_top1": 0.05, "hold_age_s": 60.0, "hold_checks": 4,
+          "hold_mark": 1e6}
+    p.holders = types.SimpleNamespace(value=lambda c: dict(st), want=lambda c, r: None)
+    p.holders_mode, p.holders_max_age_s, p.holders_max_age_far_s = "bal", 15.0, 120.0
+    p.ride_max_top10, p.ride_max_rts, p.ride_max_top1 = 0.30, 0.35, 0.10
+    curve = ga.curve_of(mint)
+    p.cum_buy[curve] = 1e6 + 30e6          # 30M tokens (3% of supply) bought since the read
+    rec = {}
+    assert p.rts_gate(curve, rec) is None
+    assert rec["top_src"] == "balances+bought" and rec["top10"] == 0.23 and rec["top1"] == 0.08
+    p.cum_buy[curve] = 1e6 + 60e6          # 6%: top1 0.11 > 0.10
+    assert p.rts_gate(curve, {}) == "top1 0.110 > GRAD_RIDE_MAX_TOP1 0.100"
+    st["hold_age_s"] = 130.0
+    assert p.rts_gate(curve, {}).startswith("top10 unknown (balances stale 130s")
+
+
+def test_count_buys_sums_token_drops():
+    p = types.SimpleNamespace(cum_buy={}, last_tok={})
+    for rt in (500e12, 490e12, 495e12, 480e12):
+        ga.Arm._count_buys(p, "C", {"real_token": int(rt)})
+    assert p.cum_buy["C"] == 25e6

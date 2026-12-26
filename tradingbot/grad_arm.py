@@ -210,6 +210,7 @@ CREW_SLOTS_KEPT = 6                            # slots of forwarded curve buys k
 RIDE_SENDER_TIP = 5_000        # lamports, Helius Sender swqos_only minimum
 CREW_LATE_WATCH_S = 90.0       # 12-23 crew buy never seen landing: watch its status this long (blockhash life ~150 slots)
 CREW_HOLD_AGE_S = 45.0        # 12-26 crew top10 / top1 from balances: newest read taken BEFORE the migration, at most this old
+HOLDERS_MAX_AGE_FAR_S = 120.0  # 12-26 ~06:20 balance reads up to this old are used with tokens bought since added
 CREW_POLL_S = 0.5             # 12-26 crew SL / trail poll (the ride keeps GRAD_RIDE_TP_POLL_S: both share GRAD_RPC_RPS)
 CREW_POOL_AGE_WAIT_S = 0.08    # 12-23 shred-fire crew: wait at most this long (after signing) for the pool-age read
 RIDE_BUY_RESEND_S = 3.0        # ride curve buy resent to staked + Sender every 50 ms until it lands or this long
@@ -251,26 +252,38 @@ class RateGate:
         self.waits = {"hi": 0, "lo": 0}
         self.taken = {"hi": 0, "lo": 0}
 
-    def take(self, hi=True):
+    def take(self, hi=True, prio=False):
+        """prio (12-26 ~06:20, balance reads): a background read that goes before plain background reads (history
+        pages): those wait while any prio read is waiting. The open trade's reserve applies to both."""
         if self.rps <= 0:
             return 0.0
         k, waited = ("hi" if hi else "lo"), 0.0
-        while True:
+        pw = prio and not hi
+        if pw:
             with self.lock:
-                now = self.clock()
-                self.tokens = min(self.cap, self.tokens + (now - self.t) * self.rps)
-                self.t = now
-                floor = 0.0 if hi or not self.trade_open() else self.reserve
-                if self.tokens - 1.0 >= floor:
-                    self.tokens -= 1.0
-                    self.taken[k] += 1
-                    if waited:
-                        self.waits[k] += 1
-                    return waited
-                need = (floor + 1.0 - self.tokens) / self.rps
-            d = min(max(need, 0.005), 0.25)
-            self.sleep(d)
-            waited += d
+                self.prio_wait = getattr(self, "prio_wait", 0) + 1
+        try:
+            while True:
+                with self.lock:
+                    now = self.clock()
+                    self.tokens = min(self.cap, self.tokens + (now - self.t) * self.rps)
+                    self.t = now
+                    floor = 0.0 if hi or not self.trade_open() else self.reserve
+                    yield_ = not hi and not prio and getattr(self, "prio_wait", 0) > 0
+                    if self.tokens - 1.0 >= floor and not yield_:
+                        self.tokens -= 1.0
+                        self.taken[k] += 1
+                        if waited:
+                            self.waits[k] += 1
+                        return waited
+                    need = (floor + 1.0 - self.tokens) / self.rps
+                d = min(max(need, 0.005), 0.25)
+                self.sleep(d)
+                waited += d
+        finally:
+            if pw:
+                with self.lock:
+                    self.prio_wait -= 1
 
 
 # 12-26 (sniper died at start on one HTTP 429 in refresh_nonce): which RPC failures are worth a retry
@@ -957,6 +970,10 @@ class Arm(gp.GradProbe):
         self.touches: dict[str, list] = {}       # watched curve -> CPI touches seen (last 5)
         self._w_last = None
         self.first_seen: dict[str, int] = {}
+        # 12-26 ~06:20 tokens bought on each curve so far (sum of real_token drops between WS pushes, in tokens):
+        # balance reads keep the mark at their start, so the gate can add what was bought since an older read
+        self.cum_buy: dict[str, float] = {}
+        self.last_tok: dict[str, int] = {}
         self.migs: dict[str, dict] = {}          # curve -> first migration seen in shreds (ride mode)
         self.ride_watch_s = RIDE_WATCH_S
         self.ride_wait_s, self.ride_sell_max_s, self.ride_crank_max_s = RIDE_WAIT_S, RIDE_SELL_MAX_S, RIDE_CRANK_MAX_S
@@ -1041,6 +1058,7 @@ class Arm(gp.GradProbe):
             old = self.cstate.get(curve)
             if old is None or slot >= old[0]:   # an out-of-order (older) push never replaces a newer one
                 self.cstate[curve] = (slot, c, t, raw)
+                Arm._count_buys(self, curve, c)
             rem = gc.complete_cost(c, CURVE_FEE_BPS)["with_fee"] / 1e9 if not c["complete"] else 0.0
             if (self.rts is not None and not c["complete"] and rem <= self.rts_start_sol
                     and c["real_quote"] / 1e9 + rem >= self.min_curve_sol):
@@ -1052,6 +1070,23 @@ class Arm(gp.GradProbe):
                 self.prep_pending.add(curve)
                 self.prep_q.put((curve, raw))
         self.q.put((t, {"slot": slot, "curve": curve, "raw": raw}))
+
+    def _count_buys(self, curve, c):
+        """12-26 ~06:20: add the curve's real_token drop since the previous push to cum_buy (tokens, 6 decimals).
+        Net per push, so a buy and a sell between two pushes partly cancel (a slight undercount)."""
+        cb = getattr(self, "cum_buy", None)
+        if cb is None:
+            return
+        rt = int(c.get("real_token") or 0)
+        prev = self.last_tok.get(curve)
+        self.last_tok[curve] = rt
+        if prev is not None and rt < prev:
+            cb[curve] = cb.get(curve, 0.0) + (prev - rt) / 1e6
+        else:
+            cb.setdefault(curve, 0.0)
+
+    def _mark(self, curve):
+        return (getattr(self, "cum_buy", None) or {}).get(curve, 0.0)
 
     # -- 12-19 sweep: curves idle inside the window (never pushed) ---------------------------------------------
     def seed_curve(self, slot, curve, raw, t=None, rts_sol=None):
@@ -1785,6 +1820,20 @@ class Arm(gp.GradProbe):
         if cur.get("hold_top10") is not None and age is not None and age <= max_age:
             rec["top10"], rec["top1"] = cur["hold_top10"], cur["hold_top1"]
             rec["top_src"] = "balances"
+            return
+        # 12-26 ~06:20 (NISEAI skipped 'balances loading' after jumping into range): an older read (<=
+        # GRAD_HOLDERS_MAX_AGE_FAR_S) is used with every token bought on the curve since it started added to top10 AND
+        # top1, as if one wallet bought it all: holders can only gain what was bought (transfers aside), so the
+        # figures are an upper bound and the gate can only be stricter than a fresh read.
+        far = getattr(self, "holders_max_age_far_s", 0.0) or 0.0
+        mark = cur.get("hold_mark")
+        if (cur.get("hold_top10") is not None and age is not None and age <= far and mark is not None
+                and getattr(self, "cum_buy", None) is not None):
+            add = max(0.0, Arm._mark(self, curve) - mark) / (grts.SUPPLY if grts else 1e9)
+            rec["top10"] = round(cur["hold_top10"] + add, 4)
+            rec["top1"] = round(cur["hold_top1"] + add, 4)
+            rec["top_src"] = "balances+bought"
+            rec["top_bal_bought_pct"] = round(100 * add, 3)
             return
         rec["top10"] = rec["top1"] = None
         rec["top_src"] = "balances %s" % ("stale %.0fs" % age if age is not None else cur.get("hold_state"))
@@ -4268,8 +4317,9 @@ class Arm(gp.GradProbe):
             _post = cp.Http(timeout=90.0, strict=True).post   # 12-26: non-2xx raises with its status -> backoff
 
             def rts_post(url, payload, _post=_post):     # 12-26: history loads take the RateGate's background lane
-                if p.gate is not None:
-                    p.gate.take(hi=False)
+                if p.gate is not None:     # balance reads (Holders sets _tl.prio) go ahead of history pages
+                    tl = getattr(p.rts, "_tl", None) if p.rts is not None else None
+                    p.gate.take(hi=False, prio=bool(getattr(tl, "prio", False)))
                 return _post(url, payload)
             p.rts = grts.Tracker(rts_post, p.rpc_url, lambda c: p.find_mint(c)[0], log=log,
                                  threads=_env("GRAD_RTS_THREADS", grts.THREADS, int),
@@ -4285,14 +4335,19 @@ class Arm(gp.GradProbe):
             p.holders_mode = _env("GRAD_HOLDERS", "log").strip().lower()
             if p.holders_mode == "bal":     # 12-26 top10 / top1 from real balances on every gated curve
                 p.holders_max_age_s = _env("GRAD_HOLDERS_MAX_AGE_S", grts.BAL_MAX_AGE_S, float)
+                p.holders_max_age_far_s = _env("GRAD_HOLDERS_MAX_AGE_FAR_S", HOLDERS_MAX_AGE_FAR_S, float)
+                _hs = os.environ.get("GRAD_HOLDERS_START_SOL")
                 p.holders = grts.Holders(p.rts, log=log, write=p.write, mode="bal",
                                          threads=_env("GRAD_HOLDERS_THREADS", grts.HOLD_THREADS, int),
                                          refresh_s=_env("GRAD_HOLDERS_REFRESH_S", grts.BAL_REFRESH_S, float),
                                          far_s=_env("GRAD_HOLDERS_FAR_S", grts.BAL_FAR_S, float),
                                          max_checks=_env("GRAD_HOLDERS_MAX_CHECKS", grts.BAL_MAX_CHECKS, int),
+                                         idle_s=_env("GRAD_HOLDERS_IDLE_S", grts.BAL_IDLE_S, float),
+                                         mark_fn=lambda c: Arm._mark(p, c),
                                          compare=False, near_sol=p.complete_max_sol + 1.0,
-                                         start_sol=p.complete_max_sol + _env("GRAD_HOLDERS_START_SOL",
-                                                                             grts.BAL_START_SOL, float))
+                                         # 12-26 ~06:20 default = the history start (20 SOL): every watched curve
+                                         # has a read before it can jump into range; set = cap + that many SOL
+                                         start_sol=(p.complete_max_sol + float(_hs)) if _hs else p.rts_start_sol)
             elif p.holders_mode not in ("off", "log", "live"):
                 log("[garm] GRAD_HOLDERS %r unknown: using log" % p.holders_mode)
                 p.holders_mode = "log"
@@ -4437,10 +4492,11 @@ def run(fire, out, log=print, stop=None):  # pragma: no cover - box I/O
         p.holders.start()
         log("[garm] TOP HOLDERS FROM BALANCES (GRAD_HOLDERS=bal): top10 / top1 for the gate = 20 largest token accounts "
             "by owner, curve excluded (history figures kept as top10_hist / top1_hist) | reads from <= %.1f SOL left, "
-            "every %.0f s within %.1f SOL, every %.0f s above (max %d per curve) | trusted if <= %.0f s old, else "
-            "'top10 unknown (balances ...)' + retry next push | capped / budget curves not read | ~2 credits per read" % (
-                p.holders.start_sol, p.holders.refresh_s, p.holders.near_sol, p.holders.far_s, p.holders.max_checks,
-                p.holders_max_age_s))
+            "after a buy every %.0f s within %.1f SOL / every %.0f s above, idle every %.0f s (max %d per curve), ahead of "
+            "history pages | as read if <= %.0f s old, up to %.0f s with tokens bought since added to top10 + top1, else "
+            "'top10 unknown (balances ...)' + retry next push | capped / budget curves not read | owners cached" % (
+                p.holders.start_sol, p.holders.refresh_s, p.holders.near_sol, p.holders.far_s, p.holders.idle_s,
+                p.holders.max_checks, p.holders_max_age_s, p.holders_max_age_far_s))
     elif p.holders is not None:
         p.holders.start()
         log("[garm] HOLDER CHECK (capped curves): %s | top-20 token accounts by owner (curve excluded) -> top10 / "
