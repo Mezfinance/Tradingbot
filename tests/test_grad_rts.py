@@ -469,3 +469,44 @@ def test_holders_want_skips_uncapped_unless_compare_near_cap():
     assert h.value(CURVE)["hold_state"] == "none"
     h.want(CURVE, 3.0)
     assert h.value(CURVE)["hold_state"] == "queued"
+
+
+def test_holders_bal_mode_balances_only_every_curve():
+    """12-26 Jerome: top10 / top1 from real balances on every gated curve (no per-holder history), curve excluded,
+    refresh near the cap, no reads for capped curves, a failed read raises (never top10 0)."""
+    rpc = HolderRPC({})
+    t = {"now": 1000.0}
+    rpc.clock = lambda: t["now"]
+    rpc.active = lambda c: True
+    rows = []
+    h = grts.Holders(rpc, log=lambda *a: None, write=rows.append, mode="bal", near_sol=5.0, start_sol=7.0,
+                     refresh_s=5.0, far_s=30.0, max_checks=10, compare=False, clock=rpc.clock)
+    rpc.h[CURVE] = types.SimpleNamespace(state="capped", mint=MINT)
+    h.want(CURVE, 3.0)
+    assert h.value(CURVE)["hold_state"] == "none"           # capped: skips on rts anyway
+    rpc.h[CURVE].state = "ready"
+    h.want(CURVE, 8.0)
+    assert h.value(CURVE)["hold_state"] == "none"           # above start
+    h.want(CURVE, 6.0)
+    assert h.value(CURVE)["hold_state"] == "queued"
+    h.heap.clear()
+    h.check(CURVE)
+    v = h.value(CURVE)
+    assert v["hold_top10"] == 0.1 and v["hold_top1"] == 0.05 and v["hold_holders"] == 3
+    assert [m for m, _ in rpc.calls] == ["getTokenLargestAccounts", "getMultipleAccounts"]
+    assert len(rows) == 1 and rows[0]["kind"] == "garm_holders"
+    t["now"] += 6
+    h.want(CURVE, 6.0)
+    assert h.value(CURVE)["hold_state"] == "ready"          # far: 30 s
+    h.want(CURVE, 4.0)
+    assert h.r[CURVE]["state"] == "queued"                  # near: 5 s
+    h.heap.clear()
+    h.check(CURVE)
+    assert len(rows) == 1                                   # refreshes are quiet
+    t["now"] += 6
+    h.tick()                                                # quiet curve: ticker re-queues at its last remainder
+    assert h.r[CURVE]["state"] == "queued"
+    h.heap.clear()
+    rpc.call = lambda m, p, f=None: {"value": []}
+    h.check(CURVE)
+    assert h.r[CURVE]["state"] == "error" and "empty" in h.r[CURVE]["err"]

@@ -5,6 +5,15 @@ Full dated status history of this repo, moved verbatim out of CLAUDE.md on 2026-
 
 
 
+## 2026-12-26 ~05:20 UTC Grad sniper: top holders from real balances, live
+
+Jerome (05:06 UTC): "let's fix the live version so it counts top holders properly and then run it the way we have been". This replaces his 12-23 decision not to install the holder-count fix. Background: the history count (grad_rts / gradfilter `curve_trade`) credits one trader per tx, so multi-buyer launch txs lose tokens and top10 reads low (top1check 12-23: flagged coins carried ~46% of the sold tokens). The backtest uses the same count, so balances may judge some coins differently than the backtest did.
+
+- grad_rts md5 2575b03c: `Holders(mode="bal")` = getTokenLargestAccounts (20 largest token accounts) + getMultipleAccounts owners, grouped by owner, curve's own account left out (holders > 1 token), top10 / top1 of the 1B supply (same denominator as before). No per-holder history. Reads every non-capped curve from <= cap + BAL_START_SOL (3) SOL left, refresh every BAL_REFRESH_S 5 s within cap + 1 SOL and BAL_FAR_S 30 s above, max BAL_MAX_CHECKS 120 per curve; a 1 s `tick` thread re-queues quiet curves (an idle curve inside the cap would otherwise only be read on its triggering push). A failed read or a partial owner read raises (never shows as top10 0). Only the first read per curve logs `[gbal]` and writes a garm_holders row.
+- grad_arm md5 2bd85523: GRAD_HOLDERS=bal -> `_balances_rec` in `rts_gate`: the balance figures replace top10 / top1 when <= GRAD_HOLDERS_MAX_AGE_S 15 s old; history figures stay on the row (top10_hist / top1_hist), plus top_src, top_bal_age_s, top_bal_reads, top_bal_holders. No fresh read = skip "top10 unknown (balances loading|stale Ns|error)", key released (hold_retry), next push re-gates. Capped / budget curves are not read and skip as before. RTS (history, 0.35), cuts (0.30 / 0.10), cap, exits unchanged. The old holder-only RTS check (log / live) stays available but is replaced by bal.
+- Credits: ~2 per read (assumed 1 each for the two calls, unverified for getTokenLargestAccounts on Helius); a coin ~10-40 credits depending on how long it sits within 7 SOL of completion.
+- `deploy/box-patches/gradcapped.py` (md5 79659d52): capped coins split by holder figures (top10 < 0.30 + top1 <= 0.10, and top10 < 0.15 / < 0.20 alone) priced on chain with the live exits (900 s, SL 25 from 2 s, trail 25), estimate first, --go spends. Paused (Jerome moved to the balances fix).
+
 ## 2026-12-26 ~05:00 UTC Grad sniper: holder check for capped coins (log only by default)
 
 Jerome's direct count settled the capping question: all 11 capped coins had 26,000 unique successful signatures with more left, so the 384395ad pre-count change explains nothing (it ships with this install as a log aid). He then asked for a way to get top holders without reading the whole history, and RTS 'for the same wallets'.

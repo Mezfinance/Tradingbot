@@ -1658,6 +1658,8 @@ class Arm(gp.GradProbe):
         h = getattr(self, "holders", None)
         if h is None:
             return
+        if getattr(self, "holders_mode", "off") == "bal":
+            return Arm._balances_rec(self, h, curve, rec)
         cur = h.value(curve)
         if cur.get("hold_state") == "none" and rec.get("rts_state") == "capped":
             h.want(curve, 0.0)
@@ -1691,6 +1693,34 @@ class Arm(gp.GradProbe):
         if rec["rts"] is None:
             rec["rts_state"] = "capped/holders none traded"
 
+    def _balances_rec(self, h, curve, rec):
+        """12-26 (Jerome: 'fix the live version so it counts top holders properly and then run it the way we have
+        been'): top10 / top1 for the gate come from real token balances (20 largest token accounts of the mint, grouped
+        by owner, the curve's own account left out), read in the background from cap + GRAD_HOLDERS_START_SOL down,
+        every GRAD_HOLDERS_REFRESH_S near the cap. The history figures stay on the row as top10_hist / top1_hist.
+        A read older than GRAD_HOLDERS_MAX_AGE_S (or none yet) = unknown: skip, key released, next push re-gates.
+        Capped / budget curves are left as they were (they skip on rts; no balance reads for them)."""
+        rec["top10_hist"], rec["top1_hist"] = rec.get("top10"), rec.get("top1")
+        if rec.get("rts_state") in ("capped", "budget"):
+            return
+        cur = h.value(curve)
+        if cur.get("hold_state") == "none":
+            h.want(curve, 0.0)
+            cur = h.value(curve)
+        age = cur.get("hold_age_s")
+        rec["top_bal_age_s"], rec["top_bal_reads"] = age, cur.get("hold_checks")
+        rec["top_bal_holders"] = cur.get("hold_holders")
+        max_age = getattr(self, "holders_max_age_s", grts.BAL_MAX_AGE_S if grts else 15.0)
+        if cur.get("hold_top10") is not None and age is not None and age <= max_age:
+            rec["top10"], rec["top1"] = cur["hold_top10"], cur["hold_top1"]
+            rec["top_src"] = "balances"
+            return
+        rec["top10"] = rec["top1"] = None
+        rec["top_src"] = "balances %s" % ("stale %.0fs" % age if age is not None else cur.get("hold_state"))
+        if cur.get("hold_err"):
+            rec["top_bal_err"] = cur["hold_err"]
+        rec["hold_retry"] = True
+
     def rts_gate(self, curve, rec):
         """12-19 (gradfilter lead: no-big-buy rides with round_trip_share <= ~0.30 made +11..15%): rts fields on the
         row; a skip reason when GRAD_RIDE_MAX_RTS > 0 and rts is above it (or unknown, GRAD_RIDE_RTS_UNKNOWN skip)."""
@@ -1705,6 +1735,8 @@ class Arm(gp.GradProbe):
         if cut10 > 0:
             if rec.get("top10") is None:
                 if self.rts_unknown != "fire":
+                    if str(rec.get("top_src") or "").startswith("balances "):
+                        return "top10 unknown (%s)" % rec["top_src"]
                     return "top10 unknown (history %s, chunks %s)" % (rec.get("rts_state"), rec.get("rts_chunks"))
             elif rec["top10"] >= cut10:
                 return "top10 %.3f >= GRAD_RIDE_MAX_TOP10 %.3f" % (rec["top10"], cut10)
@@ -4052,10 +4084,20 @@ class Arm(gp.GradProbe):
                                  day_credits=_env("GRAD_RTS_DAY_CREDITS", grts.DAY_CREDITS, int))
             p.rts_start_sol = max(_env("GRAD_RTS_START_SOL", 3.0, float), p.complete_max_sol + 0.5)
             p.holders_mode = _env("GRAD_HOLDERS", "log").strip().lower()
-            if p.holders_mode not in ("off", "log", "live"):
+            if p.holders_mode == "bal":     # 12-26 top10 / top1 from real balances on every gated curve
+                p.holders_max_age_s = _env("GRAD_HOLDERS_MAX_AGE_S", grts.BAL_MAX_AGE_S, float)
+                p.holders = grts.Holders(p.rts, log=log, write=p.write, mode="bal",
+                                         threads=_env("GRAD_HOLDERS_THREADS", grts.HOLD_THREADS, int),
+                                         refresh_s=_env("GRAD_HOLDERS_REFRESH_S", grts.BAL_REFRESH_S, float),
+                                         far_s=_env("GRAD_HOLDERS_FAR_S", grts.BAL_FAR_S, float),
+                                         max_checks=_env("GRAD_HOLDERS_MAX_CHECKS", grts.BAL_MAX_CHECKS, int),
+                                         compare=False, near_sol=p.complete_max_sol + 1.0,
+                                         start_sol=p.complete_max_sol + _env("GRAD_HOLDERS_START_SOL",
+                                                                             grts.BAL_START_SOL, float))
+            elif p.holders_mode not in ("off", "log", "live"):
                 log("[garm] GRAD_HOLDERS %r unknown: using log" % p.holders_mode)
                 p.holders_mode = "log"
-            if p.holders_mode != "off":
+            if p.holders_mode in ("log", "live"):
                 p.holders = grts.Holders(p.rts, log=log, write=p.write,
                                          threads=_env("GRAD_HOLDERS_THREADS", grts.HOLD_THREADS, int),
                                          pages=_env("GRAD_HOLDERS_PAGES", grts.HOLD_PAGES, int),
@@ -4182,7 +4224,15 @@ def run(fire, out, log=print, stop=None):  # pragma: no cover - box I/O
             "to >= %d" % (p.complete_max_sol, win, near_byte29_for(p.complete_max_sol + 1.0)))
     if p.rts is not None:
         p.rts.start()
-    if p.holders is not None:
+    if p.holders is not None and p.holders_mode == "bal":
+        p.holders.start()
+        log("[garm] TOP HOLDERS FROM BALANCES (GRAD_HOLDERS=bal): top10 / top1 for the gate = 20 largest token accounts "
+            "by owner, curve excluded (history figures kept as top10_hist / top1_hist) | reads from <= %.1f SOL left, "
+            "every %.0f s within %.1f SOL, every %.0f s above (max %d per curve) | trusted if <= %.0f s old, else "
+            "'top10 unknown (balances ...)' + retry next push | capped / budget curves not read | ~2 credits per read" % (
+                p.holders.start_sol, p.holders.refresh_s, p.holders.near_sol, p.holders.far_s, p.holders.max_checks,
+                p.holders_max_age_s))
+    elif p.holders is not None:
         p.holders.start()
         log("[garm] HOLDER CHECK (capped curves): %s | top-20 token accounts by owner (curve excluded) -> top10 / "
             "top1, holder RTS from each holder's token-account history (<= %d pages of 100, stops at bought+sold) | "
