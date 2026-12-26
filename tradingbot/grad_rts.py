@@ -442,7 +442,11 @@ class Tracker:
         # and then hit the cap with no rts. Now: txs the cap really pays for, and a full estimate before loading.
         per_page = 10 * -(-self.limit // 100)
         allow = max(1, (self.max_credits * self.limit) // per_page) if self.max_credits else 0
-        d, n, tok = [], 0, None
+        # 12-26 (Jerome: 85% capped since the restart vs 26% before, all at 240-270 credits = the count): the count
+        # now keeps only NEW signatures with no error (a page token that repeats a page, or a status filter the
+        # plan ignores, can no longer inflate it), stops when a page adds nothing new, and logs raw / dup / failed
+        # so the 'too busy' line shows what was counted. The estimate uses this attempt's count calls only.
+        d, n, tok, seen, raw, dup, bad, cc = [], 0, None, set(), 0, 0, 0, 0
         while True:
             o = {"transactionDetails": "signatures", "limit": 1000 if allow else 1, "filters": {"status": "succeeded"}}
             if tok:
@@ -450,27 +454,41 @@ class Tracker:
             r = self.gtfa(h.curve, o) or {}
             page = r.get("data") or []
             h.credits += 10
+            cc += 10
             if not d:
                 d = page[:1]
-            n += len(page)
+            new = 0
+            for x in page:
+                raw += 1
+                sig = x.get("signature") if isinstance(x, dict) else x
+                if isinstance(x, dict) and x.get("err") is not None:
+                    bad += 1
+                    continue
+                if sig in seen:
+                    dup += 1
+                    continue
+                seen.add(sig)
+                new += 1
+            n += new
             tok = r.get("paginationToken")
+            h.count_info = {"raw": raw, "dup": dup, "failed": bad, "pages": cc // 10}
             if allow and n > allow:
                 with self.lock:
                     h.state = "capped"
-                self.log("[grts] %s too busy: > %d txs (cap %d credits), history not loaded" % (
-                    h.curve[:8], allow, self.max_credits))
+                self.log("[grts] %s too busy: > %d txs (cap %d credits), history not loaded | count raw %d dup %d "
+                         "failed %d pages %d" % (h.curve[:8], allow, self.max_credits, raw, dup, bad, cc // 10))
                 self.save(h)
                 return
-            if not allow or not page or not tok:
+            if not allow or not page or not tok or (raw > len(page) and new == 0):
                 break
         h.txs = n if allow else None
         if allow:
-            est = h.credits + (-(-n // self.limit) + self.nchunks) * per_page + 10
+            est = cc + (-(-n // self.limit) + self.nchunks) * per_page + 10
             if est > self.max_credits:
                 with self.lock:
                     h.state = "capped"
-                self.log("[grts] %s too busy: %d txs, est %d credits > cap %d, history not loaded" % (
-                    h.curve[:8], n, est, self.max_credits))
+                self.log("[grts] %s too busy: %d txs, est %d credits > cap %d, history not loaded | count raw %d dup %d "
+                         "failed %d" % (h.curve[:8], n, est, self.max_credits, raw, dup, bad))
                 self.save(h)
                 return
         now = self.call("getSlot", [{"commitment": "processed"}])

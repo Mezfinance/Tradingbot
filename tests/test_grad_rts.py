@@ -347,3 +347,27 @@ def test_plain_error_keeps_short_retries(tmp_path):
     except RuntimeError:
         pass
     assert waits == [1.0, 2.0, 4.0] and t.err_kinds["rpc_-32000"] == grts.MAX_RETRIES
+
+
+def test_count_ignores_repeated_pages_and_failed_sigs(tmp_path):
+    """12-26: a page token that serves the same page again, or failed signatures, must not inflate the count."""
+    txs = _history()
+
+    class Repeat(FakeRPC):
+        def post(self, url, payload):
+            o = payload["params"][1] if len(payload["params"]) > 1 else {}
+            if o.get("transactionDetails") == "signatures":
+                self.calls.append("sigs")
+                page = [{"slot": t["slot"], "signature": t["transaction"]["signatures"][0], "err": None} for t in self.txs]
+                page.append({"slot": 999, "signature": "bad", "err": {"InstructionError": [0, "x"]}})
+                return {"result": {"data": page, "paginationToken": "again"}}
+            return super().post(url, payload)
+
+    rpc = Repeat(txs, now=1000)
+    t = _tracker(tmp_path, rpc, chunks=1, limit=1, max_credits=200)   # allow = 200 x 1 / 10 = 20 txs
+    t.watch(CURVE, 1.0)
+    _drain(t)
+    h = t.h[CURVE]
+    assert h.txs == 10 and h.state == "ready"
+    assert h.count_info == {"raw": 22, "dup": 10, "failed": 2, "pages": 2}
+    assert rpc.calls.count("sigs") == 2
