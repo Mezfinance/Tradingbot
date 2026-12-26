@@ -165,6 +165,11 @@ RIDE_SL_PCT = 20.0
 # value falls TRAIL % below the highest value seen in earlier reads of the hold; armed only once that peak is above
 # buy cost (as in gradfilter.exit_rule). 0 = off.
 RIDE_TRAIL_PCT = 0.0
+# 12-26 Jerome ('only turned on once we'll be in profit from it ... aim to turn it on at +40%'): with GRAD_TRAIL_ARM_PCT
+# set (> 0) the trail (ride AND crew) arms only once a read's value reaches that % over buy cost (the % prices the whole
+# bag sold into the pool, impact + pool fee, vs wallet SOL out); trail 25 armed at +40% -> earliest trail level +5%.
+# Until then only SL and the hold apply. 0 = old rule (armed once the peak is above cost).
+TRAIL_ARM_PCT = 0.0
 RIDE_SL_DELAY_S = 0.0   # 12-19 Jerome (gradfilter sldelay D 2 s): SL checked only from this many s into the hold
 RIDE_TP_POLL_S = 0.15
 # 12-26 (Jerome, hold 900 s + dashboard Close): during the hold, read our bag every RIDE_BAG_CHECK_S; two zero reads
@@ -843,6 +848,11 @@ def gc_pool_virtual_quote(raw):
     return int.from_bytes(raw[245:261], "little", signed=True)
 
 
+def trail_armed(peak_pct, arm_pct=0.0):
+    """12-26 Jerome: trail armed once the peak (% over cost) reaches arm_pct (> 0); 0 = old rule (peak above cost)."""
+    return peak_pct >= arm_pct if arm_pct and arm_pct > 0 else peak_pct > 0
+
+
 def tp_value(tokens, base, quote, vq, fee_bps, cost_lam):
     """12-18 ride TP: (bag value in lamports sold into base / quote + boost at fee_bps, % vs cost_lam). Pure."""
     if not tokens or not base or quote is None:
@@ -981,6 +991,7 @@ class Arm(gp.GradProbe):
         self.ride_tp_pct, self.ride_tp_poll_s = RIDE_TP_PCT, RIDE_TP_POLL_S
         self.ride_sl_pct = RIDE_SL_PCT
         self.ride_trail_pct = RIDE_TRAIL_PCT
+        self.trail_arm_pct = TRAIL_ARM_PCT
         self.ride_bag_check_s = RIDE_BAG_CHECK_S
         self.ride_blind_s = RIDE_BLIND_S
         self.staked_resend_gap_s = 0.0
@@ -3405,6 +3416,12 @@ class Arm(gp.GradProbe):
                 rec["pool_read_lag"], self.crew_max_lag)
         return None
 
+    def _trail_arm_txt(self, tr):
+        a = getattr(self, "trail_arm_pct", 0.0) or 0.0
+        if a <= 0:
+            return "armed above cost"
+        return "armed at +%g%% over cost, earliest trail exit %+.1f%%" % (a, ((1 + a / 100.0) * (1 - tr / 100.0) - 1) * 100)
+
     def crew_exit(self):
         return {"tp": self.crew_tp_pct, "sl": self.crew_sl_pct, "trail": self.crew_trail_pct,
                 "sl_delay": self.crew_sl_delay_s, "poll": getattr(self, "crew_poll_s", CREW_POLL_S)}
@@ -3957,7 +3974,8 @@ class Arm(gp.GradProbe):
         if ex:           # 12-21 crew tester: its own exit (Jerome: 120 s, SL 15, trail 15)
             tp, sl, tr, sl_delay = ex["tp"], ex["sl"], ex["trail"], ex["sl_delay"]
         poll = (ex or {}).get("poll") or self.ride_tp_poll_s
-        out = {"tp_pct": tp, "sl_pct": sl, "trail_pct": tr, "sl_delay_s": sl_delay, "cost_sol": round(cost_lam / 1e9, 6), "hit": False, "reads": 0,
+        out = {"tp_pct": tp, "sl_pct": sl, "trail_pct": tr, "sl_delay_s": sl_delay,
+               "trail_arm_pct": getattr(self, "trail_arm_pct", 0.0), "cost_sol": round(cost_lam / 1e9, 6), "hit": False, "reads": 0,
                "errors": 0, "best_pct": None, "worst_pct": None, "last_pct": None, "poll_s": poll,
                "path": [], "gap_s": [], "rpc_ms": [], "lag_slots": []}
         prev = None
@@ -4002,7 +4020,10 @@ class Arm(gp.GradProbe):
                             out["path"] = out["path"][::2]
                             stride *= 2
                     nread += 1
-                    trail_hit = bool(tr > 0 and peak is not None and peak > 0
+                    armed = peak is not None and trail_armed(peak, getattr(self, "trail_arm_pct", 0.0))
+                    if tr > 0 and armed and out.get("trail_armed_s") is None:
+                        out.update(trail_armed_s=round(el, 3), trail_armed_peak=round(peak, 2))
+                    trail_hit = bool(tr > 0 and armed
                                      and (1 + pct / 100.0) <= (1 + peak / 100.0) * (1 - tr / 100.0))
                     peak = pct if peak is None else max(peak, pct)
                     if out["best_pct"] is None or pct > out["best_pct"]:
@@ -4249,6 +4270,7 @@ class Arm(gp.GradProbe):
         p.ride_tp_poll_s = _env("GRAD_RIDE_TP_POLL_S", RIDE_TP_POLL_S, float)
         p.ride_sl_pct = _env("GRAD_RIDE_SL_PCT", RIDE_SL_PCT, float)
         p.ride_trail_pct = _env("GRAD_RIDE_TRAIL_PCT", RIDE_TRAIL_PCT, float)
+        p.trail_arm_pct = _env("GRAD_TRAIL_ARM_PCT", TRAIL_ARM_PCT, float)
         p.ride_sl_delay_s = _env("GRAD_RIDE_SL_DELAY_S", RIDE_SL_DELAY_S, float)
         p.ride_bag_check_s = _env("GRAD_RIDE_BAG_CHECK_S", RIDE_BAG_CHECK_S, float)
         p.ride_blind_s = _env("GRAD_RIDE_BLIND_S", RIDE_BLIND_S, float)
@@ -4413,7 +4435,7 @@ class Arm(gp.GradProbe):
                     ("-%.0f%% vs buy cost%s" % (p.ride_sl_pct, (" from +%gs into the hold" % p.ride_sl_delay_s)
                                                 if p.ride_sl_delay_s > 0 else ""))
                     if p.ride_sl_pct > 0 and p.ride_hold_s > 0 else "off",
-                    ("%.0f%% off the peak (armed above cost)" % p.ride_trail_pct)
+                    ("%.0f%% off the peak (%s)" % (p.ride_trail_pct, Arm._trail_arm_txt(p, p.ride_trail_pct)))
                     if p.ride_trail_pct > 0 and p.ride_hold_s > 0 else "off",
                     p.ride_tp_poll_s, p.ride_min_sol))
         if p.rts is not None:
@@ -4446,7 +4468,8 @@ class Arm(gp.GradProbe):
                     " | SHRED FIRE: no pool read, min_out fails on a pool buy >= big ahead" if p.crew_shred_fire else "",
                     p.crew_max_trades, p.crew_max_loss_sol, p.crew_slip_bps, p.crew_hold_s,
                     ("%.0f%% from +%gs" % (p.crew_sl_pct, p.crew_sl_delay_s)) if p.crew_sl_pct > 0 else "off",
-                    ("%.0f%%" % p.crew_trail_pct) if p.crew_trail_pct > 0 else "off",
+                    ("%.0f%% (%s)" % (p.crew_trail_pct, Arm._trail_arm_txt(p, p.crew_trail_pct)))
+                    if p.crew_trail_pct > 0 else "off",
                     ("+%.0f%%" % p.crew_tp_pct) if p.crew_tp_pct > 0 else "off", "on" if p.crew_paper else "off",
                     ("%.3f SOL" % p._ride_full_need()) if (p.crew_ride_reserve and "ride" in p.modes and p.ride_fire) else "(off)"))
         if "ride" in p.modes and p.fire and not p.ride_fire:

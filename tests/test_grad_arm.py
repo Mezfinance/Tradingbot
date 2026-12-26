@@ -1106,8 +1106,10 @@ def test_rts_history_starts_only_near_completion(tmp_path, monkeypatch):
     assert len(seen) == 1 and seen[0] <= 3.0
 
 
-def _ride_trail_run(tmp_path, monkeypatch, quotes):
+def _ride_trail_run(tmp_path, monkeypatch, quotes, tmin=None):
     p, http, routes, mint, bal = _ride_armed(tmp_path, monkeypatch)
+    if tmin is not None:
+        p.trail_arm_pct = tmin
     assert ga.RIDE_TRAIL_PCT == 0
     p.ride_hold_s, p.ride_tp_pct, p.ride_sl_pct, p.ride_trail_pct, p.ride_tp_poll_s = 30.0, 0.0, 15.0, 10.0, 0.0
     p._ride_cost = lambda bal0, acct, flow0=None: 1_000_000_000
@@ -2528,3 +2530,19 @@ def test_count_buys_sums_token_drops():
     for rt in (500e12, 490e12, 495e12, 480e12):
         ga.Arm._count_buys(p, "C", {"real_token": int(rt)})
     assert p.cum_buy["C"] == 25e6
+
+
+def test_trail_armed_at_set_peak():
+    """12-26 Jerome: trail arms at +40% over cost; 0 = old rule (above cost)."""
+    assert not ga.trail_armed(39.9, 40.0) and ga.trail_armed(40.0, 40.0)
+    assert ga.trail_armed(0.5, 0.0) and not ga.trail_armed(0.0, 0.0)
+
+
+def test_ride_trail_arm_pct(tmp_path, monkeypatch):
+    """Same path: arm 0 trails off the peak; an arm the peak never reaches leaves SL / hold to decide."""
+    q = [26 * 10 ** 8, 40 * 10 ** 8, 38 * 10 ** 8, 33 * 10 ** 8, 33 * 10 ** 8]
+    t = _ride_trail_run(tmp_path, monkeypatch, q, tmin=0.0)
+    assert t["exit"] == "trail" and t["tp"]["trail_armed_peak"] is not None
+    (tmp_path / "b").mkdir()
+    t2 = _ride_trail_run(tmp_path / "b", monkeypatch, q, tmin=t["tp"]["best_pct"] + 1)
+    assert t2["exit"] != "trail" and t2["tp"].get("trail_armed_s") is None

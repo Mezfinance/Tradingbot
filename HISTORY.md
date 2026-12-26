@@ -5,6 +5,11 @@ Full dated status history of this repo, moved verbatim out of CLAUDE.md on 2026-
 
 
 
+
+## 2026-12-26 ~08:45 UTC: grad sniper trail arms at +40%
+
+Jerome: 'I want the trail to only be turned on once we'll be in profit from it' then 'Let's aim to turn it on at +40%'. Code check: `_ride_tp_watch` (shared by the ride and the bundle trader) armed the trail once the peak read was above cost (peak > 0), so a +3% peak with a 25% trail could exit near -23%. grad_arm md5 f6983b11: `GRAD_TRAIL_ARM_PCT` (default 0 = old rule) arms the trail only once a read reaches that % over buy cost (the % already prices the whole bag sold into the pool with impact and pool fee vs wallet SOL out); with trail 25 at +40% the earliest trail exit is ~+5% (before the one-read fill lag). Applies to ride and crew (live and paper). Rows: tp.trail_arm_pct, trail_armed_s, trail_armed_peak. Start lines: 'TRAIL 25% off the peak (armed at +40% over cost, earliest trail exit +5.0%)'. Tests: test_trail_armed_at_set_peak, test_ride_trail_arm_pct. Not in the gradfilter study (exit_rule arms above cost). Install = copy grad_arm + env-preserving restart with GRAD_TRAIL_ARM_PCT=40 (Jerome).
+
 ## 2026-12-26 ~06:25 UTC Grad sniper: faster top-holder reads
 
 NISEAI (8BcjdPrJ, completed 06:00:02 UTC) skipped 'top10 unknown (balances loading)': its first balance read was still running when it reached the buy range (reads started at cap + 3 = 7 SOL). grad_arm md5 15d3b86c / grad_rts md5 d4a072ac:
