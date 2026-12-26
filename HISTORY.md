@@ -5,6 +5,10 @@ Full dated status history of this repo, moved verbatim out of CLAUDE.md on 2026-
 
 
 
+## 2026-12-26 ~04:50 UTC Grad sniper: 'history capped' jump after the 03:14 restart
+
+Jerome's count (rts_state of the last garm row per coin): before (3 days) 163 coins, 26% capped; after the restart 13 coins, 85% capped; capped coins stop at 240-270 credits in both, i.e. the signatures pre-count passing 25,000 txs (cap 3,000 credits / 30 per 250-tx page), or the full-load estimate just over 3,000. Checked: the pre-count code is unchanged from e123d8af (ba442d9d only changed call() retries); a retry resends the same token and a page is added only after it returns; the backup key honours `status: succeeded` (1,000 sigs, 0 failed on the latest capped coin). Not explained by code. grad_rts md5 384395ad: the count keeps a set of signatures, skips repeats and any with err, stops when a page adds nothing new, estimate uses this attempt's count calls; the 'too busy' line prints raw / dup / failed / pages. Test test_count_ignores_repeated_pages_and_failed_sigs.
+
 ## 2026-12-26 ~03:10 UTC Grad sniper: rate limits on the Helius free plan
 
 Jerome (after the backup key switch): "if we're being rate limited we need to fix that"; "I'm not turning anything on until it's working correctly"; free plan, "no deep cuts"; keep the curve list; bundle paper test off; blind sell "I don't need that".
