@@ -5,6 +5,16 @@ Full dated status history of this repo, moved verbatim out of CLAUDE.md on 2026-
 
 
 
+## 2026-12-26 ~06:00 UTC Grad sniper: bundle trader live with the ride settings
+
+Jerome (05:43 / 05:46 UTC): "turn the bundle trader back on", "run the bundle trader live with the same settings as the ride trader. 0.5 sol trades, 25% SL, 25% trail, 900s backstop". Coordinator reading: also the ride's entry limits (rts 0.35, top10 0.30 / top1 0.10 from balances, SL from +2 s), caps 10 trades / 1 SOL kept.
+
+Code check (grad_arm dd38ba61): crew SL / trail / TP / SL delay / hold existed (crew_exit -> _ride_tp_watch); late-landing guard existed (12-23: buy resends stop once the shred slot passes migration + GRAD_CREW_MAX_LAG_SLOTS 2, a later landing is sold at once, exit late_fill; older-pool refusal); own lock (crew_busy) and ride wallet reserve; crew P&L from its own txs (ledger); trade_open() / grad-trade-open.json include crew; crew trade reads on the gate's hi lane. MISSING: top1 gate, balance holders (crew used history top10 only), dashboard Close (crew watch had no bag reads), bag rescue after an error.
+
+grad_arm md5 ac14c17f: GRAD_CREW_MAX_TOP1; under GRAD_HOLDERS=bal crew top10 / top1 = newest balance read that finished before the migration shred reached us (a later read can see the new pool's token vault, ~20.7% of supply, as a holder: only ever a missed trade), <= GRAD_CREW_HOLD_AGE_S 45 s (balance reads start at cap + 3 SOL left, refresh 5 s within cap + 1, 30 s above); no usable read = skip 'top10 unknown (balances: ...)' unless GRAD_CREW_HIST_FALLBACK=1; history figures kept as top10_hist / top1_hist. Crew hold passes tok_acct: two zero bag reads = closed_outside, outside sale booked in the crew ledger, no second sell. Crew trade error -> _rescue_bag (pool sell retried up to 900 s) + rescue sells booked. GRAD_CREW_POLL_S 0.5 = crew SL / trail poll (ride stays 0.15 s). Start line 'CREW GATES'. Tests: 3 new; grad_arm / grad_rts / grad_probe / creation_probe 145 passed.
+
+Known: a bundled migration often takes a curve from > 7 SOL left to complete in one slot, so no balance read exists and the trade is skipped (fewer trades than the backtest's history gate); fallback is one setting. Two open trades share the 6/s gate (ride ~4-5 reads/s + crew ~1.7/s + bag reads ~1/s): the ride poll may stretch a little (unmeasured; pollcheck gap_s shows it). Crew 1 SOL own loss cap; the global GRAD_MAX_LOSS_SOL counts both.
+
 ## 2026-12-26 ~05:40 UTC Grad sniper: RPC errors never kill the process
 
 Jerome installed GRAD_HOLDERS=bal (grad_arm 2bd85523 / grad_rts 2575b03c) and the sniper died at start: an unhandled HTTP 429 in creation_probe.refresh_nonce (called from GradProbe.start; also after every complete-mode trade, there inside a try). The backup key is the 10 RPC/s free plan, shared by grad_arm (gate 6/s), gradlive (3/s) and the truehold fetch (1/s). The restart also showed the start sweep ran outside the gate (23 pages in 1.5 s, then 429, scan cut after 23 of ~3,500).
