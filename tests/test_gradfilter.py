@@ -656,3 +656,23 @@ def test_curve_trades_every_wallet():
     t["meta"]["preTokenBalances"].append(tb("W4", MINT, 1e7))
     legs = {l[0]: l for l in gf.curve_trades(t, CURVE, MINT)}
     assert legs["W1"][2] > 0 and legs["W4"][2] < 0 and legs["W4"][1] < 0
+
+
+def test_rtscheap(tmp_path, capsys):
+    rng = random.Random(79)
+    d = tmp_path / "gf"
+    d.mkdir()
+    pools = [synth_pool(i, rng, i % 2 == 0) for i in range(200)]
+    with open(d / "pools.jsonl", "w") as fh:
+        for p in pools:
+            fh.write(json.dumps(p) + "\n")
+    c = gf.cheap_at(pools[0], 3.0, 5)
+    assert c["n_h"] == 5 and 0 <= c["rts_h"] <= 1 and c["top10_h"] <= c["top10"] + 1e-12
+    assert abs(gf.cheap_at(pools[0], 3.0, 40)["top10_h"] - c["top10"]) < 1e-12
+    assert abs(gf._spearman([1, 2, 3, 4], [10, 20, 30, 40]) - 1) < 1e-9
+    gf.main(["rtscheap", "--dir", str(d), "--caps", "3", "--hold", "120", "--sl", "30", "--sl-delay", "2",
+             "--rts", "0.35", "--max-top10", "1", "--max-top1", "1", "--busy-trades", "20"])
+    out = capsys.readouterr().out
+    for k in ("RTS CHEAP vs FULL", "== CAP 3.0", "(1) busy bands", "(2) gap", "spearman", "differ in 0 / 0",
+              "(3) rts only", "best agreement", "(4) full gates", "FULL gate pass", "cheap only", "no backtest coin has"):
+        assert k in out, k

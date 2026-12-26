@@ -3758,9 +3758,230 @@ def cmd_rival(a) -> None:
                     "%.2f" % f["top10"] if f.get("top10") is not None else "n/a", f["rival_pre_n"], f["creator_prev"], f["wait_s"]))
 
 
+def cheap_at(p: dict, cap: float, n_hold: int = 20):
+    """12-26 Jerome (11 of the last 13 live coins skipped 'history capped', > 25,000 txs): 'just do the RTS for the
+    same wallets' = a cheap gate from the N largest holders only. At the backtest's buy moment (same cut as features):
+    full rts (wallets that bought AND sold / every wallet that traded), holder-only rts (of the n_hold largest net
+    holders, the share that also sold on the curve; every positive holder bought), top1 / top10 from all holders and
+    from the n_hold list (identical by construction: top10 needs only the 10 largest). None if not reachable or the
+    history did not reach the curve's start."""
+    tr = p.get("trades") or []
+    if not tr or not p.get("reached_start"):
+        return None
+    cut = next((i for i, r in enumerate(tr) if REAL_END - real_sol_from_ata(r[5]) <= cap), None)
+    if cut is None:
+        return None
+    reach = REAL_END - real_sol_from_ata(tr[cut][5]) > 0.005
+    pre = tr[:cut + 1] if reach else tr[:cut]
+    if not pre:
+        return None
+    hold, bought, sold = {}, set(), set()
+    for r in pre:
+        hold[r[2]] = hold.get(r[2], 0.0) + r[4]
+        (bought if r[3] > 0 else sold).add(r[2])
+    wallets = {r[2] for r in pre}
+    rts = len(bought & sold) / max(len(wallets), 1)
+    top = sorted(((v, w) for w, v in hold.items() if v > 1.0), reverse=True)
+    topn = top[:n_hold]
+    rts_h = sum(1 for _v, w in topn if w in bought and w in sold) / len(topn) if topn else None
+    pos = [v for v, _w in top]
+    posn = [v for v, _w in topn]
+    return {"rts": rts, "rts_h": rts_h, "n_h": len(topn), "holders": len(top),
+            "top1": pos[0] / SUPPLY if pos else 0.0, "top10": sum(pos[:10]) / SUPPLY,
+            "top1_h": posn[0] / SUPPLY if posn else 0.0, "top10_h": sum(posn[:10]) / SUPPLY,
+            "n_pre": len(pre), "n_life": len(tr)}
+
+
+def _spearman(x, y):
+    def rk(v):
+        o = sorted(range(len(v)), key=lambda i: v[i])
+        r = [0.0] * len(v)
+        i = 0
+        while i < len(o):
+            j = i
+            while j + 1 < len(o) and v[o[j + 1]] == v[o[i]]:
+                j += 1
+            for k in range(i, j + 1):
+                r[o[k]] = (i + j) / 2.0
+            i = j + 1
+        return r
+    if len(x) < 3:
+        return float("nan")
+    rx, ry = rk(x), rk(y)
+    mx, my = statistics.mean(rx), statistics.mean(ry)
+    num = sum((a - mx) * (b - my) for a, b in zip(rx, ry))
+    den = (sum((a - mx) ** 2 for a in rx) * sum((b - my) ** 2 for b in ry)) ** 0.5
+    return num / den if den else float("nan")
+
+
+def cmd_rtscheap(a) -> None:
+    """12-26 Jerome: 'just do the RTS for the same wallets' + 'run the two versions side by side against the backtest
+    data and see how far off each other they are'. Per cap (live 3): FULL gate = rts (every wallet) <= --rts, top10 <
+    --max-top10, top1 <= --max-top1; CHEAP gate = holder-only rts (--holder-n largest holders) <= L, top10 / top1 from
+    those holders. Blocks: (1) busy bands (curve trades before the buy; live 'history capped' = > 25,000 txs); (2) gap
+    rts_h - rts per band, rank agreement; (3) rts-only pass / skip agreement for every L, best L; (4) full gates on the
+    ride candidate set (no-big, reachable entry, live exit) at L = --rts and the best L: both / full only / cheap only /
+    neither with ride results, all and busy; (5) every disagreeing trade. Saved pools.jsonl only, no fetch."""
+    raw = [p for p in latest_rows(read_jsonl(os.path.join(a.dir, "pools.jsonl"))).values() if p.get("trades")]
+    raw.sort(key=lambda p: p["mig_bt"])
+    if not raw:
+        print("no pools")
+        return
+    flist = lambda s: [float(x) for x in s.split(",") if x.strip()]
+    mid_bt = raw[len(raw) // 2]["mig_bt"]
+    days = max((raw[-1]["mig_bt"] - raw[0]["mig_bt"]) / 86400, 1e-9)
+    n_full = sum(1 for p in raw if p.get("reached_start"))
+    print("RTS CHEAP vs FULL (saved backtest rows, no fetch). %d pools with trades over %.1f d, %d with full history "
+          "(only those can give a full rts). Holder-only rts = of the %d largest net curve holders at the buy, the share "
+          "that also SOLD on the curve. FULL gate: rts <= %.2f, top10 < %.2f, top1 <= %.2f. Live exit for results: hold "
+          "%d s, SL %s from +%g s, trail %s, TP %s, fill at the %s read." % (
+              len(raw), days, n_full, a.holder_n, a.rts, a.max_top10, a.max_top1, a.hold, a.sl or "off", a.sl_delay,
+              a.trail or "off", a.tp or "off", "NEXT" if a.fill == "next" else "tripping"))
+    print("  CAVEAT: holders here come from curve trades (one trader per tx, transfers unseen). Live reads token "
+          "accounts, which see transfer holders and the extra buyers of multi-buyer txs; those are invisible here, so "
+          "this measures the WALLET-SUBSET effect only, not the token-account vs trade-ledger effect.")
+    bands = [(0, 2000), (2000, 5000), (5000, 10000), (10000, 25000), (25000, 10 ** 12)]
+    blab = lambda lo, hi: ("%dk-%dk" % (lo // 1000, hi // 1000)) if hi < 10 ** 12 else ">%dk" % (lo // 1000)
+    q = lambda v, f_: v[min(len(v) - 1, int(f_ * len(v)))]
+    Ls = [round(0.025 * k, 3) for k in range(0, 41)]
+
+    def net(S, path):
+        i, kind = _exit_walk(path, S, a.hold, a.sl, a.trail, a.sl_delay, a.tp)
+        if i is None:
+            return None
+        v = path[i][1]
+        if a.fill == "next" and kind != "hold" and i + 1 < len(path):
+            v = path[i + 1][1]
+        return v - S - a.fixed, kind
+
+    for cap in flist(a.caps):
+        rows = []
+        for p in raw:
+            c = cheap_at(p, cap, a.holder_n)
+            if c is None or c["rts_h"] is None:
+                continue
+            c["p"] = p
+            c["h"] = int(p["mig_bt"] >= mid_bt)
+            rows.append(c)
+        print("\n== CAP %.1f SOL: %d pools with full history and a buy moment" % (cap, len(rows)))
+        if not rows:
+            continue
+        busy = lambda c: c["n_pre"] >= a.busy_trades
+        print("  (1) busy bands, curve trades before the buy (whole-life trades in brackets). Live skips 'history "
+              "capped' above 25,000 txs; one trade ~ one successful tx here, failed txs are not saved, so live tx counts "
+              "run higher:")
+        for lo, hi in bands:
+            nb = sum(1 for c in rows if lo <= c["n_pre"] < hi)
+            nl = sum(1 for c in rows if lo <= c["n_life"] < hi)
+            print("     %-9s %5d pools  (%5d by whole life)" % (blab(lo, hi), nb, nl))
+        n25 = sum(1 for c in rows if c["n_pre"] >= 25000)
+        if not n25:
+            print("     NOTE: no backtest coin has > 25,000 trades before the buy; the busiest band below (>= %d) stands "
+                  "in for the capped coins (max here %d trades)." % (a.busy_trades, max(c["n_pre"] for c in rows)))
+        print("  (2) gap = holder-only rts - full rts: median, p10 / p90, mean |gap|, rank agreement (Spearman):")
+
+        def gap_line(cc, label):
+            if len(cc) < 2:
+                return "     %-12s n %4d" % (label, len(cc))
+            g = sorted(c["rts_h"] - c["rts"] for c in cc)
+            rf = sorted(c["rts"] for c in cc)
+            rh = sorted(c["rts_h"] for c in cc)
+            return ("     %-12s n %4d  full med %.3f  holder med %.3f  gap med %+.3f  p10 %+.3f  p90 %+.3f  mean|gap| %.3f"
+                    "  spearman %.2f" % (label, len(cc), statistics.median(rf), statistics.median(rh), statistics.median(g),
+                                         q(g, 0.1), q(g, 0.9), statistics.mean(abs(x) for x in g),
+                                         _spearman([c["rts"] for c in cc], [c["rts_h"] for c in cc])))
+        print(gap_line(rows, "all"))
+        for lo, hi in bands:
+            print(gap_line([c for c in rows if lo <= c["n_pre"] < hi], blab(lo, hi)))
+        print(gap_line([c for c in rows if busy(c)], "busy>=%d" % a.busy_trades))
+        d10 = sum(1 for c in rows if abs(c["top10_h"] - c["top10"]) > 1e-9)
+        d1 = sum(1 for c in rows if abs(c["top1_h"] - c["top1"]) > 1e-9)
+        print("     top10 / top1 from the %d holders vs all holders: differ in %d / %d pools (0 expected: same ledger, "
+              "top10 needs only the 10 largest)." % (a.holder_n, d10, d1))
+
+        def agree_table(cc, label):
+            fp = [c["rts"] <= a.rts for c in cc]
+            best = None
+            out = []
+            for L in Ls:
+                hp = [c["rts_h"] <= L for c in cc]
+                ag = sum(1 for x, y in zip(fp, hp) if x == y) / len(cc)
+                fo = sum(1 for x, y in zip(fp, hp) if x and not y)
+                co = sum(1 for x, y in zip(fp, hp) if y and not x)
+                out.append((L, sum(hp), ag, fo, co))
+                if best is None or ag > best[2] + 1e-12:
+                    best = out[-1]
+            cnt = min(out, key=lambda r: (abs(r[1] - sum(fp)), -r[2]))
+            print("  (3) rts only, %s (n %d): full rts <= %.2f passes %d. Holder-only rts <= L:" % (label, len(cc), a.rts, sum(fp)))
+            for L, n, ag, fo, co in out:
+                if L > a.l_max + 1e-9:
+                    break
+                mk = " <- best agreement" if (L, n) == best[:2] else ""
+                mk += " <- same pass count" if (L, n) == cnt[:2] else ""
+                print("     L %.3f  pass %4d  agree %5.1f%%  full-only %4d  holder-only %4d%s" % (L, n, 100 * ag, fo, co, mk))
+            return best[0], cnt[0]
+        bestL, cntL = agree_table(rows, "all pools")
+        bb = [c for c in rows if busy(c)]
+        if len(bb) >= 5:
+            agree_table(bb, "busy >= %d trades" % a.busy_trades)
+
+        cands = []
+        for c in rows:
+            p = c["p"]
+            if not (p.get("marks") or {}).get(str(a.hold)):
+                continue
+            w = window_rows(p, cap, a)
+            if w is None or w[1][1]["big_c"] >= a.big_sol:
+                continue
+            S = w[1][0]
+            path = ride_path(p, S, a.fee_bps)
+            if not path:
+                continue
+            o = net(S, path)
+            if o is None:
+                continue
+            c["S"], c["net"], c["kind"] = S, o[0], o[1]
+            cands.append(c)
+        tops_ok = lambda c, t10, t1: c[t10] < a.max_top10 and c[t1] <= a.max_top1
+
+        def grp_line(cc, label):
+            if not cc:
+                return "     %-24s n   0" % label
+            x = [c["net"] / c["S"] * 100 for c in cc]
+            h = [[c for c in cc if c["h"] == k] for k in (0, 1)]
+            return ("     %-24s n %3d  mean %+6.1f%%  med %+6.1f%%  win %3.0f%%  SOL %+7.3f  h1 SOL %+.3f | h2 SOL %+.3f" % (
+                label, len(cc), statistics.mean(x), statistics.median(x), 100 * sum(1 for v in x if v > 0) / len(cc),
+                sum(c["net"] for c in cc), sum(c["net"] for c in h[0]), sum(c["net"] for c in h[1])))
+        print("  (4) full gates on the ride candidate set (no-big, reachable entry, %d candidates):" % len(cands))
+        for L in sorted({a.rts, bestL, cntL}):
+            for lab, cc in (("all", cands), ("busy", [c for c in cands if busy(c)])):
+                fullp = [c for c in cc if c["rts"] <= a.rts and tops_ok(c, "top10", "top1")]
+                chp = [c for c in cc if c["rts_h"] <= L and tops_ok(c, "top10_h", "top1_h")]
+                fs, cs = {id(c) for c in fullp}, {id(c) for c in chp}
+                print("   holder-only L %.3f, %s (n %d): agree on %d of %d" % (
+                    L, lab, len(cc), sum(1 for c in cc if (id(c) in fs) == (id(c) in cs)), len(cc)))
+                print(grp_line(fullp, "FULL gate pass"))
+                print(grp_line(chp, "CHEAP gate pass"))
+                print(grp_line([c for c in cc if id(c) in fs and id(c) in cs], "both pass"))
+                print(grp_line([c for c in cc if id(c) in fs and id(c) not in cs], "full only (cheap skips)"))
+                print(grp_line([c for c in cc if id(c) in cs and id(c) not in fs], "cheap only (full skips)"))
+        if a.cheap_dump:
+            L = bestL
+            print("  (5) disagreeing candidates at L %.3f: date, mint, trades before buy, full rts, holder rts, top10, "
+                  "top1, net %%, exit, who passes" % L)
+            for c in sorted(cands, key=lambda c: c["p"]["mig_bt"]):
+                f_ = c["rts"] <= a.rts and tops_ok(c, "top10", "top1")
+                h_ = c["rts_h"] <= L and tops_ok(c, "top10_h", "top1_h")
+                if f_ != h_:
+                    print("     %s %-10s tr %6d  rts %.3f  h%d %.3f  top10 %.3f  top1 %.3f  %+6.1f%% %-5s %s" % (
+                        time.strftime("%m-%d %H:%M", time.gmtime(c["p"]["mig_bt"])), (c["p"].get("mint") or "")[:10],
+                        c["n_pre"], c["rts"], a.holder_n, c["rts_h"], c["top10"], c["top1"], c["net"] / c["S"] * 100,
+                        c["kind"], "FULL only" if f_ else "CHEAP only"))
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("cmd", choices=("events", "fetch", "report", "windows", "sizing", "exits", "slgap", "drawdown", "names", "copycat", "rugsign", "completer", "speed", "trails", "filters", "rtssweep", "clusters", "reach", "retune", "bundled", "rival", "top1", "cover"))
+    ap.add_argument("cmd", choices=("events", "fetch", "report", "windows", "sizing", "exits", "slgap", "drawdown", "names", "copycat", "rugsign", "completer", "speed", "trails", "filters", "rtssweep", "clusters", "reach", "retune", "bundled", "rival", "top1", "cover", "rtscheap"))
     ap.add_argument("--dir", default="gradfilter")
     ap.add_argument("--days", type=float, default=10.0)
     ap.add_argument("--authority", help="pump withdraw authority (default: read from pump Global byte 113)")
@@ -3868,11 +4089,16 @@ def main(argv=None):
     ap.add_argument("--shuffles-t1", type=int, default=1000, help="top1: shuffled-top1 control runs")
     ap.add_argument("--top1-dump", type=int, default=25, help="top1: list the base set's N highest top1 trades (0 = off)")
     ap.add_argument("--rival-dump", type=int, default=1, help="rival: list every ride trade with its group (0 = off)")
+    ap.add_argument("--holder-n", type=int, default=20, help="rtscheap: holder-only rts from this many largest holders")
+    ap.add_argument("--max-top1", type=float, default=0.10, help="rtscheap: gate skips top1 > this")
+    ap.add_argument("--busy-trades", type=int, default=10000, help="rtscheap: busy = at least this many curve trades before the buy")
+    ap.add_argument("--l-max", type=float, default=0.6, help="rtscheap: highest holder-only L printed")
+    ap.add_argument("--cheap-dump", type=int, default=1, help="rtscheap: list disagreeing trades (0 = off)")
     a = ap.parse_args(argv)
     {"events": cmd_events, "fetch": cmd_fetch, "report": cmd_report, "windows": cmd_windows, "sizing": cmd_sizing,
      "exits": cmd_exits, "slgap": cmd_slgap, "drawdown": cmd_drawdown, "names": cmd_names, "copycat": cmd_copycat,
      "rugsign": cmd_rugsign, "completer": cmd_completer, "speed": cmd_speed, "trails": cmd_trails,
-     "filters": cmd_filters, "rtssweep": cmd_rtssweep, "clusters": cmd_clusters, "reach": cmd_reach, "retune": cmd_retune, "bundled": cmd_bundled, "rival": cmd_rival, "top1": cmd_top1, "cover": cmd_cover}[a.cmd](a)
+     "filters": cmd_filters, "rtssweep": cmd_rtssweep, "clusters": cmd_clusters, "reach": cmd_reach, "retune": cmd_retune, "bundled": cmd_bundled, "rival": cmd_rival, "top1": cmd_top1, "cover": cmd_cover, "rtscheap": cmd_rtscheap}[a.cmd](a)
 
 
 if __name__ == "__main__":
