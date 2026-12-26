@@ -5,6 +5,21 @@ Full dated status history of this repo, moved verbatim out of CLAUDE.md on 2026-
 
 
 
+## 2026-12-26 ~05:40 UTC Grad sniper: RPC errors never kill the process
+
+Jerome installed GRAD_HOLDERS=bal (grad_arm 2bd85523 / grad_rts 2575b03c) and the sniper died at start: an unhandled HTTP 429 in creation_probe.refresh_nonce (called from GradProbe.start; also after every complete-mode trade, there inside a try). The backup key is the 10 RPC/s free plan, shared by grad_arm (gate 6/s), gradlive (3/s) and the truehold fetch (1/s). The restart also showed the start sweep ran outside the gate (23 pages in 1.5 s, then 429, scan cut after 23 of ~3,500).
+
+grad_arm md5 dd38ba61:
+- `rpc_transient(e)`: HttpStatusError 429 / 5xx (matched by class name: tests and the box can load creation_probe twice), OSError / HTTPException / timeout, RuntimeError with 429 / rate limit text (Helius -32429).
+- `Arm.rpc` retries those: while `booting` (until from_env_arm ends) 12 tries, waits 0.5, 1, 2 .. 30 s (~3 min); after start 3 tries (0.25, 0.5 s), then raises into the caller's existing error path (hold watch, wallet watch, prep and the main loop all catch). Each try takes the RateGate. Counts in `rpc_retries`.
+- `post_retry`: background POST through the gate (lo lane), backoff 1..30 s, 6 tries; `sweep_once` pages use it, paced at GRAD_SWEEP_RPS 1.
+- `_rescue_bag`: any exception in `_trade_ride` (armed) now tries to sell the bag before freeing the lock: balance 0 = done; curve open = curve sell; complete with a pool = pool sell; complete without a pool = wait; every step caught; up to GRAD_RIDE_RESCUE_S 900; rows rescue {ok, tries, s, last} / rescue_sells; log RIDE RESCUE / BAG LEFT. Then `_settle_trade`.
+- Crew trades (off) unchanged.
+
+Sweep cost: getProgramAccountsV2 ~10 credits a call per Helius' table (from memory, not checked against our bill), ~3,500 pages = ~35k credits a full scan, about one day of the 1M-a-month free plan per restart, and on 12-19 the full scan found 54 curves in the window, mostly junk. Advised GRAD_SWEEP=0 on the free plan.
+
+Tests: test_rpc_retries_transient_errors_boot_and_run, test_sweep_page_retried_and_paced, test_ride_trade_error_rescues_bag; grad_arm + grad_rts + grad_probe + creation_probe 142 passed.
+
 ## 2026-12-26 ~05:20 UTC Grad sniper: backtest redo with real top holders (truehold.py)
 
 Jerome: 'fix the live version so it counts top holders properly', then 'redo the backtest with the correct top holder counts and see if it changes the backtest results'. The sniper thread builds the live side (top10 / top1 from real balances by owner, curve out; RTS stays the old count). Nothing saved gives correct counts: pools.jsonl rows are one trader per tx (gap 1) and have no transfers (gap 2); `cover` only measures how much of gap 1 is missing, not who holds it. `research/gradfilter/truehold.py` (md5 33402423) refetches only the ride candidates at cap 4 (rts <= 0.35, no-big, reachable, any old top10 / top1): the MINT's history to the entry slot (fixes gap 1, and gap 2 for transfers listing the mint), then verify reads on the top 20 holders + at-risk accounts (fixes plain transfers touching those accounts). `--all-legs` fetch is superseded by this (it fixes gap 1 only). Probe first (5 coins, cap 3000 credits); main key is out of credits, backup is the live sniper's. Results pending.

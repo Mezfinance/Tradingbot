@@ -271,6 +271,29 @@ class RateGate:
             waited += d
 
 
+# 12-26 (sniper died at start on one HTTP 429 in refresh_nonce): which RPC failures are worth a retry
+RPC_RETRY_STATUS = (429, 500, 502, 503, 504)
+RPC_TRIES = 3                  # while running: 3 tries (waits 0.25 + 0.5 s), then the caller's own error path
+RPC_BOOT_TRIES = 12            # at start: waits double from 0.5 s up to 30 s (~3 min in all) before giving up
+SWEEP_RPS = 1.0                # 12-26: start sweep pace (was unpaced: 23 pages in 1.5 s, then a 429)
+RESCUE_S = 900.0               # 12-26: a ride trade that errors with a bag held keeps trying to sell it this long
+
+
+def rpc_transient(e):
+    """True for an RPC error a retry can fix: HTTP 429 / 5xx, a dropped or timed-out connection, a JSON-RPC
+    'rate limited' error (Helius -32429)."""
+    import http.client as _hc
+    if type(e).__name__ == "HttpStatusError":       # by name: tests / box can load creation_probe twice
+        st = getattr(e, "status", None)
+        return st in RPC_RETRY_STATUS or (isinstance(st, int) and st >= 500)
+    if isinstance(e, (OSError, _hc.HTTPException, TimeoutError)):
+        return True
+    if isinstance(e, RuntimeError):
+        t = str(e).lower()
+        return "429" in t or "rate limit" in t or "too many requests" in t
+    return False
+
+
 def rpc_lo(fn):
     """Decorator: RPC calls made inside fn (in that thread) take the background lane of the RateGate."""
     def w(*a, **kw):
@@ -854,12 +877,49 @@ class Arm(gp.GradProbe):
     """GradProbe's wallet / nonce / routes / sell, driven by curve pushes instead of the shred stream."""
 
     gate = None          # 12-26 RateGate (GRAD_RPC_RPS > 0), set in from_env_arm
+    booting = True       # 12-26: long RPC retries until from_env_arm has finished starting up
+    rpc_retries = None   # 12-26: transient RPC errors retried, by kind (shown in the minute line)
 
     def rpc(self, method, params, timeout_ok=True):
-        g = self.gate
-        if g is not None:
-            g.take(hi=not getattr(_LOCAL, "lo", False))
-        return super().rpc(method, params, timeout_ok)
+        """Gated RPC read. 12-26: a 429 / 5xx / dropped connection is retried with backoff (long at start, short
+        while running) instead of raising straight away; Jerome's sniper died at start on one 429."""
+        tries = RPC_BOOT_TRIES if self.booting else RPC_TRIES
+        wait = 0.5 if self.booting else 0.25
+        for i in range(tries):
+            g = self.gate
+            if g is not None:
+                g.take(hi=not getattr(_LOCAL, "lo", False))
+            try:
+                return super().rpc(method, params, timeout_ok)
+            except Exception as e:      # noqa: BLE001
+                if i == tries - 1 or not rpc_transient(e):
+                    raise
+                if self.rpc_retries is None:
+                    self.rpc_retries = Counter()
+                self.rpc_retries[getattr(e, "status", None) or type(e).__name__] += 1
+                if self.booting:
+                    self.log("[garm] start: %s failed (%s), retry in %.1f s" % (method, repr(e)[:80], wait))
+                self.sleep(wait)
+                wait = min(wait * 2, 30.0)
+
+    def post_retry(self, url, payload, tries=6, lo=True):
+        """12-26: background POST (sweep) through the RateGate's background lane, transient errors retried with
+        backoff 1, 2, 4 .. 30 s. Raises after the last try."""
+        wait = 1.0
+        for i in range(tries):
+            if self.gate is not None:
+                self.gate.take(hi=not lo)
+            try:
+                r = self.http.post(url, payload)
+                err = r.get("error") if isinstance(r, dict) else None
+                if err and rpc_transient(RuntimeError(str(err))):
+                    raise RuntimeError("rpc error %s" % (err,))
+                return r
+            except Exception as e:      # noqa: BLE001
+                if i == tries - 1 or not rpc_transient(e):
+                    raise
+                self.sleep(wait)
+                wait = min(wait * 2, 30.0)
 
     def trade_open(self):
         return self.busy.locked() or bool(self._crew_open())
@@ -1033,9 +1093,11 @@ class Arm(gp.GradProbe):
         index and returns few or no accounts per page until paginationKey is null, so every scan stopped at the cap
         (1,200 calls, 1 curve found). Now one scan to the end (GRAD_SWEEP_MAX_PAGES safety cap, default 20000);
         after a scan that reached the end, later sweeps ask changedSinceSlot = that scan's slot - 300 only."""
-        post = post or self.http.post
+        pace = 1.0 / self.sweep_rps if getattr(self, "sweep_rps", 0) and post is None else 0.0
+        post = post or self.post_retry      # 12-26: gated + retried (was self.http.post: unpaced, one 429 ended it)
         url = url or self.rpc_url
         t0 = self.clock()
+        t_last = None
         filt = [{"memcmp": {"offset": 0, "bytes": cp.b58encode(gcv.CURVE_DISC)}},
                 {"memcmp": {"offset": 30, "bytes": cp.b58encode(bytes([0, 0]))}},
                 {"memcmp": {"offset": 48, "bytes": cp.b58encode(bytes([0]))}}]
@@ -1049,6 +1111,9 @@ class Arm(gp.GradProbe):
             if pkey:
                 cfg["paginationKey"] = pkey
             calls += 1
+            if pace and t_last is not None:
+                self.sleep(max(0.0, pace - (self.clock() - t_last)))
+            t_last = self.clock()
             try:
                 r = post(url, {"jsonrpc": "2.0", "id": 1, "method": "getProgramAccountsV2", "params": [gc.PUMP, cfg]})
             except Exception as e:     # noqa: BLE001
@@ -2969,10 +3034,54 @@ class Arm(gp.GradProbe):
             threading.Thread(target=self._ride_after_trade, args=(info, rec), daemon=True).start()
         except Exception as e:      # noqa: BLE001
             rec["error"] = repr(e)[:300]
+            self.log("[garm] RIDE TRADE ERROR %s: %s" % ((info.get("mint") or "")[:8], rec["error"][:200]))
+            if self.fire:       # 12-26: never leave a bag because one read failed
+                try:
+                    self._rescue_bag(info, rec, cp.ata(self.b.me, info["prog"], info["mint"]))
+                except Exception as e2:  # noqa: BLE001
+                    rec["rescue_error"] = repr(e2)[:200]
+                try:
+                    self._settle_trade(rec, bal0, flow0)
+                except Exception as e2:  # noqa: BLE001
+                    rec["settle_error"] = repr(e2)[:200]
             self.write(rec)
         finally:
             self._bal_epoch += 1
             self.busy.release()
+
+    def _rescue_bag(self, info, rec, tok_acct):
+        """12-26: a ride trade raised (e.g. an RPC 429 left after retries) while we may hold its bag. Keep trying
+        to sell it for up to rescue_s: read the balance; 0 -> done; curve open -> sell on the curve; curve complete
+        and the pool exists -> sell on the pool; complete but no pool yet -> wait for the bot's migration. Every
+        step is caught, so the loop itself never raises. Holds the trade lock meanwhile (one trade at a time)."""
+        m8 = (info.get("mint") or "")[:8]
+        t0, n, last = self.clock(), 0, None
+        limit = getattr(self, "rescue_s", RESCUE_S)
+        while self.clock() - t0 < limit:
+            n += 1
+            try:
+                left = self._token_balance(tok_acct)
+                if not left:
+                    rec["rescue"] = {"ok": True, "tries": n, "s": round(self.clock() - t0, 1), "last": last}
+                    if n > 1:
+                        self.log("[garm] RIDE RESCUE %s: bag sold after %d tries" % (m8, n))
+                    return True
+                complete = bool(self.curve_seen(info["curve"]).get("complete"))
+                pool = (info.get("acc") or {}).get("pool")
+                if complete and (not pool or self.account(pool, "confirmed") is None):
+                    last = "curve complete, pool not created yet"
+                else:
+                    self.log("[garm] RIDE RESCUE %s: %s tokens held, selling on the %s (try %d)" % (
+                        m8, left, "pool" if complete else "curve", n))
+                    rec.setdefault("rescue_sells", []).append(self._ride_sell(info, tok_acct, on_curve=not complete))
+                    continue
+            except Exception as e:  # noqa: BLE001
+                last = repr(e)[:160]
+            self.sleep(2.0)
+        rec["rescue"] = {"ok": False, "tries": n, "s": round(self.clock() - t0, 1), "last": last}
+        self.log("[garm] RIDE RESCUE %s: BAG LEFT after %.0f s (%s): sell it with grad_arm.py sellbag" % (
+            m8, self.clock() - t0, last))
+        return False
 
     # -- crew tester (12-21) ----------------------------------------------------------------------------------
     def _crew_note_buy(self, slot, m):
@@ -4116,6 +4225,9 @@ class Arm(gp.GradProbe):
                     "fanout %d, prewarm %d windows); staked + Sender unchanged" % (
                         p._tpu.fanout - 1, p._tpu.fanout, p._tpu.prewarm))
         p.start()
+        p.booting = False           # 12-26: from here on RPC retries are short (the run carries on after them)
+        p.sweep_rps = _env("GRAD_SWEEP_RPS", SWEEP_RPS, float)
+        p.rescue_s = _env("GRAD_RIDE_RESCUE_S", RESCUE_S, float)
         if p.fire:
             p._lanes()                                    # 12-21: warm send lanes from the start
         log("[garm] SEND LANES: staked + %s in parallel, each on its own warm connection (staked getHealth every "

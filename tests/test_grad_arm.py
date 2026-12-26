@@ -2264,3 +2264,115 @@ def test_ride_balances_mode_replaces_top_holders(tmp_path, monkeypatch):
     hv["v"] = {"rts": None, "top10": None, "top1": None, "rts_state": "capped", "rts_chunks": "0/0"}
     rec = {}
     assert p.rts_gate(curve, rec).startswith("top10 unknown (history capped") and "hold_retry" not in rec
+
+
+def test_rpc_retries_transient_errors_boot_and_run(tmp_path, monkeypatch):
+    """12-26: Jerome's sniper died at start on one HTTP 429 (refresh_nonce). Transient errors now retry: long at
+    start, short while running; other errors raise at once."""
+    p, http, _r, _m = _arm(tmp_path, monkeypatch)
+    real = http.post
+    fails = {"n": 0}
+
+    def post(url, payload, headers=None):
+        if fails["n"] > 0:
+            fails["n"] -= 1
+            raise cp.HttpStatusError(429, b"Too Many Requests")
+        return real(url, payload, headers) if headers else real(url, payload)
+    p.http.post = post
+    waits = []
+    p.sleep = waits.append
+    p.booting = True
+    fails["n"] = 8                                  # boot: 12 tries -> survives 8 failures
+    p.balance()
+    assert len(waits) == 8 and waits[-1] == 30.0 and p.rpc_retries[429] == 8
+    p.booting = False
+    waits.clear()
+    fails["n"] = 2                                  # running: 3 tries -> survives 2
+    p.balance()
+    assert waits == [0.25, 0.5]
+    fails["n"] = 5                                  # running: gives up after 3 tries, raises
+    try:
+        p.balance()
+        assert False
+    except cp.HttpStatusError:
+        pass
+
+    def bad(url, payload, headers=None):
+        raise cp.HttpStatusError(400, b"bad request")
+    p.http.post = bad
+    waits.clear()
+    try:
+        p.balance()
+        assert False
+    except cp.HttpStatusError:
+        assert waits == []                          # not transient: no retry
+    assert ga.rpc_transient(RuntimeError("getBalance: {'code': -32429, 'message': 'rate limited'}"))
+    assert ga.rpc_transient(ConnectionResetError()) and not ga.rpc_transient(ValueError("x"))
+
+
+def test_sweep_page_retried_and_paced(tmp_path, monkeypatch):
+    """12-26: the start sweep ran unpaced (23 pages in 1.5 s), one 429 ended it. Pages now go through post_retry
+    (gate lo + backoff) at GRAD_SWEEP_RPS."""
+    p, http, _r, _m = _arm(tmp_path, monkeypatch)
+    p.booting = False
+    p.sweep_max, p.sweep_max_pages, p.sweep_rps = 100, 100, 2.0
+    seq = [cp.HttpStatusError(429, b"x"),
+           {"result": {"context": {"slot": 9}, "value": {"accounts": [], "paginationKey": "k"}}},
+           {"error": {"code": -32429, "message": "rate limited"}},
+           {"result": {"context": {"slot": 9}, "value": {"accounts": [], "paginationKey": None}}}]
+
+    def post(url, payload, headers=None):
+        r = seq.pop(0)
+        if isinstance(r, Exception):
+            raise r
+        return r
+    p.http.post = post
+    waits = []
+    p.sleep = waits.append
+    r = p.sweep_once(24)
+    assert r["calls"] == 2 and r["errors"] == 0 and r["reached_end"] and not seq
+    assert 1.0 in waits                             # backoff after the 429
+
+
+def test_ride_trade_error_rescues_bag(tmp_path, monkeypatch):
+    """12-26: an exception inside a ride trade must not leave the bag: _rescue_bag sells on the curve while it is
+    open, waits while complete without a pool, sells on the pool once it exists; never raises."""
+    p, http, _r, _m = _arm(tmp_path, monkeypatch, fire=True, confirm="1")
+    bal = {"t": 500, "complete": False, "pool": None, "sells": []}
+    p._token_balance = lambda acct: bal["t"]
+    p.curve_seen = lambda c: {"complete": bal["complete"]}
+    p.account = lambda addr, c="processed": bal["pool"]
+
+    def sell(info, tok, on_curve=False, **kw):
+        bal["sells"].append(on_curve)
+        if len(bal["sells"]) == 1:
+            raise RuntimeError("HTTP 429")          # first sell errors -> retried
+        bal["t"] = 0
+        return {"ok": True}
+    p._ride_sell = sell
+    t = {"now": 0.0}
+    p.clock = lambda: t["now"]
+
+    def sl(s):
+        t["now"] += s
+    p.sleep = sl
+    rec = {}
+    info = {"mint": "M" * 32, "curve": "C", "acc": {"pool": "P"}}
+    assert p._rescue_bag(info, rec, "T") is True
+    assert bal["sells"] == [True, True] and rec["rescue"]["ok"]
+    # complete, no pool for a while -> waits, then sells on the pool
+    bal.update(t=500, complete=True, pool=None, sells=[None])
+    n = {"reads": 0}
+
+    def acct(addr, c="processed"):
+        n["reads"] += 1
+        return b"pool" if n["reads"] >= 3 else None
+    p.account = acct
+    rec = {}
+    assert p._rescue_bag(info, rec, "T") is True and bal["sells"][-1] is False
+    # never sellable -> gives up after rescue_s, no raise
+    bal.update(t=500, complete=True)
+    p.account = lambda addr, c="processed": None
+    p.rescue_s = 10.0
+    rec = {}
+    assert p._rescue_bag(info, rec, "T") is False and rec["rescue"]["ok"] is False
