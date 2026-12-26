@@ -5,6 +5,15 @@ Full dated status history of this repo, moved verbatim out of CLAUDE.md on 2026-
 
 
 
+## 2026-12-26 ~01:06 UTC Grad sniper: both-halves rule search, RESULT: nothing proven
+
+Jerome's riderules run (1796d60e), live trades 12-18 06:31 to 12-24 05:13 UTC: 50 held + 15 never held, halves split at 12-21 19:52, 11 held trades unpriceable before our own sell (so 39 held on short holds).
+- Plain holds incl. the open-curve losses, half 1 / half 2: 1 s +1.1 / +1.1%, 2 s +1.0 / +1.5% (+2.82 / +0.39 SOL, mean +1.2%, only +0.2% without the best trade), 3 s -0.2 / +1.7%, 5 s -6.0 / +0.8%, 60 s -12.7 / -1.2%, 120 s -9.5 / +2.3%, 300 s -16.3 / -8.6% (held only -18.9 / -8.6%, no stop). From 4 s up, no plain hold is positive in both halves.
+- Fill stress, 2 s: sell lands 1.5 s after the decision -0.2 / +1.8%, 2 pts worse fill -0.3 / +0.1%, 4 pts worse -1.6 / -1.2%.
+- Exit rules: 4,994 tried, 187 positive in both halves incl. open curves; luck finds at least one in 96% of tries and one as good as the best in 65%. Best = hold 90 s, TP 20, at 2 s sell unless > +10%: +2.5 / +2.1%. Picked on half 1 -> +2.1% on half 2; picked on half 2 -> -12.6% on half 1. Winners are almost all 1-3 s exits.
+- Entry cuts: 1,336 tried, 70 positive, luck as good 78%.
+- Read: nothing proven. Coordinator recommended leaving hold 300 / SL 30 and offered a 2 s hold at a 1 SOL cap for ~20 trades; Jerome hasn't chosen. No live change.
+
 ## 2026-12-26 ~01:20 UTC Grad sniper: any rule positive in both halves, live trades only
 
 Jerome after the first ridehold read: "is there any rule that would have made money in both halves?". First read (12-17..12-24, 47 held + 15 never held): with SL 30 every hold from 5 s to 300 s negative in at least one half; 300 s -9.1% mean on held trades.
