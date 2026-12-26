@@ -23,7 +23,10 @@ usage (box, /root/ls/prev2): riderules.py [--dir .] [--draws 400] [--top 20] [--
                                 change the outcome?): the same trades split by the corrected top10 < --gate 0.5
        riderules.py --filters [--hold 2]      free (12-26 Jerome: 'choose a hold time and then do a study for filters
                                 that work for that hold'): the short list FILTERS below, fixed before any result.
-                                Both print ALL SIZES, then only trades of --min-sol 0.5 or more (same date split)
+       riderules.py --all-holds               free (12-26 Jerome: 'do a filter test at every hold level then just choose a
+                                stop'): the same short list at every hold with no stop, one hold + filter picked where
+                                the neighbouring holds agree, then stops compared on that pick only
+                                All print ALL SIZES, then only trades of --min-sol 0.5 or more (same date split)
 """
 import argparse
 import json
@@ -439,6 +442,163 @@ def filter_study(book, a):
     return 0
 
 
+STOPS = (None, 15, 20, 30, 40)
+
+
+def scan_rules(feats, idx, n):
+    """[(label, kept index set)]: no filter first, then the fixed list with cuts taken from the trades in idx."""
+    out, seen = [("no filter", frozenset(range(n)))], set()
+    for f, sg, _ in FILTERS:
+        for c in filter_cuts(feats[f], idx):
+            k = frozenset(i for i in range(n) if passes(feats[f][i], sg, c))
+            if k not in seen:
+                seen.add(k)
+                out.append(("%s %s %.4g" % (f, sg, c), k))
+    return out
+
+
+def half_stats(col, kept, lo, hi, min_half):
+    """(mean, error) of the kept, priced trades with lo <= index < hi, None when too few."""
+    x = [col[i] for i in kept if lo <= i < hi and col[i] is not None]
+    return mse(x) if len(x) >= min_half else None
+
+
+def cell(col, kept, halves, min_half):
+    """Score of one hold / filter: the worst half's mean over its error (one half when picking on one half)."""
+    st_ = [half_stats(col, kept, lo, hi, min_half) for lo, hi in halves]
+    return None if None in st_ else min(m / e for m, e in st_)
+
+
+def search(cols, rules, halves, min_half):
+    """Whole search: every rule at every hold without a stop; a cell counts for no more than its worst neighbour hold.
+    Then the stops on the winner. cols[(hold, stop)] = net % per trade. (score, rule number, hold, stop) or None."""
+    best = None
+    for j, (_, kept) in enumerate(rules):
+        v = [cell(cols[h, None], kept, halves, min_half) for h in HOLDS]
+        for i, h in enumerate(HOLDS):
+            near = v[max(0, i - 1):i + 2]
+            if None not in near and (best is None or min(near) > best[0]):
+                best = (min(near), j, h)
+    if best is None:
+        return None
+    _, j, h = best
+    # like for like: a stop is scored on the trades that every stop can be priced on
+    same = frozenset(i for i in rules[j][1] if all(cols[h, x][i] is not None for x in STOPS))
+    sc = [(cell(cols[h, x], same, halves, min_half), k, x) for k, x in enumerate(STOPS)]
+    sc = [x for x in sc if x[0] is not None]
+    if not sc:
+        return best[0], j, h, None
+    top = max(sc, key=lambda x: (x[0], -x[1]))
+    return cell(cols[h, top[2]], rules[j][1], halves, min_half) or top[0], j, h, top[2]
+
+
+def all_holds(book, a):
+    n, H = book.n, ((0, book.half), (book.half, book.n))
+    cols, coarse, held_n = {}, {}, {}
+    for h in HOLDS:
+        for x in STOPS:
+            held, op, _, c = book.vectors((h, (x, 2) if x else None, None, None, None))
+            cols[h, x] = op
+            if x is None:
+                coarse[h], held_n[h] = c, sum(v is not None for v in held)
+    feats = {f: [t.r.get(f) if rh.num(t.r.get(f)) else None for t in book.tr] for f in {x[0] for x in FILTERS}}
+    feats["top10 corrected"] = [c[1] if c else None for c in corrected_all(book, a)[0]]
+    rules = scan_rules(feats, range(n), n)
+    sparse = {h: coarse[h] * 3 >= max(held_n[h], 1) for h in HOLDS}
+    m2 = {(j, h): [half_stats(cols[h, None], k, lo, hi, a.min_half) for lo, hi in H]
+          for j, (_, k) in enumerate(rules) for h in HOLDS}
+
+    print("\n== FILTERS AT EVERY HOLD, no stop: %d filters (short list fixed in advance) x %d holds; open-curve losses counted" % (
+        len(rules) - 1, len(HOLDS)))
+    print("   hold  priced  no filter: half1%  half2% | best filter at this hold: half1% (n)  half2% (n) | + both halves | prices")
+    for h in HOLDS:
+        z = m2[0, h]
+        ok = [(min(m / e for m, e in m2[j, h]), j) for j in range(1, len(rules)) if None not in m2[j, h]]
+        txt = "none with enough trades"
+        if ok:
+            j = max(ok)[1]
+            cnt = [sum(1 for i in rules[j][1] if lo <= i < hi and cols[h, None][i] is not None) for lo, hi in H]
+            txt = "%+6.1f (%2d)  %+6.1f (%2d)  %-26s" % (m2[j, h][0][0], cnt[0], m2[j, h][1][0], cnt[1], rules[j][0])
+        print("   %3ds   %3d/%-3d         %s   %s  | %s |     %2d/%-2d     | %s" % (
+            h, held_n[h] + sum(x is None for x in book.sim), n, "%+6.1f" % z[0][0] if z[0] else "     -",
+            "%+6.1f" % z[1][0] if z[1] else "     -", txt,
+            sum(1 for _, j in ok if all(m > 0 for m, _ in m2[j, h])), len(ok),
+            "SPARSE after our sell (%d of %d held)" % (coarse[h], held_n[h]) if sparse[h] else "ok"))
+    print("\n   map: + both halves positive, 1 / 2 only that half, - neither, . too few trades. Look for runs of +, not single ones.")
+    print("   %-28s%s" % ("hold s", "".join("%4d" % h for h in HOLDS)))
+    for j, (lab, _) in enumerate(rules):
+        row = ""
+        for h in HOLDS:
+            q = m2[j, h]
+            row += "%4s" % ("." if None in q else {(1, 1): "+", (1, 0): "1", (0, 1): "2", (0, 0): "-"}[
+                (int(q[0][0] > 0), int(q[1][0] > 0))])
+        print("   %-28s%s" % (lab, row))
+
+    got = search(cols, rules, H, a.min_half)
+    if not got:
+        print("   too few trades to pick anything")
+        return 0
+    sc, j, h, stop = got
+    kept = rules[j][1]
+    same = [i for i in sorted(kept) if all(cols[h, x][i] is not None for x in STOPS)]
+    print("\n   PICK (its neighbouring holds must agree): hold %ds, %s" % (h, "no filter" if j == 0 else "buy only if " + rules[j][0]))
+    print("   stops on that pick, from +2 s, on the %d of %d trades every stop can be priced on:" % (
+        len(same), sum(cols[h, None][i] is not None for i in kept)))
+    for x in STOPS:
+        v = [cols[h, x][i] for i in same]
+        q = [half_stats(cols[h, x], same, lo, hi, 1) for lo, hi in H]
+        if v:
+            hit = sum(1 for i in same if x and book.sim[i] and abs(cols[h, x][i] - cols[h, None][i]) > 1e-9)
+            print("      %-8s mean %+5.1f%%  ex-best %s  half1 %s  half2 %s  SOL %+.2f  changes %d trades%s" % (
+                "SL %d" % x if x else "no stop", st.mean(v), "%+5.1f%%" % st.mean(sorted(v)[:-1]) if len(v) > 1 else "-",
+                *("%+5.1f%%" % y[0] if y else "    -" for y in q), sum(book.cost[i] * cols[h, x][i] / 100 for i in same),
+                hit, "   <- best" if x == stop else ""))
+    if h <= 2:
+        print("      a stop that arms at +2 s cannot act on a hold this short")
+    elif sparse[h]:
+        print("      NOT RELIABLE: at %d s most prices after our own sell are a few points, stops between them are missed" % h)
+
+    # luck: the whole search (all holds, filters, the pick and its stop) on made-up books built from the same trades
+    rnd, keys, res = random.Random(13), list(cols), {}
+    for lab in ("holds", "zero"):
+        base = {}
+        for k in keys:
+            base[k] = list(cols[k])
+            if lab == "zero":
+                for lo, hi in H:
+                    y = [v for v in cols[k][lo:hi] if v is not None]
+                    m = st.mean(y) if y else 0.0
+                    base[k][lo:hi] = [None if v is None else v - m for v in cols[k][lo:hi]]
+        beat = 0
+        for _ in range(a.draws):
+            src = []
+            for lo, hi in H:
+                y = list(range(lo, hi))
+                if lab == "holds":
+                    rnd.shuffle(y)
+                else:
+                    y = [rnd.randrange(lo, hi) for _ in y]
+                src += y
+            g = search({k: [b[i] for i in src] for k, b in base.items()}, rules, H, a.min_half)
+            beat += bool(g) and g[0] >= sc
+        res[lab] = 100.0 * beat / a.draws
+    print("   LUCK over the whole search, %d tries: a sniper with NO edge at any hold finds a pick this good in %.0f%%; with the "
+          "holds as they are but useless filters, %.0f%% (under ~5%% = more than luck)" % (a.draws, res["zero"], res["holds"]))
+    for x, lab in ((0, "half 1"), (1, "half 2")):
+        ru = scan_rules(feats, range(*H[x]), n)
+        g = search(cols, ru, (H[x],), a.min_half)
+        if not g:
+            continue
+        _, j, h, stop = g
+        o = [i for i in range(*H[1 - x]) if cols[h, stop][i] is not None]
+        k = [i for i in o if i in ru[j][1]]
+        print("   everything picked on %s alone: hold %ds, %s, %s -> other half %s, every trade there at that hold %s" % (
+            lab, h, ru[j][0], "SL %d" % stop if stop else "no stop",
+            "%+.1f%% (n %d)" % (st.mean(cols[h, stop][i] for i in k), len(k)) if k else "keeps no trade",
+            "%+.1f%% (n %d)" % (st.mean(cols[h, stop][i] for i in o), len(o)) if o else "-"))
+    return 0
+
+
 def plain_table(book, a, hs):
     print(HEAD)
     for h in hs:
@@ -511,6 +671,7 @@ def main(argv=None):
     p.add_argument("--short", action="store_true")
     p.add_argument("--holders", action="store_true")
     p.add_argument("--filters", action="store_true")
+    p.add_argument("--all-holds", action="store_true")
     p.add_argument("--hold", type=int, default=2)
     p.add_argument("--min-sol", type=float, default=0.5, help="--filters / --holders: also show trades of this size or more")
     p.add_argument("--rts-dir", default=None)
@@ -541,13 +702,16 @@ def main(argv=None):
             len(got), a.see_slots, "; fetched vs our own reads at the same slot: n %d, median gap %.2f pts, worst %.1f" % (
                 len(d), st.median(d), max(d)) if d else "; no own reads to check them against"))
 
-    if a.holders or a.filters:
+    if a.holders or a.filters or a.all_holds:
         big = Book([t for t in held if t.cost >= a.min_sol], [t for t in nohold if t.cost >= a.min_sol], a.lag_used, cut,
                    book.tr[book.half].t)
         for bk, lab in ((book, "ALL SIZES"), (big, "ONLY TRADES OF %g SOL OR MORE" % a.min_sol)):
             print("\n######## %s: %d landed trades (%d in half 1, %d in half 2) ########" % (
                 lab, bk.n, bk.half, bk.n - bk.half))
             if bk.n < 3:
+                continue
+            if a.all_holds:
+                all_holds(bk, a)
                 continue
             plain_table(bk, a, HOLDS[:5])
             if a.filters:

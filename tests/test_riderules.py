@@ -171,3 +171,26 @@ def test_filters_call_noise_noise(tmp_path, capsys):
     rr.main(["--dir", str(tmp_path), "--filters", "--hold", "3", "--draws", "200", "--rts-dir", str(tmp_path)])
     out = capsys.readouterr().out
     assert "hold 3s" in out and int(re.search(r"scores this high in (\d+)%", out).group(1)) >= 5
+
+
+def test_all_holds_finds_a_planted_filter_hold_and_stop(tmp_path, capsys):
+    rnd, rows = random.Random(3), []
+    for i in range(1, 61):
+        good, crash = rnd.random() < 0.5, rnd.random() < 0.3
+        e = rnd.gauss(0, 2)
+        up = lambda x, e=e, c=crash: (-35 if x < 80 else -75) + e if c and x > 40 else min(x, 40) + e  # noqa: E731
+        rows += trade(i, up if good else (lambda x, e=e: -15 + e), 300)
+        rows[-2].update(rts=(0.1 if good else 0.3) + rnd.random() / 50, rem_sol=rnd.uniform(1, 3), top1=rnd.random() / 10)
+    write(tmp_path, rows)
+    assert rr.main(["--dir", str(tmp_path), "--all-holds", "--draws", "60", "--rts-dir", str(tmp_path)]) == 0
+    out = capsys.readouterr().out
+    assert "buy only if rts < " in out and out.count("######## ") == 2
+    m = re.search(r"NO edge at any hold finds a pick this good in (\d+)%; .* useless filters, (\d+)%", out)
+    assert int(m.group(1)) <= 3 and int(m.group(2)) <= 3
+
+
+def test_all_holds_calls_noise_luck(tmp_path, capsys):
+    filter_rows(tmp_path, False)
+    rr.main(["--dir", str(tmp_path), "--all-holds", "--draws", "60", "--rts-dir", str(tmp_path)])
+    out = capsys.readouterr().out
+    assert int(re.search(r"useless filters, (\d+)%", out).group(1)) >= 5

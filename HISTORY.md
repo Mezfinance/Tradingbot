@@ -5,6 +5,10 @@ Full dated status history of this repo, moved verbatim out of CLAUDE.md on 2026-
 
 
 
+## 2026-12-26 ~01:35 UTC Grad sniper: filters at every hold, then a stop
+
+Jerome: "then also do a filter test at every hold level then just choose a stop". `riderules.py --all-holds` (md5 47a4068c983ce773be8c95a0992997d0, free): the short fixed filter list at every hold 1-300 s with no stop (best filter per hold, + / 1 / 2 / - map over holds), one pick whose neighbouring holds agree (a cell counts for its worst neighbour), then SL off / 15 / 20 / 30 / 40 from +2 s on that pick only, like for like. Luck check redraws the WHOLE search (holds x filters x stop), with no edge at any hold and with useless filters; everything also picked on one half and scored on the other. Holds where a third or more of the held trades exit after our own sell are marked SPARSE (stops between points missed; the dense paid fetch ~21,000 credits is not approved). No-reads trades are unpriced between ~6.5 s and their own sell, so the 6-30 s rows hold fewer trades. All sizes, then >= 0.5 SOL. Results pending.
+
 ## 2026-12-26 ~01:20 UTC Grad sniper: 1-5 s holds on REAL prices (fetch done): about breakeven
 
 Jerome ran the fetch: all 50 held trades now priced at 1-5 s (22 from fetched pool states), + 15 open-curve losses. Fetched vs own reads at the same slot: constant ~1.05 pt offset (worst 1.3) = the known gap between our reads and real sells, so the pricing agrees. Plain hold incl. open curves, half 1 / half 2: 1 s -0.2 / +1.1%, 2 s -0.6 / +1.2% (mean +0.3%, -0.6% ex-best), 3 s -1.5 / +1.7%, 4 s -2.5 / +1.3%, 5 s -6.1 / +0.3%. 2 pts worse fill: 2 s -2.1 / -0.2%. Supersedes the ~01:06 'both halves positive at 1-2 s'.
