@@ -676,3 +676,63 @@ def test_rtscheap(tmp_path, capsys):
     for k in ("RTS CHEAP vs FULL", "== CAP 3.0", "(1) busy bands", "(2) gap", "spearman", "differ in 0 / 0",
               "(3) rts only", "best agreement", "(4) full gates", "FULL gate pass", "cheap only", "no backtest coin has"):
         assert k in out, k
+
+
+def _th_tx(slot, bals, mint, keys):
+    """bals: {acc: (owner, pre, post)} -> jsonParsed-like tx."""
+    pre, post = [], []
+    for acc, (o, a, b) in bals.items():
+        i = keys.index(acc)
+        pre.append({"accountIndex": i, "mint": mint, "owner": o, "uiTokenAmount": {"amount": str(int(a * 1e6)), "decimals": 6}})
+        post.append({"accountIndex": i, "mint": mint, "owner": o, "uiTokenAmount": {"amount": str(int(b * 1e6)), "decimals": 6}})
+    return {"slot": slot, "blockTime": slot, "meta": {"err": None, "preTokenBalances": pre, "postTokenBalances": post},
+            "transaction": {"message": {"accountKeys": keys}}}
+
+
+def test_truehold(tmp_path, capsys, monkeypatch):
+    import importlib
+    import sys as _sys
+    _sys.path.insert(0, os.path.dirname(os.path.abspath(gf.__file__)))
+    th = importlib.import_module("truehold")
+    rng = random.Random(81)
+    d = tmp_path / "gf"
+    d.mkdir()
+    pools = [synth_pool(i, rng, i % 2 == 0) for i in range(200)]
+    with open(d / "pools.jsonl", "w") as fh:
+        for p in pools:
+            fh.write(json.dumps(p) + "\n")
+    monkeypatch.setattr(_sys, "argv", ["truehold", "plan", "--src", str(d), "--cap", "3", "--rts", "1"])
+    th.main()
+    out = capsys.readouterr().out
+    assert "candidates" in out and "CREDIT ESTIMATE" in out
+    # desc walk: newest first; a multi-buyer tx credits both buyers; a missed transfer shows as a gap
+    mint, curve = "M", "C"
+    keys = ["ca", "a1", "a2", "a3"]
+    st = {"entry_slot": 100, "acc": {}, "n_tx": 0, "n_trade_tx": 0, "gaps": 0}
+    th.absorb(st, _th_tx(90, {"ca": (curve, 900, 800), "a1": ("w1", 60, 110)}, mint, keys), mint, curve)
+    th.absorb(st, _th_tx(50, {"ca": (curve, 1000, 900), "a1": ("w1", 0, 40), "a2": ("w2", 0, 60)}, mint, keys), mint, curve)
+    th.absorb(st, _th_tx(120, {"a3": ("w3", 0, 5)}, mint, keys), mint, curve)     # after the entry: ignored
+    h = dict(th.holders(st["acc"], curve))
+    assert h == {"w1": 110, "w2": 60} and st["n_trade_tx"] == 2
+    assert st["gaps"] == 1          # w1 had 60 before slot 90 but 40 after slot 50: a tx in between was missed
+    # report from a hand-written result file
+    cs = th.candidates(types_ns(src=str(d), cap=3.0, rts=1.0, fixed=0.004))
+    assert cs
+    out_dir = tmp_path / "th"
+    out_dir.mkdir()
+    for c in cs:
+        rec = {"credits": 50, "n_tx": 10, "n_trade_tx": 8, "gaps": 0, "verified": 3, "verify_changed": 0,
+               "curve_bal": c["curve_ata"], "curve_bal_saved": c["curve_ata"], "sold": 5e8, "tracked": 5e8,
+               "top10": min(1.0, (c["f"].get("top10") or 0) + 0.05), "top1": c["f"].get("top1") or 0}
+        (out_dir / (c["p"]["pool"] + ".json")).write_text(json.dumps(rec))
+    monkeypatch.setattr(_sys, "argv", ["truehold", "report", "--src", str(d), "--out", str(out_dir), "--cap", "3",
+                                       "--rts", "1"])
+    th.main()
+    out = capsys.readouterr().out
+    for k in ("OLD vs NEW per coin", "RESULTS hold120 SL30", "RESULTS hold900 SL25 trail25", "*live*", "OLD ", "NEW "):
+        assert k in out, k
+
+
+def types_ns(**kw):
+    import types
+    return types.SimpleNamespace(**kw)
