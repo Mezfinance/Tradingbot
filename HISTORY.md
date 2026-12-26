@@ -11,6 +11,14 @@ Jerome: "then also do a filter test at every hold level then just choose a stop"
 
 Fixed 2 s filter read (65 trades, run on 07c93e5d): 24 filters, best rts_trades >= 299 (+3.9 / +3.3% by half, 19 kept) and ms_queue < 0.4 (+3.4 / +2.7%); shuffled outcomes do as well in 26% of tries (35% on trades >= 0.5 SOL per the coordinator), picks on one half do not hold on the other. Corrected top10 no better than luck (30%) at 2 s and no help at 120 / 300 s (coordinator's read). >= 0.5 SOL trades at 2 s: +4.4 / +0.9% by half incl. open curves, +1.2% ex-best. ms_queue = milliseconds a WS push waits inside grad_arm before it is read (0.4 ms cut): cannot matter, dropped from the filter list.
 
+RESULT (Jerome's run 01:16 UTC, 65 landed live trades, open-curve losses counted): no hold + filter + stop beats luck.
+- All sizes: pick = hold 1 s, rts_trades >= 299, +3.8% mean (+2.6% ex-best) on 17 trades, +5.0 / +2.7% by half; a sniper with no edge finds one as good in 60% of tries, useless filters on the real holds in 34%.
+- >= 0.5 SOL (51 trades): hold 1 s, rts_trades >= 308, +4.8% on 15 trades; luck 37% / 55%.
+- Runs of both-halves-positive filters exist only at 1-4 s. At 5-60 s no filter is positive in both halves; from 90 s there are single cells (rts_trades >= 299 at 90-180 s, n 19), on SPARSE prices. No filter: 5 s -5.9 / +0.4%, 300 s -16.3 / -8.6%.
+- Stops: none changes a trade, the pick sells before a stop arms at +2 s.
+- Picked on one half, scored on the other: +8.6% (n 1) and -6.4% (n 19); >= 0.5 SOL +8.6% (n 1) and -8.5% (n 15).
+Coordinator recommended closing the ride (alternative: that one fixed rule on paper only). Jerome hasn't chosen; no live change, nothing more built.
+
 ## 2026-12-26 ~01:20 UTC Grad sniper: 1-5 s holds on REAL prices (fetch done): about breakeven
 
 Jerome ran the fetch: all 50 held trades now priced at 1-5 s (22 from fetched pool states), + 15 open-curve losses. Fetched vs own reads at the same slot: constant ~1.05 pt offset (worst 1.3) = the known gap between our reads and real sells, so the pricing agrees. Plain hold incl. open curves, half 1 / half 2: 1 s -0.2 / +1.1%, 2 s -0.6 / +1.2% (mean +0.3%, -0.6% ex-best), 3 s -1.5 / +1.7%, 4 s -2.5 / +1.3%, 5 s -6.1 / +0.3%. 2 pts worse fill: 2 s -2.1 / -0.2%. Supersedes the ~01:06 'both halves positive at 1-2 s'.
