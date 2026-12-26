@@ -553,6 +553,18 @@ def predict_after_buy(c, kind, a0, fee_bps=CURVE_FEE_BPS):
     return out
 
 
+def ride_mig_stale(m, after_slot=None, after_t=None):
+    """12-26: True when a shred migration was seen before our ride buy (a failed early attempt). Slots decide when
+    both are known (same slot = can be real, behind our buy); else the time it was seen vs when we fired."""
+    if not m:
+        return False
+    if after_slot and m.get("slot"):
+        return int(m["slot"]) < int(after_slot)
+    if after_t and m.get("t") is not None:
+        return float(m["t"]) < float(after_t)
+    return False
+
+
 def ride_ask(c, headroom_pct, slip_bps, fee_bps=CURVE_FEE_BPS):
     """12-20 Jerome (no-bag / curve-not-complete ride buys): (amount, max_sol_cost, headroom_tokens) for the ride's
     completing buy_v2. headroom = real_token x (1 + H%) priced on the same virtual reserves (constant product) + fee
@@ -1399,8 +1411,16 @@ class Arm(gp.GradProbe):
         curve = m["curve"]
         if m["k"] == "mig":
             if curve in self.cstate:
-                self.migs.setdefault(curve, {"t": t_q or t0, "slot": m.get("s"), "pos": m.get("n"), "payer": m.get("p"),
-                                             "ms": m.get("ms"), "by": "shred"})
+                # 12-26 (Ax5DHMF6: a failed migrate attempt at 22:16, curve still 3.485 SOL from complete at 22:20):
+                # shreds forward FAILED attempts too, and grad_watch forwards again once its 5-slot window closes, so
+                # a later message (the real migration) replaces an older one; _ride_wait ignores one seen before our
+                # buy landed.
+                old_m = self.migs.get(curve)
+                new_m = {"t": t_q or t0, "slot": m.get("s"), "pos": m.get("n"), "payer": m.get("p"),
+                         "ms": m.get("ms"), "by": "shred"}
+                if old_m is None or (new_m["slot"] or 0) > (old_m.get("slot") or 0) or (
+                        not new_m["slot"] and new_m["t"] > old_m["t"]):
+                    self.migs[curve] = new_m
                 sf = self.shred_fired.get(curve)
                 self.write({"kind": "garm_shred_mig", "curve": curve, "mint": m.get("mint"), "pool": m.get("pool"),
                             "slot": m.get("s"), "pos": m.get("n"), "ms": m.get("ms"), "payer": m.get("p"),
@@ -2366,14 +2386,24 @@ class Arm(gp.GradProbe):
         rem = rec.get("rem_sol_after") if rec.get("trigger") in ("shred", "touch") else rec.get("rem_sol")
         return int(rec.get("rt") or 0), float(rem or 0), "est"
 
-    def _ride_wait(self, info, t0, limit_s=None):
+    def _ride_wait(self, info, t0, limit_s=None, after_slot=None, after_t=None):
         """First sign of the migration: forwarded shred migration, else the pool account appearing (poll 0.25 s).
-        None after limit_s (default GRAD_RIDE_WATCH_S)."""
+        None after limit_s (default GRAD_RIDE_WATCH_S).
+        12-26 (Ax5DHMF6): a shred migration seen BEFORE our buy is a failed early attempt (a curve can't migrate before
+        it's complete, and our buy completes it), so it is ignored: slot below after_slot (our landing slot; the same
+        slot can be a real migration behind our buy), else, with no slots, seen before after_t (when we fired)."""
         pool, curve = info["acc"]["pool"], info["curve"]
         limit_s = self.ride_watch_s if limit_s is None else limit_s
         n = 0
+        stale_noted = False
         while self.clock() - t0 < limit_s:
             m = self.migs.get(curve)
+            if m and ride_mig_stale(m, after_slot, after_t):
+                if not stale_noted:
+                    stale_noted = True
+                    self.log("[garm] RIDE %s ignoring a migration seen before our buy (slot %s, our landing slot %s): "
+                             "failed early attempt" % ((info.get("mint") or "")[:8], m.get("slot"), after_slot))
+                m = None
             if m:
                 return dict(m, ms_after_trigger=round(1000 * (m["t"] - t0), 1))
             if n % 4 == 0:       # pool poll every ~1 s (RPC); shreds checked every 0.25 s
@@ -2401,7 +2431,7 @@ class Arm(gp.GradProbe):
                "tokens": tokens, "spent_sol": round(spent, 6), "bag_src": bag_src, "fee_sol": rec.get("fee_sol"),
                "watch_s": self.ride_watch_s}
         try:
-            seen = self._ride_wait(info, t0)
+            seen = self._ride_wait(info, t0, after_t=t0)
             out["migrated"] = bool(seen)
             if not seen:
                 out["exit"] = "no migration in watch window (bag frozen)"
@@ -4119,7 +4149,8 @@ class Arm(gp.GradProbe):
         """Curve complete (holders frozen): wait for a bot's migration and sell at once, else crank + sell ourselves."""
         self.log("[garm] RIDE ARMED %s bag %s tokens landed slot %s, waiting up to %.0f s for a bot migration" % (
             (info.get("mint") or "")[:8], rec.get("tokens"), rec.get("landed_slot"), self.ride_wait_s))
-        seen = self._ride_wait(info, t_land, self.ride_wait_s)
+        seen = self._ride_wait(info, t_land, self.ride_wait_s, after_slot=rec.get("landed_slot"),
+                               after_t=rec.get("t"))
         if seen:
             rec["mig_seen"] = {k: seen.get(k) for k in ("by", "slot", "pos", "ms", "payer")}
             rec["mig_seen"]["s_after_land"] = round(seen["t"] - t_land, 3)

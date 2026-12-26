@@ -2555,3 +2555,33 @@ def test_ride_trail_arm_pct(tmp_path, monkeypatch):
     (tmp_path / "b").mkdir()
     t2 = _ride_trail_run(tmp_path / "b", monkeypatch, q, tmin=t["tp"]["best_pct"] + 1)
     assert t2["exit"] != "trail" and t2["tp"].get("trail_armed_s") is None
+
+
+def test_ride_wait_ignores_migration_seen_before_our_buy(tmp_path, monkeypatch):
+    """12-26 Ax5DHMF6: a failed early migrate attempt in shreds must not count as the migration of a curve we buy
+    later; a later (real) shred migration replaces it."""
+    assert ga.ride_mig_stale({"slot": 9, "t": 5.0}, after_slot=10)
+    assert not ga.ride_mig_stale({"slot": 10, "t": 5.0}, after_slot=10)        # same slot: real, behind our buy
+    assert not ga.ride_mig_stale({"slot": 11, "t": 5.0}, after_slot=10)
+    assert ga.ride_mig_stale({"slot": None, "t": 4.0}, after_slot=10, after_t=5.0)
+    assert not ga.ride_mig_stale({"slot": None, "t": 6.0}, after_t=5.0)
+    assert not ga.ride_mig_stale(None, 10, 5.0)
+    logs = []
+    p, http, routes, mint = _arm_split(tmp_path, monkeypatch)
+    p.log = logs.append
+    curve = "C" * 44
+    p.cstate[curve] = {"real_token": 1}
+    p._on_shred({"k": "mig", "curve": curve, "s": 100, "n": 1, "p": "A", "ms": 3}, 1000.0)
+    assert p.migs[curve]["slot"] == 100
+    p._on_shred({"k": "mig", "curve": curve, "s": 90, "n": 1, "p": "A", "ms": 3}, 1001.0)   # older slot: kept 100
+    assert p.migs[curve]["slot"] == 100
+    p.account = lambda *a, **k: None                    # pool never appears
+    p.sleep = lambda s: None
+    t = {"now": 2000.0}
+    p.clock = lambda: t.__setitem__("now", t["now"] + 0.25) or t["now"]
+    info = {"curve": curve, "mint": mint, "acc": {"pool": "P" * 44}}
+    assert p._ride_wait(info, 2000.0, 5.0, after_slot=150, after_t=1999.0) is None
+    assert any("ignoring a migration seen before our buy" in x for x in logs)
+    p._on_shred({"k": "mig", "curve": curve, "s": 160, "n": 2, "p": "B", "ms": 4}, 2010.0)  # the real one
+    seen = p._ride_wait(info, 2000.0, 60.0, after_slot=150, after_t=1999.0)
+    assert seen and seen["slot"] == 160 and seen["by"] == "shred"

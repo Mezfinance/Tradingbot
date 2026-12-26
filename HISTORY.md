@@ -6,6 +6,12 @@ Full dated status history of this repo, moved verbatim out of CLAUDE.md on 2026-
 
 
 
+## 2026-12-26 ~23:15 UTC: grad sniper stale migration fix (coordinator, after rtslag1)
+
+- rtslag1 (Jerome, since 21:18 UTC): coins graded "history new" began loading 0-5 s before the gate (they jumped into the 20 SOL window late); 3NKgUcUa / 4M8yJogN / CvYSBrVV / A5SeTu4x were > 25,000 txs (capped anyway); GfAEdBi1 (12,596 txs) and Ab68YCHa (16,295, judged 17 s into a 45 s load) are the real late loads. Loads stalled at 0/6 chunks (GfAEdBi1, 4b9WugeB) stop by design once the curve completes and leaves the watch list. 429s cluster in minutes running ~2.5-3 history calls/s: GRAD_RTS_RPS stays 2 (inferred limit; Helius gives no per-second figure for getTransactionsForAddress).
+- Ax5DHMF6: shred migration row 22:16:01 but gated 22:20:57 with 3.485 SOL left = a failed early migrate attempt (shreds cannot tell). The gate was right. Risk found: `self.migs` kept the first attempt for the whole run (setdefault) and `_ride_wait` checks it first, so a ride buy on such a curve would have read "migrated" at once. grad_arm md5 9bf2b32d8c60ccffacf6e4e98775351d: newest shred migration per curve kept (higher slot replaces; grad_watch forwards a later attempt once its 5-slot window has closed), `_ride_wait(after_slot=landed_slot, after_t=fire time)` ignores one from before our buy (`ride_mig_stale`: slot < landing slot, same slot counts as real; else seen before we fired), dry `_ride_dry` passes after_t. Test test_ride_wait_ignores_migration_seen_before_our_buy.
+- Faster loads (asked, not built): stopping early cannot prove a pass (one unread tx can add a wallet); count and chunks in parallel would save ~5-8 s on 12-16k tx curves; the call rate bounds it (~2/s).
+
 ## 2026-12-26 ~23:00 UTC: grad sniper RTS grading check (Jerome: 'check to make sure the helius feed is grading things properly')
 
 Coordinator's read-only check after the 21:18 UTC restart (77 min): WS no drops; history 3,646 calls, 255 errors (148 RemoteDisconnected, 106 http_429, 1 BrokenPipe); 6 ride coins judged, 4 with history 'new 0/0' at ~3.5 SOL left (3 passed top10 / top1 and skipped 'rts unknown (history new)'); balance top10 matched an independent count on 3 of 6 (others had fallen since). Code findings:
