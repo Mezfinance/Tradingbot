@@ -95,3 +95,57 @@ def test_short_prints_only_the_short_holds(tmp_path, capsys):
     assert rr.main(["--dir", str(tmp_path), "--short"]) == 0
     out = capsys.readouterr().out
     assert "hold 5s" in out and "hold 6s" not in out and "== 2." not in out and out.count("   real ") == 14
+
+
+def test_holder_split(tmp_path, capsys):
+    import json
+    import top1check as tc
+    rows, d = [], tmp_path / "rts"
+    d.mkdir()
+    for i in range(1, 17):
+        r = trade(i, lambda x, i=i: 10 if i % 2 else -20, 120)
+        r[0].update(top10=0.4, rem_sol=3.0, rts_credits=100)
+        rows += r
+        if i == 16:                                            # no checkpoint: unknown
+            continue
+        miss = 0.0 if i % 2 else 0.2e9                          # even trades: 20% of supply has no owner
+        if i == 15:                                            # right on the edge between the two readings
+            miss = 0.1e9 + (tc.RT0 - tc.sold_at(3.0)) / 2
+        (d / ("C%d.json" % i)).write_text(json.dumps({"state": "ready", "pos": {"w": tc.RT0 - miss}}))
+    write(tmp_path, rows)
+    assert rr.main(["--dir", str(tmp_path), "--holders", "--rts-dir", str(d)]) == 0
+    out = capsys.readouterr().out
+    two = out.split("   hold 2s")[1].split("   hold 3s")[0]
+    assert re.search(r"gate keeps\s+n  7  mean\s+\+9\.8", two) and re.search(r"gate skips\s+n  7  mean\s+-20\.2", two)
+    assert re.search(r"borderline\s+n  1", two) and re.search(r"unknown\s+n  1", two)
+    assert "of the 8 skip / borderline trades: ~800 credits" in out
+
+
+def filter_rows(tmp_path, link):
+    rnd, rows = random.Random(2), []
+    for i in range(1, 49):
+        good = rnd.random() < 0.5
+        r = trade(i, lambda x, v=(12 if good else -15) + rnd.gauss(0, 3): v, 120)
+        r[0].update(rts=(0.1 if good == link or not link and rnd.random() < 0.5 else 0.3) + rnd.random() / 50,
+                    rem_sol=rnd.uniform(1, 3), holders=rnd.randint(20, 200), top1=rnd.random() / 10, top10=rnd.random() / 2)
+        if i == 5:
+            del r[0]["rts"]
+        rows += r
+    write(tmp_path, rows)
+
+
+def test_filters_find_a_planted_one(tmp_path, capsys):
+    filter_rows(tmp_path, True)
+    assert rr.main(["--dir", str(tmp_path), "--filters", "--draws", "200", "--rts-dir", str(tmp_path)]) == 0
+    out = capsys.readouterr().out
+    top = next(x for x in out.splitlines() if "<- both halves +" in x)
+    assert "rts < " in top
+    assert int(re.search(r"scores this high in (\d+)%", out).group(1)) <= 2
+    assert out.count("alone: rts <") == 2
+
+
+def test_filters_call_noise_noise(tmp_path, capsys):
+    filter_rows(tmp_path, False)
+    rr.main(["--dir", str(tmp_path), "--filters", "--hold", "3", "--draws", "200", "--rts-dir", str(tmp_path)])
+    out = capsys.readouterr().out
+    assert "hold 3s" in out and int(re.search(r"scores this high in (\d+)%", out).group(1)) >= 5

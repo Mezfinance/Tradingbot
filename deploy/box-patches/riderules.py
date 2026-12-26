@@ -19,6 +19,10 @@ points (stops between them are missed).
 
 usage (box, /root/ls/prev2): riderules.py [--dir .] [--draws 400] [--top 20] [--min-half 6]
        riderules.py --short      only the plain 1-5 s holds + every trade at those holds (after `ridehold.py early --go`)
+       riderules.py --holders [--rts-dir D]   free, needs top1check.py beside it (12-26 Jerome: would the real holder %
+                                change the outcome?): the same trades split by the corrected top10 < --gate 0.5
+       riderules.py --filters [--hold 2]      free (12-26 Jerome: 'choose a hold time and then do a study for filters
+                                that work for that hold'): the short list FILTERS below, fixed before any result
 """
 import argparse
 import json
@@ -298,6 +302,191 @@ def filter_rules(book):
     return out
 
 
+HOLDER_RULES = [(h, None, None, None, None) for h in (1, 2, 3, 4, 5)] + [(h, (30, 2), None, None, None) for h in (120, 300)]
+
+
+def corrected_top10(r, ck, tc):
+    """(low, high) for top10 at the trigger with the tokens our parser lost counted as ONE extra holder, or None.
+    The final checkpoint's wallets should own what the curve had sold: at the trigger (low) or at completion (high).
+    One extra holder is the worst case: if the lost tokens sit with many wallets the true top10 is lower."""
+    if not rh.num(r.get("top10")) or not ck or ck.get("state") != "ready" or not ck.get("pos"):
+        return None
+    have = sum(ck["pos"].values())
+    lo = max(tc.sold_at(r.get("rem_sol") or 0.0) - have, 0.0) / tc.SUPPLY
+    hi = max(tc.RT0 - have, 0.0) / tc.SUPPLY
+    return min(1.0, r["top10"] + min(lo, hi)), min(1.0, r["top10"] + hi)
+
+
+def corrected_all(book, a):
+    """[corrected_top10 per landed trade], checkpoint dir."""
+    import top1check as tc
+    d, out = tc.find_dir(a.rts_dir), []
+    for t in book.tr:
+        ck = None
+        try:
+            with open(os.path.join(d or "", "%s.json" % t.r.get("curve"))) as fh:
+                ck = json.load(fh)
+        except (OSError, ValueError):
+            pass
+        out.append(corrected_top10(t.r, ck, tc))
+    return out, d
+
+
+# One direction per figure, for the reason given, three cuts each. Fixed 12-26 before any 2 s filter result (the 3 s
+# entry cuts of the first run had been seen: ms_queue, holders and size showed there, but no better than luck).
+FILTERS = [("top10 corrected", "<", "fewer big holders who can dump"), ("top10", "<", "the same, as the sniper sees it"),
+           ("top1", "<", "no single whale"), ("rts", "<", "fewer wallets that already flip this coin"),
+           ("holders", ">=", "widely held"), ("rts_trades", ">=", "a busy curve"),
+           ("rem_sol", "<", "less left to buy: easier to complete, smaller bag to sell"),
+           ("rem_sol", ">=", "our own buy is a bigger share of the finish"),
+           ("ms_queue", "<", "we react faster: fewer curves left open")]
+
+
+def filter_cuts(xs, idx):
+    v = sorted(xs[i] for i in idx if xs[i] is not None)
+    return sorted({v[int(len(v) * q)] for q in (1 / 3, 1 / 2, 2 / 3)}) if len(v) >= 9 else []
+
+
+def passes(x, sign, c):
+    return x is not None and (x < c if sign == "<" else x >= c)
+
+
+def filter_study(book, a):
+    rule = (a.hold, None if a.hold <= 5 else (30, 2), None, None, None)
+    val, h = book.vectors(rule)[1], book.half
+    feats = {f: [t.r.get(f) if rh.num(t.r.get(f)) else None for t in book.tr] for f in {x[0] for x in FILTERS}}
+    corr, _ = corrected_all(book, a)
+    feats["top10 corrected"] = [c[1] if c else None for c in corr]
+    ok = [i for i in range(book.n) if val[i] is not None]
+    H = [[i for i in ok if i < h], [i for i in ok if i >= h]]
+    nh = {i for i in ok if book.sim[i] is None}
+    print("\n== FILTERS THAT WORK FOR: %s   (%d landed trades: %d held + %d curve not complete; %d more can't be priced)" % (
+        name(rule), len(ok), len(ok) - len(nh), len(nh), book.n - len(ok)))
+    print("   no filter: mean %+.1f%%, half 1 %+.1f%% (%d), half 2 %+.1f%% (%d), %+.2f SOL" % (
+        st.mean(val[i] for i in ok), st.mean(val[i] for i in H[0]), len(H[0]), st.mean(val[i] for i in H[1]), len(H[1]),
+        sum(book.cost[i] * val[i] / 100 for i in ok)))
+    print("   short list fixed in advance: %d figure / direction pairs x up to 3 cuts (at 1/3, 1/2, 2/3 of the trades)" % len(FILTERS))
+
+    def kept(f, sg, c, idx):
+        return [i for i in idx if passes(feats[f][i], sg, c)]
+
+    def rate(k1, k2, v):
+        if len(k1) < a.min_half or len(k2) < a.min_half:
+            return None
+        (m1, s1), (m2, s2) = mse([v[i] for i in k1]), mse([v[i] for i in k2])
+        return min(m1 / s1, m2 / s2), m1, m2
+    rules, thin, seen = [], 0, set()
+    for f, sg, why in FILTERS:
+        for c in filter_cuts(feats[f], ok):
+            k = [kept(f, sg, c, x) for x in H]
+            key = (tuple(k[0]), tuple(k[1]))
+            q = rate(k[0], k[1], val)
+            if q is None or key in seen:
+                thin += q is None
+                continue
+            seen.add(key)
+            rules.append((q, f, sg, c, k, why))
+    if not rules:
+        print("   every filter leaves a half with under %d trades" % a.min_half)
+        return 0
+    rules.sort(key=lambda r: -r[0][0])
+    print("   %d filters scored, %d left out (a half under %d trades). A trade without the figure is not kept and not counted as skipped."
+          % (len(rules), thin, a.min_half))
+    print("   score | kept: n  mean%  ex-best%   half1% (n)   half2% (n)     SOL  open-curve | skipped: n   mean%     SOL  open-curve | no figure | keep if")
+    for q, f, sg, c, k, why in rules:
+        kk = k[0] + k[1]
+        sk = [i for i in ok if feats[f][i] is not None and i not in kk]
+        x = [val[i] for i in kk]
+        print("   %+5.2f |      %3d  %+5.1f    %+5.1f    %+6.1f (%2d)  %+6.1f (%2d)  %+6.2f     %2d     |        %3d  %s  %+6.2f     %2d     |    %3d    | %s %s %.4g%s" % (
+            q[0], len(kk), st.mean(x), st.mean(sorted(x)[:-1]), q[1], len(k[0]), q[2], len(k[1]),
+            sum(book.cost[i] * val[i] / 100 for i in kk), sum(i in nh for i in kk), len(sk),
+            "%+6.1f" % st.mean(val[i] for i in sk) if sk else "     -", sum(book.cost[i] * val[i] / 100 for i in sk),
+            sum(i in nh for i in sk), len(ok) - len(kk) - len(sk), f, sg, c,
+            "   <- both halves +" if q[1] > 0 and q[2] > 0 else ""))
+    # control: the same trades and figures, outcomes dealt out at random inside each half, whole list scored again
+    rnd, beat, best = random.Random(9), 0, rules[0][0][0]
+    for _ in range(a.draws):
+        v = list(val)
+        for x in H:
+            y = [val[i] for i in x]
+            rnd.shuffle(y)
+            for i, z in zip(x, y):
+                v[i] = z
+        beat += max(rate(r[4][0], r[4][1], v)[0] for r in rules) >= best
+    print("   CONTROL: with outcomes shuffled between trades, the best of the same %d filters scores this high in %.0f%% of %d tries "
+          "(under ~5%% = more than luck)" % (len(rules), 100 * beat / a.draws, a.draws))
+    for x, lab in ((0, "half 1"), (1, "half 2")):
+        pick = None
+        for f, sg, _ in FILTERS:
+            for c in filter_cuts(feats[f], H[x]):               # cuts from the picking half only
+                k = kept(f, sg, c, H[x])
+                if len(k) >= a.min_half:
+                    m, e = mse([val[i] for i in k])
+                    if pick is None or m / e > pick[0]:
+                        pick = (m / e, f, sg, c, m, len(k))
+        if not pick:
+            continue
+        o = H[1 - x]
+        k = kept(pick[1], pick[2], pick[3], o)
+        known = [i for i in o if feats[pick[1]][i] is not None]
+        print("   picked on %s alone: %s %s %.4g (%+.1f%%, n %d) -> other half %s" % (
+            lab, pick[1], pick[2], pick[3], pick[4], pick[5],
+            "%+.1f%% (n %d) vs %+.1f%% for every trade there with the figure (n %d)" % (
+                st.mean(val[i] for i in k), len(k), st.mean(val[i] for i in known), len(known)) if k else "keeps no trade"))
+    return 0
+
+
+def holders(book, a):
+    corr, d = corrected_all(book, a)
+    print("\n== HOLDER %%: would top10 < %.2f with the lost tokens counted have changed the result? (free, checkpoints in %s)" % (a.gate, d))
+    grp, tag = {k: [] for k in ("KEEP", "SKIP", "BORDER", "UNKNOWN")}, []
+    for i, c in enumerate(corr):
+        g = "UNKNOWN" if c is None else "KEEP" if c[1] < a.gate else "SKIP" if c[0] >= a.gate else "BORDER"
+        grp[g].append(i)
+        tag.append((g, c))
+    vec = {r: book.vectors(r)[1] for r in HOLDER_RULES}
+    for r, v in vec.items():                                # the rule table: open-curve losses included, unpriced left out
+        print("   %s" % name(r))
+        for g, lab in ((None, "all trades"), ("KEEP", "corrected gate keeps"), ("SKIP", "corrected gate skips"),
+                       ("BORDER", "borderline"), ("UNKNOWN", "corrected top10 unknown")):
+            idx = [i for i in (range(book.n) if g is None else grp[g]) if v[i] is not None]
+            if not idx:
+                continue
+            x = [v[i] for i in idx]
+            h1, h2 = [v[i] for i in idx if i < book.half], [v[i] for i in idx if i >= book.half]
+            print("      %-24s n %2d  mean %+6.1f%%  ex-best %s  half1 %s (%d)  half2 %s (%d)  SOL %+.2f" % (
+                lab, len(x), st.mean(x), "%+6.1f%%" % st.mean(sorted(x)[:-1]) if len(x) > 1 else "     -",
+                "%+6.1f%%" % st.mean(h1) if h1 else "     -", len(h1), "%+6.1f%%" % st.mean(h2) if h2 else "     -",
+                len(h2), sum(book.cost[i] * v[i] / 100 for i in idx)))
+        k, z = [v[i] for i in grp["KEEP"] if v[i] is not None], [v[i] for i in grp["SKIP"] if v[i] is not None]
+        if len(k) >= 3 and len(z) >= 3:
+            gap, pool, rnd = st.mean(k) - st.mean(z), k + z, random.Random(3)
+            hit = 0
+            for _ in range(2000):
+                rnd.shuffle(pool)
+                hit += st.mean(pool[:len(k)]) - st.mean(pool[len(k):]) >= gap
+            print("      keep minus skip %+.1f pts; skipping the same number at random does as well in %.0f%% of tries" % (
+                gap, hit / 20.0))
+    print("\n   every trade: top10 as traded -> corrected (low..high), what we really made, 2 s hold, 300 s with SL 30")
+    for i, t in enumerate(book.tr):
+        g, c = tag[i]
+        v2, v3 = vec[HOLDER_RULES[1]][i], vec[HOLDER_RULES[-1]][i]
+        print("   %s %s %-8s %6.3f SOL  %s -> %s  %-7s real %+6.1f%%  2s %s  300s %s%s" % (
+            rh.day(t.t), "h1" if i < book.half else "h2", t.mint[:8], t.cost,
+            "%.3f" % t.r["top10"] if rh.num(t.r.get("top10")) else "    ?", "%.3f..%.3f" % c if c else "      ?     ", g,
+            book.booked[i], "%+6.1f%%" % v2 if v2 is not None else "     -", "%+6.1f%%" % v3 if v3 is not None else "     -",
+            "" if book.sim[i] else "  (curve not complete)"))
+    todo = [book.tr[i] for i in grp["SKIP"] + grp["BORDER"] if (book.tr[i].r.get("top10") or 1) < a.gate]
+    if todo:
+        known = [t.r["rts_credits"] for t in todo if rh.num(t.r.get("rts_credits"))]
+        print("\n   a true per-wallet recount (PAID, not approved, nothing spent here) of the %d skip / borderline trades: ~%d credits "
+              "(what the sniper paid to load them; %d without a figure at 200 each)" % (
+                  len(todo), sum(known) + 200 * (len(todo) - len(known)), len(todo) - len(known)))
+        for t in todo:
+            print("      %s ~%s" % (t.mint[:8], t.r.get("rts_credits") or "200?"))
+    return 0
+
+
 def main(argv=None):
     p = argparse.ArgumentParser()
     p.add_argument("--dir", default=os.path.dirname(os.path.abspath(__file__)))
@@ -306,6 +495,11 @@ def main(argv=None):
     p.add_argument("--min-half", type=int, default=6)
     p.add_argument("--lag", type=float, default=None)
     p.add_argument("--short", action="store_true")
+    p.add_argument("--holders", action="store_true")
+    p.add_argument("--filters", action="store_true")
+    p.add_argument("--hold", type=int, default=2)
+    p.add_argument("--rts-dir", default=None)
+    p.add_argument("--gate", type=float, default=0.5)
     a = p.parse_args(argv)
     a.sl, a.sl_delay, a.to = 30.0, 2.0, 300.0
     tr, _, _ = rh.prep(a)
@@ -331,6 +525,11 @@ def main(argv=None):
         print("%d held trades priced from fetched pool states (`ridehold.py early`), clock = migration + %.0f slots%s" % (
             len(got), a.see_slots, "; fetched vs our own reads at the same slot: n %d, median gap %.2f pts, worst %.1f" % (
                 len(d), st.median(d), max(d)) if d else "; no own reads to check them against"))
+
+    if a.holders:
+        return holders(book, a)
+    if a.filters:
+        return filter_study(book, a)
 
     print("\n== 1. PLAIN HOLD, no stop, every second that matters first")
     print(HEAD)
