@@ -88,3 +88,10 @@ def test_noise_reads_as_luck(tmp_path, capsys):
     out = capsys.readouterr().out
     p = [int(x) for x in re.findall(r"as good as the best here in (\d+)%", out)]
     assert p[0] >= 5
+
+
+def test_short_prints_only_the_short_holds(tmp_path, capsys):
+    book(tmp_path, [lambda x, i=i: i - 5 for i in range(14)])
+    assert rr.main(["--dir", str(tmp_path), "--short"]) == 0
+    out = capsys.readouterr().out
+    assert "hold 5s" in out and "hold 6s" not in out and "== 2." not in out and out.count("   real ") == 14

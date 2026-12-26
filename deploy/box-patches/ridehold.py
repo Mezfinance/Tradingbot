@@ -23,9 +23,12 @@ Trades that ended curve_not_complete / self_crank never had a hold: the same net
             hold picked on one half scored on the other, every trade, and what `fetch` would cost.
     fetch   PAID. Prints pools + credit estimate and spends nothing without --go. Stops a pool as soon as the stop has
             tripped. Key from env --key-env (default HELIUS_BACKUP_KEY). Saved per pool, reruns skip saved pools.
+    early   PAID (12-26 Jerome: 'do we have the real 2s prices or do we have to fetch them?'). Only the trades whose
+            first --early-to s (default 5) are not covered by the sniper's own reads: every pool state from the
+            migration to that point -> ridehold-early.jsonl. Estimate only without --go; then `riderules.py --short`.
 
-usage (box, /root/ls/prev2): ridehold.py report|fetch [--dir .] [--to 300] [--sl 30] [--sl-delay 2] [--lag X]
-                             [--go] [--max-credits 5000]
+usage (box, /root/ls/prev2): ridehold.py report|fetch|early [--dir .] [--to 300] [--sl 30] [--sl-delay 2] [--lag X]
+                             [--early-to 5] [--go] [--max-credits 5000]
 """
 import argparse
 import bisect
@@ -42,6 +45,9 @@ import urllib.request
 HOLDS = (2, 5, 10, 15, 20, 25, 30, 40, 50, 60, 75, 90, 105, 120, 150, 180, 210, 240, 270, 300, 420, 600)
 WSOL = "So11111111111111111111111111111111111111112"
 SAVE = "ridehold-paths.jsonl"
+EARLY = "ridehold-early.jsonl"
+EARLY_PAGES = 15        # most pages (100 txs each) `early` reads on one pool
+EARLY_PAD_S = 1.5       # read this far past the last hold, so a slow sell can be priced too
 CREDITS_PER_100TX = 12.0
 DENSE = ("path", "chain")
 DUST_SOL = 0.05
@@ -88,23 +94,25 @@ def load(d):
             hold[sig] = r
         elif sig and k == "garm_ride_marks" and not (r.get("error") and sig in marks):
             marks[sig] = r
-    try:
-        with open(os.path.join(d, SAVE)) as fh:
-            for line in fh:
-                try:
-                    r = json.loads(line)
-                    saved[r["sell_sig"]] = r
-                except (ValueError, KeyError):
-                    continue
-    except OSError:
-        pass
-    return sorted(trades.values(), key=lambda r: r.get("t") or 0), after, hold, marks, saved, files
+    early = {}
+    for f, dst in ((SAVE, saved), (EARLY, early)):
+        try:
+            with open(os.path.join(d, f)) as fh:
+                for line in fh:
+                    try:
+                        r = json.loads(line)
+                        dst[r["sell_sig"]] = r
+                    except (ValueError, KeyError):
+                        continue
+        except OSError:
+            pass
+    return sorted(trades.values(), key=lambda r: r.get("t") or 0), after, hold, marks, saved, files, early
 
 
 class Trade:
     """One live trade: cost, booked net, and pts = [(t s after migration seen, NET % of cost, source)]."""
 
-    def __init__(self, r, after, hold, marks, saved):
+    def __init__(self, r, after, hold, marks, saved, early=None):
         s = r.get("sell") or {}
         self.r, self.sig = r, s.get("sell_sig")
         self.t, self.mint, self.exit = r.get("t") or 0, r.get("mint") or "", r.get("exit")
@@ -117,6 +125,7 @@ class Trade:
         self.net = r.get("true_net_sol")
         self.why, self.note, self.t_sell, self.pts, self.own_lag = None, "", None, [], None
         self.stopped_live = None
+        self.early, self.gap, self.early_diff = (early or {}).get(self.sig), None, []
         self.nohold = bool(s.get("on_curve")) or self.exit in ("curve_not_complete", "self_crank")
         if not num(self.net):
             self.why = "no booked net"
@@ -135,7 +144,25 @@ class Trade:
             self.net = got - self.cost
         self.netp = 100.0 * self.net / self.cost
         self.ov = 100.0 * (self.h["tips_sol"] + 1e-5 if num(self.h.get("tips_sol")) else 0.0035) / self.cost
-        self.gross = self.h.get("bag_gross_sol") or (saved.get(self.sig) or {}).get("gross_sol")
+        self.gross = self.h.get("bag_gross_sol") or (self.saved or self.early or {}).get("gross_sol")
+
+    def sell_slot(self):
+        return self.h.get("sell_slot") or (self.r.get("sell") or {}).get("sell_slot") or self.after.get("sell_slot")
+
+    def mig_slot(self):
+        a, ss = self.after, self.sell_slot()
+        if a.get("mig_slot") or self.m.get("mig_slot"):
+            return a.get("mig_slot") or self.m.get("mig_slot")
+        if ss and num(a.get("sell_after_mig_slots")):
+            return ss - a["sell_after_mig_slots"]
+        return (self.r.get("mig_seen") or {}).get("slot")
+
+    def slot0(self, slot_med, see):
+        """Slot the hold clock starts at: from our own first read, else migration + the usual slots until we see it."""
+        if self.path and self.path[0][1]:
+            return self.path[0][1] - self.path[0][0] / slot_med
+        m = self.mig_slot()
+        return m + see if m else None
 
     def slot_s(self):
         """Seconds per slot measured on this trade's own reads."""
@@ -146,7 +173,7 @@ class Trade:
 
     def place_sell(self, slot_med):
         """When our sell landed, on the hold clock."""
-        ss = self.h.get("sell_slot") or (self.r.get("sell") or {}).get("sell_slot") or self.after.get("sell_slot")
+        ss = self.sell_slot()
         if self.path and ss and self.path[-1][1]:
             gap = (ss - self.path[-1][1]) * (self.slot_s() or slot_med)
             self.own_lag = max(0.0, gap)
@@ -160,21 +187,57 @@ class Trade:
         else:
             self.why = "no migration -> sell time"
 
-    def build(self, sl, sl_delay):
+    def add_early(self, pts, slot_med, see):
+        """`early` states on the hold clock. Before our own sell only where we logged no read (else they are the
+        check against our reads). Returns the time the prices are known to, when that is past our sell."""
+        e, s0, ss = self.early, self.slot0(slot_med, see), self.sell_slot()
+        if not e or not self.gross or not e.get("val0") or s0 is None or not ss:
+            return None
+        net = [(sl, self.netp + 100.0 * self.gross * (v / e["val0"] - 1) / self.cost) for sl, v in e["states"]]
+        if not net:
+            return None
+        hi = e["to_slot"]
+        if self.path:                                     # our reads end at our sell: only what follows is new
+            k = [x[0] for x in net]
+            for t, sl, p in self.path:
+                i = bisect.bisect_right(k, sl) - 1 if sl else -1
+                if i >= 0 and sl < ss:
+                    self.early_diff.append(net[i][1] - (p - self.ov))
+        else:
+            pts += [((sl - s0) * slot_med, v, "chain") for sl, v in net if sl < ss and (sl - s0) * slot_med < self.t_sell]
+        pts += [(self.t_sell + (sl - ss) * slot_med, v, "chain") for sl, v in net if sl > ss]
+        if hi >= ss:
+            return self.t_sell + (hi - ss) * slot_med
+        if pts and not self.path:                         # nothing is known from the read's end to our own sell
+            t = (hi - s0) * slot_med
+            pts.append((t, max(pts)[1], "chain"))
+            self.gap = (t, self.t_sell)
+        return None
+
+    def build(self, sl, sl_delay, slot_med=0.22, see=0):
         pts = [(p[0], p[2] - self.ov, "path") for p in self.path]
         ts = self.t_sell
         if not pts:
             pts = [(x["s"], 100.0 * x["net_sol"] / self.cost, "mark") for x in self.m.get("marks") or []
                    if num(x.get("net_sol")) and num(x.get("s")) and x["s"] < ts]
         pts = [p for p in pts if p[0] < ts]
-        pts.append((ts, self.netp, "sell"))
         end = ts
+        if self.early and not self.saved:
+            if not self.path:
+                pts = []
+            cov = self.add_early(pts, slot_med, see)
+            if cov and cov > ts:
+                end = cov
+                last = max(pts)
+                pts.append((cov, last[1] if last[0] > ts else self.netp, "chain"))
+        pts.append((ts, self.netp, "sell"))
         if self.saved and self.gross and self.saved.get("val0"):
             for t, val in self.saved["states"]:
                 if t > 0:
                     pts.append((ts + t, self.netp + 100.0 * self.gross * (val / self.saved["val0"] - 1) / self.cost,
                                 "chain"))
             end = max(end, ts + (self.saved.get("covered_s") or 0))
+            pts.sort(key=lambda p: p[0])
             if pts[-1][0] < end:                          # quiet pool: the last state holds until the read's end
                 pts.append((end, pts[-1][1], "chain"))
         pts += [(ts + x["d"], self.netp + 100.0 * x["gain_sol"] / self.cost, "after")
@@ -185,6 +248,8 @@ class Trade:
 
     def at(self, t):
         """Net % at time t, or None past the last point: step between dense reads, straight line otherwise."""
+        if self.gap and self.gap[0] < t < self.gap[1]:
+            return None
         i = bisect.bisect_right(self.ts, t) - 1
         if i < 0:                                         # before the first price: the first read only if it is near
             return self.pts[0][1] if self.pts[0][0] - t <= 1.5 else None
@@ -231,15 +296,19 @@ def boot(xs, n=4000, seed=11):
 
 
 def prep(a):
-    raw, after, hold, marks, saved, files = load(a.dir)
-    tr = [Trade(r, after, hold, marks, saved) for r in raw]
+    raw, after, hold, marks, saved, files, early = load(a.dir)
+    tr = [Trade(r, after, hold, marks, saved, early) for r in raw]
     ok = [t for t in tr if not t.why and not t.nohold]
     sm = [x for x in (t.slot_s() for t in ok) if x]
     slot_med = st.median(sm) if sm else 0.22
+    # slots from the migration to the pool state of our first read at hold 0 (where the trade logged both)
+    see = [t.path[0][1] - t.path[0][0] / slot_med - t.mig_slot() for t in ok if t.path and t.path[0][1] and t.mig_slot()]
+    see = [x for x in see if 0 <= x <= 40]
+    a.see_slots = st.median(see) if see else 2.0
     for t in ok:
         t.place_sell(slot_med)
         if not t.why:
-            t.build(a.sl, a.sl_delay)
+            t.build(a.sl, a.sl_delay, slot_med, a.see_slots)
     lags = [t.own_lag for t in ok if t.own_lag is not None and t.own_lag < 10]
     a.lag_used = a.lag if a.lag is not None else (st.median(lags) if lags else 1.0)
     return tr, slot_med, files
@@ -268,6 +337,13 @@ def need_fetch(tr, a):
         out.append([t, n])
     med = st.median(known) if known else 5000
     return [(t, 12 + CREDITS_PER_100TX * ((med if n is None else n) / 100 + 1), n is not None) for t, n in out]
+
+
+def need_early(tr, a):
+    """Trades whose price somewhere in the first --early-to s is not one of our own reads: [(trade, blind)]."""
+    return [(t, t.pts[0][0] > 1.5 or not t.path) for t in tr
+            if not t.why and not t.nohold and not t.early and not t.saved and t.cost >= DUST_SOL
+            and (not t.path or t.dense_to() < a.early_to + a.lag_used)]
 
 
 def day(t):
@@ -565,19 +641,102 @@ def fetch(a):
     return 0
 
 
+def early_one(t, rpc, a, slot_med):
+    """Every pool state (last one per slot) from the migration to --early-to + pad on the hold clock."""
+    i = sell_info(t, rpc)
+    t.gross = t.gross or i["gross"]
+    mig, s0 = t.mig_slot(), t.slot0(slot_med, a.see_slots)
+    if s0 is None:
+        raise RuntimeError("no migration slot logged")
+    lo = int(min(mig or s0, s0))
+    hi = int(s0 + (a.early_to + EARLY_PAD_S) / slot_med) + 2          # exclusive
+    states, tok, pages, sold, top = {}, None, 0, False, lo - 1
+    while pages < EARLY_PAGES:
+        q = {"transactionDetails": "full", "sortOrder": "asc", "limit": 100, "encoding": "json",
+             "maxSupportedTransactionVersion": 1, "filters": {"slot": {"gte": lo, "lt": hi}, "status": "succeeded"}}
+        if tok:
+            q["paginationToken"] = tok
+        res = rpc("getTransactionsForAddress", [i["pool"], q], int(CREDITS_PER_100TX)) or {}
+        pages += 1
+        data = res.get("data") or []
+        for x in data:
+            sl = x.get("slot") or 0
+            sold = sold or sl > i["slot"] or t.sig in ((x.get("transaction") or {}).get("signatures") or [])
+            b, qv = amounts(x.get("meta") or {}, "postTokenBalances", i["pool"], t.mint)
+            if not b or qv is None:
+                continue
+            if sold:                                                   # our own sell undone
+                b, qv = b - i["tok"], qv + i["paid"]
+            if b > 0:
+                states[sl] = round(cp_out(i["tok"], b, qv + i["boost"]))
+                top = max(top, sl)
+        tok = res.get("paginationToken")
+        if not tok or not data:
+            top = hi - 1
+            break
+    if not states:
+        raise RuntimeError("no pool state in slots %d-%d" % (lo, hi - 1))
+    return {"sell_sig": t.sig, "mint": t.mint, "pool": i["pool"], "val0": i["val0"], "gross_sol": t.gross,
+            "mig_slot": mig, "from_slot": lo, "to_slot": top, "full": top == hi - 1, "pages": pages,
+            "states": sorted(states.items())}
+
+
+def early(a):
+    tr, slot_med, _ = prep(a)
+    q = need_early(tr, a)
+    nb = sum(1 for x in q if x[1])
+    page = int(CREDITS_PER_100TX)
+    print("%d trades have no real price somewhere in the first %g s: %d with no read before our own sell, %d sold before then"
+          % (len(q), a.early_to, nb, len(q) - nb))
+    for t, blind in q:
+        print("   %s %s sold at +%.1fs  booked %+.1f%%  %s" % (
+            day(t.t), t.mint[:8], t.t_sell, t.netp, "no reads" if blind else "sold early"))
+    print("estimate: ~%d credits if a pool has ~500 txs in that window (a guess, %d credits per 100 txs); at most %d "
+          "(%d pages per pool, --max-credits %d)" % (
+              len(q) * (5 * page + 2), page, min(a.max_credits, len(q) * (EARLY_PAGES * page + 2)), EARLY_PAGES,
+              a.max_credits))
+    if not a.go:
+        print("nothing spent. Add --go to fetch.")
+        return 0
+    key = os.environ.get(a.key_env)
+    if not key:
+        print("%s is not in the environment: run  set -a; . ~/.shredenv; set +a  first" % a.key_env)
+        return 1
+    rpc, bad = RPC(key, a.max_credits), 0
+    for t, _ in q:
+        c0 = rpc.credits
+        try:
+            row = early_one(t, rpc, a, slot_med)
+        except OutOfCredits as e:
+            print("STOPPED: %s. Saved pools are kept, rerun to continue." % e)
+            return 1
+        except Exception as e:  # noqa: BLE001 - one bad pool must not lose the rest
+            bad += 1
+            print("   %s ERROR %s" % (t.mint[:8], str(e)[:160]))
+            continue
+        with open(os.path.join(a.dir, EARLY), "a") as fh:
+            fh.write(json.dumps(row, separators=(",", ":")) + "\n")
+        print("   %s prices in %d slots%s, %d credits (total %d)" % (
+            t.mint[:8], len(row["states"]), "" if row["full"] else " (CUT at the page cap)", rpc.credits - c0,
+            rpc.credits), flush=True)
+    print("done, ~%d credits, %d failed" % (rpc.credits, bad))
+    return 0
+
+
 def main(argv=None):
     p = argparse.ArgumentParser()
-    p.add_argument("cmd", choices=("report", "fetch"))
+    p.add_argument("cmd", choices=("report", "fetch", "early"))
     p.add_argument("--dir", default=os.path.dirname(os.path.abspath(__file__)))
     p.add_argument("--to", type=float, default=300.0)
     p.add_argument("--sl", type=float, default=30.0)
     p.add_argument("--sl-delay", type=float, default=2.0)
     p.add_argument("--lag", type=float, default=None)
+    p.add_argument("--early-to", type=float, default=5.0)
     p.add_argument("--go", action="store_true")
     p.add_argument("--max-credits", type=int, default=5000)
     p.add_argument("--key-env", default="HELIUS_BACKUP_KEY")
     a = p.parse_args(argv)
-    return (report if a.cmd == "report" else fetch)(a) or 0
+    return {"report": report, "fetch": fetch, "early": early}[a.cmd](a) or 0
 
 
 if __name__ == "__main__":

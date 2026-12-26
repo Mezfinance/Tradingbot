@@ -18,6 +18,7 @@ our last read and what we really got. 'coarse' = trades whose exit falls after o
 points (stops between them are missed).
 
 usage (box, /root/ls/prev2): riderules.py [--dir .] [--draws 400] [--top 20] [--min-half 6]
+       riderules.py --short      only the plain 1-5 s holds + every trade at those holds (after `ridehold.py early --go`)
 """
 import argparse
 import json
@@ -62,7 +63,7 @@ class Sim:
 
     def __init__(self, t, lag, cut):
         self.t, self.lag, self.cut = t, lag, cut
-        self.blind = t.pts[0][0] > 1.5                      # nothing known before our own sell
+        self.blind = t.pts[0][0] > 1.5 or bool(t.gap)       # little or nothing known before our own sell
         self.dense = t.dense_to()
         self.last = t.path[-1][0] if t.path else None
         self.memo = {}
@@ -304,6 +305,7 @@ def main(argv=None):
     p.add_argument("--top", type=int, default=20)
     p.add_argument("--min-half", type=int, default=6)
     p.add_argument("--lag", type=float, default=None)
+    p.add_argument("--short", action="store_true")
     a = p.parse_args(argv)
     a.sl, a.sl_delay, a.to = 30.0, 2.0, 300.0
     tr, _, _ = rh.prep(a)
@@ -315,7 +317,7 @@ def main(argv=None):
     gaps = [t.netp - (t.path[-1][2] - t.ov) for t in held if t.path and t.exit in ("hold_backstop", "trail")]
     cut = min(0.0, st.median(gaps)) if gaps else 0.0
     book = Book(held, nohold, a.lag_used, cut)
-    blind = [s.t for s in book.sim if s and s.blind]
+    blind = [s.t for s in book.sim if s and s.blind and not s.t.gap]
     print("LIVE ride trades %s to %s UTC: %d held + %d never held (curve_not_complete / self_crank); halves split at %s"
           % (rh.day(book.tr[0].t), rh.day(book.tr[-1].t), len(held), len(nohold), rh.day(book.tr[book.half].t)))
     print("sell fills %.2f s after the decision; reads cut by %.1f pts (our real sells vs our last read)" % (a.lag_used, cut))
@@ -323,9 +325,16 @@ def main(argv=None):
         print("%d held trades have no price before our own sell, so shorter holds and any SL / TP / trail can't be priced on them: %s"
               % (len(blind), " ".join("%s(%+.0f%% at %.0fs)" % (t.mint[:6], t.netp, t.t_sell) for t in blind)))
 
+    got = [t for t in held if t.early]
+    if got:
+        d = [abs(x) for t in got for x in t.early_diff]
+        print("%d held trades priced from fetched pool states (`ridehold.py early`), clock = migration + %.0f slots%s" % (
+            len(got), a.see_slots, "; fetched vs our own reads at the same slot: n %d, median gap %.2f pts, worst %.1f" % (
+                len(d), st.median(d), max(d)) if d else "; no own reads to check them against"))
+
     print("\n== 1. PLAIN HOLD, no stop, every second that matters first")
     print(HEAD)
-    for h in HOLDS:
+    for h in (HOLDS[:5] if a.short else HOLDS):
         r = evaluate(book, [(name((h, None, None, None, None)), (h, None, None, None, None), None)], a.min_half)
         if r:
             print(line(book, r[0]) + ("   <- both halves +" if both(r[0]["so"]) else
@@ -339,6 +348,16 @@ def main(argv=None):
             s = score(bk, bk.vectors((h, None, None, None, None))[1], a.min_half)
             cells.append("%ds %+.1f / %+.1f" % (h, s[1], s[2]) if s else "%ds -" % h)
         print("      %-38s %s" % (lab, "   ".join(cells)))
+
+    if a.short:
+        print("\n   every held trade, net % of cost if sold after 1-5 s (- = no price; F = from fetched prices)")
+        for i, (t, s) in enumerate(zip(book.tr, book.sim)):
+            if s:
+                v = [s.run((h, None, None, None, None)) for h in HOLDS[:5]]
+                print("   %s %s %s %-8s %6.3f SOL  %s   real %+6.1f%% at %.0fs" % (
+                    rh.day(t.t), "h1" if i < book.half else "h2", "F" if t.early else " ", t.mint[:8], t.cost,
+                    " ".join("%+6.1f" % x[0] if x else "     -" for x in v), t.netp, t.t_sell))
+        return 0
 
     print("\n== 2. EXIT RULES (hold + up to two of SL / trail / TP / early check)")
     res = evaluate(book, [(name(r), r, None) for r in exit_rules()], a.min_half)

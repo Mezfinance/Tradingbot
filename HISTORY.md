@@ -5,6 +5,10 @@ Full dated status history of this repo, moved verbatim out of CLAUDE.md on 2026-
 
 
 
+## 2026-12-26 ~01:15 UTC Grad sniper: real prices for the first 5 s (paid fetch, approved)
+
+Jerome: "do we have the real 2s prices or do we have to fetch them?", then "let's do the fetch" (told ~7,000 credits or less). `ridehold.py early` (md5 fb4ee735591442cd11e47c573b11fc6c): for held trades whose first 5 s are not covered by the sniper's own reads (11 with no reads before our own sell, plus those sold before ~5 s) it reads every pool state from the migration slot to +6.5 s on the hold clock (slot filter, 12 credits per 100 txs, max 15 pages a pool), saved per pool in ridehold-early.jsonl, reruns skip saved pools, spends only with --go. Bag priced like the hold-after rows (our own sell undone after it lands). The hold clock of a trade with no reads = migration slot + the median slots until our first read on the other trades. Between the read's end and our own sell the price is unknown, never interpolated, and SL / TP / trail stay unpriced on those trades. `riderules.py --short` (md5 fa5b9e8f0a098b9eafe0293d861ce5ef) = the plain 1-5 s table + fill stress + every trade, with the fetched prices checked against our own reads. Results pending. Live unchanged (Jerome said no to a live 2 s restart).
+
 ## 2026-12-26 ~01:06 UTC Grad sniper: both-halves rule search, RESULT: nothing proven
 
 Jerome's riderules run (1796d60e), live trades 12-18 06:31 to 12-24 05:13 UTC: 50 held + 15 never held, halves split at 12-21 19:52, 11 held trades unpriceable before our own sell (so 39 held on short holds).

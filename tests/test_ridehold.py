@@ -147,3 +147,76 @@ def test_fetch_finds_the_stop_the_coarse_points_miss(tmp_path, monkeypatch, caps
     assert t.run(90, 30, 2, a.lag_used)[0] == pytest.approx(10, abs=0.5)
     assert rh.need_fetch([t], a) == []
     assert "k_test" not in capsys.readouterr().out.lower()
+
+
+def blind(i, f, hold, mig=2000):
+    """A trade that held `hold` s with no reads logged: only its sell and the migration slot are known."""
+    rows = trade(i, f, hold)
+    del rows[0]["tp"]
+    ss = mig + int(hold / SLOT)
+    rows[0]["sell"]["sell_slot"] = rows[1]["sell_slot"] = ss
+    rows.append({"kind": "garm_ride_after", "sell_sig": "S%d" % i, "mig_slot": mig, "sell_slot": ss,
+                 "sell_after_mig_slots": ss - mig})
+    return rows
+
+
+def test_early_fetch_prices_the_first_seconds(tmp_path, monkeypatch, capsys):
+    cost, tok, vault = 2.0, 1_000_000, 85_000_000_000
+    f1 = lambda t: 20 - 4 * t if t < 10 else -60  # noqa: E731    blind trade
+    f2 = lambda t: -40 if t < 3 else 30           # noqa: E731    stopped live at 2 s, then recovered
+    rows = blind(1, f1, 60) + trade(2, f2, 300, "sl", end=2) + trade(3, lambda t: 5, 60)
+    rows.append({"kind": "garm_ride_after", "sell_sig": "S3", "mig_slot": 998, "sell_slot": rows[-2]["sell"]["sell_slot"]})
+    pools = {}
+    for r, n, f, slot_at_0 in ((rows[1], 1, f1, 2002), (rows[4], 2, f2, 1000)):
+        gross = r["bag_gross_sol"] * 1e9
+        b0 = int(tok * vault / gross - tok)
+        r.update(pool="P%d" % n, sold_tokens=tok, pool_paid_sol=gross / 1e9, boost_sol=0.0,
+                 val0_sol=rh.cp_out(tok, b0, vault) / 1e9)
+        pools["P%d" % n] = (n, f, slot_at_0, gross, b0, r["sell_slot"])
+    write(tmp_path, rows)
+    a = args(tmp_path, early_to=5.0)
+    tr = rh.prep(a)[0]
+    assert a.see_slots == pytest.approx(2)
+    assert [(t.mint, b) for t, b in rh.need_early(tr, a)] == [("Mint1", True), ("Mint2", False)]
+    assert tr[0].run(2, 0, 0, a.lag_used) is None
+    asked = []
+
+    class Fake:
+        def __init__(self, key, cap):
+            self.credits = 0
+
+        def __call__(self, m, p, cost_=1):
+            assert m == "getTransactionsForAddress"
+            self.credits += cost_
+            n, f, s0, gross, b0, ss = pools[p[0]]
+            w = p[1]["filters"]["slot"]
+            asked.append((p[0], w["gte"], w["lt"]))
+            out = []
+            for sl in range(w["gte"], w["lt"]):
+                val = cost * (1 + f((sl - s0) * SLOT) / 100) * 1e9
+                quote = val * (b0 + tok) / tok
+                sold = sl >= ss
+                bal = [{"owner": p[0], "mint": "Mint%d" % n, "uiTokenAmount": {"amount": str(b0 + (tok if sold else 0))}},
+                       {"owner": p[0], "mint": rh.WSOL,
+                        "uiTokenAmount": {"amount": str(int(quote - (gross if sold else 0)))}}]
+                out.append({"slot": sl, "meta": {"postTokenBalances": bal},
+                            "transaction": {"signatures": ["S%d" % n if sl == ss else "x"]}})
+            return {"data": out}
+    monkeypatch.setattr(rh, "RPC", Fake)
+    monkeypatch.setenv("K_TEST", "k")
+    rh.early(a)
+    assert asked == [] and "nothing spent" in capsys.readouterr().out
+    a = args(tmp_path, early_to=5.0, go=True)
+    rh.early(a)
+    assert [x[0] for x in asked] == ["P1", "P2"] and asked[0][1] == 2000
+    rh.early(a)
+    assert len(asked) == 2                                   # saved pools are never bought twice
+    tr = rh.prep(a)[0]
+    for T in (1, 2, 5):
+        assert tr[0].run(T, 0, 0, a.lag_used)[0] == pytest.approx(f1(T + 0.5), abs=1.2), T
+    assert tr[0].run(20, 0, 0, a.lag_used) is None            # between the read's end and our sell: unknown
+    assert tr[0].run(60, 0, 0, a.lag_used) is not None
+    assert tr[1].run(1, 0, 0, a.lag_used)[0] == pytest.approx(-40, abs=0.5)
+    assert tr[1].run(4, 0, 0, a.lag_used)[0] == pytest.approx(30, abs=0.8)
+    assert tr[1].early_diff and max(abs(x) for x in tr[1].early_diff) < 0.5
+    assert rh.need_early(tr, a) == []
