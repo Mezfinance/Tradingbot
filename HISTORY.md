@@ -5,6 +5,12 @@ Full dated status history of this repo, moved verbatim out of CLAUDE.md on 2026-
 
 
 
+## 2026-12-26 ~01:20 UTC Grad sniper: any rule positive in both halves, live trades only
+
+Jerome after the first ridehold read: "is there any rule that would have made money in both halves?". First read (12-17..12-24, 47 held + 15 never held): with SL 30 every hold from 5 s to 300 s negative in at least one half; 300 s -9.1% mean on held trades.
+
+Bug found in that read: `Trade.at()` returned the first known price for any earlier time, so ~11 trades with no price before our own sell (early 12-18/19 runs, and 12-22/23 holds that ran with no SL / trail and so logged no reads) showed their FINAL result at 2-30 s (DY3qzeTQ -87.7%, 5vdz3Mp9 +67%). Short-hold rows were wrong. Hand-corrected from the print: 2 s hold about +5% on the ~36 priceable held trades, ~+1.5% with the open-curve losses, both halves positive. Unconfirmed until the rerun. ridehold.py fixed (md5 1ad47c93). Built riderules.py (md5 1796d60e, free): see LAYOUT. Results pending.
+
 ## 2026-12-26 ~01:00 UTC Grad sniper: every hold with SL 30 on the live trades
 
 Jerome: "do me a study for all of our live completion trades for every hold with SL30 and see which hold would have been ev+", then "I'm not basing my decision on the backtest, only on live trades". Built `deploy/box-patches/ridehold.py` (md5 d17a2324, stdlib, read-only; tests/test_ridehold.py). Universe = garm_trade ride rows with a bag, no crew, no paper; curve_not_complete / self_crank shown apart (same net at any hold) and added in a second table; cost < 0.05 SOL = dust, left out. Hold counts from when the sniper saw the migration, as GRAD_RIDE_HOLD_S does. Price per trade: tp.path (0.15 s reads) until our sell, the booked net at our sell, then hold-after points (our sell undone), or the full pool path once `fetch` has saved it (ridehold-paths.jsonl). Exits fill at the price one median live decision -> landing lag later; a stop on the last live read = our real result. Booked nets that disagree with what the sell tx paid (wallet top-ups) use the tx. Free limit: hold-after points are 5-180 s apart, so a stop between them is missed, which flatters long holds; `report` prints how many trades are affected and the fetch cost from the logged tx counts. Results pending (Jerome runs it on the box).

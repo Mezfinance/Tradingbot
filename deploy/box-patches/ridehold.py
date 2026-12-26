@@ -186,8 +186,8 @@ class Trade:
     def at(self, t):
         """Net % at time t, or None past the last point: step between dense reads, straight line otherwise."""
         i = bisect.bisect_right(self.ts, t) - 1
-        if i < 0:
-            return self.pts[0][1]
+        if i < 0:                                         # before the first price: the first read only if it is near
+            return self.pts[0][1] if self.pts[0][0] - t <= 1.5 else None
         a = self.pts[i]
         if a[0] == t:
             return a[1]
@@ -345,6 +345,11 @@ def report(a):
         t.run(a.to, a.sl, a.sl_delay, a.lag_used))]
     print("rule: SL %g%% from +%gs, no trail, no TP; sell lands %.2f s after the decision (%s); slot %.3f s" % (
         a.sl, a.sl_delay, a.lag_used, "--lag" if a.lag is not None else "median of our own sells", slot_med))
+    blind = [t for t in use if t.pts[0][0] > 1.5]
+    if blind:
+        print("no price before our own sell on %d trades (no reads logged while held): left out of the like-for-like tables "
+              "(before 12-26 ~01:20 their final result was wrongly shown at every shorter hold): %s" % (
+                  len(blind), " ".join(t.mint[:8] for t in blind)))
     print("price path to +%d s: dense on %d of %d trades; the other %d have only a few points after our sell, so a stop "
           "between points is MISSED there (fetch fixes it)" % (a.to, len(dense), len(use), len(use) - len(dense)))
 

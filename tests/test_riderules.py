@@ -1,0 +1,90 @@
+"""riderules.py: both-halves rule search on the live ride trades (synthetic rows, no network)."""
+import importlib.util
+import os
+import random
+import re
+import sys
+
+import pytest
+
+HERE = os.path.dirname(__file__)
+BP = os.path.join(HERE, "..", "deploy", "box-patches")
+sys.path.insert(0, BP)
+sys.path.insert(0, HERE)
+import riderules as rr  # noqa: E402
+from test_ridehold import args, trade, write  # noqa: E402
+
+rh = rr.rh
+
+
+def sim(tmp_path, f, hold=60, **k):
+    write(tmp_path, trade(1, f, hold, **k))
+    a = args(tmp_path)
+    t = rh.prep(a)[0][0]
+    return rr.Sim(t, a.lag_used, 0.0), t
+
+
+def test_exit_parts(tmp_path):
+    s, t = sim(tmp_path, lambda x: x if x < 20 else 40 - x)      # up 1%/s to +20 at 20 s, then down 1%/s
+    N = None
+    assert s.run((10, N, N, N, N)) == (pytest.approx(10.5 - t.ov), 10)
+    assert s.run((60, N, N, 15, N))[1] == pytest.approx(15)
+    v, at = s.run((60, N, 10, N, N))                             # peak +20 -> 120 x 0.9 = 108 -> +8 at 32 s
+    assert at == pytest.approx(32) and v == pytest.approx(7.5 - t.ov)
+    assert s.run((60, (10, 2), N, N, N))[1] == pytest.approx(50)
+    assert s.run((60, N, N, N, (5, 10)))[1] == 5                 # only +5 at 5 s: sold
+    assert s.run((60, N, N, N, (5, 0)))[1] > 5
+
+
+def test_trail_not_armed_below_cost(tmp_path):
+    s, _ = sim(tmp_path, lambda x: -1 - x / 4)
+    assert s.run((30, None, 10, None, None))[1] == 30
+
+
+def test_blind_trade_is_not_priced_before_its_own_sell(tmp_path):
+    rows = trade(1, lambda x: 10, 60)
+    del rows[0]["tp"]
+    rows[0]["sell"]["sell_slot"] = rows[1]["sell_slot"] = 1240
+    rows.append({"kind": "garm_ride_after", "sell_sig": "S1", "sell_slot": 1240, "sell_after_mig_slots": 240})
+    write(tmp_path, rows)
+    a = args(tmp_path)
+    t = rh.prep(a)[0][0]
+    assert not t.why and t.t_sell > 30
+    assert t.run(2, 30, 2, a.lag_used) is None                   # was: the 60 s result shown at 2 s
+    s = rr.Sim(t, a.lag_used, 0.0)
+    assert s.blind and s.run((2, None, None, None, None)) is None
+    assert s.run((120, None, None, 20, None)) is None
+    assert s.run((120, None, None, None, None)) is not None
+
+
+def book(tmp_path, fs):
+    rows = []
+    for i, f in enumerate(fs):
+        rows += trade(i + 1, f, 120)
+    write(tmp_path, rows)
+
+
+def test_finds_a_real_edge_and_says_it_is_not_luck(tmp_path, capsys):
+    rnd = random.Random(1)
+    book(tmp_path, [lambda x, a=rnd.gauss(8, 3), b=rnd.gauss(-30, 10): a if x < 6 else b for _ in range(30)])
+    assert rr.main(["--dir", str(tmp_path), "--draws", "60"]) == 0
+    out = capsys.readouterr().out
+    assert "hold 2s" in out and "<- both halves +" in out
+    m = re.search(r"with the open-curve losses: (\d+) rules.*as good as the best here in (\d+)%", out)
+    assert int(m.group(1)) > 0 and int(m.group(2)) <= 3
+
+
+def test_noise_reads_as_luck(tmp_path, capsys):
+    rnd = random.Random(4)
+
+    def walk():
+        s, v = [], 0.0
+        for _ in range(3000):
+            v += rnd.gauss(0, 0.7)
+            s.append(v)
+        return lambda x: max(-95.0, s[int(x * 4)])
+    book(tmp_path, [walk() for _ in range(30)])
+    rr.main(["--dir", str(tmp_path), "--draws", "60"])
+    out = capsys.readouterr().out
+    p = [int(x) for x in re.findall(r"as good as the best here in (\d+)%", out)]
+    assert p[0] >= 5
