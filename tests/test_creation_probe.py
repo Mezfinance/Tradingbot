@@ -305,3 +305,48 @@ def test_summary_runs(tmp_path, monkeypatch, capsys):
     p.write({"kind": "probe", "pool": "Q" * 44, "skip": "below top 10.0% cut"})
     out = "\n".join(cp.summarize(str(tmp_path / "p.jsonl")))
     assert "buys sent 1 | landed 1" in out and "{0: 1}" in out and "total -0.0020" in out
+
+
+def test_http_status_counted_and_non_json_names_status(monkeypatch):
+    """12-26: a 429 text body used to raise a bare JSONDecodeError; now HttpStatusError with status, key scrubbed."""
+    import http.client
+
+    class R:
+        def __init__(self, st, body):
+            self.status, self.body = st, body
+
+        def read(self):
+            return self.body
+
+    replies = []
+
+    class C:
+        def __init__(self, *a, **k):
+            pass
+
+        def request(self, *a):
+            pass
+
+        def getresponse(self):
+            return replies.pop(0)
+
+        def close(self):
+            pass
+    monkeypatch.setattr(http.client, "HTTPSConnection", C)
+    cp.Http.stats.clear()
+    replies[:] = [R(429, b"rate limited api-key=abc123-def"), R(429, b"rate limited")]
+    h = cp.Http()
+    try:
+        h.post("https://x/?api-key=abc", {})
+        raise AssertionError
+    except ValueError as e:
+        assert isinstance(e, cp.HttpStatusError) and e.status == 429 and "abc123" not in str(e)
+    assert cp.Http.stats[429] == 2
+    replies[:] = [R(503, b"")]
+    try:
+        cp.Http(strict=True).post("https://x/", {})
+        raise AssertionError
+    except cp.HttpStatusError as e:
+        assert e.status == 503
+    replies[:] = [R(200, b'{"result": 5}')]
+    assert cp.Http().post("https://x/", {}) == {"result": 5}

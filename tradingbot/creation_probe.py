@@ -32,12 +32,14 @@ tradingbot/execution/pumpswap_direct.py (tests/test_creation_probe.py keeps them
 from __future__ import annotations
 
 import base64
+import collections
 import hashlib
 import http.client
 import json
 import math
 import os
 import queue
+import re
 import sys
 import threading
 import time
@@ -300,8 +302,21 @@ class Builder:
 
 # -- HTTP (persistent connection per host and thread) ---------------------------------------------------------------
 class Http:
-    def __init__(self, timeout=4.0):
-        self.timeout, self.tl = timeout, threading.local()
+    """Kept-alive JSON POST. 12-26 (grad sniper on the Helius free plan): every response's HTTP status is counted in
+    Http.stats (class-wide, all instances) and a non-JSON body raises ValueError naming the status and the start of
+    the body (api keys scrubbed), where it used to raise a bare JSONDecodeError that hid a 429 / 5xx. strict=True
+    (history loads): any non-2xx or empty body raises at once, no immediate retry, so the caller's backoff runs."""
+
+    stats = collections.Counter()
+    _slock = threading.Lock()
+
+    def __init__(self, timeout=4.0, strict=False):
+        self.timeout, self.tl, self.strict = timeout, threading.local(), strict
+
+    @classmethod
+    def count(cls, key):
+        with cls._slock:
+            cls.stats[key] += 1
 
     def post(self, url, payload, headers=None):
         u = urllib.parse.urlsplit(url)
@@ -319,16 +334,47 @@ class Http:
                 c.request("POST", path, body, hdr)
                 r = c.getresponse()
                 data = r.read()
-                return json.loads(data) if data else {}
-            except (http.client.HTTPException, OSError, ValueError):
+            except (http.client.HTTPException, OSError) as e:
+                self.count("conn_err")
                 conns.pop(u.netloc, None)
                 try:
                     c.close()
                 except Exception:
                     pass
-                if attempt:
-                    raise
+                if attempt or self.strict:
+                    raise e
+                continue
+            st = r.status
+            self.count(st)
+            if self.strict and (st < 200 or st >= 300 or not data):
+                raise HttpStatusError(st, data)
+            if not data:
+                return {}
+            try:
+                return json.loads(data)
+            except ValueError:
+                err = HttpStatusError(st, data)
+                if attempt or self.strict:
+                    raise err
+                conns.pop(u.netloc, None)
+                try:
+                    c.close()
+                except Exception:
+                    pass
         return {}
+
+
+_KEY_RE = re.compile(r"(api-key=|api_key=|apikey=)[A-Za-z0-9-]+", re.I)
+
+
+class HttpStatusError(ValueError):
+    """Non-JSON / non-2xx reply: status + the first 120 bytes of the body (keys scrubbed). A ValueError, so callers
+    that caught the old JSONDecodeError still do."""
+
+    def __init__(self, status, data):
+        self.status = status
+        txt = (data or b"")[:120].decode("utf-8", "replace").replace("\n", " ")
+        super().__init__("HTTP %s: %s" % (status, _KEY_RE.sub(r"\1<key>", txt) or "<empty body>"))
 
 
 class Route:

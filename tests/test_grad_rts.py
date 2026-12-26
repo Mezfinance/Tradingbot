@@ -313,3 +313,37 @@ def test_queued_steps_follow_the_curve_sol_left(tmp_path):
     assert len(t.heap) == 6
     assert sorted(e[2] for e in t.heap if e[2] == "far") == ["far"]
     assert __import__("heapq").heappop(t.heap)[2] == "far"
+
+
+def test_rate_limited_call_backs_off_longer_and_counts_kinds(tmp_path):
+    """12-26 free plan: a 429 (HttpStatusError) gets RATE_RETRIES tries with growing waits; kinds are counted."""
+    from tradingbot import creation_probe as cp
+    waits, n = [], [0]
+
+    def post(url, payload):
+        n[0] += 1
+        if n[0] <= 4:
+            raise cp.HttpStatusError(429, b"Too Many Requests")
+        return {"result": {"data": []}}
+    t = grts.Tracker(post, "https://rpc", lambda c: MINT, log=lambda *a: None, path=str(tmp_path),
+                     sleep=waits.append)
+    assert t.call("getSlot", []) == {"data": []}
+    assert t.err_kinds["http_429"] == 4 and waits[0] == 2.0 and waits[-1] == 16.0
+    n[0] = -100                                         # never succeeds: fails after RATE_RETRIES
+    try:
+        t.call("getSlot", [])
+        raise AssertionError("should fail")
+    except RuntimeError as e:
+        assert "HTTP 429" in str(e)
+    assert len(waits) == 4 + grts.RATE_RETRIES - 1
+
+
+def test_plain_error_keeps_short_retries(tmp_path):
+    waits = []
+    t = grts.Tracker(lambda u, p: {"error": {"code": -32000, "message": "boom"}}, "https://rpc", lambda c: MINT,
+                     log=lambda *a: None, path=str(tmp_path), sleep=waits.append)
+    try:
+        t.call("getSlot", [])
+    except RuntimeError:
+        pass
+    assert waits == [1.0, 2.0, 4.0] and t.err_kinds["rpc_-32000"] == grts.MAX_RETRIES

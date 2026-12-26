@@ -111,7 +111,7 @@ except ImportError:  # pragma: no cover - repo
 
 _env = cp._env
 TRANSFER_MIN_SOL = 0.05         # 12-20: wallet change between trades >= this = a transfer, not P&L
-TRANSFER_S = 5.0               # how often the armed sniper reads the wallet between trades
+TRANSFER_S = 60.0              # 12-26 free plan: was 5 s (17k credits/day); how often the armed sniper reads the wallet between trades
 CURVE_FEE_BPS = 125            # estimate (protocol + creator); the tx caps the spend with max_sol_cost
 NOT_COMPLETE = '"Custom": 6006'   # pump BondingCurveNotComplete in a simulateTransaction err
 RESIM_WAITS = (0.4, 0.8, 2.0)    # seconds between diagnostic re-sims (cumulative 0.4 / 1.2 / 3.2 s)
@@ -173,8 +173,10 @@ RIDE_TP_POLL_S = 0.15
 RIDE_BAG_CHECK_S = 2.0
 # 12-26 free plan: pool reads failing this long in a row during the hold (429s) -> sell now instead of riding
 # blind to the backstop (which "blind"). 0 = off.
-RIDE_BLIND_S = 5.0
-RIDE_PATH_MAX = 2000     # price path rows kept per hold; past it the path is thinned to every 2nd, 4th... read
+RIDE_BLIND_S = 0.0             # 12-26 Jerome: off by default ('I don't need that')
+RIDE_PATH_MAX = 2000               # price path rows kept per hold; past it the path is thinned to every 2nd, 4th... read
+TRADE_FLAG = "grad-trade-open.json"  # 12-26: {open, t} every 0.5 s, so gradlive slows down while a trade is open
+RPC_MIN_FILE = "grad-rpc-min.jsonl"    # 12-26: one line a minute: requests, HTTP status counts, history errors
 RIDE_BAG_WAIT_S = 6.0      # 12-18 H7Y2: our buy landed but the first balance read said 0 (node behind) -> bag never sold
 RIDE_FAST_READ_S = 1.5        # 12-23 bail: one curve + bag read at minContextSlot = our landing slot, retried this long
 RIDE_FAST_READ_STEP_S = 0.03  # retry step while the node has not processed our landing slot yet
@@ -234,9 +236,11 @@ class RateGate:
     more than `reserve` tokens when a trade is open (trade_open()), so they never starve the open trade.
     rps <= 0 = off (no waits). Sends (staked / Sender lanes) are not gated here."""
 
-    def __init__(self, rps, trade_open=lambda: False, reserve_frac=0.5, clock=time.monotonic, sleep=time.sleep):
+    def __init__(self, rps, trade_open=lambda: False, reserve_frac=0.5, clock=time.monotonic, sleep=time.sleep,
+                 burst=None):
         self.rps = float(rps)
-        self.cap = max(1.0, self.rps)
+        # 12-26: burst = bucket size; with burst = rps one second could carry 2 x rps (a full bucket + the refill)
+        self.cap = max(1.0, float(burst)) if burst else max(1.0, self.rps)
         self.tokens = self.cap
         self.reserve = self.cap * reserve_frac
         self.trade_open, self.clock, self.sleep = trade_open, clock, sleep
@@ -1118,6 +1122,48 @@ class Arm(gp.GradProbe):
         return d
 
     @rpc_lo
+    def flag_loop(self, stop=None, every=0.5):  # pragma: no cover - box I/O
+        """12-26: grad-trade-open.json = {open, t} every 0.5 s; gradlive reads it and slows its reads while open."""
+        path = getattr(self, "trade_flag", None) or os.path.join(HERE, TRADE_FLAG)
+        while not (stop and stop.is_set()):
+            try:
+                self.write_trade_flag(path)
+            except OSError:
+                pass
+            time.sleep(every)
+
+    def write_trade_flag(self, path):
+        tmp = path + ".tmp"
+        with open(tmp, "w") as fh:
+            json.dump({"open": bool(self.trade_open()), "t": round(time.time(), 2)}, fh)
+        os.replace(tmp, path)
+
+    def rpc_minute(self, prev):
+        """12-26: one row of request counts since `prev` (a dict this returns): gate hi / lo, HTTP status counts of
+        every request this process made, history calls / errors by kind. Written to grad-rpc-min.jsonl a minute."""
+        now = time.time()
+        g = self.gate
+        cur = {"t": now, "hi": g.taken["hi"] if g else None, "lo": g.taken["lo"] if g else None,
+               "http": dict(cp.Http.stats), "rts_calls": self.rts.calls if self.rts else 0,
+               "rts_errors": self.rts.errors if self.rts else 0,
+               "rts_kinds": dict(self.rts.err_kinds) if self.rts else {},
+               "rts_credits": self.rts.credits if self.rts else 0}
+        row = None
+        if prev:
+            dt = max(1e-6, now - prev["t"])
+            d = lambda a, b: {k: v - (b or {}).get(k, 0) for k, v in (a or {}).items() if v - (b or {}).get(k, 0)}  # noqa: E731
+            http = d(cur["http"], prev["http"])
+            n = sum(v for k, v in http.items() if k != "conn_err")
+            row = {"kind": "garm_rpc_min", "proc": "grad_arm", "t": round(now, 1), "secs": round(dt, 1),
+                   "requests": n, "rps": round(n / dt, 2), "http": {str(k): v for k, v in http.items()},
+                   "gate_hi": (cur["hi"] - prev["hi"]) if g and prev["hi"] is not None else None,
+                   "gate_lo": (cur["lo"] - prev["lo"]) if g and prev["lo"] is not None else None,
+                   "rts_calls": cur["rts_calls"] - prev["rts_calls"], "rts_errors": cur["rts_errors"] - prev["rts_errors"],
+                   "rts_err_kinds": d(cur["rts_kinds"], prev["rts_kinds"]),
+                   "rts_credits": cur["rts_credits"] - prev["rts_credits"],
+                   "rts_state": self.rts.stats() if self.rts else {}, "trade_open": bool(self.trade_open())}
+        return cur, row
+
     def transfer_loop(self, every=TRANSFER_S, stop=None):  # pragma: no cover - box I/O
         while not (stop and stop.is_set()):
             time.sleep(every)
@@ -3881,15 +3927,19 @@ class Arm(gp.GradProbe):
         p.ride_sl_delay_s = _env("GRAD_RIDE_SL_DELAY_S", RIDE_SL_DELAY_S, float)
         p.ride_bag_check_s = _env("GRAD_RIDE_BAG_CHECK_S", RIDE_BAG_CHECK_S, float)
         p.ride_blind_s = _env("GRAD_RIDE_BLIND_S", RIDE_BLIND_S, float)
-        rps = _env("GRAD_RPC_RPS", 0.0, float)
-        p.gate = RateGate(rps, trade_open=p.trade_open) if rps > 0 else None
-        log("[garm] RPC gate %s | staked resend gap %s | hold: bag check every %s s (sold outside -> end hold), blind "
-            "sell after %s s of failed pool reads" % ("%.1f req/s (open trade first)" % rps if rps > 0 else "off",
-                                                    ("%.2f s" % gap) if gap > 0 else "off",
-                                                    p.ride_bag_check_s or "off", p.ride_blind_s or "off"))
+        p.transfer_s = _env("GRAD_TRANSFER_S", TRANSFER_S, float)
         gap = _env("GRAD_STAKED_RESEND_GAP_S", 0.0, float)
         if gap > 0:
             p.staked_resend_gap_s = gap
+        rps = _env("GRAD_RPC_RPS", 0.0, float)
+        burst = _env("GRAD_RPC_BURST", 2.0, float)
+        p.gate = RateGate(rps, trade_open=p.trade_open, burst=burst) if rps > 0 else None
+        p.trade_flag = os.path.join(HERE, TRADE_FLAG)
+        log("[garm] RPC gate %s | staked resend gap %s | hold: bag check every %s s (sold outside -> end hold), blind "
+            "sell after %s s of failed pool reads | wallet watch every %.0f s | trade flag %s" % (
+                "%.1f req/s burst %.0f (open trade first)" % (rps, burst) if rps > 0 else "off",
+                ("%.2f s" % gap) if gap > 0 else "off", p.ride_bag_check_s or "off", p.ride_blind_s or "off",
+                p.transfer_s, TRADE_FLAG))
         p.ride_bag_wait_s = _env("GRAD_RIDE_BAG_WAIT_S", RIDE_BAG_WAIT_S, float)
         p.bag_left_wait_s = _env("GRAD_BAG_LEFT_WAIT_S", 8.0, float)
         p.ride_min_sol = _env("GRAD_RIDE_MIN_SOL", RIDE_MIN_SOL, float)
@@ -3935,7 +3985,7 @@ class Arm(gp.GradProbe):
         p.crew_sl_delay_s = _env("GRAD_CREW_SL_DELAY_S", p.ride_sl_delay_s, float)
         p.crew_wallets = tuple(w.strip() for w in _env("GRAD_CREW_WALLETS", CREW_WALLETS).split(",") if w.strip())
         if "ride" in p.modes and _env("GRAD_RTS", 1, int) == 1:
-            _post = cp.Http(timeout=90.0).post
+            _post = cp.Http(timeout=90.0, strict=True).post   # 12-26: non-2xx raises with its status -> backoff
 
             def rts_post(url, payload, _post=_post):     # 12-26: history loads take the RateGate's background lane
                 if p.gate is not None:
@@ -4076,10 +4126,12 @@ def run(fire, out, log=print, stop=None):  # pragma: no cover - box I/O
     p.sweep_max_curve_sol = _env("GRAD_SWEEP_MAX_CURVE_SOL", MAX_CURVE_SOL, float)
     p.sweep_max_pages = _env("GRAD_SWEEP_MAX_PAGES", 20000, int)
     sweep_rts = _env("GRAD_SWEEP_RTS_SOL", p.rts_start_sol, float)
+    threading.Thread(target=p.flag_loop, args=(stop,), daemon=True, name="garm-flag").start()
+    rpc_prev, _ = p.rpc_minute(None)
     if p.fire:
-        threading.Thread(target=p.transfer_loop, args=(TRANSFER_S, stop), daemon=True, name="garm-transfer").start()
+        threading.Thread(target=p.transfer_loop, args=(p.transfer_s, stop), daemon=True, name="garm-transfer").start()
         log("[garm] wallet watch: every %.0f s between trades; a change >= %.2f SOL is booked as a transfer "
-            "(garm_transfer), not P&L, and moves the loss cap base" % (TRANSFER_S, TRANSFER_MIN_SOL))
+            "(garm_transfer), not P&L, and moves the loss cap base" % (p.transfer_s, TRANSFER_MIN_SOL))
     if _env("GRAD_SWEEP", 1, int):
         log("[garm] SWEEP: every open curve in the window read at start%s (idle curves never get a WS push; "
             "one scan ~3,500 pages) | seed max %d | rts preload <= %.1f SOL left (GRAD_SWEEP_RTS_SOL) | "
@@ -4135,6 +4187,17 @@ def run(fire, out, log=print, stop=None):  # pragma: no cover - box I/O
                         log("[garm] rts history: %s | credits %d (UTC day %d of %s) calls %d errors %d" % (
                             " ".join("%s %d" % kv for kv in sorted(p.rts.stats().items())) or "none",
                             p.rts.credits, p.rts.day_used, p.rts.day_credits or "no cap", p.rts.calls, p.rts.errors))
+                    rpc_prev, row = p.rpc_minute(rpc_prev)
+                    if row:
+                        log("[garm] rpc last min: %d requests (%.2f/s) | HTTP %s | gate hi %s lo %s | history calls %d "
+                            "errors %d %s | credits(history) %d" % (
+                                row["requests"], row["rps"], row["http"] or "-", row["gate_hi"], row["gate_lo"],
+                                row["rts_calls"], row["rts_errors"], row["rts_err_kinds"] or "", row["rts_credits"]))
+                        try:
+                            with open(os.path.join(HERE, RPC_MIN_FILE), "a") as fh:
+                                fh.write(json.dumps(row) + "\n")
+                        except OSError:
+                            pass
                     t_sum = time.time()
         except Exception as e:      # noqa: BLE001
             log("[garm] ws dropped: %r; reconnect in 3 s" % (e,))

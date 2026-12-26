@@ -5,6 +5,24 @@ Full dated status history of this repo, moved verbatim out of CLAUDE.md on 2026-
 
 
 
+## 2026-12-26 ~03:10 UTC Grad sniper: rate limits on the Helius free plan
+
+Jerome (after the backup key switch): "if we're being rate limited we need to fix that"; "I'm not turning anything on until it's working correctly"; free plan, "no deep cuts"; keep the curve list; bundle paper test off; blind sell "I don't need that".
+
+Found:
+- Old build on the box: grad_rts 125 errors in 976 calls; YOGHURT (G58UHPVo) skipped "top10 unknown (history error, chunks 5/6)" on `getTransactionsForAddress failed: JSONDecodeError(...)`. creation_probe.Http did `json.loads(body)` with no status check, so a non-JSON 429 / 5xx reply surfaced as a JSONDecodeError (status hidden). grad_rts.call retried 4 times (1, 2, 4 s), then marked the curve 'error'; a later WS push >= 2 s on retried it (up to 5, done chunks kept), and the ride trigger re-gated (rts_retry true).
+- 9aab39c2 would have crashed at start: from_env_arm logged `gap` before assigning it (UnboundLocalError). Fixed here.
+- Helius free plan = 1M credits per MONTH (~33k/day), 10 RPC req/s, 2 DAS req/s; getProgramAccounts 10 credits, getTransactionsForAddress 10 per 100 full txs, getAsset 10, others 1 (docs.helius.xyz billing/credits). Measured history ~12.5k credits in ~65 min (~275k/day); gradlive ~400k/day code-derived; total ~600-700k/day.
+
+Built (no change to which coins are checked or what the curve list shows):
+- creation_probe md5 1c42ba1d: `Http.stats` status counts; `HttpStatusError(status, body head, keys scrubbed)`; strict mode for history.
+- grad_rts md5 ba442d9d: `err_kinds`; rate-limit replies get RATE_RETRIES 6 tries waiting 2, 4, 8, 16, 30 s.
+- grad_arm md5 e641a05e: gap fix; RIDE_BLIND_S 0; RateGate burst (GRAD_RPC_BURST 2); strict history Http; `flag_loop` grad-trade-open.json; `rpc_minute` -> grad-rpc-min.jsonl + log 'rpc last min'; GRAD_TRANSFER_S 60.
+- gradlive md5 c56c882b: GL_RPS 3.0 / GL_RPS_TRADE 2.0 bucket; open bags read inside the tick's getMultipleAccounts (saves ~2 calls/s while a trade is open or a curve is in fire range); holder reads paused while a trade is open; status counts; gradlive-rpc-min.jsonl.
+- ratecheck.py md5 98a715b8: PASS = >= 20 min from both processes, busiest minute <= 8.5 req/s, 429 = 0, other non-200 <= 0.5%, history errors <= 1% of calls, no curve left in 'error', credits/day <= --budget.
+
+Install: measure-only run on the backup key (--fire CONFIRM=1 GRAD_RIDE_FIRE=0 GRAD_CREW=0: gates run, no buys) + gradlive, ratecheck after >= 30 min, then the live start (cap 4, top10 0.30, top1 0.10, rts 0.35, hold 900, trail 25, SL 25).
+
 ## 2026-12-26 ~02:00 UTC Grad sniper: free-plan limiter, dashboard-close hold end, blind sell, 900 s path
 
 Jerome restarted the ride live on the backup Helius key (free plan: 1M credits, 10 RPC req/s, 1 sendTransaction/s) with hold 900 s, trail 25, SL 25 (from +2 s), cap 1.5, top10 < 0.30, top1 <= 0.10, rts 0.35.

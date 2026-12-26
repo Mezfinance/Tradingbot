@@ -52,6 +52,10 @@ class FakeRpc:
     def __call__(self, method, params):
         self.total[method] = self.total.get(method, 0) + 1
         if method == "getMultipleAccounts":
+            if self.bag:                                  # the bag's token account, as on chain (12-26 gMA read)
+                self.acc[self.bag_acct] = (bytes(64) + int(self.bag).to_bytes(8, "little") + bytes(93))
+            else:
+                self.acc.pop(self.bag_acct, None)         # sold + closed
             return {"value": [{"data": [base64.b64encode(self.acc[k]).decode(), "base64"]} if self.acc.get(k) is not None
                               else None for k in params[0]]}
         if method == "getTokenAccountsByOwner":
@@ -255,3 +259,25 @@ def test_completion_recorded_when_migrated_before_first_complete_read(tmp_path, 
     (tmp_path / "x" / "grad-watched.txt").write_text(curve + "\n")
     monkeypatch.setattr(live2, "_usd", lambda t: setattr(live2, "sol_usd", 100.0))
     assert live2.tick()["completions"] == []
+
+
+def test_rpc_cap_and_trade_flag(tmp_path, monkeypatch):
+    """12-26: gradlive's own request cap; slower while grad_arm's trade flag says a trade is open."""
+    gl = _load()
+    import time as _t
+    flag = tmp_path / "grad-trade-open.json"
+    clock = [0.0]
+    r = gl.Rpc("https://x/?api-key=k", rps=2.0, rps_trade=0.5, flag=str(flag), clock=lambda: clock[0],
+               sleep=lambda d: clock.__setitem__(0, clock[0] + d))
+    for _ in range(5):
+        r._take()
+    assert 1.9 <= clock[0] <= 2.1                      # 5 requests at 2/s (bucket of 1: first is free)
+    flag.write_text(json.dumps({"open": True, "t": _t.time()}))
+    r._flag_t = 0
+    c0 = clock[0]
+    for _ in range(3):
+        r._take()
+    assert clock[0] - c0 >= 3.9                        # 0.5/s while a trade is open
+    flag.write_text(json.dumps({"open": True, "t": _t.time() - 60}))   # stale flag = not open
+    r._flag_t = 0
+    assert r.trade_open() is False

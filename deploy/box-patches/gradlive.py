@@ -59,11 +59,17 @@ except ImportError:  # pragma: no cover - repo
     from tradingbot import creation_probe as cp  # type: ignore
     from tradingbot import grad_crank as gc  # type: ignore
 
-TICK_S = 1.0
-WALLET_IDLE_S = 3.0           # wallet token accounts read this often when idle (every tick with an open trade, a
+TICK_S = float(os.environ.get("GL_TICK_S", "1.0"))   # 12-26: curve list refresh
+WALLET_IDLE_S = float(os.environ.get("GL_WALLET_IDLE_S", "3"))  #          # wallet token accounts read this often when idle (every tick with an open trade, a
                               # curve in fire range or a completion in the last minute)
-TOP_S = 30.0                  # top holders per curve
-HOLDERS_S = 120.0             # holder count per curve
+TOP_S = float(os.environ.get("GL_TOP_S", "30"))        # top holders per curve (0 = off)
+HOLDERS_S = float(os.environ.get("GL_HOLDERS_S", "120"))  # holder count per curve (getProgramAccounts = 10 credits; 0 = off)
+WALLET_HOT_S = float(os.environ.get("GL_WALLET_HOT_S", "3"))  # 12-26: full wallet scan when hot (was every tick); known bags are
+# read every tick inside the one getMultipleAccounts instead (same 1 s refresh, ~2 fewer calls/s)
+GL_RPS = float(os.environ.get("GL_RPS", "3.0"))          # 12-26: own request cap (Helius free plan 10/s shared with grad_arm)
+GL_RPS_TRADE = float(os.environ.get("GL_RPS_TRADE", "2.0"))  # ... while grad_arm has a trade open (grad-trade-open.json)
+TRADE_FLAG = "grad-trade-open.json"
+RPC_MIN_FILE = "gradlive-rpc-min.jsonl"
 USD_S = 60.0
 KEEP_AFTER_S = 600.0          # a curve that left the watched list stays tracked this long (completion / pool)
 MIG_WAIT_S = 900.0            # completed curve: look for its pool this long
@@ -319,19 +325,58 @@ def shipper_wallet():
 
 
 class Rpc:
-    """Kept-alive HTTPS JSON-RPC with per-method call counts."""
+    """Kept-alive HTTPS JSON-RPC with per-method call counts. 12-26 (Helius free plan, 10 requests/s shared with the
+    sniper): a token bucket at GL_RPS, GL_RPS_TRADE while grad_arm's grad-trade-open.json says a trade is open (fresh
+    < 5 s), HTTP status counted per request, a non-JSON body raises with its status."""
 
-    def __init__(self, url):
+    def __init__(self, url, rps=None, rps_trade=None, flag=None, clock=time.monotonic, sleep=time.sleep):
         u = urllib.parse.urlsplit(url)
         self.host, self.path = u.hostname, u.path + ("?" + u.query if u.query else "")
         self.conn = None
         self.calls = collections.Counter()
         self.total = collections.Counter()
+        self.status = collections.Counter()
         self.lock = threading.Lock()
+        self.rps = GL_RPS if rps is None else rps
+        self.rps_trade = GL_RPS_TRADE if rps_trade is None else rps_trade
+        self.flag, self.clock, self.sleep = flag, clock, sleep
+        self.tokens, self.t = 1.0, clock()
+        self._flag_t, self._open = 0.0, False
+        self.waited = 0.0
+
+    def trade_open(self):
+        if not self.flag:
+            return False
+        now = time.time()
+        if now - self._flag_t >= 0.5:
+            self._flag_t = now
+            try:
+                with open(self.flag) as fh:
+                    f = json.load(fh)
+                self._open = bool(f.get("open")) and now - float(f.get("t", 0)) < 5.0
+            except (OSError, ValueError):
+                self._open = False
+        return self._open
+
+    def _take(self):
+        while True:
+            rps = self.rps_trade if self.trade_open() else self.rps
+            if rps <= 0:
+                return
+            now = self.clock()
+            self.tokens = min(1.0, self.tokens + (now - self.t) * rps)    # bucket of 1: no bursts
+            self.t = now
+            if self.tokens >= 1.0:
+                self.tokens -= 1.0
+                return
+            d = (1.0 - self.tokens) / rps
+            self.sleep(d)
+            self.waited += d
 
     def __call__(self, method, params):
         body = json.dumps({"jsonrpc": "2.0", "id": 1, "method": method, "params": params})
         with self.lock:
+            self._take()
             self.calls[method] += 1
             self.total[method] += 1
             for attempt in (0, 1):
@@ -340,9 +385,9 @@ class Rpc:
                         self.conn = http.client.HTTPSConnection(self.host, timeout=8)
                     self.conn.request("POST", self.path, body, {"Content-Type": "application/json"})
                     r = self.conn.getresponse()
-                    data = json.loads(r.read() or b"{}")
-                    break
+                    raw = r.read()
                 except Exception:  # noqa: BLE001 - stale keep-alive: reconnect once
+                    self.status["conn_err"] += 1
                     try:
                         self.conn.close()
                     except Exception:  # noqa: BLE001
@@ -350,6 +395,15 @@ class Rpc:
                     self.conn = None
                     if attempt:
                         raise
+                    continue
+                self.status[r.status] += 1
+                try:
+                    data = json.loads(raw or b"{}")
+                except ValueError:
+                    raise RuntimeError("%s: HTTP %s non-JSON: %s" % (method, r.status, raw[:80].decode("utf-8", "replace")))
+                if r.status == 429 or (r.status >= 300 and not data.get("error")):
+                    raise RuntimeError("%s: HTTP %s %s" % (method, r.status, str(data)[:80]))
+                break
         if data.get("error"):
             raise RuntimeError("%s: %s" % (method, str(data["error"])[:160]))
         return data.get("result")
@@ -381,6 +435,7 @@ class Live:
         self.sol_usd, self._usd_t = None, 0.0
         self.sol_usd_src, self.sol_usd_t = None, None
         self._wallet_t, self._wallet_bags, self._hot = 0.0, {}, False
+        self._bag_alive = set()
         self.errors = collections.deque(maxlen=5)
         self.pool_fee = pool_fee_from_marks(os.path.join(d, MARKS_FILE))
         self._fee_t = self.now()
@@ -454,13 +509,16 @@ class Live:
         h = self.holders.setdefault(curve, {})
         if not m.get("mint"):
             return h
-        if t - h.get("top_ts", 0) >= TOP_S:
+        to = getattr(self.rpc, "trade_open", None)
+        if to is not None and to():
+            return h                                     # 12-26: holder reads wait while the sniper has a trade open
+        if TOP_S > 0 and t - h.get("top_ts", 0) >= TOP_S:              # 12-26: GL_TOP_S=0 = off
             h["top_ts"] = t                              # set first: a failing read waits TOP_S too
             res = self.rpc("getTokenLargestAccounts", [m["mint"], {"commitment": "confirmed"}]) or {}
             if not m.get("supply"):
                 m["supply"] = mint_supply(accounts(self.rpc, [m["mint"]]).get(m["mint"]))
             h.update(top_holders(res.get("value"), m.get("supply") or c.get("total_supply"), {m.get("curve_acct")}, m.get("creator_acct")))
-        if t - h.get("holders_ts", 0) >= HOLDERS_S:
+        if HOLDERS_S > 0 and t - h.get("holders_ts", 0) >= HOLDERS_S:  # GL_HOLDERS_S=0 = off
             h["holders_ts"] = t
             filt = [{"memcmp": {"offset": 0, "bytes": m["mint"]}}]
             if m["prog"] == gc.TOKEN:
@@ -499,7 +557,11 @@ class Live:
 
     def _wallet(self, t):
         """{mint: (raw amount, token account, program)} of pump tokens in the sniper wallet."""
-        if not self.wallet or (t - self._wallet_t < WALLET_IDLE_S and not self.open and not self._hot):
+        hot = bool(self.open or self._hot)
+        # 12-26: hot with no bag known yet = scan every tick (a new buy shows at once, as before); once a bag is known
+        # its token account is read every tick inside getMultipleAccounts and the full scan drops to WALLET_HOT_S
+        every = (WALLET_HOT_S if self._wallet_bags else 0.0) if hot else WALLET_IDLE_S
+        if not self.wallet or t - self._wallet_t < every:
             return self._wallet_bags
         self._wallet_t = t
         bags = {}
@@ -513,6 +575,26 @@ class Live:
                     bags[info["mint"]] = (amt, a.get("pubkey"), prog)
         self._wallet_bags = bags
         return bags
+
+    def _bags_from_raw(self, bags, raw):
+        """12-26: bag amounts from this tick's getMultipleAccounts (token accounts included), so an open trade shows
+        live every tick without a wallet scan; an emptied account drops the bag at once, a closed one at the next
+        wallet scan."""
+        out = {}
+        for mint, (amt, acct, prog) in bags.items():
+            if raw.get(acct) is not None:
+                self._bag_alive.add(acct)
+                a = spl_amount(raw[acct])
+                if not a:
+                    continue
+                amt = a
+            elif acct in raw and acct in self._bag_alive:
+                self._bag_alive.discard(acct)
+                continue                                 # read alive before, now gone: closed after the sale
+            # None never read alive (node behind a fresh buy): keep the scan's amount
+            out[mint] = (amt, acct, prog)
+        self._wallet_bags = out
+        return out
 
     def _buy_cost(self, acct):
         """(lamports paid, block time) of the tx that opened this token account (oldest of its last 20 sigs)."""
@@ -568,12 +650,15 @@ class Live:
         except Exception as e:  # noqa: BLE001
             self.errors.append("wallet: %r" % (e,))
         bag_curves = {cp.pda([b"bonding-curve", cp.key(m)], gc.PUMP): m for m in bags}
-        keys = list(self.seen) + list(self.comps_pending()) + list(bag_curves)
+        bag_accts = [v[1] for v in bags.values() if v[1]]
+        keys = list(self.seen) + list(self.comps_pending()) + list(bag_curves) + bag_accts
         pools = []
         for c in list(self.comps_pending()) + list(bag_curves):
             m = self.meta.get(c) or {}
             pools += [m.get("pool"), m.get("pool_base"), m.get("pool_quote")]
         raw = accounts(self.rpc, keys + pools)
+        bags = self._bags_from_raw(bags, raw)
+        bag_curves = {c: m for c, m in bag_curves.items() if m in bags}
         rows, hidden = [], collections.Counter()
         watched = set(self.watched())
         for curve in list(self.seen):
@@ -737,7 +822,7 @@ def main(argv=None):  # pragma: no cover - box I/O
     if not k:
         print("FAIL: no HELIUS_API_KEY / HELIUS_MAIN_KEY in the env (run after: set -a; . ~/.shredenv; set +a)")
         return 1
-    rpc = Rpc("https://mainnet.helius-rpc.com/?api-key=" + k)
+    rpc = Rpc("https://mainnet.helius-rpc.com/?api-key=" + k, flag=os.path.join(d, TRADE_FLAG))
     live = Live(rpc, d, wallet=wallet)
     if a[0] == "once":
         live.tick()
@@ -773,8 +858,10 @@ def main(argv=None):  # pragma: no cover - box I/O
         os.nice(10)
     except OSError:
         pass
-    print("gradlive: %s -> %s every %.1f s (rpc key from %s, wallet %s)" % (d, url, TICK_S, envk, wallet),
-          flush=True)
+    print("gradlive: %s -> %s every %.1f s (rpc key from %s, wallet %s) | request cap %.1f/s, %.1f/s while a trade "
+          "is open | top holders every %.0f s, holder count every %.0f s (paused while a trade is open) | wallet %.0f s "
+          "idle / %.0f s hot" % (d, url, TICK_S, envk, wallet, rpc.rps, rpc.rps_trade, TOP_S, HOLDERS_S,
+                                  WALLET_IDLE_S, WALLET_HOT_S), flush=True)
     latest, ev = [None], threading.Event()
 
     def sender():
@@ -799,10 +886,23 @@ def main(argv=None):  # pragma: no cover - box I/O
             print("%s tick error: %r" % (time.strftime("%H:%M:%S", time.gmtime()), e), flush=True)
         if time.time() - minute >= 60:
             s = latest[0] or {}
-            print("%s curves %d open %d | calls last min %s | errors %s" % (
-                time.strftime("%H:%M:%S", time.gmtime()), len(s.get("curves") or []), len(s.get("open") or []),
-                dict(rpc.calls), list(live.errors)[-2:] or "none"), flush=True)
+            secs = time.time() - minute
+            n = sum(rpc.calls.values())
+            print("%s curves %d open %d | %d requests (%.2f/s, cap %.1f / %.1f with a trade open) | HTTP %s | calls "
+                  "last min %s | errors %s" % (
+                      time.strftime("%H:%M:%S", time.gmtime()), len(s.get("curves") or []), len(s.get("open") or []),
+                      n, n / secs, rpc.rps, rpc.rps_trade, dict(rpc.status) or "-", dict(rpc.calls),
+                      list(live.errors)[-2:] or "none"), flush=True)
+            try:
+                with open(os.path.join(d, RPC_MIN_FILE), "a") as fh:
+                    fh.write(json.dumps({"kind": "gl_rpc_min", "proc": "gradlive", "t": round(time.time(), 1),
+                                         "secs": round(secs, 1), "requests": n, "rps": round(n / secs, 2),
+                                         "http": {str(k): v for k, v in rpc.status.items()},
+                                         "calls": dict(rpc.calls), "trade_open": rpc.trade_open()}) + "\n")
+            except OSError:
+                pass
             rpc.calls.clear()
+            rpc.status.clear()
             minute = time.time()
         time.sleep(max(0.05, TICK_S - (time.time() - t0)))
 

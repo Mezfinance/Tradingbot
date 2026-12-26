@@ -2186,3 +2186,28 @@ def test_outside_sale_finds_sellbag_row(tmp_path, monkeypatch):
     assert out["sell_sig"] == "S1" and out["sell_slot"] == 9 and out["found_by"] == "sellbag row"
     out = ga.Arm._outside_sale(P(), {"mint": "Z"}, "acct", 100.0)
     assert out["sell_sig"] == "H1" and out["found_by"] == "token account history"
+
+
+def test_blind_default_off_and_gate_burst():
+    assert ga.RIDE_BLIND_S == 0.0
+    g = ga.RateGate(6, burst=2)
+    assert g.cap == 2.0 and g.reserve == 1.0
+    assert ga.RateGate(6).cap == 6.0
+
+
+def test_rpc_minute_row():
+    cp = ga.cp
+    p = ga.Arm.__new__(ga.Arm)
+    p.gate = ga.RateGate(6, burst=2)
+    p.rts = None
+    p.busy = __import__("threading").Lock()
+    p._crew_open = lambda: False
+    cp.Http.stats.clear()
+    prev, row = p.rpc_minute(None)
+    assert row is None
+    cp.Http.count(200)
+    cp.Http.count(200)
+    cp.Http.count(429)
+    p.gate.take(hi=True)
+    _, row = p.rpc_minute(prev)
+    assert row["requests"] == 3 and row["http"] == {"200": 2, "429": 1} and row["gate_hi"] == 1

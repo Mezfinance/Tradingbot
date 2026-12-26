@@ -23,6 +23,7 @@ Read-only, never sends anything.
 """
 from __future__ import annotations
 
+import collections
 import heapq
 import itertools
 import json
@@ -44,6 +45,7 @@ RETRY_S = 2.0       # 12-19 (SCLAUDE 'history error'): an errored history is ret
 RETRY_MAX = 5       # ... up to this many times per process (was: never retried while the sniper ran)
 TAIL_SOL = 3.0      # tail re-reads only while <= this many SOL are left (Arm passes max(this, cap + 1)): credits
 MAX_RETRIES = 4
+RATE_RETRIES = 6   # 12-26: tries for a rate-limited call (waits 2, 4, 8, 16, 30 s)
 MAX_CREDITS = 3000   # per curve history (0 = no cap)
 DAY_CREDITS = 150000  # per UTC day, history + tail (0 = no cap)
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -222,6 +224,7 @@ class Tracker:
         self.seq = itertools.count()
         self.prio: dict[str, float] = {}
         self.credits = self.calls = self.errors = 0
+        self.err_kinds = collections.Counter()
         self.max_credits, self.day_credits = max_credits, day_credits
         self.day, self.day_used = None, 0
         self.dirty: dict[str, bool] = {}
@@ -230,13 +233,18 @@ class Tracker:
 
     # -- rpc ---------------------------------------------------------------------------------------------------
     def call(self, method, params, credits_fn=lambda r: 10):
-        wait = 1.0
-        for attempt in range(MAX_RETRIES):
+        """12-26 (Jerome on the free plan; 125 errors in 976 calls, YOGHURT 'JSONDecodeError'): errors are counted by
+        kind (err_kinds: HTTP status / JSON-RPC code / conn), and a rate-limit reply (HTTP 429, code -32429, 'rate'
+        / 'max usage') gets RATE_RETRIES tries with longer waits (2..30 s) before the curve is marked 'error'."""
+        wait, attempt, tries = 1.0, 0, MAX_RETRIES
+        while True:
             self.calls += 1
             try:
                 r = self.post(self.url, {"jsonrpc": "2.0", "id": 1, "method": method, "params": params})
             except Exception as e:  # noqa: BLE001
                 err = repr(e).replace(self.url, "<rpc>")[:160]
+                st = getattr(e, "status", None)
+                kind = "http_%s" % st if st is not None else type(e).__name__
             else:
                 if not r.get("error"):
                     res = r.get("result")
@@ -249,11 +257,19 @@ class Tracker:
                     self.day_used += c
                     return res
                 err = str(r.get("error"))[:160]
+                code = (r.get("error") or {}).get("code") if isinstance(r.get("error"), dict) else None
+                kind = "rpc_%s" % code
             self.errors += 1
-            if attempt == MAX_RETRIES - 1:
+            self.err_kinds[kind] += 1
+            rate = kind in ("http_429", "rpc_-32429") or any(w in err.lower() for w in ("429", "rate limit",
+                                                                                           "max usage", "too many"))
+            if rate and tries == MAX_RETRIES:
+                tries, wait = RATE_RETRIES, 2.0
+            attempt += 1
+            if attempt >= tries:
                 raise RuntimeError("%s failed: %s" % (method, err))
             self.sleep(wait)
-            wait = min(wait * 2, 16)
+            wait = min(wait * 2, 30 if rate else 16)
 
     def gtfa(self, curve, opts):
         o = {"transactionDetails": "full", "limit": self.limit, "encoding": "jsonParsed",
