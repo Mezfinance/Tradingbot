@@ -7,6 +7,17 @@ Full dated status history of this repo, moved verbatim out of CLAUDE.md on 2026-
 
 
 
+## 2026-12-28 ~00:30 UTC: MEXC live executor for the drift fade book (built, not armed)
+
+Jerome (12-27 23:51 UTC): "let's go live on mexc. Instead of sending the money from the grad wallet to bitget, send it to mexc". Rule from the paper winner (drift_fade15 shorts): 15 min fade, shorts only, 0.5% bar, 1 h coins included, entry T+1 s, $1k max a trade, MEXC only, own dir /data/drift_mexc.
+
+- `MexcExec` (trader md5 0898feea): MEXC contract API, `POST /api/v1/private/order/create` (type 5 market, openType 1 isolated, leverage on opens, side 3 open short / 2 close short / 1 / 4, positionMode from position_mode, reduceOnly only in one-way), size in contracts, creates spaced 0.55 s (doc limit 4 per 2 s), fill read by `GET order/external/{sym}/{oid}` then `order/deal_details/{id}` (VWAP + fee), stopLossPrice on the opening order (fair price), availableBalance from asset/USDT. Endpoints/fields from mexcdevelop contract v1 docs + mexc.co place-order page; deal_details field names (price, vol, fee, timestamp) unverified until the first live fill.
+- Funding read-back: after every live close on MEXC, funding_records for the coin on our side with settleTime in [open - 30 s, now] go into the close row as venue_funding (signed from rate + side, so MEXC's sign convention can't flip it) and into net. Reason: MEXC's settlement snapshot is fuzzy up to ~15 s; paper fades book 0 funding.
+- `mexc-fundtest`: one ~$6 short per coin at T-30 (control) / +1 / +5 / +10 / +20 s around one shared settlement, closed at T+60 s, then funding_records per coin. Answers whether a T+1 s short is charged; also prints the real taker fee rate per round trip.
+- Entry delay = DRIFT_FLIP_S (default 1), now also overridable on restart.
+- Tests: 6 new (82 pass in test_drifttrader.py).
+- Not armed. Leverage / size_x / day halt are Jerome's call (recommended 1x, size_x 1, halt 10%, stop 8%).
+
 ## 2026-12-27 ~23:50 UTC: fadecheck side fix + results
 
 Jerome's first fadecheck run printed `side short n 0` / `side long n 0` in every book: enter rows store side as -1 / 1, the script compared words. fadecheck md5 7b0d2561 maps -1 -> short, 1 -> long (LONG flag works again) and prints f in % (was the raw fraction). Results since 12-12 10:21 UTC: drift_live 44 trades, all Bitget, +$180.59, mean +0.57% / median +0.24%, last trade 12-20 08:15 (Jerome: the live wallet has no cash since; Bybit was $0 throughout); drift_live_paper 181 trades +$352.27 (Bitget +$462.76, Bybit -$110.49); drift_fade15 744 trades +$1,841.48 (MEXC +$1,331, Bybit -$231; Jerome: it takes shorts only these days); drift_long 78 trades -$863.51.

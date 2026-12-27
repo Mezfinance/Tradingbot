@@ -105,7 +105,16 @@ def _iv_bybit(sym):
         return 0
 
 
-IV_READERS = {"bitget": _iv_bitget, "bybit": _iv_bybit, "hl": lambda s: 1.0}
+def _iv_mexc(sym):
+    """12-27: MEXC public funding_rate collectCycle (hours)."""
+    d = fundlive.get(f"https://contract.mexc.com/api/v1/contract/funding_rate/{sym}") or {}
+    try:
+        return float((d.get("data") or {}).get("collectCycle") or 0)
+    except (TypeError, ValueError, AttributeError):
+        return 0
+
+
+IV_READERS = {"bitget": _iv_bitget, "bybit": _iv_bybit, "hl": lambda s: 1.0, "mexc": _iv_mexc}
 
 
 def interval_h(v, sym, ttl=300):
@@ -780,6 +789,220 @@ class MexcRead:
         return out
 
 
+class MexcExec(MexcRead):
+    """MEXC contract (USDT-M perps), isolated DRIFT_LEV x. REAL MONEY. 12-27 Jerome: 'let's go live on mexc' (fade15
+    paper: MEXC the best venue). Sizes are in contracts (vol x contractSize = coins). Works in hedge mode (positionMode
+    1, the 12-09 probe account; close a short = side 2) and one-way mode (2; reduceOnly on closes). The 8% stop rides
+    on the opening order (stopLossPrice, fair-price trigger), like Bitget's preset stop; the trader watches the mid too.
+    Order create is limited to 4 per 2 s, so creates are spaced ORDER_GAP_S apart (a batch of N entries takes ~N/2 s).
+    After a close, `funding_between` reads the funding MEXC actually booked on that position (funding_records) so the
+    trade's net carries it (MEXC's settlement snapshot is fuzzy by up to ~15 s, so a short opened at T+1 s may be
+    charged the funding it fades). Keys MEXC_DRIFT_KEY / _SECRET (Order Placing permission, IP-locked)."""
+    live = True
+    preset_stop = True
+    ORDER_GAP_S = 0.55
+
+    def __init__(self, key, secret, feed, lev, http=http_keep, now=time.time, sleep=time.sleep):
+        super().__init__(key, secret, http=http, now=now)
+        self.feed, self.lev, self.sleep = feed, lev, sleep
+        self._spec, self._mode, self._olock, self._last_order = {}, None, threading.Lock(), 0.0
+
+    def _req(self, method, path, params=None):
+        if method == "GET":
+            return self._get(path, params)
+        code, d = self._post(path, params)
+        if not d.get("success"):
+            raise LiveError(f"mexc {path}: HTTP {code} {d.get('code')} {d.get('message')}")
+        return d.get("data")
+
+    def book(self, sym):
+        return self.feed.book("mexc", sym)
+
+    def available(self):
+        return _f((self._get("/api/v1/private/account/asset/USDT") or {}).get("availableBalance"))
+
+    def equity(self):
+        return _f((self._get("/api/v1/private/account/asset/USDT") or {}).get("equity"))
+
+    def pos_mode(self):
+        """1 hedge (MEXC default, Jerome's account on 12-09), 2 one-way."""
+        if self._mode is None:
+            try:
+                m = int(_f(self._get("/api/v1/private/position/position_mode"), 1))
+            except LiveError:
+                m = 1
+            self._mode = m if m in (1, 2) else 1
+        return self._mode
+
+    def spec(self, sym):
+        """(contractSize, minVol, volUnit, priceUnit, apiAllowed, takerFeeRate) from the public contract detail."""
+        if sym not in self._spec:
+            _c, d = self.http("GET", f"{self.B}/api/v1/contract/detail?symbol={sym}", None, None)
+            x = (d or {}).get("data") or {}
+            if isinstance(x, list):
+                x = next((r for r in x if r.get("symbol") == sym), {})
+            cs = _f(x.get("contractSize"))
+            if cs <= 0:
+                raise LiveError(f"mexc {sym}: no contract detail")
+            self._spec[sym] = (cs, _f(x.get("minVol"), 1) or 1, _f(x.get("volUnit"), 1) or 1,
+                               _f(x.get("priceUnit")) or 0.0, x.get("apiAllowed"), _f(x.get("takerFeeRate"), None))
+        return self._spec[sym]
+
+    def prepare(self, sym):
+        """Contract detail + position mode cached before T (prep). Leverage + isolated ride on every opening order."""
+        cs, mn, vu, pu, api, _fee = self.spec(sym)
+        if api is False:
+            raise LiveError(f"mexc {sym}: contract not open to API orders (apiAllowed false)")
+        self.pos_mode()
+
+    def position(self, sym):
+        q = 0.0
+        cs = self.spec(sym)[0]
+        for r in self._get("/api/v1/private/position/open_positions", {"symbol": sym}) or []:
+            if r.get("symbol") != sym:
+                continue
+            q += _f(r.get("holdVol")) * cs * (1 if int(_f(r.get("positionType"))) == 1 else -1)
+        return q
+
+    def _round_px(self, px, pu):
+        if pu <= 0:
+            return float(f"{px:.8g}")
+        return round(round(px / pu) * pu, 10)
+
+    def order_body(self, sym, side, vol, reduce=False, stop=None, oid=None, px=0.0, tp=None):
+        cs, mn, vu, pu, *_ = self.spec(sym)
+        if reduce:     # side = order direction: buy closes a short (2), sell closes a long (4)
+            s = 2 if side > 0 else 4
+        else:
+            s = 1 if side > 0 else 3
+        b = {"symbol": sym, "price": self._round_px(px, pu) if px else 0, "vol": vol, "side": s, "type": 5,
+             "openType": 1, "externalOid": oid, "positionMode": self.pos_mode()}
+        if not reduce:
+            b["leverage"] = int(round(self.lev)) or 1
+            if stop:
+                b["stopLossPrice"] = self._round_px(stop, pu)
+                b["lossTrend"] = 2            # fair price: no stop-out on one wick of the last trade
+            if tp:
+                b["takeProfitPrice"] = self._round_px(tp, pu)
+                b["profitTrend"] = 2
+        elif self.pos_mode() == 2:
+            b["reduceOnly"] = True
+        return b
+
+    def _create(self, body):
+        with self._olock:          # 4 creates per 2 s
+            wait = self._last_order + self.ORDER_GAP_S - self.now()
+            if wait > 0:
+                self.sleep(wait)
+            self._last_order = self.now()
+        return self._post("/api/v1/private/order/create", body)
+
+    def _order(self, sym, oid):
+        try:
+            o = self._get(f"/api/v1/private/order/external/{sym}/{oid}")
+        except LiveError:
+            return None
+        if not o:
+            return None
+        cs = self.spec(sym)[0]
+        out = {"status": int(_f(o.get("state"))), "qty": _f(o.get("dealVol")) * cs, "px": _f(o.get("dealAvgPrice")),
+               "fee": abs(_f(o.get("takerFee"))) + abs(_f(o.get("makerFee"))), "id": o.get("orderId"),
+               "t_ex": _f(o.get("updateTime")) / 1000 or None}
+        if out["qty"] > 0 and out["id"]:
+            try:
+                deals = self._get(f"/api/v1/private/order/deal_details/{out['id']}") or []
+            except LiveError:
+                deals = []
+            v = sum(_f(x.get("vol")) for x in deals)
+            if v > 0:                 # exact fill VWAP + fee from the individual deals
+                out["px"] = sum(_f(x.get("price")) * _f(x.get("vol")) for x in deals) / v
+                out["qty"] = v * cs
+                out["fee"] = sum(abs(_f(x.get("fee"))) for x in deals) or out["fee"]
+                ts = [_f(x.get("timestamp")) for x in deals if _f(x.get("timestamp")) > 0]
+                if ts:
+                    out["t_ex"] = min(ts) / 1000
+        return out
+
+    def market(self, sym, side, usd, bk=None, qty=None, reduce=False, link=None, stop=None, tp=None):
+        """Market order; usd -> contracts at the book mid unless qty (coins) is given. Fill read back by externalOid."""
+        if not reduce:
+            self.prepare(sym)
+        cs, mn, vu, pu, *_ = self.spec(sym)
+        bk = bk or self.book(sym)
+        m = mid_of(bk) if bk else 0
+        if m <= 0:
+            raise LiveError(f"mexc {sym}: no price")
+        coins = qty if qty is not None else usd / m
+        vol = math.floor(coins / cs / vu + 1e-9) * vu if not reduce else round(coins / cs / vu) * vu
+        vol = float(f"{vol:.8g}")
+        if vol < mn:
+            raise LiveError(f"mexc {sym}: {vol} contracts below the minimum {mn}")
+        oid = link or f"dr{int(self.now() * 1000)}{next(_OID) % 1000:03d}{'r' if reduce else 'o'}"
+        code, d = self._create(self.order_body(sym, side, vol, reduce=reduce, stop=stop, oid=oid, px=m, tp=tp))
+        if not d.get("success") and not self._order(sym, oid):
+            raise LiveError(f"mexc {sym}: order/create HTTP {code} {d.get('code')} {d.get('message')}")
+        t0, o = self.now(), None
+        while True:
+            o = self._order(sym, oid)
+            if o and o["status"] in (3, 4, 5):
+                break
+            if self.now() - t0 > 8:
+                break
+            self.sleep(0.3)        # order queries: 20 per 2 s
+        if (not o or o["qty"] <= 0) and not reduce:
+            pf = self._pos_fill(sym, side)
+            if pf:
+                return pf
+        if not o or o["qty"] <= 0:
+            raise LiveError(f"mexc {sym}: order {oid} not filled ({o})")
+        return o
+
+    def _pos_fill(self, sym, side):
+        try:
+            rows = self._get("/api/v1/private/position/open_positions", {"symbol": sym}) or []
+        except LiveError:
+            return None
+        cs = self.spec(sym)[0]
+        want = 1 if side > 0 else 2
+        for r in rows:
+            if r.get("symbol") == sym and int(_f(r.get("positionType"))) == want and _f(r.get("holdVol")) > 0:
+                return {"status": "position", "qty": _f(r.get("holdVol")) * cs, "px": _f(r.get("openAvgPrice")),
+                        "fee": 0.0, "id": None}
+        return None
+
+    def set_stop(self, sym, side, px, tp=None):
+        return None     # attached to the opening order (stopLossPrice / takeProfitPrice)
+
+    def funding_records(self, sym, pages=3):
+        out = []
+        for p in range(1, pages + 1):
+            d = self._get("/api/v1/private/position/funding_records",
+                          {"symbol": sym, "page_num": p, "page_size": 100}) or {}
+            rows = d.get("resultList") or []
+            out += rows
+            if len(rows) < 100:
+                break
+        return out
+
+    @staticmethod
+    def signed_funding(r):
+        """+ = we received, - = we paid, from the rate and the side (independent of MEXC's sign convention on
+        'funding'): shorts receive a positive rate, longs a negative one."""
+        amt, rate = abs(_f(r.get("funding"))), _f(r.get("rate"))
+        short = int(_f(r.get("positionType"))) == 2
+        if rate == 0 or amt == 0:
+            return 0.0
+        return amt if (rate > 0) == short else -amt
+
+    def funding_between(self, sym, side, t0, t1):
+        """Funding MEXC booked on our `side` position of sym with settleTime in [t0, t1] (s) -> (signed USDT, rows).
+        Raises on a read error (the caller logs venue_funding None)."""
+        want = 1 if side > 0 else 2
+        rows = [r for r in self.funding_records(sym)
+                if int(_f(r.get("positionType"))) == want and t0 * 1000 <= _f(r.get("settleTime")) <= t1 * 1000]
+        return sum(self.signed_funding(r) for r in rows), rows
+
+
 import base64 as _b64
 import datetime as _dt
 
@@ -1166,6 +1389,8 @@ def live_execs(env, feed, lev):
     if env.get("BITGET_DRIFT_KEY") and env.get("BITGET_DRIFT_SECRET") and env.get("BITGET_DRIFT_PASSPHRASE"):
         out["bitget"] = BitgetExec(env["BITGET_DRIFT_KEY"], env["BITGET_DRIFT_SECRET"], env["BITGET_DRIFT_PASSPHRASE"],
                                    feed, lev)
+    if env.get("MEXC_DRIFT_KEY") and env.get("MEXC_DRIFT_SECRET"):
+        out["mexc"] = MexcExec(env["MEXC_DRIFT_KEY"], env["MEXC_DRIFT_SECRET"], feed, lev)
     return out
 
 
@@ -1708,7 +1933,8 @@ class Trader:
         pos = {"id": eid, "v": v, "sym": sym, "T": T, "f": f, "side": side, "usd": n, "qty": fill["qty"],
                "px": fill["px"], "fees": fill["fee"], "pnl": 0.0, "leg": "fade" if fade else "run", "mode": self.mode(),
                "stop": stop_px(fill["px"], side, self.cfg.stop_pct), "tp": tp_px(fill["px"], side, self.cfg.tp_pct),
-               "in_by_s": None if fade else round(T - self.now(), 3)}   # run leg filled this long before T
+               "in_by_s": None if fade else round(T - self.now(), 3),   # run leg filled this long before T
+               "t_open": round(t_fill, 3)}
         with self.book.lock:       # 12-10: in the book before anything else can fail (the queued close needs it)
             self.book.open[key] = pos
         self.book.save()
@@ -1798,6 +2024,16 @@ class Trader:
             else:
                 fill = ex.market(pos["sym"], -pos["side"], pos["qty"] * mid_of(bk), bk=bk)
                 fill = {"px": fill["px"], "qty": pos["qty"], "fee": fill["fee"]}
+            if ex.live and hasattr(ex, "funding_between"):
+                # 12-27 (MEXC): the funding the venue actually booked on this position, read after the close; a short
+                # opened at T+1 s can still be inside MEXC's settlement snapshot. Goes into net as venue_funding.
+                t0 = pos.get("t_open") or pos["T"]
+                try:
+                    vf, vrows = ex.funding_between(pos["sym"], pos["side"], t0 - 30, self.now() + 5)
+                    fill["venue_funding"], fill["venue_funding_n"] = vf, len(vrows)
+                except Exception as e3:  # noqa: BLE001
+                    fill["venue_funding"] = None
+                    self.book.log({"k": "warn", "id": eid, "msg": f"funding read failed: {e3}"[:200]})
         except Exception as e2:  # noqa: BLE001
             self.book.log({"k": "error", "id": eid, "step": "close", "msg": str(e2)[:200]})
             if ex.live and self._gone(ex, pos):      # 12-10: closed outside the book -> book it, stop retrying
@@ -1833,7 +2069,7 @@ class Trader:
 
     def _book_close(self, eid, key, pos, fill, why, est=False):
         leg = self._close_leg(pos, fill)
-        net = pos["pnl"] + leg - pos["fees"] - fill["fee"]
+        net = pos["pnl"] + leg - pos["fees"] - fill["fee"] + (fill.get("venue_funding") or 0.0)
         self.done.add(eid)
         with self.book.lock:
             self.book.open.pop(key, None)
@@ -1847,6 +2083,8 @@ class Trader:
                        "px": fill["px"], "net": net, "ret_pct": net / pos["usd"] * 100, "usd": pos["usd"],
                        "funding": pos.get("funding", 0.0), "run_pnl": pos.get("run_pnl"), "fade_pnl": leg
                        if pos["leg"] == "fade" else None, "fees": pos["fees"] + fill["fee"], "mode": pos.get("mode"),
+                       **({"venue_funding": fill["venue_funding"], "venue_funding_n": fill.get("venue_funding_n")}
+                          if "venue_funding" in fill else {}),
                        **({"est": True} if est else {})})
         self.events.pop(eid, None)
 
@@ -2368,7 +2606,7 @@ CFG_ENV = {"thr": "DRIFT_THR", "venue_thr": "DRIFT_VENUE_THR", "venues": "DRIFT_
 
 
 RESTART_OVERRIDE = ("DRIFT_MIN_INTERVAL_H", "DRIFT_MAX_NOTIONAL", "DRIFT_SIZE_X", "DRIFT_THR", "DRIFT_VENUES",
-                    "DRIFT_HOURLY_THR", "DRIFT_SIDE", "DRIFT_DIR", "DRIFT_TP_PCT", "DRIFT_LEV")   # other stray DRIFT_* in the caller's env are ignored
+                    "DRIFT_HOURLY_THR", "DRIFT_SIDE", "DRIFT_DIR", "DRIFT_TP_PCT", "DRIFT_LEV", "DRIFT_FLIP_S")   # other stray DRIFT_* in the caller's env are ignored
 # 12-12 DRIFT_SIDE added (Jerome after the hourly-squeeze day: live short fades only, 4 h+ coins only)
 # 12-14 DRIFT_LEV added (Jerome: live back on at 1x; the executors set the symbol's exchange leverage to cfg.lev on
 # the first entry of each symbol in a new process: Bybit set-leverage, Bitget set-leverage, isolated)
@@ -2869,6 +3107,179 @@ def cmd_mexc_probe(a):
         print(f"{step}: {json.dumps(res)}")
 
 
+# ---------------------------------------------------------------- MEXC funding-timing test (12-27)
+FT_DELAYS = "-30,1,5,10,20"
+
+
+def ft_pick(tickers, settle_of, now, n, usd, min_turn=2e6, lead_s=180, top=40):
+    """Coins for the funding-timing test: the earliest settlement T >= now + lead_s shared by the most-|f| liquid
+    coins, top n by |f| whose minimum order fits in usd. tickers = MEXC contract/ticker rows; settle_of(sym) ->
+    (nextSettleTime s, collectCycle h, minimum order USD) or None. -> (T, [(sym, f, cycle, min_usd)])."""
+    rows = [t for t in tickers if str(t.get("symbol", "")).endswith("_USDT") and _f(t.get("amount24")) >= min_turn]
+    rows.sort(key=lambda t: -abs(_f(t.get("fundingRate"))))
+    by_t = {}
+    for t in rows[:top]:
+        s = settle_of(t["symbol"])
+        if not s or s[0] < now + lead_s or s[2] is None or s[2] > usd:
+            continue
+        by_t.setdefault(s[0], []).append((t["symbol"], _f(t.get("fundingRate")), s[1], s[2]))
+    if not by_t:
+        return None, []
+    # most coins first, then the earliest
+    T = sorted(by_t, key=lambda k: (-min(len(by_t[k]), n), k))[0]
+    return T, sorted(by_t[T], key=lambda x: -abs(x[1]))[:n]
+
+
+def cmd_mexc_fundtest(a):
+    """REAL MONEY, tiny: does MEXC charge funding on a short opened AFTER the settlement time? Opens one ~$usd SHORT on
+    a different coin at each delay (default -30 s = control, inside the snapshot for sure, then +1/+5/+10/+20 s) around
+    one shared settlement T, closes them all at T+60 s, then reads MEXC's funding_records for each. Dry (plan only)
+    unless DRIFT_LIVE_CONFIRM is set on the command. Results -> /data/drift/mexc_fundtest-<T>.json."""
+    key, sec = os.environ.get("MEXC_DRIFT_KEY", ""), os.environ.get("MEXC_DRIFT_SECRET", "")
+    if not key or not sec:
+        print("MEXC_DRIFT_KEY / MEXC_DRIFT_SECRET not set")
+        return
+    real = os.environ.get("DRIFT_LIVE_CONFIRM") == LIVE_CONFIRM
+    delays = [float(x) for x in (a.delays or FT_DELAYS).split(",") if x.strip()]
+    usd = a.usd
+    ex = MexcExec(key, sec, None, 1)
+    B = MexcRead.B
+    _c, pg = http_json("GET", f"{B}/api/v1/contract/ping")
+    srv = _f((pg or {}).get("data")) / 1000
+    off = srv - time.time() if srv > 0 else 0.0
+    now = lambda: time.time() + off          # noqa: E731  (MEXC server clock)
+    print(f"server clock offset {off * 1000:+.0f} ms")
+
+    def settle_of(sym):
+        d = (fundlive.get(f"{B}/api/v1/contract/funding_rate/{sym}") or {}).get("data") or {}
+        nst = _f(d.get("nextSettleTime")) / 1000
+        try:
+            cs, mn, vu, pu, api, fee = ex.spec(sym)
+        except LiveError:
+            return None
+        if api is False:
+            return None
+        _c2, tk = http_json("GET", f"{B}/api/v1/contract/ticker?symbol={sym}")
+        px = _f(((tk or {}).get("data") or {}).get("lastPrice"))
+        return (nst, _f(d.get("collectCycle")), mn * cs * px if px else None) if nst else None
+
+    if a.symbol:
+        T, picks = None, []
+        for sym in a.symbol.split(","):
+            s = settle_of(sym.strip())
+            if s:
+                T = T or s[0]
+                if s[0] == T:
+                    picks.append((sym.strip(), 0.0, s[1], s[2]))
+    else:
+        _c, tk = http_json("GET", f"{B}/api/v1/contract/ticker")
+        T, picks = ft_pick((tk or {}).get("data") or [], settle_of, now(), len(delays), usd)
+    if not T or not picks:
+        print("no settlement with coins that fit; try later or --symbol A_USDT,B_USDT")
+        return
+    plan = list(zip(delays, picks))
+    print(f"settlement T {time.strftime('%Y-%m-%d %H:%M:%S', time.gmtime(T))} UTC (in {T - now():.0f} s); "
+          f"{len(plan)} of {len(delays)} delays have a coin")
+    for d, (sym, f, cyc, mu) in plan:
+        print(f"  T{d:+g}s  SHORT ~${usd:g}  {sym:<16} f {f * 100:+.4f}%  cycle {cyc:g}h  min order ${mu:.2f}")
+    try:
+        print(f"position mode {ex.pos_mode()} (1 hedge, 2 one-way); equity ${ex.equity():.2f}, "
+              f"available ${ex.available():.2f}")
+    except LiveError as e:
+        print(f"account read failed: {e}")
+        return
+    if not real:
+        print("DRY: plan only. Add DRIFT_LIVE_CONFIRM on the command to place the orders.")
+        return
+    for _d, (sym, *_r) in plan:
+        if abs(ex.position(sym)) > 0:
+            print(f"ABORT: a position is already open on {sym}")
+            return
+    if ex.available() < usd * len(plan) * 1.3:
+        print("ABORT: not enough available margin for the test at 1x")
+        return
+    res = []
+    for d, (sym, f, cyc, mu) in sorted(plan, key=lambda x: x[0]):
+        wait = T + d - now()
+        if wait > 0:
+            time.sleep(wait)
+        bk = None
+        _c, tk = http_json("GET", f"{B}/api/v1/contract/ticker?symbol={sym}")
+        x = (tk or {}).get("data") or {}
+        bid, ask = _f(x.get("bid1")), _f(x.get("ask1"))
+        if bid > 0 and ask > 0:
+            bk = [[(bid, 1e12)], [(ask, 1e12)]]
+        sent = now()
+        try:
+            o = ex.market(sym, -1, max(usd, (mu or 0) * 1.01), bk=bk)
+            r = {"delay": d, "sym": sym, "f": f, "sent_ms": round((sent - T) * 1000), "px": o["px"], "qty": o["qty"],
+                 "fee_open": o["fee"], "ex_ms": round((o["t_ex"] - T) * 1000) if o.get("t_ex") else None}
+        except Exception as e:  # noqa: BLE001
+            r = {"delay": d, "sym": sym, "f": f, "sent_ms": round((sent - T) * 1000), "error": str(e)[:200]}
+        print(f"open T{d:+g}s {sym}: {r}")
+        res.append(r)
+    wait = T + a.close_s - now()
+    if wait > 0:
+        time.sleep(wait)
+    for r in res:
+        if r.get("qty"):
+            try:
+                c = ex.market(r["sym"], 1, 0, qty=r["qty"], reduce=True)
+                r.update({"px_close": c["px"], "fee_close": c["fee"],
+                          "pnl": -(c["px"] - r["px"]) * r["qty"] - r["fee_open"] - c["fee"],
+                          "fee_rate": (r["fee_open"] + c["fee"]) / (2 * r["px"] * r["qty"]) if r["px"] else None})
+            except Exception as e:  # noqa: BLE001
+                r["close_error"] = str(e)[:200]
+            print(f"close {r['sym']}: px {r.get('px_close')} pnl {r.get('pnl')} fee rate {r.get('fee_rate')}"
+                  f"{'  ERROR ' + r['close_error'] if r.get('close_error') else ''}")
+    deadline = T + 330
+    while True:
+        time.sleep(max(0.0, min(30.0, T + 90 - now())) or 30)
+        pend = 0
+        for r in res:
+            if not r.get("qty"):
+                continue
+            try:
+                vf, rows = ex.funding_between(r["sym"], -1, T - 5, T + 5)
+                r["funding"], r["funding_rows"] = vf, rows
+            except Exception as e:  # noqa: BLE001
+                r["funding_err"] = str(e)[:160]
+            pend += 0 if r.get("funding_rows") else 1
+        ctl = [r for r in res if r["delay"] < 0 and r.get("qty")]
+        if (ctl and all(r.get("funding_rows") for r in ctl) and now() > T + 150) or now() > deadline or pend == 0:
+            break
+    print("\nRESULT (funding booked on our short at settlement T)")
+    for r in res:
+        if r.get("error"):
+            print(f"  T{r['delay']:+g}s {r['sym']:<16} order failed: {r['error']}")
+            continue
+        fr = r.get("funding_rows") or []
+        verdict = ("CHARGED/PAID" if r.get("funding", 0) < 0 else "RECEIVED") if fr else "none"
+        print(f"  T{r['delay']:+g}s {r['sym']:<16} sent {r['sent_ms']:+d} ms, filled {r.get('ex_ms')} ms after T: "
+              f"funding {verdict} {r.get('funding', 0):+.6f} USDT ({len(fr)} record(s), raw "
+              f"{[x.get('funding') for x in fr]}, rate {[x.get('rate') for x in fr]})  round trip {r.get('pnl')}")
+        for k in ("funding_err", "close_error"):
+            if r.get(k):
+                print(f"      {k}: {r[k]}")
+    left = []
+    for r in res:
+        try:
+            if abs(ex.position(r["sym"])) > 0:
+                left.append(r["sym"])
+        except LiveError:
+            left.append(r["sym"] + "?")
+    print(f"positions left open: {left or 'none'}")
+    ctl = [r for r in res if r["delay"] < 0 and r.get("qty")]
+    if ctl and not any(r.get("funding_rows") for r in ctl):
+        print("WARNING: the control (opened before T) shows no funding record: the read-back did not work, "
+              "so 'none' on the later delays means nothing")
+    out = os.path.join(a.dir if os.path.isdir(a.dir) else "/tmp", f"mexc_fundtest-{int(T)}.json")
+    with open(out + ".tmp", "w") as fh:
+        json.dump({"T": T, "usd": usd, "off_ms": off * 1000, "rows": res}, fh)
+    os.replace(out + ".tmp", out)
+    print(f"saved {out}")
+
+
 def cmd_bybit_probe(a):
     """12-10 Bybit order-permission probe (BybitExec.probe_order): margin mode, equity, ONE unfillable post-only limit
     buy cancelled at once. Changes no settings. Needs BYBIT_DRIFT_KEY/_SECRET."""
@@ -3096,12 +3507,15 @@ def cmd_check(a):
 
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
-    ap.add_argument("cmd", choices=["run", "status", "report", "stop", "resume", "reset-day", "flatten", "check", "mexc-probe", "bitget-probe", "bybit-probe", "bybit-fills", "bitget-recon", "serve", "books", "end", "restart", "audit", "replay", "backfill"])
+    ap.add_argument("cmd", choices=["run", "status", "report", "stop", "resume", "reset-day", "flatten", "check", "mexc-probe", "mexc-fundtest", "bitget-probe", "bybit-probe", "bybit-fills", "bitget-recon", "serve", "books", "end", "restart", "audit", "replay", "backfill"])
     ap.add_argument("--dirs", default="/data/drift_live,/data/drift_live_paper,/data/drift,/data/drift_both10s,/data/drift_fade1,/data/drift_fade2,/data/drift_fade15", help="serve/books: book dirs")
     ap.add_argument("--port", type=int, default=8090, help="serve: port")
     ap.add_argument("--host", default="::", help="serve: bind address (:: = Fly private network)")
     ap.add_argument("--symbol", default=None, help="mexc-probe / bitget-probe contract (DOGE_USDT / DOGEUSDT)")
     ap.add_argument("--dir", default="/data/drift")
+    ap.add_argument("--delays", default=None, help="mexc-fundtest: entry delays in s after T (default -30,1,5,10,20)")
+    ap.add_argument("--usd", type=float, default=6.0, help="mexc-fundtest: notional per test short")
+    ap.add_argument("--close-s", dest="close_s", type=float, default=60.0, help="mexc-fundtest: close all at T + this")
     ap.add_argument("--hours", type=float, default=1e9)
     ap.add_argument("--days", type=int, default=14, help="bitget-recon: history window")
     ap.add_argument("--apply", action="store_true", help="bitget-recon: write the corrections")

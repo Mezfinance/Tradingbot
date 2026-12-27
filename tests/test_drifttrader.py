@@ -1712,3 +1712,117 @@ def test_bitget_recon_shows_funding_charged(tmp_path, monkeypatch, capsys):
     tr.main(["bitget-recon", "--dir", str(d), "--apply"])
     new = [json.loads(x) for x in (d / "trades.jsonl").read_text().splitlines()]
     assert new[1]["funding"] == -8.70 and new[1]["net"] == -14.72 and new[1]["was"]["funding"] == 0.0
+
+
+class FakeMexc:
+    """MEXC contract stand-in: fills market orders at 100 (deals at 99.9 / 100.1 for a VWAP of 100)."""
+
+    def __init__(self, mode=1, funding=None):
+        self.sent, self.orders, self.mode, self.funding = [], {}, mode, funding or []
+
+    def __call__(self, method, url, headers=None, body=None):
+        self.sent.append((method, url, headers, body))
+        if "/contract/detail" in url:
+            return 200, {"success": True, "data": {"symbol": "X_USDT", "contractSize": 0.1, "minVol": 1, "volUnit": 1,
+                                                   "priceUnit": 0.01, "apiAllowed": True, "takerFeeRate": 0.0002}}
+        if "position_mode" in url:
+            return 200, {"success": True, "data": self.mode}
+        if "/account/asset/USDT" in url:
+            return 200, {"success": True, "data": {"equity": 500, "availableBalance": 400}}
+        if "/order/create" in url:
+            b = json.loads(body)
+            self.orders[b["externalOid"]] = b
+            return 200, {"success": True, "code": 0, "data": {"orderId": str(len(self.orders)), "ts": 1}}
+        if "/order/external/" in url:
+            oid = url.rsplit("/", 1)[1].split("?")[0]
+            b = self.orders.get(oid)
+            if not b:
+                return 200, {"success": False, "code": 2013, "message": "not found"}
+            return 200, {"success": True, "data": {"orderId": "1", "state": 3, "dealVol": b["vol"],
+                                                   "dealAvgPrice": 100.0, "takerFee": 0.02, "makerFee": 0,
+                                                   "updateTime": 1700000001500}}
+        if "/order/deal_details/" in url:
+            v = list(self.orders.values())[-1]["vol"]
+            return 200, {"success": True, "data": [{"price": 99.9, "vol": v / 2, "fee": 0.01, "timestamp": 1700000001200},
+                                                   {"price": 100.1, "vol": v / 2, "fee": 0.01, "timestamp": 1700000001300}]}
+        if "open_positions" in url:
+            return 200, {"success": True, "data": []}
+        if "funding_records" in url:
+            return 200, {"success": True, "data": {"resultList": self.funding}}
+        return 404, {"success": False}
+
+
+def test_mexc_exec_open_short_hedge_signed_vwap_and_close():
+    http = FakeMexc()
+    ex = tr.MexcExec("k", "s", FakeFeed(), 1, http=http, now=lambda: 1700000000.0, sleep=lambda x: None)
+    o = ex.market("X_USDT", -1, 1000, stop=108.0)
+    assert abs(o["qty"] - 10.0) < 1e-9 and abs(o["px"] - 100.0) < 1e-9 and abs(o["fee"] - 0.02) < 1e-9
+    m, url, h, body = [x for x in http.sent if "/order/create" in x[1]][0]
+    b = json.loads(body)
+    assert (b["side"], b["type"], b["openType"], b["leverage"], b["positionMode"]) == (3, 5, 1, 1, 1)
+    assert b["vol"] == 100 and b["stopLossPrice"] == 108.0 and b["lossTrend"] == 2 and "reduceOnly" not in b
+    import hashlib, hmac
+    assert h["Signature"] == hmac.new(b"s", ("k" + h["Request-Time"] + body).encode(), hashlib.sha256).hexdigest()
+    ex.market("X_USDT", 1, 0, qty=10.0, reduce=True)       # close the short: hedge -> side 2, no reduceOnly
+    c = json.loads([x for x in http.sent if "/order/create" in x[1]][-1][3])
+    assert c["side"] == 2 and c["vol"] == 100 and "reduceOnly" not in c and "leverage" not in c and "stopLossPrice" not in c
+
+
+def test_mexc_exec_one_way_close_is_reduce_only():
+    http = FakeMexc(mode=2)
+    ex = tr.MexcExec("k", "s", FakeFeed(), 2, http=http, now=lambda: 1700000000.0, sleep=lambda x: None)
+    ex.market("X_USDT", 1, 0, qty=10.0, reduce=True)
+    c = json.loads([x for x in http.sent if "/order/create" in x[1]][-1][3])
+    assert c["side"] == 2 and c["reduceOnly"] is True and c["positionMode"] == 2
+
+
+def test_mexc_order_creates_are_spaced():
+    http, slept, t = FakeMexc(), [], [1700000000.0]
+    ex = tr.MexcExec("k", "s", FakeFeed(), 1, http=http, now=lambda: t[0], sleep=lambda x: slept.append(x))
+    ex._create({"externalOid": "a", "vol": 1})
+    ex._create({"externalOid": "b", "vol": 1})
+    assert slept and abs(slept[0] - tr.MexcExec.ORDER_GAP_S) < 1e-6
+
+
+def test_mexc_signed_funding_from_rate_and_side():
+    sf = tr.MexcExec.signed_funding
+    assert sf({"funding": "0.05", "rate": "-0.005", "positionType": 2}) == -0.05    # short pays a negative rate
+    assert sf({"funding": "-0.05", "rate": "-0.005", "positionType": 2}) == -0.05   # whatever MEXC's sign
+    assert sf({"funding": "0.05", "rate": "0.005", "positionType": 2}) == 0.05      # short receives a positive rate
+    assert sf({"funding": "0.05", "rate": "-0.005", "positionType": 1}) == 0.05     # long receives a negative rate
+
+
+def test_live_fade_mexc_books_venue_funding_into_net(tmp_path):
+    env = {"DRIFT_LIVE_CONFIRM": tr.LIVE_CONFIRM, "DRIFT_MODE": "fade", "DRIFT_EXIT_S": "900", "DRIFT_THR": "0.5",
+           "DRIFT_VENUES": "mexc", "DRIFT_SIDE": "short", "DRIFT_LEV": "1"}
+    cfg = tr.Cfg(env)
+    c = Clock(1700000000.0)
+    T = c.t + 900
+    http = FakeMexc(funding=[{"symbol": "X_USDT", "positionType": 2, "funding": "0.6", "rate": "-0.006",
+                              "settleTime": int(T * 1000)},
+                             {"symbol": "X_USDT", "positionType": 2, "funding": "9", "rate": "-0.006",
+                              "settleTime": int((T - 3600) * 1000)}])            # an older settlement: not ours
+    ex = tr.MexcExec("k", "s", FakeFeed(), cfg.lev, http=http, now=c, sleep=lambda x: None)
+    t = tr.Trader(cfg, str(tmp_path), feed=FakeFeed(), execs={"mexc": ex}, env=env, now=c)
+    t.consider("mexc", "X_USDT", -0.006, T)
+    c.t = T + 1
+    t.enter(f"mexc|X_USDT|{T}")
+    assert "mexc|X_USDT" in t.book.open
+    op = json.loads([x[3] for x in http.sent if "/order/create" in x[1]][0])
+    assert op["side"] == 3 and "stopLossPrice" in op
+    c.t = T + 900
+    t.close(f"mexc|X_USDT|{T}")
+    rows = [json.loads(x) for x in open(tmp_path / "trades.jsonl")]
+    cl = [r for r in rows if r["k"] == "close"][0]
+    en = [r for r in rows if r["k"] == "enter"][0]
+    assert cl["venue_funding"] == -0.6 and cl["venue_funding_n"] == 1 and cl["mode"] == "LIVE"
+    assert abs(cl["net"] - (0 - en["fees"] - (cl["fees"] - en["fees"]) - 0.6)) < 1e-6
+
+
+def test_ft_pick_shared_settlement_top_f_that_fit():
+    tk = [{"symbol": s, "fundingRate": f, "amount24": 5e6} for s, f in
+          (("A_USDT", -0.01), ("B_USDT", 0.008), ("C_USDT", -0.004), ("D_USDT", 0.002), ("E_USDT", -0.02))]
+    st = {"A_USDT": (2000, 4, 5), "B_USDT": (2000, 8, 3), "C_USDT": (2000, 8, 50), "D_USDT": (2000, 8, 1),
+          "E_USDT": (5000, 1, 1)}
+    T, picks = tr.ft_pick(tk, st.get, 1000, 3, 6)
+    assert T == 2000 and [p[0] for p in picks] == ["A_USDT", "B_USDT", "D_USDT"]    # C too big a min order
