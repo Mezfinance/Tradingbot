@@ -9,7 +9,7 @@ Read-only, no RPC. For every ride coin judged since the running grad_arm started
   * [grts] log lines for the coin (retries, failures, 'too busy'),
   * the migration if the sniper saw it (garm_shred_mig).
 Then the history queue picture: per minute history calls, errors and states from grad-rpc-min.jsonl.
-Run in /root/ls/prev2:  ~/sv/bin/python -u rtslag.py [--since EPOCH] [--curves PREFIX,...]
+Run in /root/ls/prev2:  ~/sv/bin/python -u rtslag.py [--since EPOCH] [--curves PREFIX,...]  (curve OR mint prefixes, 12-27)
 """
 import argparse
 import json
@@ -60,7 +60,8 @@ def main():
     for r in R:
         if r.get("kind") == "garm" and r.get("mode") == "ride" and r.get("curve"):
             judged.setdefault(r["curve"], []).append(r)
-    curves = [c for c in judged if not want or any(c.startswith(w) for w in want)]
+    mints = {c: next((x.get("mint") for x in J if x.get("mint")), "") or "" for c, J in judged.items()}
+    curves = [c for c in judged if not want or any(c.startswith(w) or mints[c].startswith(w) for w in want)]
     hold = {}
     mig = {}
     for r in R:
@@ -76,7 +77,7 @@ def main():
         pass
     for c in curves:
         J = judged[c]
-        print("\n== %s (%d gated rows)" % (c, len(J)))
+        print("\n== %s mint %s (%d gated rows)" % (c, mints.get(c, "")[:12], len(J)))
         h = hold.get(c)
         if h:
             print("  first balance read %s | history then %s | top10 %s" % (
