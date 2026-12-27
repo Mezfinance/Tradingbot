@@ -6,6 +6,10 @@ Full dated status history of this repo, moved verbatim out of CLAUDE.md on 2026-
 
 
 
+## 2026-12-27 ~11:20 UTC: mainswitch --set fix + gradclose restart
+
+Jerome's first run: check passed (main key 8e929bff over HTTP, WS push 0.21 s, 60 getSlot + 12 getTransactionsForAddress at once all 200, plan read >= 60/s), but the dry restart was REFUSED: the --set name check blocked GRAD_RPC_RPS because the name holds 'RPC'. mainswitch md5 ec41fbc1: `secretish()` exempts GRAD_RPC_RPS / GRAD_RPC_BURST (rate numbers) from the KEY / URL / RPC rule; --set values must be plain ([0-9A-Za-z_.,:-]), so a url can't be passed; those two names now also show in the check's settings line, the snapshot and the dry-run diff (they were hidden before, so the running GRAD_RPC_RPS value didn't print). `restart gradclose` added (force HELIUS_API_KEY to main): gradclose's sells already run with the running grad_arm's env, but its own balance reads use its own HELIUS_API_KEY (backup). Tested on dummy grad_arm / gradclose processes with backup keys: dry diff = key swaps + the five --set values, --go restarted both, new processes got main, refusals for RPC=, GRAD_SENDER_URL=, url values. run_localshred `--arm` = the Helius sec-4 arm_ok pool admission read (start_dip10.sh measure line always passes it; real trades need --fire + CONFIRM=1).
+
 ## 2026-12-27 ~11:10 UTC: grad sniper back to the main Helius key
 
 Jerome turned on autoscaling for the main Helius account and asked to switch everything back from the backup (free plan) key. The 12-26 switch overrode HELIUS_MAIN_KEY / RPC / WS_ENDPOINT on the command line of each restart, so copying a running process's env keeps the backup key. New `deploy/box-patches/mainswitch.py` (md5 2d4d97a1):

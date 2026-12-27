@@ -53,9 +53,15 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 KEYVARS = ("HELIUS_MAIN_KEY", "HELIUS_API_KEY", "HELIUS_BACKUP_KEY", "RPC", "WS_ENDPOINT", "HELIUS_WS_URL",
            "GRAD_SENDER_URL")
 SECRETISH = re.compile(r"KEY|SECRET|TOKEN|URL|RPC|PASS|ENDPOINT", re.I)
+RATE_NAMES = ("GRAD_RPC_RPS", "GRAD_RPC_BURST")   # 12-27: rate settings whose name holds "RPC" (numbers, not keys)
+
+
+def secretish(k):
+    """True for env names that may hold a key / url (never printed, never --set)."""
+    return k not in RATE_NAMES and bool(SECRETISH.search(k))
 PROCS = ("grad_arm.py", "gradlive.py", "gradclose.py", "gradmarks.py", "gradship.py", "run_localshred.py",
          "shredwatch.py", "dipship.py")
-RESTARTABLE = ("grad_arm", "gradlive", "gradmarks")
+RESTARTABLE = ("grad_arm", "gradlive", "gradmarks", "gradclose")
 HTTP_BASE = "https://mainnet.helius-rpc.com/?api-key="
 WS_BASE = "wss://mainnet.helius-rpc.com/?api-key="
 APIKEY = re.compile(r"(api-key=)([^&\s\"']+)", re.I)
@@ -209,7 +215,7 @@ def procs():
 
 
 def snapshot(p):
-    keep = {k: v for k, v in p["env"].items() if not SECRETISH.search(k)}
+    keep = {k: v for k, v in p["env"].items() if not secretish(k)}
     return {"name": p["name"], "cmd": p["cmd"], "cwd": p["cwd"], "log": p["log"], "env": keep, "t": time.time()}
 
 
@@ -299,7 +305,7 @@ def check(a):
         print("      -> %s" % ("RESTART to move to main" if nonmain else "ok, no restart needed"))
         if p["name"] in RESTARTABLE:
             g = {k: v for k, v in p["env"].items() if k.startswith(("GRAD_", "GL_", "CONFIRM"))
-                 and not SECRETISH.search(k)}
+                 and not secretish(k)}
             print("      settings: %s" % " ".join("%s=%s" % kv for kv in sorted(g.items())))
         try:
             save_snapshot(p)
@@ -347,8 +353,8 @@ def restart(a):
     sets = {}
     for kv in a.set or []:
         k, _, v = kv.partition("=")
-        if not k.startswith(("GRAD_", "GL_")) or SECRETISH.search(k) or not _:
-            print("REFUSED: --set %s (GRAD_* / GL_* names only, no KEY / URL / RPC names)" % k)
+        if not k.startswith(("GRAD_", "GL_")) or secretish(k) or not _ or not re.fullmatch(r"[0-9A-Za-z_.,:-]*", v):
+            print("REFUSED: --set %s (GRAD_* / GL_* names only, plain values; no KEY / URL / RPC names except GRAD_RPC_RPS / GRAD_RPC_BURST)" % k)
             return 2
         sets[k] = v
     if check(a) != 0:
@@ -402,7 +408,7 @@ def restart(a):
                 print("REFUSED: tokens in the wallet (an open bag?) -- sell / check first, or --bags-ok if they "
                       "are dust / spam")
                 return 2
-    force = ("HELIUS_API_KEY",) if a.name in ("grad_arm", "gradlive") else ()
+    force = ("HELIUS_API_KEY",) if a.name in ("grad_arm", "gradlive", "gradclose") else ()
     new = switch_env(p["env"], main, sets, force_vars=force)
     print("== key variables (old -> new)")
     for v in KEYVARS:
@@ -410,7 +416,7 @@ def restart(a):
         if o or n:
             print("   %-17s %s -> %s" % (v, role(o, main, backup), role(n, main, backup)))
     diff = [(k, p["env"].get(k), new.get(k)) for k in sorted(set(p["env"]) | set(new))
-            if not SECRETISH.search(k) and p["env"].get(k) != new.get(k)]
+            if not secretish(k) and p["env"].get(k) != new.get(k)]
     print("== other env changes: %s" % (" ".join("%s %s -> %s" % d for d in diff) or "none (trading settings kept)"))
     if not a.go:
         print("DRY RUN: nothing touched. Add --go to restart.")
