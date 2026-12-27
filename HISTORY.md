@@ -7,6 +7,10 @@ Full dated status history of this repo, moved verbatim out of CLAUDE.md on 2026-
 
 
 
+## 2026-12-27 ~23:45 UTC: drift fadecheck (Jerome: check all fade short-only 15 min trades since hourly coins went off, and the fade15 book with 1 h + 4 h coins)
+
+`drifttrader/fadecheck.py` (md5 055e6af2, read-only, runs on mzfq-drift beside trader.py): lists every closed fade trade since the live book's switch to short-only 4 h+ (read from its start rows; memory says ~12-12 10:25 UTC) for /data/drift_live, /data/drift_live_paper and /data/drift_fade15, totals per book / venue / side / hourly vs 4 h+, flags hourly coins or longs that slipped through, manual rows, est closes, and whether each book process runs. Interval = the venue's interval now (not at entry). Results pending.
+
 ## 2026-12-27 ~23:40 UTC: gradsend.py Token-2022 id fix
 
 Jerome's first preview crashed: getTokenAccountsByOwner 'unrecognized Token program id'. The Token-2022 constant was mistyped (TokenzQd...PQnZBVU8kKcZKj); now TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb (the id used 14 times elsewhere in the repo). Every other address in the script checked: Token program correct, transfer built by solders.system_program, destination parsed by solders Pubkey. Also: the "other users" line no longer lists the script's own parent shells (they carry GRAD_KEY from .shredenv). Preview path run locally with a mocked RPC that rejects unknown program ids: PREVIEW ONLY, no crash. md5 8dd1a3b07237263534477d161ca665d5. Not touched: tradingbot/grad_crank.py TOKEN22_PROG holds another wrong Token-2022 id (only used to label accounts in migcheck, no crash).
