@@ -7,6 +7,10 @@ Full dated status history of this repo, moved verbatim out of CLAUDE.md on 2026-
 
 
 
+## 2026-12-27 ~23:50 UTC: fadecheck side fix + results
+
+Jerome's first fadecheck run printed `side short n 0` / `side long n 0` in every book: enter rows store side as -1 / 1, the script compared words. fadecheck md5 7b0d2561 maps -1 -> short, 1 -> long (LONG flag works again) and prints f in % (was the raw fraction). Results since 12-12 10:21 UTC: drift_live 44 trades, all Bitget, +$180.59, mean +0.57% / median +0.24%, last trade 12-20 08:15 (Jerome: the live wallet has no cash since; Bybit was $0 throughout); drift_live_paper 181 trades +$352.27 (Bitget +$462.76, Bybit -$110.49); drift_fade15 744 trades +$1,841.48 (MEXC +$1,331, Bybit -$231; Jerome: it takes shorts only these days); drift_long 78 trades -$863.51.
+
 ## 2026-12-27 ~23:45 UTC: drift fadecheck (Jerome: check all fade short-only 15 min trades since hourly coins went off, and the fade15 book with 1 h + 4 h coins)
 
 `drifttrader/fadecheck.py` (md5 0d261a72, read-only, runs on mzfq-drift beside trader.py): lists every closed fade trade since the live book's switch to short-only 4 h+ (read from its start rows; memory says ~12-12 10:25 UTC) for every /data/drift* book it finds (settings + label printed; drift_fade15 = dashboard "FADE 15 min (incl. recorder backfill ...)", its backfill rows counted apart), totals per book / venue / side / hourly vs 4 h+, flags hourly coins or longs that slipped through, manual rows, est closes, and whether each book process runs. Interval = the venue's interval now (not at entry). Results pending.

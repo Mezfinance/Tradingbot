@@ -35,6 +35,13 @@ def find_dirs(root="/data"):
     return sorted(out, key=lambda d: (d != LIVE_DIR, d))
 
 
+def side_name(sd):
+    """Enter rows store side as -1 (short) / 1 (long); older rows may hold the word."""
+    if isinstance(sd, (int, float)):
+        return "short" if sd < 0 else "long" if sd > 0 else "?"
+    return sd if sd in ("short", "long") else "?"
+
+
 def cfg_ok(c):
     """True if a start row's config is short-only and 4 h+ only."""
     return (c.get("min_interval_h") or 0) >= 4 - 0.01 and c.get("side") == "short"
@@ -82,7 +89,7 @@ def trades(d, since, ivs, no_iv):
             ivs[(v, sym)] = None if no_iv else trader.interval_h(v, sym)
         c = cfg_at(starts, e.get("t", r["t"]))
         usd = r.get("usd") or e.get("usd") or 0
-        out.append({"t": r["t"], "v": v, "sym": sym, "f": e.get("f"), "side": e.get("side", "?"), "usd": usd,
+        out.append({"t": r["t"], "v": v, "sym": sym, "f": e.get("f"), "side": side_name(e.get("side")), "usd": usd,
                     "net": r["net"], "pct": r.get("ret_pct", r["net"] / usd * 100 if usd else 0),
                     "iv": ivs[(v, sym)], "manual": bool(r.get("manual") or e.get("manual")), "est": bool(r.get("est")),
                     "mode": r.get("mode"), "why": r.get("why"), "cfg_bad": bool(c) and not cfg_ok(c)})
@@ -159,7 +166,7 @@ def main():
                 fl.append("CFG")
             if x["why"] not in ("exit", "manual", None):
                 fl.append(str(x["why"]))
-            f = f"{x['f']:+.3f}" if isinstance(x["f"], (int, float)) else "?"
+            f = f"{x['f'] * 100:+.3f}" if isinstance(x["f"], (int, float)) else "?"   # f stored as a fraction
             iv = f"{x['iv']:g}" if x["iv"] else "?"
             print(f"{ts(x['t']):<12}{x['v']:<8}{x['sym']:<14}{f:>8}{x['side']:>7}{x['usd']:>9.0f}{x['pct']:>+8.2f}"
                   f"{x['net']:>+10.2f}{iv:>6}  {' '.join(fl)}")
