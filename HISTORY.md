@@ -7,6 +7,10 @@ Full dated status history of this repo, moved verbatim out of CLAUDE.md on 2026-
 
 
 
+## 2026-12-27 ~23:40 UTC: gradsend.py Token-2022 id fix
+
+Jerome's first preview crashed: getTokenAccountsByOwner 'unrecognized Token program id'. The Token-2022 constant was mistyped (TokenzQd...PQnZBVU8kKcZKj); now TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb (the id used 14 times elsewhere in the repo). Every other address in the script checked: Token program correct, transfer built by solders.system_program, destination parsed by solders Pubkey. Also: the "other users" line no longer lists the script's own parent shells (they carry GRAD_KEY from .shredenv). Preview path run locally with a mocked RPC that rejects unknown program ids: PREVIEW ONLY, no crash. md5 8dd1a3b07237263534477d161ca665d5. Not touched: tradingbot/grad_crank.py TOKEN22_PROG holds another wrong Token-2022 id (only used to label accounts in migcheck, no crash).
+
 ## 2026-12-27 ~23:35 UTC: gradsend.py (send the sniper wallet's SOL out)
 
 Jerome asked to send the graduation sniper wallet's remaining SOL to 9wCfitA84wsoK6hdtJqU66yZLK5eniq3rp7yuaUKMAF1. `deploy/box-patches/gradsend.py` (md5 0add1b12): loads GRAD_KEY like grad_probe.load_keypair (never printed), RPC from env; preview prints source, destination, balance, fee, amount, token accounts (held + rent), sniper / trade flag / other key users; refuses while grad_arm / grad_probe / grad_crank runs, the trade flag is open, or tokens are held (--tokens-ok). --send + CONFIRM=1: plain System transfer of balance - 5,000 lamports (wallet ends at 0), logged to gradsend.jsonl first, resend every 2 s up to 90 s with preflight, confirmation + balances after. The dip runner uses its own wallet (probe.py key); gradclose sells only through a running grad_arm. Durable nonce, lookup table and empty token accounts keep their rent (not closed). Earlier today: ride re-armed 20:15 UTC at cap 2, SL 25, TP +30% vs buy cost, trail off, hold 420, crew on measure.

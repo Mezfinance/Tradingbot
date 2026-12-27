@@ -27,7 +27,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 LOG = os.path.join(HERE, "gradsend.jsonl")
 FEE_LAM = 5000
 TOKEN = "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA"
-TOKEN22 = "TokenzQdBNbLqP5VEhdkAS6EPFLC1PQnZBVU8kKcZKj"
+TOKEN22 = "TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb"
 BLOCK_PROCS = ("grad_arm.py", "grad_probe.py", "grad_crank.py")
 
 
@@ -62,8 +62,15 @@ def rpc(method, params):
 def procs(key_path):
     """(blocking, others): processes that can use the wallet."""
     me, block, other = os.getpid(), [], []
+    mine, q = {me}, me  # this process and its parent shells
+    while q > 1:
+        try:
+            q = int(open("/proc/%d/stat" % q).read().rsplit(")", 1)[1].split()[1])
+        except (OSError, ValueError, IndexError):
+            break
+        mine.add(q)
     for p in os.listdir("/proc"):
-        if not p.isdigit() or int(p) == me:
+        if not p.isdigit() or int(p) in mine:
             continue
         try:
             cmd = open("/proc/%s/cmdline" % p, "rb").read().replace(b"\0", b" ").decode("utf-8", "replace").strip()
