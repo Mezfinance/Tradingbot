@@ -9,7 +9,7 @@ Full dated status history of this repo, moved verbatim out of CLAUDE.md on 2026-
 
 ## 2026-12-27 ~23:45 UTC: drift fadecheck (Jerome: check all fade short-only 15 min trades since hourly coins went off, and the fade15 book with 1 h + 4 h coins)
 
-`drifttrader/fadecheck.py` (md5 055e6af2, read-only, runs on mzfq-drift beside trader.py): lists every closed fade trade since the live book's switch to short-only 4 h+ (read from its start rows; memory says ~12-12 10:25 UTC) for /data/drift_live, /data/drift_live_paper and /data/drift_fade15, totals per book / venue / side / hourly vs 4 h+, flags hourly coins or longs that slipped through, manual rows, est closes, and whether each book process runs. Interval = the venue's interval now (not at entry). Results pending.
+`drifttrader/fadecheck.py` (md5 0d261a72, read-only, runs on mzfq-drift beside trader.py): lists every closed fade trade since the live book's switch to short-only 4 h+ (read from its start rows; memory says ~12-12 10:25 UTC) for every /data/drift* book it finds (settings + label printed; drift_fade15 = dashboard "FADE 15 min (incl. recorder backfill ...)", its backfill rows counted apart), totals per book / venue / side / hourly vs 4 h+, flags hourly coins or longs that slipped through, manual rows, est closes, and whether each book process runs. Interval = the venue's interval now (not at entry). Results pending.
 
 ## 2026-12-27 ~23:40 UTC: gradsend.py Token-2022 id fix
 

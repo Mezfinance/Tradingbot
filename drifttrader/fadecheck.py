@@ -1,7 +1,8 @@
 """Every closed 15 min fade trade since hourly coins were turned off (12-27, Jerome), read-only.
 
-Books: /data/drift_live (LIVE, short fades, 4 h+ coins), /data/drift_live_paper (its paper twin) and /data/drift_fade15
-(paper, both sides, every funding interval). The switch time is read from the live book's 'start' rows: the first start
+Books: every /data/drift* dir with a trades.jsonl (found by itself; drift_live first), each with its settings and
+whether it runs. drift_fade15's dashboard label 'FADE 15 min (incl. recorder backfill ...)': its backfill.jsonl rows are
+simulated, counted apart, never in the totals. The switch time is read from the live book's 'start' rows: the first start
 after the last one that still ran hourly coins (min_interval_h < 4) or longs (side != short). Every book is cut at
 that same time (--since overrides, unix s or YYYY-MM-DDTHH:MM UTC), so the books compare over one period.
 
@@ -24,7 +25,14 @@ import time
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import trader  # noqa: E402
 
-DIRS = "/data/drift_live,/data/drift_live_paper,/data/drift_fade15"
+LIVE_DIR = "/data/drift_live"
+
+
+def find_dirs(root="/data"):
+    """Every drift book on the machine: /data/drift* dirs holding a trades.jsonl, the live book first."""
+    out = sorted(os.path.join(root, n) for n in os.listdir(root)
+                 if n.startswith("drift") and os.path.isfile(os.path.join(root, n, "trades.jsonl")))
+    return sorted(out, key=lambda d: (d != LIVE_DIR, d))
 
 
 def cfg_ok(c):
@@ -101,11 +109,13 @@ def iv_group(x):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--dirs", default=DIRS)
+    ap.add_argument("--dirs", default="", help="comma list (default: every /data/drift* book, drift_live first)")
+    ap.add_argument("--root", default="/data")
     ap.add_argument("--since", default=None)
     ap.add_argument("--no-iv", action="store_true", help="skip the venue interval reads")
     a = ap.parse_args()
-    dirs = [x for x in a.dirs.split(",") if x]
+    dirs = [x for x in a.dirs.split(",") if x] or find_dirs(a.root)
+    print("books found: " + ", ".join(dirs))
     if a.since:
         since = parse_since(a.since)
         src = "--since"
@@ -129,7 +139,8 @@ def main():
         lc = last.get("cfg") or {}
         pids = procs.get("run:" + os.path.normpath(d), [])
         print("=" * 120)
-        print(f"{d}: {'RUNNING pid ' + str(pids) if pids else 'NOT RUNNING'}; last start {ts(last['t']) if last else '-'} "
+        print(f"{d} [{trader.book_label(lc)}]: {'RUNNING pid ' + str(pids) if pids else 'NOT RUNNING'}; "
+              f"last start {ts(last['t']) if last else '-'} mode={lc.get('mode')} dir={lc.get('dir')} "
               f"{last.get('mode')} side={lc.get('side')} min_iv={lc.get('min_interval_h')} thr={lc.get('thr')} "
               f"hourly_thr={lc.get('hourly_thr')} exit_s={lc.get('exit_s')} lev={lc.get('lev')} venues={lc.get('venues')}")
         print(f"{'time UTC':<12}{'venue':<8}{'coin':<14}{'f %':>8}{'side':>7}{'size $':>9}{'net %':>8}{'net $':>10}"
@@ -169,6 +180,14 @@ def main():
         man = [x for x in xs if x["manual"]]
         if man:
             print(stats_line("excl. manual", [x for x in xs if not x["manual"]]))
+        bf = os.path.join(d, trader.BACKFILL_FILE)
+        if os.path.exists(bf):
+            rs = [r for r in trader.load_history(d)[0] if r.get("period") == trader.BACKFILL_PERIOD]
+            bc = [r for r in rs if r.get("k") == "close" and r.get("net") is not None]
+            late = [r for r in bc if r.get("t", 0) >= since]
+            print(f"  recorder backfill ({trader.BACKFILL_FILE}, simulated before the book started, NOT in the totals "
+                  f"above): {len(bc)} closes, last {ts(max(r['t'] for r in bc)) if bc else '-'}, "
+                  f"{len(late)} inside this period" + (f", net ${sum(r['net'] for r in late):+.2f}" if late else ""))
         print()
 
 
