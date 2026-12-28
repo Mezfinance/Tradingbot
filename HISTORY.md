@@ -7,6 +7,10 @@ Full dated status history of this repo, moved verbatim out of CLAUDE.md on 2026-
 
 
 
+## 2026-12-28 ~02:15 UTC: MEXC funding timing answered, fee measured, live round-trip script
+
+ft_0200.txt (3 coins, 1 h cycle): BIGTIME short opened T-30 s was charged -0.0101 USDT (rate -0.0855%); KORU at T+1.3 s and SOXL at T+5.2 s got no funding record. So a T+1 s fade short on MEXC is not charged the funding it fades (one settlement, 2 coins). Opening fees were 0.08% of notional on all three, vs 0.02% in fundxv.FEES used by every MEXC paper fill; MEXC paper results run ~0.12% per round trip too high. A paper fee correction (floor 0.08%, bar unchanged except coins above it, report note) is built but held back. Jerome chose to go live without the retest; drifttrader/mexcround.py (md5 87964502) does one real ~$6 open-with-stop and close on the live executor first.
+
 ## 2026-12-28 ~02:10 UTC: MEXC fundtest closes never sent (fixed)
 
 Jerome ran mexc-fundtest on the 02:00 UTC settlement (1 h coins, run through a one-off ft_pick filter on deployed md5 0898feea, output /data/drift/ft_0200.txt). It opened three shorts (BIGTIME, KORU, SOXL), all still open at 02:01:56; Jerome closed them by hand. Cause: cmd_mexc_fundtest builds MexcExec(key, sec, None, 1); opens pass a book from the ticker, closes passed none, so market() called self.feed.book on None, raised AttributeError, which the close loop caught as close_error before any order went out. Fix (trader md5 ecec4db0): MexcExec.book reads the public contract ticker when there is no feed, and fundtest closes pass that book; test test_mexc_exec_no_feed_close_uses_ticker. The 04:00 UTC run loaded the old code, so it has to be stopped and restarted on the new file. The live book's closes use the feed and were not hit by this bug, but a real MEXC close still hasn't worked, so nothing is armed until one does.
