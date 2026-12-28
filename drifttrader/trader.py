@@ -816,7 +816,17 @@ class MexcExec(MexcRead):
         return d.get("data")
 
     def book(self, sym):
-        return self.feed.book("mexc", sym)
+        """Live book from the feed; without a feed (mexc-fundtest) the public ticker's best bid / ask. 12-28: the
+        fundtest built MexcExec with feed None and its closes (no bk passed) died on None.book before sending, so the
+        three 02:00 UTC test shorts stayed open."""
+        if self.feed is not None:
+            return self.feed.book("mexc", sym)
+        _c, tk = self.http("GET", f"{self.B}/api/v1/contract/ticker?symbol={sym}", None, None)
+        x = (tk or {}).get("data") or {}
+        if isinstance(x, list):
+            x = next((r for r in x if r.get("symbol") == sym), {})
+        bid, ask = _f(x.get("bid1")), _f(x.get("ask1"))
+        return [[(bid, 1e12)], [(ask, 1e12)]] if bid > 0 and ask > 0 else None
 
     def available(self):
         return _f((self._get("/api/v1/private/account/asset/USDT") or {}).get("availableBalance"))
@@ -3224,7 +3234,7 @@ def cmd_mexc_fundtest(a):
     for r in res:
         if r.get("qty"):
             try:
-                c = ex.market(r["sym"], 1, 0, qty=r["qty"], reduce=True)
+                c = ex.market(r["sym"], 1, 0, qty=r["qty"], reduce=True, bk=ex.book(r["sym"]))
                 r.update({"px_close": c["px"], "fee_close": c["fee"],
                           "pnl": -(c["px"] - r["px"]) * r["qty"] - r["fee_open"] - c["fee"],
                           "fee_rate": (r["fee_open"] + c["fee"]) / (2 * r["px"] * r["qty"]) if r["px"] else None})

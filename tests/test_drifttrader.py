@@ -1749,6 +1749,8 @@ class FakeMexc:
             return 200, {"success": True, "data": []}
         if "funding_records" in url:
             return 200, {"success": True, "data": {"resultList": self.funding}}
+        if "/contract/ticker" in url:
+            return 200, {"success": True, "data": {"symbol": "X_USDT", "bid1": 99.9, "ask1": 100.1}}
         return 404, {"success": False}
 
 
@@ -1826,3 +1828,13 @@ def test_ft_pick_shared_settlement_top_f_that_fit():
           "E_USDT": (5000, 1, 1)}
     T, picks = tr.ft_pick(tk, st.get, 1000, 3, 6)
     assert T == 2000 and [p[0] for p in picks] == ["A_USDT", "B_USDT", "D_USDT"]    # C too big a min order
+
+
+def test_mexc_exec_no_feed_close_uses_ticker():
+    """12-28: the fundtest builds MexcExec with feed None; a close without bk must price off the public ticker."""
+    http = FakeMexc()
+    ex = tr.MexcExec("k", "s", None, 1, http=http, now=lambda: 1700000000.0, sleep=lambda x: None)
+    assert ex.book("X_USDT") == [[(99.9, 1e12)], [(100.1, 1e12)]]
+    c = ex.market("X_USDT", 1, 0, qty=1.0, reduce=True)
+    b = [json.loads(x[3]) for x in http.sent if "/order/create" in x[1]][-1]
+    assert b["side"] == 2 and b["vol"] == 10 and c["qty"] == 1.0
