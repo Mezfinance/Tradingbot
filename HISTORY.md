@@ -7,6 +7,10 @@ Full dated status history of this repo, moved verbatim out of CLAUDE.md on 2026-
 
 
 
+## 2026-12-28 ~02:20 UTC: MEXC live book on the dashboard inside the LIVE book
+
+Jerome asked if the live MEXC trader is on the dashboard, then 'no, just add it to the live trader'. serve listed only /data/drift_live. trader md5 dfa20198: a `--dirs` entry `dirA+dirB` is shown as ONE book (`merge_feeds`): closes and open positions from both with their venue, per-venue stats kept apart, ALL recomputed over every close, NAV, start, equity curve (sum of step curves), skips and watch list combined, sub-books listed under `books`. Display only: drift_live and drift_mexc keep their own process, trades.jsonl and state. A live book whose first day roll hasn't happened (no signal since start) showed the 1000 placeholder; `live_equity_now` reads the venues' real equity (keys from env, cached 300 s, fail soft). Also ships the MEXC paper fee fix held back at ~02:15 (floor 0.08%, bar unchanged). Restart of serve only: `serve --dirs /data/drift_live+/data/drift_mexc,...`. No supermeme deploy (same feed shape). 85 tests pass.
+
 ## 2026-12-28 ~02:15 UTC: MEXC funding timing answered, fee measured, live round-trip script
 
 ft_0200.txt (3 coins, 1 h cycle): BIGTIME short opened T-30 s was charged -0.0101 USDT (rate -0.0855%); KORU at T+1.3 s and SOXL at T+5.2 s got no funding record. So a T+1 s fade short on MEXC is not charged the funding it fades (one settlement, 2 coins). Opening fees were 0.08% of notional on all three, vs 0.02% in fundxv.FEES used by every MEXC paper fill; MEXC paper results run ~0.12% per round trip too high. A paper fee correction (floor 0.08%, bar unchanged except coins above it, report note) is built but held back. Jerome chose to go live without the retest; drifttrader/mexcround.py (md5 87964502) does one real ~$6 open-with-stop and close on the live executor first.
