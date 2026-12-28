@@ -1838,3 +1838,42 @@ def test_mexc_exec_no_feed_close_uses_ticker():
     c = ex.market("X_USDT", 1, 0, qty=1.0, reduce=True)
     b = [json.loads(x[3]) for x in http.sent if "/order/create" in x[1]][-1]
     assert b["side"] == 2 and b["vol"] == 10 and c["qty"] == 1.0
+
+
+def test_mexc_paper_fee_measured_floor_bar_unchanged(monkeypatch):
+    """12-28: MEXC charged 0.08% taker on real fills; paper books that, the bar only rises for coins above it."""
+    monkeypatch.setitem(tr.FEE_READERS, "mexc", lambda env: {"A_USDT": 0.0008, "B_USDT": 0.001})
+    tr._FEE.pop("mexc", None)
+    assert tr.coin_fee("mexc", "A_USDT") == 0.0008
+    assert tr.coin_fee("mexc", "Z_USDT") == 0.0008          # unknown coin: measured floor, not 0.02%
+    assert tr.fee_extra_bar("mexc", "A_USDT") == 0.0
+    assert abs(tr.fee_extra_bar("mexc", "B_USDT") - 0.04) < 1e-9
+    tr._FEE.pop("mexc", None)
+
+
+def test_feed_merges_live_books_and_reads_real_equity_before_day_roll(tmp_path, monkeypatch):
+    a, b = tmp_path / "drift_live", tmp_path / "drift_mexc"
+    a.mkdir(); b.mkdir()
+    ra = [{"t": 1.0, "k": "start", "mode": "LIVE", "cfg": {"mode": "fade", "side": "short", "exit_s": 900.0,
+                                                           "venues": ["bitget"], "real": True, "start_eq": 1000.0}},
+          {"t": 4.0, "k": "beat", "day": {"d": "2026-12-09", "start": 500.0, "pnl": 0.0}},
+          {"t": 5.0, "k": "close", "id": "x", "v": "bitget", "sym": "AUSDT", "net": 10.0, "usd": 500.0, "ret_pct": 2.0}]
+    rb = [{"t": 2.0, "k": "start", "mode": "LIVE", "cfg": {"mode": "fade", "side": "short", "exit_s": 900.0,
+                                                           "venues": ["mexc"], "real": True, "start_eq": 1000.0}},
+          {"t": 3.0, "k": "beat", "day": {"d": "", "start": 0.0, "pnl": 0.0}}]
+    for d, rs in ((a, ra), (b, rb)):
+        with open(d / "trades.jsonl", "w") as fh:
+            for r in rs:
+                fh.write(json.dumps(r) + "\n")
+    tr._LIVE_EQ.clear()
+    monkeypatch.setattr(tr, "live_equity_now", lambda venues, max_age=300: 162.5 if venues == ["mexc"] else None)
+    fb = tr.book_feed(str(b), now=lambda: 10.0)
+    assert fb["nav_usd"] == 162.5 and fb["eq"]["mexc"] == 162.5
+    feed = tr.drift_feed([f"{a}+{b}"], now=lambda: 10.0)["books"]
+    assert len(feed) == 1
+    m = feed[0]
+    assert m["mode"] == "LIVE" and "BITGET" in m["label"] and "MEXC" in m["label"]
+    assert m["nav_usd"] == 672.5 and m["start_usd"] == 662.5
+    assert m["stats"]["ALL"]["n"] == 1 and "bitget" in m["stats"]
+    assert m["cfg"]["venues"] == ["bitget", "mexc"] and len(m["books"]) == 2
+    assert m["equity"][-1][1] == 672.5 and "_closes" not in m

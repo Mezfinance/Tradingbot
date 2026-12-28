@@ -158,12 +158,31 @@ def _fees_bitget(env):
     return {r["symbol"]: _f(r.get("takerFeeRate"), None) for r in (d or {}).get("data") or [] if r.get("symbol")}
 
 
-FEE_READERS = {"bybit": _fees_bybit, "bitget": _fees_bitget}
+# 12-28: MEXC charged 0.08% taker on all three fundtest opens (0.004725 on $5.91, 0.004796 on $6.00, 0.004677 on
+# $5.85) vs the 0.02% (fundxv.FEES) every MEXC paper fill booked before. Paper fills now book the measured rate (or the
+# contract's published takerFeeRate if higher); DRIFT_MEXC_TAKER overrides. The funding bar is NOT raised for it:
+# fee_extra_bar measures from this floor, so only coins above 0.08% get a higher bar (a bar change is Jerome's call).
+VENUE_FEE_FLOOR = {"mexc": float(os.environ.get("DRIFT_MEXC_TAKER") or 0.0008)}
+
+
+def _fees_mexc(env):
+    _c, d = http_json("GET", "https://contract.mexc.com/api/v1/contract/detail")
+    fl = VENUE_FEE_FLOOR["mexc"]
+    rows = (d or {}).get("data") or []
+    return {r["symbol"]: max(fl, _f(r.get("takerFeeRate"))) for r in rows if isinstance(r, dict) and r.get("symbol")}
+
+
+FEE_READERS = {"bybit": _fees_bybit, "bitget": _fees_bitget, "mexc": _fees_mexc}
+
+
+def venue_fee(v):
+    """Standard taker rate used when a coin's own rate is unknown: the measured floor where there is one."""
+    return max(fundxv.FEES.get(v, 0.0006), VENUE_FEE_FLOOR.get(v, 0.0))
 
 
 def coin_fee(v, sym, env=None, ttl=FEE_TTL_S):
     """Taker fee rate (fraction) for one coin; the venue's standard rate when unknown."""
-    std = fundxv.FEES.get(v, 0.0006)
+    std = venue_fee(v)
     fn = FEE_READERS.get(v)
     if fn is None:
         return std
@@ -184,7 +203,7 @@ def coin_fee(v, sym, env=None, ttl=FEE_TTL_S):
 
 def fee_extra_bar(v, sym):
     """Extra funding bar in % for a coin whose taker rate is above the venue standard (0 otherwise)."""
-    return max(0.0, 2 * (coin_fee(v, sym) - fundxv.FEES.get(v, 0.0006))) * 100
+    return max(0.0, 2 * (coin_fee(v, sym) - venue_fee(v))) * 100
 
 LIVE_CONFIRM = "I_ACCEPT_TOTAL_LOSS_RISK"
 VENUES = ["bybit", "okx", "gate", "mexc", "bitget", "hl"]
@@ -2478,7 +2497,7 @@ def book_label(cfg):
     return f"BOTH {lead / 60:g} min lead" if lead >= 60 else f"BOTH {lead:g} s lead"
 
 
-def book_feed(d, now=time.time):
+def book_feed(d, now=time.time, keep_closes=False):
     """Read-only summary of one book dir (state.json + trades.jsonl) for the Supermeme dashboard."""
     name = os.path.basename(os.path.normpath(d))
     if not os.path.exists(os.path.join(d, "trades.jsonl")):
@@ -2541,6 +2560,12 @@ def book_feed(d, now=time.time):
         for r in closes:
             if r.get("period") != periods[-1]:
                 eq[r.get("v")] = eq.get(r.get("v"), start_eq) + (r.get("net") or 0.0)
+    if cfg.get("real") and not live_start:      # 12-28: no day roll yet (no signal since start) -> read the venues now
+        cur = live_equity_now(venues)
+        if cur:
+            live_start = start_usd = cur - sum(r.get("net") or 0.0 for r in closes) - sum(
+                r.get("usd") or 0.0 for r in transfers)
+            curve = [[t, round(x - (start_eq * len(venues)) + start_usd, 2)] for t, x in curve]
     if live_start:
         eq = {v: live_start / len(venues) + sum(r.get("net") or 0.0 for r in by.get(v, []))
               + sum(r.get("usd") or 0.0 for r in transfers if r.get("v") == v) for v in venues}
@@ -2562,11 +2587,97 @@ def book_feed(d, now=time.time):
             "errors": sum(1 for r in rows if r.get("k") == "error"),
             "stops": sum(1 for r in rows if r.get("k") == "stop"),
             "settlements_seen": len(closes) + sum(skips.values()),
-            "watching": (w := load_watch(d, now))[0], "watch_age_s": None if w[1] is None else round(w[1], 1)}
+            "watching": (w := load_watch(d, now))[0], "watch_age_s": None if w[1] is None else round(w[1], 1),
+            **({"_closes": closes} if keep_closes else {})}
+
+
+_LIVE_EQ = {}
+
+
+def live_equity_now(venues, max_age=300):
+    """Summed real equity of a live book's venues from the keys in env (read-only, cached max_age s, fail soft -> None).
+    Feed only: a live book shows its real equity before its first day roll (12-28, MEXC book at $162, not 1000)."""
+    key = ",".join(sorted(venues or []))
+    c = _LIVE_EQ.get(key)
+    if c and time.time() - c[0] <= max_age:
+        return c[1]
+    tot = None
+    try:
+        ex = live_execs(os.environ, None, 1)
+        vals = [ex[v].equity() for v in (venues or []) if v in ex]
+        tot = sum(vals) if vals and all(x is not None for x in vals) else None
+    except Exception:  # noqa: BLE001
+        tot = None
+    _LIVE_EQ[key] = (time.time(), tot)
+    return tot
+
+
+def merge_feeds(fs, label=None):
+    """12-28 Jerome ('just add it to the live trader'): show several live book dirs (drift_live + drift_mexc) as ONE
+    dashboard book. Display only: each dir keeps its own process, ledger and state; trades keep their venue, per-venue
+    stats stay apart, ALL is recomputed over every close, NAV / equity curve are summed."""
+    fs = [f for f in fs if f.get("exists")]
+    if not fs:
+        return {"name": "+".join(f.get("name", "") for f in fs), "exists": False}
+    if len(fs) == 1:
+        f = dict(fs[0]); f.pop("_closes", None)
+        return f
+    a = fs[0]
+    closes = sorted([r for f in fs for r in f.get("_closes", [])], key=lambda r: r.get("t") or 0)
+    venues = []
+    for f in fs:
+        for v in (f.get("cfg") or {}).get("venues") or []:
+            if v not in venues:
+                venues.append(v)
+    ev = []                                   # equity curve: sum of each book's step curve
+    for i, f in enumerate(fs):
+        prev = f.get("start_usd") or 0.0
+        for t, x in f.get("equity") or []:
+            ev.append((t or 0, i, x - prev))
+            prev = x
+    nav, curve = sum(f.get("start_usd") or 0.0 for f in fs), []
+    for t, _i, dx in sorted(ev):
+        nav += dx
+        curve.append([t, round(nav, 2)])
+    stats = {"ALL": _stats(closes)}
+    for f in fs:
+        stats.update({k: v for k, v in (f.get("stats") or {}).items() if k != "ALL"})
+    skips = {}
+    for f in fs:
+        for k, n in (f.get("skips") or {}).items():
+            skips[k] = skips.get(k, 0) + n
+    ages = [f.get("watch_age_s") for f in fs if f.get("watch_age_s") is not None]
+    cfg = dict(a.get("cfg") or {}, venues=venues)
+    return {**{k: v for k, v in a.items() if k != "_closes"}, "name": "+".join(f["name"] for f in fs),
+            "dir": "+".join(f["dir"] for f in fs), "cfg": cfg, "books": [{"name": f["name"], "cfg": f.get("cfg"),
+            "label": f.get("label"), "nav_usd": f.get("nav_usd"), "day": f.get("day"), "killed": f.get("killed"),
+            "running": f.get("running")} for f in fs],
+            "label": label or (a.get("label", "") + " (" + ", ".join(v.upper() for v in venues) + ")"),
+            "mode": "LIVE" if any(f.get("mode") == "LIVE" for f in fs) else a.get("mode"),
+            "killed": any(f.get("killed") for f in fs), "running": any(f.get("running") for f in fs),
+            "last_ts": max((f.get("last_ts") or 0) for f in fs) or None,
+            "start_usd": round(sum(f.get("start_usd") or 0.0 for f in fs), 2),
+            "nav_usd": round(sum(f.get("nav_usd") or 0.0 for f in fs), 2),
+            "eq": {k: v for f in fs for k, v in (f.get("eq") or {}).items()},
+            "open": [p for f in fs for p in f.get("open") or []], "stats": stats,
+            "closes": sorted([c for f in fs for c in f.get("closes") or []], key=lambda c: -(c.get("t") or 0))[:FEED_CLOSES],
+            "equity": curve, "skips": dict(sorted(skips.items(), key=lambda x: -x[1])),
+            "transfers": sorted([x for f in fs for x in f.get("transfers") or []], key=lambda x: x.get("t") or 0),
+            "errors": sum(f.get("errors") or 0 for f in fs), "stops": sum(f.get("stops") or 0 for f in fs),
+            "settlements_seen": sum(f.get("settlements_seen") or 0 for f in fs),
+            "watching": [w for f in fs for w in f.get("watching") or []], "watch_age_s": max(ages) if ages else None}
+
+
+def feed_entry(spec, now=time.time):
+    """One --dirs entry: 'dir' = one book; 'dirA+dirB' = those books merged into one dashboard book."""
+    parts = [x for x in spec.split("+") if x]
+    if len(parts) == 1:
+        return book_feed(parts[0], now)
+    return merge_feeds([book_feed(d, now, keep_closes=True) for d in parts])
 
 
 def drift_feed(dirs, now=time.time):
-    return {"built_ts": now(), "books": [book_feed(d, now) for d in dirs]}
+    return {"built_ts": now(), "books": [feed_entry(d, now) for d in dirs]}
 
 
 def trader_procs():
@@ -2687,7 +2798,7 @@ def cmd_restart(a):
 def cmd_books(a):
     """One line per paper book: process alive, last log line, closed trades, equity. Plus the dashboard feed process."""
     procs = trader_procs()
-    for d in [x for x in a.dirs.split(",") if x]:
+    for d in [y for x in a.dirs.split(",") for y in x.split("+") if y]:
         f = book_feed(d)
         pids = procs.get("run:" + os.path.normpath(d), [])
         if not f.get("exists"):
@@ -2787,6 +2898,14 @@ def cmd_report(a):
             else:
                 print(f"  {p:<11} n    0")
     skips = [r for r in rows if r.get("k") == "skip"]
+    old_mx = [r for r in closes if r.get("v") == "mexc" and r.get("usd") and r.get("fees") is not None
+              and r["fees"] / (2 * r["usd"]) < 0.0005]
+    if old_mx:
+        fl = VENUE_FEE_FLOOR["mexc"]
+        adj = sum(2 * fl * r["usd"] - r["fees"] for r in old_mx)
+        print(f"NOTE: {len(old_mx)} MEXC closes booked the old 0.02% taker (MEXC charges ~{fl * 100:.2f}%, measured "
+              f"12-28); at the real rate they net ${adj:,.2f} less (~{2 * (fl - 0.0002) * 100:.2f}% per round trip). "
+              f"Rows left as booked.")
     fr = [r for r in rows if r.get("k") == "fund"]
     if fr:
         known = [r for r in fr if r.get("f_paid") is not None]
