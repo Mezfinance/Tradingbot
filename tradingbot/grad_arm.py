@@ -3119,6 +3119,11 @@ class Arm(gp.GradProbe):
                         rec["curve_sell"] = rec.pop("sell")
                         rec.pop("exit", None)
                         self._ride_hold_and_sell(info, rec, tok_acct, t_land)
+                    if rec.get("exit") == "curve_not_complete":
+                        # 12-29 Jerome ('one completed proper trade as a limit; no bags and curve not completes
+                        # keep going'): a sell-back doesn't use up GRAD_MAX_TRADES (the loss cap still counts it)
+                        self.trades -= 1
+                        rec["trade_counted"] = False
                 else:
                     self._ride_hold_and_sell(info, rec, tok_acct, t_land)
                 self._bag_left_check(info, rec, tok_acct, "RIDE")
