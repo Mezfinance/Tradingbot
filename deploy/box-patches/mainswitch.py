@@ -21,7 +21,10 @@ fingerprint (sha256 first 8 hex + length) and a role (main / backup / other).
                stopped process can be started again with --settings.
             Last line 'MAINKEY OK ...' (exit 0) or 'MAINKEY FAIL ...' (exit 2).
 
-  restart NAME [--set K=V ...] [--go]   NAME = grad_arm | gradlive | gradmarks
+  restart NAME [--set K=V ...] [--settings mainswitch-NAME.json] [--go]   NAME = grad_arm | gradlive | gradmarks
+            12-29: prints every GRAD_* / CONFIRM setting + cmd flags it starts with, ride / bundle trader armed or
+            not, and (grad_arm) the wallet balance vs a full-cap buy; an armed ride start refuses on a short wallet
+            unless --low-ok.
             Runs check first and refuses on FAIL. Takes the RUNNING process's cmdline, cwd, stdout log and env (or the
             snapshot with --settings when it is stopped), replaces every Helius key that isn't the main key (in
             HELIUS_MAIN_KEY / HELIUS_API_KEY and the api-key inside RPC / WS_ENDPOINT / HELIUS_WS_URL /
@@ -418,6 +421,37 @@ def restart(a):
     diff = [(k, p["env"].get(k), new.get(k)) for k in sorted(set(p["env"]) | set(new))
             if not secretish(k) and p["env"].get(k) != new.get(k)]
     print("== other env changes: %s" % (" ".join("%s %s -> %s" % d for d in diff) or "none (trading settings kept)"))
+    # 12-29: print every setting it will start with (a stopped start takes them from the snapshot, so nothing hides)
+    flags = [x for x in p["cmd"] if x.startswith("--")]
+    show = sorted((k, v) for k, v in new.items() if k.startswith(("GRAD_", "GL_", "CONFIRM")) and not secretish(k))
+    print("== starts with: cmd flags %s | %s" % (" ".join(flags) or "none", " ".join("%s=%s" % kv for kv in show)))
+    if a.name == "grad_arm":
+        armed = "--fire" in p["cmd"] and new.get("CONFIRM") == "1"
+        ride = new.get("GRAD_RIDE_FIRE", "1") == "1"
+        crew = new.get("GRAD_CREW", "0") == "1" and new.get("GRAD_CREW_FIRE", "0") == "1"
+        print("   ride %s | bundle trader %s" % ("ARMED" if armed and ride else "measure / dry",
+                                                 "ARMED" if armed and crew else "measure / off"))
+        try:
+            kpath = new.get("GRAD_KEY", "/root/grad_key.json")
+            owner = b58(bytes(json.load(open(kpath)))[32:64])
+            body = json.dumps({"jsonrpc": "2.0", "id": 1, "method": "getBalance",
+                               "params": [owner, {"commitment": "confirmed"}]}).encode()
+            with urllib.request.urlopen(urllib.request.Request(HTTP_BASE + main, body,
+                                                               {"Content-Type": "application/json"}), timeout=20) as h:
+                bal = int(json.loads(h.read())["result"]["value"]) / 1e9
+        except Exception as e:  # noqa: BLE001
+            print("REFUSED: wallet balance read failed: %s" % scrub(repr(e))[:120])
+            return 2
+        cap = float(new.get("GRAD_COMPLETE_MAX_SOL", "5.0"))
+        hr = float(new.get("GRAD_RIDE_HEADROOM_PCT", "10")) / 100
+        slip = float(new.get("GRAD_COMPLETE_SLIP_BPS", "500")) / 1e4
+        need = cap * (1 + hr) * 1.0125 * (1 + slip) + float(new.get("GRAD_RESERVE_SOL", "0.01")) + 0.05
+        print("   wallet %s holds %.4f SOL | a full-cap ride buy needs ~%.2f SOL (cap %.2f + headroom %.0f%% + fee "
+              "+ slip %.0f bps + reserve + tx costs); short = that buy is skipped, no tx" % (
+                  owner, bal, need, cap, hr * 100, slip * 1e4))
+        if a.go and armed and ride and bal < need and not a.low_ok:
+            print("REFUSED: fund the wallet to >= %.2f SOL first (or --low-ok to start anyway)" % need)
+            return 2
     if not a.go:
         print("DRY RUN: nothing touched. Add --go to restart.")
         return 0
@@ -461,6 +495,7 @@ def main():
             s.add_argument("--md5", default="9bf2b32d")
             s.add_argument("--rts-md5", default="a41fc725")
             s.add_argument("--bags-ok", action="store_true")
+            s.add_argument("--low-ok", action="store_true")
             s.add_argument("--go", action="store_true")
     a = ap.parse_args()
     if a.cmd == "restart":
