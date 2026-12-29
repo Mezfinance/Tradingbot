@@ -7,6 +7,10 @@ Full dated status history of this repo, moved verbatim out of CLAUDE.md on 2026-
 
 
 
+## 2026-12-29 ~02:10 UTC: Grad dashboard: live RTS / top holders, greyed bar failures, gate skip history
+
+Grad dashboard 12-29 ~02:10 LIVE RTS + BAR + GATE SKIPS (Jerome: 'live RTS number for the watched coins', 'the sniper column should also show top10 holder skips and rts skips ... for the history', 'grey them out'): gradlive md5 b541e4d1 reads grad_arm's own grad-rts/<curve>.json checkpoints (GRAD_RTS_DIR from the sniper env, mtime cache, no RPC, no credits, sniper untouched) -> per watched coin rts / rts_top10 / rts_top1 / state / age (grad_rts maths; 'old' = no tail read in 60 s, the sniper's gate value may differ), sniper_cfg adds top10_max / top1_max / holders_mode from the running env, `bar_check` = gates failing NOW (top10 / top1 from the balance read under GRAD_HOLDERS=bal, else history; unknown = pending, never failed). Page: columns Bar / RTS / Top 10 hist / Top 1 hist, failing rows greyed (Bar cell stays readable, failing number bold), header names the limits. boxgrad md5 92861096 `ride_gate` parses rts / top10 / top1 skips (value, op, limit or 'unknown') -> feed gate_skips (card 'RTS and top holder skips (24 h)') + by_curve gate (Sniper column 'skip: rts 0.412 > 0.35'); skip-reason table groups numbers ('rts # > ...'), was one row per value. Before: the skips were only in Recent triggers (last 150 rows of every kind) and cut at 28 chars in the Sniper column. Needs supermeme deploy + gradlive copy/restart; grad_arm not touched.
+
 ## 2026-12-29 ~01:45 UTC: grad sniper one-trade limit + no hold backstop (grad_arm md5 0e5641d1)
 
 Jerome (sniper live since ~01:32 UTC, cap 2, TP 30, SL 25): 'set it on one completed proper trade as a limit; no bags should keep going, as should curve not completes', 'turn the hold backstop off', 'I want it to hit TP or SL every time'.

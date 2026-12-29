@@ -281,3 +281,51 @@ def test_rpc_cap_and_trade_flag(tmp_path, monkeypatch):
     flag.write_text(json.dumps({"open": True, "t": _t.time() - 60}))   # stale flag = not open
     r._flag_t = 0
     assert r.trade_open() is False
+
+
+# -- 12-29 rts / top holders from grad_arm's checkpoints + bar check (Jerome: live RTS, grey out failing coins) --
+def test_rts_from_ckpt_matches_grad_rts(tmp_path):
+    from tradingbot import grad_rts as grts
+    m = _load()
+    w = {"a": 3, "b": 1, "c": 3, "d": 2}
+    pos = {"a": 5e7, "b": 2e8, "c": 0.5, "d": 1e6}
+    d = {"curve": "C1", "state": "ready", "w": w, "pos": pos, "trades": 9, "t_ready": 100.0, "t_tail": 150.0}
+    r = m.rts_from_ckpt(d, 160.0)
+    assert r["rts"] == round(grts.rts_of(w)[0], 4) == 0.5
+    h = grts.holders_of(pos)
+    assert r["rts_top10"] == h["top10"] and r["rts_top1"] == h["top1"]
+    assert r["rts_fresh"] and r["rts_age_s"] == 10.0
+    loading = m.rts_from_ckpt(dict(d, state="hist"), 160.0)
+    assert loading["rts"] is None and loading["rts_top10"] is None and loading["rts_state"] == "hist"
+    # file cache: reads once, re-reads on mtime change, gone file -> None
+    f = m.RtsFiles()
+    p = tmp_path / "C1.json"
+    p.write_text(json.dumps(d))
+    assert f.get(str(tmp_path), "C1", 160.0)["rts"] == 0.5
+    d2 = dict(d, w={"a": 3, "b": 1})
+    p.write_text(json.dumps(d2))
+    os.utime(p, (1, 999))
+    assert f.get(str(tmp_path), "C1", 160.0)["rts"] == 0.5 and f.get(str(tmp_path), "C1", 160.0)["rts_wallets"] == 2
+    p.unlink()
+    assert f.get(str(tmp_path), "C1", 160.0) is None
+
+
+def test_bar_check_uses_running_limits():
+    m = _load()
+    cfg = m.sniper_cfg({"GRAD_RIDE_MAX_RTS": "0.35", "GRAD_RIDE_MAX_TOP10": "0.5", "GRAD_HOLDERS": "bal"})
+    assert cfg["top10_max"] == 0.5 and cfg["top1_max"] == 0.0 and cfg["holders_mode"] == "bal"
+    ok = m.bar_check({"rts": 0.30, "top10_pct": 40.0, "top1_pct": 30.0}, cfg)
+    assert ok["pass"] and not ok["fails"]                     # top1 rule off: 30% never fails
+    bad = m.bar_check({"rts": 0.41, "top10_pct": 50.0, "rts_top10": 0.1}, cfg)
+    assert {f["gate"] for f in bad["fails"]} == {"rts", "top10"}   # bal: balance read (50% >= 50%), not history
+    pend = m.bar_check({"rts": None, "top10_pct": None}, cfg)
+    assert not pend["fails"] and set(pend["pending"]) == {"rts", "top10"} and not pend["pass"]
+    hist = m.sniper_cfg({"GRAD_RIDE_MAX_TOP10": "0.3", "GRAD_RIDE_MAX_TOP1": "0.1"})
+    r = m.bar_check({"top10_pct": 10.0, "rts_top10": 0.31, "rts_top1": 0.10}, hist)
+    assert [f["gate"] for f in r["fails"]] == ["top10"]       # history mode; top1 exactly at the cut passes
+
+
+def test_rts_dir_from_sniper_env(tmp_path):
+    m = _load()
+    assert m.rts_dir(None).endswith("grad-rts")
+    assert m.rts_dir({"pid": None, "env": {"GRAD_RTS_DIR": "/x/y"}}) == "/x/y"

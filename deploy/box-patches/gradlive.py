@@ -280,7 +280,100 @@ def sniper_cfg(env):
             # 12-19 (Jerome: card labels looked stale): the ride rts filter as the sniper runs it
             "rts_max": f("GRAD_RIDE_MAX_RTS", 0.0), "rts_unknown": env.get("GRAD_RIDE_RTS_UNKNOWN", "skip"),
             "rts_start_sol": max(f("GRAD_RTS_START_SOL", 3.0), cmax + 0.5),
-            "rts_max_credits": f("GRAD_RTS_MAX_CREDITS", 3000.0)}
+            "rts_max_credits": f("GRAD_RTS_MAX_CREDITS", 3000.0),
+            # 12-29 (Jerome: grey out coins that miss the bar): the other ride gates, as the running sniper has them
+            "top10_max": f("GRAD_RIDE_MAX_TOP10", 0.0), "top1_max": f("GRAD_RIDE_MAX_TOP1", 0.0),
+            "holders_mode": (env.get("GRAD_HOLDERS") or "log").strip().lower()}
+
+
+# -- 12-29 rts / top 10 / top 1 from grad_arm's own history checkpoints (Jerome: live RTS for the watched coins) ----
+# grad_arm (grad_rts.Tracker) saves every watched curve's paged history to GRAD_RTS_DIR/<curve>.json after each page
+# and each tail read. Reading those files costs no Helius credit and never touches the sniper. Same maths as
+# grad_rts.rts_of / holders_of. The sniper's own gate value can differ a little: it only counts rts once a tail read
+# caught up in its current run, and under GRAD_HOLDERS=bal its top 10 / top 1 come from balance reads.
+RTS_SUPPLY = 1_000_000_000.0
+RTS_FRESH_S = 60.0       # last history / tail read younger than this = fresh
+
+
+def rts_dir(ps):
+    """The sniper's checkpoint dir: GRAD_RTS_DIR from its env (relative to its cwd), else grad-rts beside us."""
+    env = (ps or {}).get("env") or {}
+    d = env.get("GRAD_RTS_DIR")
+    if d and not os.path.isabs(d) and ps and ps.get("pid"):
+        try:
+            d = os.path.join(os.readlink("/proc/%s/cwd" % ps["pid"]), d)
+        except OSError:
+            pass
+    return d or os.path.join(HERE, "grad-rts")
+
+
+def rts_from_ckpt(d, t):
+    """One grad-rts checkpoint dict -> the card's rts fields (None values while the history is not read)."""
+    st = d.get("state") or "new"
+    ready = st == "ready"
+    w = d.get("w") or {}
+    n = len(w)
+    both = sum(1 for b in w.values() if b == 3)
+    v = sorted((x for x in (d.get("pos") or {}).values() if x > 1.0), reverse=True) if ready else []
+    last = max([x for x in (d.get("t_tail"), d.get("t_ready")) if x] or [0]) or None
+    return {"rts": round(both / n, 4) if ready and n else None, "rts_state": st, "rts_wallets": n if ready else None,
+            "rts_trades": d.get("trades"), "rts_top10": round(sum(v[:10]) / RTS_SUPPLY, 4) if ready else None,
+            "rts_top1": round(v[0] / RTS_SUPPLY, 4) if ready and v else (0.0 if ready else None),
+            "rts_age_s": round(t - last, 1) if last else None,
+            "rts_fresh": bool(ready and last and t - last <= RTS_FRESH_S),
+            "rts_tail": bool(d.get("t_tail")), "rts_err": (str(d.get("err") or "")[:80] or None)}
+
+
+class RtsFiles:
+    """Reads <dir>/<curve>.json, re-parsed only when the file's mtime changes."""
+    def __init__(self):
+        self.cache = {}
+
+    def get(self, rdir, curve, t):
+        path = os.path.join(rdir, curve + ".json")
+        try:
+            mt = os.stat(path).st_mtime
+        except OSError:
+            self.cache.pop(curve, None)
+            return None
+        c = self.cache.get(curve)
+        if not c or c[0] != mt or c[2] != path:
+            try:
+                with open(path) as fh:
+                    d = json.load(fh)
+            except (OSError, ValueError):
+                return c[1] if c else None
+            c = (mt, d, path)
+            self.cache[curve] = c
+        return rts_from_ckpt(c[1], t)
+
+    def prune(self, keep):
+        for k in [k for k in self.cache if k not in keep]:
+            self.cache.pop(k, None)
+
+
+def bar_check(row, cfg):
+    """12-29 (Jerome: grey out the coins currently not passing the bar): which ride gates the coin's numbers fail NOW
+    against the running sniper's limits. Unknown numbers (history loading, no file) never fail; they are 'pending'.
+    top10 / top1 under GRAD_HOLDERS=bal use the card's balance read (top10_pct, curve account left out), else the
+    history value, as the gate does."""
+    fails, pending = [], []
+    bal = cfg.get("holders_mode") == "bal"
+
+    def chk(name, val, lim, strict):
+        if not lim or lim <= 0:
+            return
+        if val is None:
+            pending.append(name)
+        elif (val > lim) if strict else (val >= lim):
+            fails.append({"gate": name, "val": round(val, 4), "lim": lim})
+    rts = row.get("rts")
+    chk("rts", rts, cfg.get("rts_max"), True)
+    t10 = (row["top10_pct"] / 100 if row.get("top10_pct") is not None else None) if bal else row.get("rts_top10")
+    t1 = (row["top1_pct"] / 100 if row.get("top1_pct") is not None else None) if bal else row.get("rts_top1")
+    chk("top10", t10, cfg.get("top10_max"), False)
+    chk("top1", t1, cfg.get("top1_max"), True)
+    return {"fails": fails, "pending": pending, "pass": not fails and not pending}
 
 
 # -- box I/O --------------------------------------------------------------------------------------------------------
@@ -430,6 +523,7 @@ class Live:
         self.seen = {}            # curve -> last time in the watched list
         self.state = {}           # curve -> last parsed curve
         self.holders = {}         # curve -> holder stats
+        self.rtsf = RtsFiles()    # 12-29 grad_arm's grad-rts checkpoints (free, read-only)
         self.comps = collections.OrderedDict()   # curve -> completion row
         self.open = {}            # mint -> open-trade state
         self.sol_usd, self._usd_t = None, 0.0
@@ -636,6 +730,8 @@ class Live:
             self.pool_fee, self._fee_t = pool_fee_from_marks(os.path.join(self.d, MARKS_FILE)), t
         ps = sniper_proc()
         cfg = sniper_cfg((ps or {}).get("env") or {})
+        rdir = rts_dir(ps)
+        self.rtsf.prune(set(self.seen))
         for c in self.watched()[:MAX_CURVES]:
             self.seen[c] = t
         for c in [c for c, s in self.seen.items() if t - s > KEEP_AFTER_S and c not in self.comps_pending()]:
@@ -701,7 +797,13 @@ class Live:
             except Exception as e:  # noqa: BLE001
                 self.errors.append("holders %s: %r" % (curve[:8], e))
             if not cst["complete"] and curve in watched:
-                rows.append(curve_view(curve, cst, h, t, cfg, self.sol_usd, m, hold))
+                v = curve_view(curve, cst, h, t, cfg, self.sol_usd, m, hold)
+                try:
+                    v.update(self.rtsf.get(rdir, curve, t) or {"rts": None, "rts_state": None})
+                except Exception as e:  # noqa: BLE001
+                    self.errors.append("rts %s: %r" % (curve[:8], e))
+                v["bar"] = bar_check(v, cfg)
+                rows.append(v)
         # completed curves: the pool appearing = migrated
         for curve in list(self.comps_pending()):
             row = self.comps[curve]

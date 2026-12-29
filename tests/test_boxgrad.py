@@ -298,7 +298,7 @@ def test_ride_measure_only_mode_and_skips(tmp_path, monkeypatch):
                  status=st)[0] == 200
     f = boxgrad.feed(d, now=T0 + 100)
     assert f["ride_mode"]["mode"] == "measure" and f["measured_24h"] == 1
-    assert [k for k, _ in f["skips_24h"]] == ["rts 0.5 > 0.35"]                    # measure skip is not a miss
+    assert [k for k, _ in f["skips_24h"]] == ["rts # > #"]                    # measure skip is not a miss (12-29: numbers grouped)
     assert f["by_curve"]["C9"]["measured"] and f["by_curve"]["C9"]["skip"] is None
 
 
@@ -376,3 +376,26 @@ def test_hold_total_joins_marks_sell_and_hold_after():
     assert r[15]["n"] == 1 and dict(r[15]["missing"])["mark missing / unreadable"] == 1
     assert h["common_n"] == 2 and [x["s"] for x in h["common"]] == [60, 120, 300]
     assert "bg-htot" in dash.PAGE and "Return if held N s from the migration" in dash.PAGE
+
+
+def test_ride_gate_skips_parsed_for_history(tmp_path):
+    """12-29 (Jerome): rts / top10 / top1 skips with value + limit reach the feed; skip table groups by reason."""
+    assert boxgrad.ride_gate("rts 0.412 > GRAD_RIDE_MAX_RTS 0.350") == {"gate": "rts", "val": 0.412, "op": ">", "lim": 0.35}
+    assert boxgrad.ride_gate("top10 0.512 >= GRAD_RIDE_MAX_TOP10 0.500")["op"] == ">="
+    assert boxgrad.ride_gate("top10 unknown (balances loading)") == {"gate": "top10", "unknown": "balances loading"}
+    assert boxgrad.ride_gate("busy") is None
+    import time as _t
+    now = _t.time()
+    rows = [{"kind": "garm", "mode": "ride", "curve": "CV%d" % i, "mint": "MT%d" % i, "t": now - 10 + i,
+             "skip": s} for i, s in enumerate(["rts 0.412 > GRAD_RIDE_MAX_RTS 0.350",
+                                               "rts 0.500 > GRAD_RIDE_MAX_RTS 0.350",
+                                               "top10 0.512 >= GRAD_RIDE_MAX_TOP10 0.500", "busy"])]
+    os.makedirs(tmp_path, exist_ok=True)
+    with open(os.path.join(tmp_path, "events.jsonl"), "w") as fh:
+        for r in rows:
+            fh.write(json.dumps(r) + "\n")
+    f = boxgrad.feed(str(tmp_path), now=now)
+    assert len(f["gate_skips"]) == 3 and f["gate_skips"][0]["gate"] == "top10"
+    assert dict(f["skips_24h"])["rts # > GRAD_RIDE_MAX_RTS #"] == 2
+    assert f["by_curve"]["CV0"]["gate"]["val"] == 0.412
+    assert 'id="bg-gates"' in dash.PAGE and "gl-fail" in dash.PAGE

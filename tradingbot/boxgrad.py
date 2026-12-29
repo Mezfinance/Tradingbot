@@ -561,6 +561,26 @@ def _crew_skip_key(s) -> str:
     return re.sub(r"[-+]?\d[\d.]*", "#", str(s).split(" (")[0].split(":")[0])[:60]   # 'rts # > ...' groups
 
 
+# 12-29 (Jerome: "the sniper column should also show top10 holder skips and rts skips ... for the history"): the ride
+# gate skip text carries the value and the limit ("rts 0.412 > GRAD_RIDE_MAX_RTS 0.350", "top10 0.512 >=
+# GRAD_RIDE_MAX_TOP10 0.500", "top1 ... > GRAD_RIDE_MAX_TOP1 ...", "rts unknown (history tail, chunks 6/6)").
+_GATE_RX = re.compile(r"^(rts|top10|top1) ([\d.]+) (>=?) GRAD_RIDE_MAX_\w+ ([\d.]+)")
+_GATE_UNK_RX = re.compile(r"^(rts|top10|top1) unknown(?: \((.*)\))?")
+
+
+def ride_gate(skip) -> dict | None:
+    """Ride skip text -> {gate, val, lim, op} for an over-the-limit skip, {gate, unknown: why} for a not-yet-known
+    one, None for any other skip."""
+    s = str(skip or "")
+    m = _GATE_RX.match(s)
+    if m:
+        return {"gate": m.group(1), "val": float(m.group(2)), "op": m.group(3), "lim": float(m.group(4))}
+    m = _GATE_UNK_RX.match(s)
+    if m:
+        return {"gate": m.group(1), "unknown": (m.group(2) or "")[:60]}
+    return None
+
+
 def crew_open_from_log(log: list[str]) -> list[dict]:
     """Tester buys in flight: a '[garm] CREW <m8> MATCH ... -> BUY' log line with no '[garm] TRADE crew <m8>' line
     after it (the trade row is only written once the bag is sold). Last such line per mint wins."""
@@ -758,14 +778,19 @@ def feed(d: str, now: float | None = None, n_events: int = 150, log_lines: int =
     trig = [e for e in ev if e.get("kind") == "garm"]
     t24 = [e for e in trig if (_ts(e) or 0) >= now - 86400]
     skips: dict = {}
+    gate_skips: list = []
     measured: list = []
     for e in t24:
         if e.get("skip"):
             if _is_measure_skip(e["skip"]):              # 12-21 GRAD_RIDE_FIRE=0: a measure decision, not a miss
                 measured.append(e)
                 continue
-            s = str(e["skip"]).split(" (")[0][:60]
+            s = _crew_skip_key(e["skip"])                # 12-29: numbers -> '#', so 'rts # > ...' is one row
             skips[s] = skips.get(s, 0) + 1
+            g = ride_gate(e["skip"])
+            if g:
+                gate_skips.append(g | {"ts": _ts(e), "curve": e.get("curve"), "mint": e.get("mint"),
+                                       "rem_sol": e.get("rem_sol"), "trigger": e.get("trigger")})
     # 12-18 live section: what the sniper did per curve in the last 24 h (joined with the live curves / completions)
     by_curve: dict = {}
     for e in t24:
@@ -776,8 +801,13 @@ def feed(d: str, now: float | None = None, n_events: int = 150, log_lines: int =
         if e.get("skip") and _is_measure_skip(e["skip"]):
             b["measured"] = True                         # would have fired; ride is measure only
             b["skip"] = None
+            b["gate"] = None
         elif e.get("skip"):
             b["skip"] = str(e["skip"])[:80]
+            g = ride_gate(e["skip"])
+            b["gate"] = g
+            if g and g.get("val") is not None:
+                b["gate_skips"] = b.get("gate_skips", 0) + 1
         elif e.get("mode") and e["mode"] not in b["fired"]:
             b["fired"].append(e["mode"])
         b["ts"] = _ts(e)
@@ -805,7 +835,8 @@ def feed(d: str, now: float | None = None, n_events: int = 150, log_lines: int =
             "ride_mode": ride, "measured_24h": len(measured),
             "measured": [{k: e.get(k) for k in ("mint", "curve", "trigger", "rem_sol")} | {"ts": _ts(e)}
                          for e in measured[-50:]],
-            "triggers_24h": len(t24), "skips_24h": sorted(skips.items(), key=lambda kv: -kv[1])[:10],
+            "triggers_24h": len(t24), "skips_24h": sorted(skips.items(), key=lambda kv: -kv[1])[:12],
+            "gate_skips": gate_skips[-200:][::-1],
             "events": [{k: e.get(k) for k in ("kind", "mode", "trigger", "mint", "curve", "skip", "rem_sol",
                                                "curve_max_cost", "error")} | {"ts": _ts(e)} for e in ev[-n_events:]],
             "by_curve": by_curve, "log": log,
