@@ -622,3 +622,39 @@ def test_history_pace_and_error_methods(tmp_path):
     except RuntimeError:
         pass
     assert bad.err_methods["getTransactionsForAddress rpc_429"] == grts.RATE_RETRIES
+
+
+def test_holders_bal_read_cap_lifted_near_gate():
+    """12-31 (F7ZMmoVd 'balances stale 1845s' at 1.48 SOL left after 300 idle reads far out): the per-curve read
+    cap stops far reads only; within near_sol (cap + 1) the gate still gets fresh reads."""
+    rpc = HolderRPC({})
+    t = {"now": 1000.0}
+    rpc.clock = lambda: t["now"]
+    rpc.active = lambda c: True
+    h = grts.Holders(rpc, log=lambda *a: None, write=None, mode="bal", near_sol=5.0, start_sol=20.0,
+                     refresh_s=2.0, far_s=10.0, idle_s=30.0, max_checks=1, compare=False, clock=rpc.clock,
+                     mark_fn=lambda c: 0.0)
+    rpc.h[CURVE] = types.SimpleNamespace(state="ready", mint=MINT)
+    h.want(CURVE, 18.0)
+    h.heap.clear()
+    h.check(CURVE)
+    t["now"] += 31
+    h.want(CURVE, 18.0)
+    assert h.r[CURVE]["state"] == "ready"            # far: cap reached, no read
+    h.want(CURVE, 4.0)
+    assert h.r[CURVE]["state"] == "queued"           # near the gate: read despite the cap
+
+
+def test_tail_reads_closest_curve_first(tmp_path):
+    """12-31: tail_loop serves curves closest to completion first."""
+    t = _tracker(tmp_path, FakeRPC([], now=1000), tail_sol=20.0)
+    order = []
+    for c, rem in (("far" + CURVE[3:], 15.0), (CURVE, 1.5)):
+        t.h[c] = types.SimpleNamespace(state="ready")
+        t.prio[c], t.dirty[c] = rem, True
+    t.active = lambda c: True
+    t.tail = lambda h: order.append(h)
+    stop = __import__("threading").Event()
+    t.sleep = lambda s: stop.set()
+    t.tail_loop(stop)
+    assert order == [t.h[CURVE], t.h["far" + CURVE[3:]]]

@@ -575,7 +575,8 @@ class Tracker:
     def tail_loop(self, stop=None):
         while stop is None or not stop.is_set():
             t0 = self.clock()
-            for curve, h in list(self.h.items()):
+            # 12-31: closest to completion first, so a slow read on a far curve never holds up one near the cap
+            for curve, h in sorted(list(self.h.items()), key=lambda kv: self.prio.get(kv[0], 99.0)):
                 if not self.active(curve) or self.prio.get(curve, 99.0) > self.tail_sol:
                     continue
                 with self.lock:
@@ -736,14 +737,17 @@ class Holders:
                 # every curve the gate can judge; capped / budget curves skip on rts anyway, so no reads for them
                 if st in ("capped", "budget") or rem_sol > self.start_sol:
                     due = False
+                # 12-31 (F7ZMmoVd skipped 'balances stale 1845s' at 1.48 SOL left: watched 4.6 h, it had used all
+                # 300 reads on idle refreshes far out): the per-curve read cap no longer applies within near_sol
+                # (cap + 1), where the gate needs a fresh read.
                 elif r is None or r.get("t") is None:
-                    due = r is None or r["n"] < self.max_checks
+                    due = r is None or r["n"] < self.max_checks or rem_sol <= self.near_sol
                 elif r.get("state") == "error":
-                    due = r["n"] < self.max_checks and self.clock() - r["t"] >= self.refresh_s
+                    due = (r["n"] < self.max_checks or rem_sol <= self.near_sol) and self.clock() - r["t"] >= self.refresh_s
                 else:
                     age = self.clock() - r["t"]
                     bought = self.bought_since(curve, r)
-                    due = r["n"] < self.max_checks and (age >= self.idle_s or (bought is None or bought > 0) and age >= (
+                    due = (r["n"] < self.max_checks or rem_sol <= self.near_sol) and (age >= self.idle_s or (bought is None or bought > 0) and age >= (
                         self.refresh_s if rem_sol <= self.near_sol else self.far_s))
             elif st == "capped" and rem_sol <= self.start_sol:
                 due = r is None or (rem_sol <= self.near_sol and r["n"] < self.max_checks

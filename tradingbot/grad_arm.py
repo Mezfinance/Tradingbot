@@ -4389,12 +4389,18 @@ class Arm(gp.GradProbe):
                     tl = getattr(p.rts, "_tl", None) if p.rts is not None else None
                     p.gate.take(hi=False, prio=bool(getattr(tl, "prio", False)))
                 return _post(url, payload)
+            # 12-31 (Jerome: 'not skipping trades due to loading times'; gradloadmiss: 46 curves since 12-30 skipped only
+            # 'rts unknown (history tail)' with 14-19 SOL of trades unread): the tail only read within cap + 1 SOL, so
+            # its first read came when a curve hit the cap and had to page everything since the load began (~20 SOL
+            # out) while the coin completed. The tail now follows every watched curve from the rts start
+            # (GRAD_RTS_TAIL_SOL defaults to GRAD_RTS_START_SOL), so it has caught up long before the cap.
+            _rts_start = max(_env("GRAD_RTS_START_SOL", 3.0, float), p.complete_max_sol + 0.5)
             p.rts = grts.Tracker(rts_post, p.rpc_url, lambda c: p.find_mint(c)[0], log=log,
                                  threads=_env("GRAD_RTS_THREADS", grts.THREADS, int),
                                  chunks=_env("GRAD_RTS_CHUNKS", grts.CHUNKS, int),
                                  limit=_env("GRAD_RTS_LIMIT", grts.LIMIT, int),
                                  tail_s=_env("GRAD_RTS_TAIL_S", grts.TAIL_S, float),
-                                 tail_sol=max(_env("GRAD_RTS_TAIL_SOL", grts.TAIL_SOL, float), p.complete_max_sol + 1),
+                                 tail_sol=max(_env("GRAD_RTS_TAIL_SOL", _rts_start, float), p.complete_max_sol + 1),
                                  path=os.environ.get("GRAD_RTS_DIR", grts.DIR),
                                  active=lambda c: c in p.cstate and not p.cstate[c][1]["complete"],
                                  max_credits=_env("GRAD_RTS_MAX_CREDITS", grts.MAX_CREDITS, int),
