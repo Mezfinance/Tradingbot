@@ -790,7 +790,11 @@ class Live:
                 self._comp_write({"kind": "complete", "curve": curve, "mint": m.get("mint"),
                                   "symbol": m.get("symbol"), "t_complete": round(t, 1),
                                   "real_sol": round(real / 1e9, 3), "seen_before": prev is not None,
-                                  "migrated_on_first_read": drained})
+                                  "migrated_on_first_read": drained,
+                                  # 12-31 (Jerome: skip stats incl. curves that completed outside our window): SOL
+                                  # left at our last open read and the sniper's cap then
+                                  "left_before_sol": round(complete_sol(prev), 4) if prev is not None else None,
+                                  "cap_sol": cfg.get("complete_max_sol")})
             hold = {}
             try:
                 hold = self._holders(curve, cst, m, t)

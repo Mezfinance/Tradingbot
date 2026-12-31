@@ -15,6 +15,7 @@ Never trades, never reaches the box.
 """
 from __future__ import annotations
 
+import bisect
 import hmac
 import json
 import re
@@ -25,7 +26,9 @@ import time
 
 from tradingbot import boxdip
 
-NAMES = ("rows", "log", "marks")   # marks = grad-marks.jsonl from box gradmarks.py (12-18)
+NAMES = ("rows", "log", "marks", "migs")   # marks = grad-marks.jsonl from box gradmarks.py (12-18); migs = the dip
+# runner's grad-events.jsonl (12-31: every migration grad_watch saw + its verify row, slimmed into migs.jsonl)
+MIGS_KEEP = 2_000_000
 MAX_BODY = boxdip.MAX_BODY
 TRADE_KINDS = ("garm_trade", "garm_ride_after", "garm_ride_hold", "garm_ride_marks")
 # 12-21 bundle-migration tester (grad_arm GRAD_CREW*): decisions + paper rows kept whole in crew.jsonl (the slim
@@ -53,6 +56,9 @@ def data_dir(cfg) -> str:
 def _append(d: str, name: str, raw: bytes, ident: str, now: float) -> None:
     if name == "log":
         boxdip._append(d, "log", raw, ident, now)       # log.txt in this dir, trimmed like the dip log
+        return
+    if name == "migs":
+        _append_migs(d, raw, now)
         return
     trades, events, crew = [], [], []
     for line in raw.decode("utf-8", "replace").splitlines():
@@ -91,13 +97,115 @@ def _append(d: str, name: str, raw: bytes, ident: str, now: float) -> None:
             os.replace(p + ".tmp", p)
 
 
+def _trim(p: str, keep: int) -> None:
+    if os.path.getsize(p) > 2 * keep:
+        with open(p, "rb") as fh:
+            fh.seek(-keep, os.SEEK_END)
+            tail = fh.read()
+        with open(p + ".tmp", "wb") as fh:
+            fh.write(tail[tail.find(b"\n") + 1:])
+        os.replace(p + ".tmp", p)
+
+
+def _append_migs(d: str, raw: bytes, now: float) -> None:
+    """12-31 grad_watch rows -> migs.jsonl, slim: migration {curve, mint, pool, slot, ts} and verify {pool, cls,
+    seed_sol}. The slot-C queue and attempts are dropped."""
+    out = []
+    for line in raw.decode("utf-8", "replace").splitlines():
+        try:
+            r = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(r, dict):
+            continue
+        if r.get("kind") == "migration" and r.get("pool"):
+            out.append(json.dumps({"k": "m", "curve": r.get("curve"), "mint": r.get("mint"), "pool": r["pool"],
+                                   "slot": r.get("slot"), "ts": r.get("seen_ts"), "_rx": now}))
+        elif r.get("kind") == "verify" and r.get("pool"):
+            out.append(json.dumps({"k": "v", "pool": r["pool"], "cls": r.get("cls"), "ok": r.get("ok"),
+                                   "seed_sol": r.get("seed_sol"), "ts": r.get("ts")}))
+    if not out:
+        return
+    os.makedirs(d, exist_ok=True)
+    p = os.path.join(d, "migs.jsonl")
+    with open(p, "a") as fh:
+        fh.write("\n".join(out) + "\n")
+    _trim(p, MIGS_KEEP)
+
+
 def ingest(d: str, tok: str | None, body: bytes, now: float | None = None) -> tuple[int, dict]:
     return boxdip.ingest(d, tok, body, now=now, names=NAMES, append=_append)
 
 
-def live_ingest(tok: str | None, body: bytes, now: float | None = None) -> tuple[int, dict]:
+# -- 12-31 completed curves persist (Jerome: "make sure that the list of completed curves persist") --------------------
+# gradlive.py sends only its newest 30 completions in each 1 s snapshot and the snapshot lives in memory, so the list
+# emptied on every supermeme deploy / restart and whenever gradlive.py was down, and older rows fell off. Every
+# snapshot's completions are now merged by curve into DIR/completions.json (atomic write, only when a row changed,
+# newest COMPS_KEEP by completion time); feed() and live() serve the whole stored list.
+COMPS_FILE = "completions.json"
+COMPS_KEEP = 1000
+COMPS_SHOW = 300
+_comps_lock = threading.Lock()
+_COMPS: dict = {"dir": None, "rows": None}
+
+
+def _comps_load(d: str) -> dict:
+    if _COMPS["dir"] != d or _COMPS["rows"] is None:
+        rows = {}
+        try:
+            with open(os.path.join(d, COMPS_FILE)) as f:
+                got = json.load(f)
+            if isinstance(got, list):
+                rows = {r["curve"]: r for r in got if isinstance(r, dict) and r.get("curve")}
+        except (OSError, ValueError):
+            pass
+        _COMPS.update(dir=d, rows=rows)
+    return _COMPS["rows"]
+
+
+def _comps_sorted(rows: dict) -> list[dict]:
+    return sorted(rows.values(), key=lambda r: -(r.get("t_complete") or r.get("t_seen") or 0))
+
+
+def comps_merge(d: str, comps, now: float | None = None) -> int:
+    """Merge one snapshot's completion rows into the stored list; returns how many rows changed."""
+    if not d or not isinstance(comps, list):
+        return 0
+    now = time.time() if now is None else now
+    with _comps_lock:
+        rows = _comps_load(d)
+        changed = 0
+        for r in comps:
+            if not isinstance(r, dict) or not isinstance(r.get("curve"), str):
+                continue
+            old = rows.get(r["curve"])
+            new = dict(old or {"t_seen": round(now, 1)})
+            new.update({k: v for k, v in r.items() if v is not None})
+            if new != old:
+                rows[r["curve"]] = new
+                changed += 1
+        if changed:
+            keep = _comps_sorted(rows)[:COMPS_KEEP]
+            _COMPS["rows"] = {r["curve"]: r for r in keep}
+            os.makedirs(d, exist_ok=True)
+            p = os.path.join(d, COMPS_FILE)
+            with open(p + ".tmp", "w") as f:
+                json.dump(keep, f)
+            os.replace(p + ".tmp", p)
+        return changed
+
+
+def comps_list(d: str | None, n: int = COMPS_SHOW) -> list[dict]:
+    if not d:
+        return []
+    with _comps_lock:
+        return [dict(r) for r in _comps_sorted(_comps_load(d))[:n]]
+
+
+def live_ingest(tok: str | None, body: bytes, now: float | None = None, d: str | None = None) -> tuple[int, dict]:
     """12-18 POST /api/boxgrad/live: one gradlive.py snapshot (curves the sniper watches, open trades, completions)
-    every ~1 s. Kept in memory only (it is replaced a second later); the dashboard pushes it as SSE 'gradlive'."""
+    every ~1 s. Kept in memory (it is replaced a second later); the dashboard pushes it as SSE 'gradlive'. 12-31: with
+    the data dir its completions are also merged into the stored list (comps_merge)."""
     want = token()
     if not want:
         return 404, {"error": "box ingest off (no TB_BOXDIP_TOKEN)"}
@@ -114,6 +222,11 @@ def live_ingest(tok: str | None, body: bytes, now: float | None = None) -> tuple
     now = time.time() if now is None else now
     with _live_lock:
         _LIVE.update(ver=_LIVE["ver"] + 1, data=snap, rx=now)
+    if d:
+        try:
+            comps_merge(d, snap.get("completions"), now)
+        except OSError:
+            pass                                         # the live card still works without the stored list
     return 200, {"ok": True}
 
 
@@ -127,6 +240,9 @@ def live(d: str | None = None) -> tuple[int, dict | None]:
     if d:
         out["closes"] = closes(d)
         out["blocks"] = blocks(d)
+        stored = comps_list(d)
+        if stored:
+            out["completions"] = stored                  # 12-31 the whole stored list, not just the box's newest 30
     return ver, out
 
 
@@ -649,6 +765,156 @@ def _crew_feed(d: str, trades: list[dict], log: list[str], status: dict, now: fl
                 "net_sol": round(sum(x["net_sol"] or 0 for x in pv), 6)}}
 
 
+# -- 12-31 ride skip stats over every completed curve (Jerome: "stats for skips the same way as we have for bundled
+# traders, that includes curve completed outside of our window etc.") ---------------------------------------------------
+# Universe = every standard migration the dip runner's grad_watch verified (migs.jsonl: cls ok, seed 50-100 SOL) plus
+# every completion gradlive.py saw on a watched curve (completions.json). One reason per curve, keyed by mint:
+#   bought / fired, no bag / measure only           what the sniper did
+#   limit: rts / top10 / top1 over                  a real gate fail (value over the limit)
+#   data not loaded in time (...)                   rts / top10 / top1 still unknown when the trigger came (history
+#                                                   loading, tail not caught up, balance read missing or stale)
+#   history capped / credit budget                  grad_rts refused to load the curve (too many txs / day budget)
+#   busy / blocked / limits / dust / stale / ...    the other skip texts, grouped
+#   no sniper decision, split by what we know:      sniper not running (no grad_arm minute row within 3 min) /
+#     never on our watch list (completed from further out than the WS window, e.g. one big buy) /
+#     jumped past the buy cap (gradlive's last open read had more SOL left than the cap) /
+#     inside the cap, no decision (a real miss) / watched, no trigger (window not logged: older gradlive or no read)
+# The deciding skip is the sniper's last ride skip on that coin at or before the completion.
+MISS_ORDER = ("bought", "fired, no bag", "measure only (would have fired)", "limit: rts over", "limit: top10 over",
+              "limit: top1 over", "data not loaded in time", "history capped / credit budget", "busy (a trade open)",
+              "blocked", "trade limits / wallet / halt", "dust completion", "stale push / shred", "not tradable",
+              "other skip", "sniper not running", "never on our watch list", "jumped past the buy cap",
+              "watched, no trigger (window not logged)", "inside the cap, no decision")
+
+
+def miss_reason(skip) -> tuple[str, str | None]:
+    """Ride skip text -> (reason group, detail)."""
+    s = str(skip or "")
+    if _is_measure_skip(s):
+        return "measure only (would have fired)", None
+    g = ride_gate(s)
+    if g and g.get("val") is not None:
+        return "limit: %s over" % g["gate"], "%s %.3f %s %.3f" % (g["gate"], g["val"], g["op"], g["lim"])
+    if g:
+        why = g.get("unknown") or ""
+        if re.search(r"capped|budget|too busy", why):
+            return "history capped / credit budget", "%s unknown (%s)" % (g["gate"], why)
+        return "data not loaded in time", "%s unknown (%s)" % (g["gate"], why)
+    low = s.lower()
+    for key, grp in (("busy", "busy (a trade open)"), ("blocked", "blocked"), ("max trades", "trade limits / wallet / halt"),
+                     ("max loss", "trade limits / wallet / halt"), ("halt file", "trade limits / wallet / halt"),
+                     ("wallet ", "trade limits / wallet / halt"), ("nonce", "trade limits / wallet / halt"),
+                     ("blockhash", "trade limits / wallet / halt"), ("dust", "dust completion"),
+                     ("stale", "stale push / shred"), ("not tradable", "not tradable"), ("no mint", "not tradable")):
+        if key in low:
+            return grp, s[:80]
+    return "other skip", s[:80]
+
+
+def ride_misses(d: str, trades: list[dict], ev: list[dict], now: float, n_rows: int = 200) -> dict:
+    by_mint: dict = {}
+    pools: dict = {}
+    verify: dict = {}
+    excluded: dict = {}
+    for r in boxdip._rows(os.path.join(d, "migs.jsonl"), max_bytes=MIGS_KEEP):
+        if r.get("k") == "m" and r.get("pool"):
+            pools.setdefault(r["pool"], r)              # first attempt per pool
+        elif r.get("k") == "v" and r.get("pool"):
+            verify[r["pool"]] = r
+    for pool, m in pools.items():
+        v = verify.get(pool)
+        if v is None:
+            excluded["not verified yet"] = excluded.get("not verified yet", 0) + 1
+            continue
+        if not v.get("ok"):
+            k = "failed / repeat attempt (%s)" % v.get("cls")
+            excluded[k] = excluded.get(k, 0) + 1
+            continue
+        seed = (v.get("seed_sol") or 0) / 1e9
+        if not 50 <= seed <= 100:
+            excluded["non-standard (seed outside 50-100 SOL)"] = excluded.get(
+                "non-standard (seed outside 50-100 SOL)", 0) + 1
+            continue
+        if m.get("mint"):
+            by_mint.setdefault(m["mint"], {"mint": m["mint"], "t": m.get("ts"), "seed_sol": round(seed, 1),
+                                           "src": "migration"})
+    for c in comps_list(d, COMPS_KEEP):
+        mint = c.get("mint")
+        if not mint:
+            continue
+        row = by_mint.setdefault(mint, {"mint": mint, "t": c.get("t_complete"), "src": "gradlive"})
+        row.update(curve=c.get("curve"), symbol=c.get("symbol"), real_sol=c.get("real_sol"),
+                   left_before_sol=c.get("left_before_sol"), cap_sol=c.get("cap_sol"), seen_before=c.get("seen_before"),
+                   gl=True)
+        if c.get("t_complete"):
+            row["t"] = c["t_complete"]
+    alive = sorted(_ts(e) or 0 for e in ev if e.get("kind") == "garm_rpc_min")
+    watched = {e.get("mint") for e in ev if e.get("kind") == "garm_shred_mig" and e.get("mint")}
+    dec: dict = {}
+    for e in ev:
+        if e.get("kind") != "garm" or not e.get("mint"):
+            continue
+        dec.setdefault(e["mint"], []).append(e)
+    tr = {}
+    for t in trades:
+        if t.get("mint"):
+            tr.setdefault(t["mint"], t)
+    ev_from = min((_ts(e) or now) for e in ev) if ev else now
+
+    def sniper_alive(t):
+        if not alive or t is None:
+            return None
+        i = bisect.bisect_left(alive, t - 180)
+        return i < len(alive) and alive[i] <= t + 180
+
+    rows = []
+    for mint, r in by_mint.items():
+        t = r.get("t")
+        if t is None or t < ev_from:
+            continue                                     # before the oldest sniper row we hold: can't tell
+        es = [e for e in dec.get(mint, []) if (_ts(e) or 0) <= (t or now) + 30]
+        detail = None
+        if mint in tr:
+            reason = "bought" if tr[mint].get("bag") else "fired, no bag"
+            detail = tr[mint].get("exit")
+        elif any(not e.get("skip") for e in es):
+            reason = "fired, no bag"
+        elif es:
+            reason, detail = miss_reason(es[-1]["skip"])
+        elif sniper_alive(t) is False:
+            reason = "sniper not running"
+        elif r.get("gl") and r.get("left_before_sol") is not None and r.get("cap_sol") is not None:
+            if r["left_before_sol"] > r["cap_sol"]:
+                reason = "jumped past the buy cap"
+                detail = "last read %.2f SOL left, cap %.2f" % (r["left_before_sol"], r["cap_sol"])
+            else:
+                reason = "inside the cap, no decision"
+                detail = "last read %.2f SOL left, cap %.2f" % (r["left_before_sol"], r["cap_sol"])
+        elif r.get("gl") or mint in watched:
+            reason = "watched, no trigger (window not logged)"
+            if r.get("seen_before") is False:
+                detail = "first read already complete"
+        else:
+            reason = "never on our watch list"
+        rows.append({"t": t, "mint": mint, "curve": r.get("curve"), "symbol": r.get("symbol"),
+                     "seed_sol": r.get("seed_sol"), "real_sol": r.get("real_sol"),
+                     "left_before_sol": r.get("left_before_sol"), "cap_sol": r.get("cap_sol"),
+                     "reason": reason, "detail": detail, "skips": len(es)})
+    rows.sort(key=lambda x: -(x["t"] or 0))
+
+    def count(rs):
+        c: dict = {}
+        for x in rs:
+            c[x["reason"]] = c.get(x["reason"], 0) + 1
+        return c
+    c24, call = count([x for x in rows if (x["t"] or 0) >= now - 86400]), count(rows)
+    order = [k for k in MISS_ORDER if k in call] + sorted(k for k in call if k not in MISS_ORDER)
+    return {"since": ev_from if rows else None, "n": len(rows), "n_24h": sum(c24.values()),
+            "table": [{"reason": k, "n_24h": c24.get(k, 0), "n": call[k]} for k in order],
+            "excluded": sorted(excluded.items(), key=lambda kv: -kv[1]), "rows": rows[:n_rows],
+            "migs_on": bool(pools), "gl_window": any(x.get("left_before_sol") is not None for x in rows)}
+
+
 def _stats(ts: list[dict]) -> dict:
     bag = [t for t in ts if t["bag"] and t["net_sol"] is not None]
     nets = [t["net_sol"] for t in bag]
@@ -840,4 +1106,6 @@ def feed(d: str, now: float | None = None, n_events: int = 150, log_lines: int =
             "events": [{k: e.get(k) for k in ("kind", "mode", "trigger", "mint", "curve", "skip", "rem_sol",
                                                "curve_max_cost", "error")} | {"ts": _ts(e)} for e in ev[-n_events:]],
             "by_curve": by_curve, "log": log,
+            "completions": comps_list(d),                # 12-31 stored completed curves (survive restarts)
+            "ride_misses": ride_misses(d, out, ev, now),
             "crew": _crew_feed(d, crew_tr, crew_log, m.get("status") or {}, now)}

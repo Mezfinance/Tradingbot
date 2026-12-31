@@ -399,3 +399,81 @@ def test_ride_gate_skips_parsed_for_history(tmp_path):
     assert dict(f["skips_24h"])["rts # > GRAD_RIDE_MAX_RTS #"] == 2
     assert f["by_curve"]["CV0"]["gate"]["val"] == 0.412
     assert 'id="bg-gates"' in dash.PAGE and "gl-fail" in dash.PAGE
+
+
+def test_completions_persist_across_restart(tmp_path, monkeypatch):
+    """12-31 (Jerome: the completed curves list doesn't stay): every live snapshot's completions are stored by curve,
+    survive a process restart, and feed() / live() serve the whole stored list (not just the box's newest 30)."""
+    monkeypatch.setenv("TB_BOXDIP_TOKEN", "t0k")
+    d = str(tmp_path)
+    for i in range(40):
+        snap = {"curves": [], "completions": [{"curve": "C%02d" % i, "mint": "M%02d" % i, "t_complete": T0 + i}]}
+        assert boxgrad.live_ingest("t0k", json.dumps(snap).encode(), now=T0 + i, d=d)[0] == 200
+    snap = {"curves": [], "completions": [{"curve": "C05", "t_pool": T0 + 99, "lag_s": 94.0}]}   # a later update
+    boxgrad.live_ingest("t0k", json.dumps(snap).encode(), now=T0 + 100, d=d)
+    boxgrad._COMPS.update(dir=None, rows=None)              # as after a supermeme restart
+    got = boxgrad.comps_list(d)
+    assert len(got) == 40 and got[0]["curve"] == "C39"
+    c05 = [r for r in got if r["curve"] == "C05"][0]
+    assert c05["mint"] == "M05" and c05["lag_s"] == 94.0
+    assert len(boxgrad.feed(d, now=T0 + 200)["completions"]) == 40
+    assert len(boxgrad.live(d)[1]["completions"]) == 40
+    assert "glComps" in dash.PAGE and "glCompsOnly" in dash.PAGE
+
+
+def test_ride_misses_reasons_over_every_completed_curve(tmp_path, monkeypatch):
+    """12-31 (Jerome: skip stats like the bundle trader's, incl. curves that completed outside our window): one reason
+    per completed curve; 'data not loaded in time' apart from limit fails and 'history capped'."""
+    monkeypatch.setenv("TB_BOXDIP_TOKEN", "t0k")
+    d = str(tmp_path)
+    now = T0 + 5000
+    ev = [{"kind": "garm_rpc_min", "t": T0 + 60 * i} for i in range(80)]
+    ev += [{"kind": "garm", "mode": "ride", "mint": "MLIM", "curve": "CLIM", "t": T0 + 100,
+            "skip": "rts 0.412 > GRAD_RIDE_MAX_RTS 0.350"},
+           {"kind": "garm", "mode": "ride", "mint": "MLOAD", "curve": "CLOAD", "t": T0 + 200,
+            "skip": "top10 unknown (history hist, chunks 0/6)"},
+           {"kind": "garm", "mode": "ride", "mint": "MCAP", "curve": "CCAP", "t": T0 + 300,
+            "skip": "rts unknown (history capped, chunks 0/0)"},
+           {"kind": "garm", "mode": "ride", "mint": "MBUSY", "curve": "CBUSY", "t": T0 + 400,
+            "skip": "busy (a trade is open)"},
+           {"kind": "garm_shred_mig", "mint": "MWATCH", "curve": "CWATCH", "t": T0 + 500}]
+    with open(os.path.join(d, "events.jsonl"), "w") as fh:
+        fh.write("\n".join(json.dumps(r) for r in ev) + "\n")
+    # migration feed: grad_watch rows through the real ingest path (slimmed)
+    gw = []
+    for i, m in enumerate(["MLIM", "MLOAD", "MCAP", "MBUSY", "MWATCH", "MFAR", "MSMALL", "MBAD", "MOFF"]):
+        gw.append({"kind": "migration", "pool": "P" + m, "mint": m, "slot": 1000 + i, "seen_ts": T0 + 150 + 100 * i,
+                   "follow": [[1, 2, 3]] * 50})
+        seed = 0.4e9 if m == "MSMALL" else 85e9
+        gw.append({"kind": "verify", "pool": "P" + m, "ok": m != "MBAD", "cls": "ok" if m != "MBAD" else "late_repeat",
+                   "seed_sol": seed, "ts": T0 + 170 + 100 * i})
+    raw = "\n".join(json.dumps(r) for r in gw) + "\n"
+    assert _post(d, name="migs", ident="1-migs", start=0, data=raw)[0] == 200
+    # MOFF completed long after the sniper's last minute row: sniper not running
+    with open(os.path.join(d, "migs.jsonl"), "a") as fh:
+        fh.write(json.dumps({"k": "m", "mint": "MOFF2", "pool": "POFF2", "ts": T0 + 4990}) + "\n")
+        fh.write(json.dumps({"k": "v", "pool": "POFF2", "ok": True, "cls": "ok", "seed_sol": 85e9}) + "\n")
+    # gradlive completions: one jumped past the cap, one inside the cap with no decision
+    for c, left in (("MJUMP", 3.1), ("MIN", 0.8)):
+        snap = {"curves": [], "completions": [{"curve": "C" + c, "mint": c, "t_complete": T0 + 1200,
+                                               "left_before_sol": left, "cap_sol": 2.0, "seen_before": True}]}
+        boxgrad.live_ingest("t0k", json.dumps(snap).encode(), now=T0 + 1200, d=d)
+    f = boxgrad.feed(d, now=now)
+    rm = f["ride_misses"]
+    why = {r["mint"]: r["reason"] for r in rm["rows"]}
+    assert why["MLIM"] == "limit: rts over"
+    assert why["MLOAD"] == "data not loaded in time"
+    assert why["MCAP"] == "history capped / credit budget"
+    assert why["MBUSY"] == "busy (a trade open)"
+    assert why["MWATCH"] == "watched, no trigger (window not logged)"
+    assert why["MFAR"] == "never on our watch list"
+    assert why["MJUMP"] == "jumped past the buy cap"
+    assert why["MIN"] == "inside the cap, no decision"
+    assert why["MOFF2"] == "sniper not running"
+    assert "MSMALL" not in why and "MBAD" not in why
+    ex = dict(rm["excluded"])
+    assert ex["non-standard (seed outside 50-100 SOL)"] == 1 and ex["failed / repeat attempt (late_repeat)"] == 1
+    assert rm["migs_on"] and rm["gl_window"]
+    assert 'id="bg-miss"' in dash.PAGE and 'id="bg-missrows"' in dash.PAGE
+    with open(os.path.join(d, "migs.jsonl")) as fh:
+        assert "follow" not in fh.read()
