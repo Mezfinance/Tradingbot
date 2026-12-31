@@ -251,6 +251,7 @@ def test_completion_recorded_when_migrated_before_first_complete_read(tmp_path, 
     s = live.tick()
     c = s["completions"][0]
     assert c["curve"] == curve and c["migrated_on_first_read"] is True and 80 < c["real_sol"] < 81
+    assert c["left_before_sol"] is not None and c["left_before_sol"] > 0 and "cap_sol" in c   # 12-31 window check
     clock[0] = 1002.0
     c = live.tick()["completions"][0]
     assert c["t_pool"] == 1002.0

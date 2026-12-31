@@ -8,6 +8,9 @@ in /root/ls). Stdlib only. One copy at a time (flock on /tmp/gradship.lock). Run
 Files (in --dir, default /root/ls/prev2):
   rows = grad-ride.jsonl   (grad_arm.py --out: triggers, skips, garm_trade, garm_ride_after, garm_ride_hold rows)
   log  = grad-ride.log     (first ship of a new log sends its last 256 KB, then every new line)
+  marks = grad-marks.jsonl (gradmarks.py)
+  migs = grad-events.jsonl (12-31: the dip runner's grad_watch migration + verify rows; first ship = last 8 MB) for
+         the tab's 'why we didn't buy' stats over every completed curve
 
 Every POLL_S seconds it asks the server how far it holds each file (ident = inode + hash of the first line; a file
 truncated in place gets a fresh ident) and POSTs new complete lines in chunks of <= 256 KB to $GRADSHIP_URL (default
@@ -34,7 +37,10 @@ CHUNK = 256 * 1024
 POLL_S = 5.0
 LOG_TAIL = 256 * 1024
 WALLET_S = 60.0
-FILES = {"rows": "grad-ride.jsonl", "log": "grad-ride.log", "marks": "grad-marks.jsonl"}  # marks: gradmarks.py (12-18)
+FILES = {"rows": "grad-ride.jsonl", "log": "grad-ride.log", "marks": "grad-marks.jsonl",  # marks: gradmarks.py (12-18)
+         "migs": "grad-events.jsonl"}   # 12-31 every migration the dip runner's grad_watch saw (+ its verify rows)
+MIGS_TAIL = 8 * 1024 * 1024    # first ship of grad-events.jsonl: its last 8 MB (a few days), then every new line
+BIG_LINE = 900 * 1024          # a grad-events line longer than CHUNK (long slot-C queue) is sent alone, up to this
 SECRET_WORDS = ("KEY", "SECRET", "TOKEN", "URL", "RPC", "PASS", "AUTH")
 
 
@@ -162,14 +168,19 @@ class Shipper:
         off = off or 0
         n = 0
         with open(path, "rb") as fh:
-            if fresh and name == "log" and size > LOG_TAIL:
-                fh.seek(size - LOG_TAIL)
+            tail = {"log": LOG_TAIL, "migs": MIGS_TAIL}.get(name)
+            if fresh and tail and size > tail:
+                fh.seek(size - tail)
                 fh.readline()
                 off = fh.tell()
             while off < size:
                 fh.seek(off)
                 raw = fh.read(min(CHUNK, size - off))
                 cut = raw.rfind(b"\n")
+                if cut < 0 and name == "migs" and len(raw) == CHUNK:
+                    fh.seek(off)
+                    raw = fh.read(min(BIG_LINE, size - off))
+                    cut = raw.find(b"\n")
                 if cut < 0:
                     break
                 raw = raw[:cut + 1]
