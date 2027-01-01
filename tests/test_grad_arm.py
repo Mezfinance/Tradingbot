@@ -1479,11 +1479,17 @@ def _crew_setup(tmp_path, monkeypatch, **kw):
     return p, http, routes, mint, curve, info
 
 
-def _crew_bundle(p, curve, mint, pool, slot=50, users=("81miJpcpAAA", "AoYJAEAr", "DnbG8GxY", "E1xCvr5j")):
+def _crew_bundle(p, curve, mint, pool, slot=50, users=("81miJpcpAAA", "AoYJAEAr", "DnbG8GxY", "E1xCvr5j"),
+                 complete=True):
+    # complete: the last forwarded buy takes the whole remainder (the real migration slot: completing buy + migrate;
+    # 01-01 wait rule: a watched curve with no completing buy seen waits)
     for i, u in enumerate(users):
-        p.on_shred_msg(json.dumps({"k": "cb", "curve": curve, "kind": "tok", "a0": 10 ** 12,
-                                   "a1": int((3.0 + i) * 1e9), "s": slot, "n": 19 + i, "user": u}))
-    _drain(p)                                    # watched curve buys: ride's own handling, not under test here
+        last = complete and i == len(users) - 1
+        p.on_shred_msg(json.dumps({"k": "cb", "curve": curve, "kind": "tok", "a0": 10 ** 15 if last else 10 ** 12,
+                                   "a1": int(15e9) if last else int((3.0 + i) * 1e9), "s": slot, "n": 19 + i,
+                                   "user": u}))
+    for t_q, ev in _drain(p):                   # watched curve buys: the crew wait rule sees the completing buy
+        p.handle(ev, t_q)
     p.on_shred_msg(json.dumps({"k": "mig", "mint": mint, "pool": pool, "s": slot, "n": 23, "ms": 40.0,
                                "p": users[-1]}))
     for t_q, ev in _drain(p):
@@ -2648,3 +2654,108 @@ def test_crew_rearms_after_3012_and_trades_the_real_migration(tmp_path, monkeypa
     assert not p._crew_rearm({"curve": "Y"}, {"err": {"InstructionError": [6, {"Custom": 6040}]}})
     p.crew_rearm = 0
     assert not p._crew_rearm({"curve": "Z"}, {"err": {"InstructionError": [6, {"Custom": 3012}]}})
+
+
+# 01-01 crewrule cases (box replay, live bundle buys 12-26..12-27): per coin the shred-seen migrate attempts as slots
+# relative to the real pool creation (* = first forward, rest forwarded as repeats r 1), whether the curve was on our WS
+# watch, where the completing buy sat, and the slot the NEW rule must fire at (None = never: completion not seen).
+CREWRULE_CASES = [
+    # name, watched, attempts (rel, first-forward?), completion slot rel (None = not seen), buy after attempt?, fire
+    ("ARbT279E", True, [(185, True)], None, False, None),
+    ("4eDi7sD9", True, [(r, r in (-14, -8, -2)) for r in range(-14, 1)], 0, True, 0),
+    ("FktyArJz", True, [(r, r in (-63, -57, -51, -45, -39, -33, -27, -21, -15, -9, -3)) for r in
+                        [*range(-63, -56), *range(-51, 1)]], 0, False, 0),
+    ("4hKBAWqB", True, [(r, r in (-27, -20, -14, -8, -2)) for r in [-27, -26, *range(-20, 1)]], 0, False, 0),
+    ("AiXr5eWV", True, [(r, r in (-25, -19, -13, -7, -1)) for r in [-25, -24, -23, -22, *range(-20, 1)]], 0, True, 0),
+    ("BARfMJoE", True, [(r, r in (-41, -35, -29, -23, -17, -11, -5)) for r in range(-41, 1)], 0, False, 0),
+    ("68WnYsWX", True, [(r, r in (-35, -24, -18, -11, -1)) for r in
+                        (-35, -24, -23, -21, -19, -18, -17, -16, -15, -14, -13, -11, -6, -1, 0)], 0, False, 0),
+    ("ECAoGgrB", True, [(17, True)], None, False, None),
+    ("B4pbkQGz", False, [(-1, True)], -1, False, -1),
+    ("DRxutXhk", False, [(-1, True)], -1, False, -1),
+]
+
+
+@pytest.mark.parametrize("case", CREWRULE_CASES, ids=[c[0] for c in CREWRULE_CASES])
+def test_crew_wait_rule_crewrule_cases(tmp_path, monkeypatch, case):
+    """01-01 wait rule through the real path (on_shred_msg -> queue -> handle -> _crew_check): old code fired on the
+    first forwarded attempt (2 of 10 caught); the rule must fire once, in the completion slot, on 8 of 10."""
+    name, watched, attempts, comp, buy_after, fire = case
+    p, http, routes, mint, curve, info = _crew_setup(tmp_path, monkeypatch)
+    C = 1000
+    if not watched:
+        curve = http.new_curve()
+        mint = http.mints[curve]
+        info = p._prep(curve, _curve_raw(4 * 10 ** 13, 70 * 10 ** 9))
+        _drain(p)
+        p.cstate.pop(curve, None)
+    pool = info["acc"]["pool"]
+    users = ("81miJpcpAAA", "AoYJAEAr", "DnbG8GxY", "E1xCvr5j")
+
+    def buys(slot):
+        for i, u in enumerate(users):
+            last = i == len(users) - 1
+            p.on_shred_msg(json.dumps({"k": "cb", "curve": curve, "kind": "tok", "a0": 10 ** 15 if last else 10 ** 12,
+                                       "a1": int(15e9) if last else int(3e9), "s": slot, "n": 19 + i, "user": u}))
+
+    def mig(slot, first):
+        d = {"k": "mig", "mint": mint, "pool": pool, "s": slot, "n": 40, "ms": 40.0, "p": "6p7xenM7"}
+        if not first:
+            d["r"] = 1
+        p.on_shred_msg(json.dumps(d))
+
+    for rel, first in attempts:
+        s_ = C + rel
+        if comp is not None and rel == comp and not buy_after:
+            buys(s_)
+        mig(s_, first)
+        if comp is not None and rel == comp and buy_after:
+            buys(s_)            # the attempt's shred arrived before the completing buy's (same slot)
+        for t_q, ev in _drain(p):
+            p.handle(ev, t_q)
+    dec = [x for x in _rows(tmp_path, "garm_crew") if x["curve"] == curve]
+    if fire is None:
+        assert dec == [] and curve not in p.crew_done and curve in p.crew_wait, dec
+        w = [x for x in _rows(tmp_path, "garm_crew_wait") if x["curve"] == curve]
+        assert len(w) == 1 and w[0]["ws_rem_sol"] > 10, w
+        return
+    assert len(dec) == 1, [(x.get("slot"), x.get("skip")) for x in dec]     # one decision per coin, never two
+    r = dec[0]
+    assert r["slot"] == C + fire and r["match"] and r["skip"].startswith("dry"), r
+    assert curve in p.crew_done and curve not in p.crew_wait
+    if watched:
+        assert r["waited"]["comp_slot"] == C + comp and r["waited"]["attempts"] >= 1, r["waited"]
+    else:
+        assert "waited" not in r
+
+
+def test_crew_wait_rule_ws_complete_and_off(tmp_path, monkeypatch):
+    """A router completion (no shred buy): the WS push showing the curve complete releases the waiting coin, and the
+    attempt of that slot fires. GRAD_CREW_WAIT=0 = old behaviour (first attempt decides)."""
+    p, http, routes, mint, curve, info = _crew_setup(tmp_path, monkeypatch)
+    pool = info["acc"]["pool"]
+    p.on_shred_msg(json.dumps({"k": "mig", "mint": mint, "pool": pool, "s": 990, "n": 3, "ms": 5.0, "p": "X"}))
+    for t_q, ev in _drain(p):
+        p.handle(ev, t_q)
+    assert curve in p.crew_wait and not [x for x in _rows(tmp_path, "garm_crew") if x["curve"] == curve]
+    # slot 1000: router buy (touch, amount unknown) + the real attempt, then the WS push says complete
+    p.on_shred_msg(json.dumps({"k": "touch", "curve": curve, "s": 1000, "n": 5, "p": "rtr"}))
+    p.on_shred_msg(json.dumps({"k": "mig", "mint": mint, "pool": pool, "s": 1000, "n": 6, "ms": 9.0, "p": "X",
+                               "r": 1}))
+    for t_q, ev in _drain(p):
+        p.handle(ev, t_q)
+    assert curve in p.crew_wait
+    p.on_curve(1000, curve, _curve_raw(0, 85 * 10 ** 9, complete=True))
+    for t_q, ev in _drain(p):
+        p.handle(ev, t_q)
+    dec = [x for x in _rows(tmp_path, "garm_crew") if x["curve"] == curve]
+    assert len(dec) == 1 and dec[0]["slot"] == 1000 and dec[0]["waited"]["comp_how"] == "ws push complete", dec
+    # off switch
+    (tmp_path / "off").mkdir()
+    p2, http2, _, mint2, curve2, info2 = _crew_setup(tmp_path / "off", monkeypatch)
+    p2.crew_wait_on = False
+    p2.on_shred_msg(json.dumps({"k": "mig", "mint": mint2, "pool": info2["acc"]["pool"], "s": 990, "n": 3,
+                                "ms": 5.0, "p": "X"}))
+    for t_q, ev in _drain(p2):
+        p2.handle(ev, t_q)
+    assert curve2 in p2.crew_done

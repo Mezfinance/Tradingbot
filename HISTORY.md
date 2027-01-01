@@ -9,6 +9,42 @@ Full dated status history of this repo, moved verbatim out of CLAUDE.md on 2026-
 
 
 
+## 2027-01-01 ~02:45 UTC: bundle trader wait rule (grad_arm 19e09358, grad_watch 39a59c4d, crewreplay 9e4ba083)
+
+Cause (proven 01-01 ~02:05, crewfail): all 8 bundle no-bags since 12-26 fired on a FAILED early migrate attempt (curve
+7.7-13.7 SOL from complete, no completing buy in that slot); `_crew_check` decided once per curve, and grad_watch only
+forwarded the first attempt per 5-slot window, so the real migration was never traded. crewrule (box, --rpc --go, ~950
+credits): OLD rule caught 2 of 10 (the two unwatched winners), NEW rule 8 of 10; the 6 recovered fire in the slot of
+the completing top-level pump buy = the real pool creation slot (5gS9RpDk / FZMjN2Ut '+19' / '+60' = the pool's
+first tx taken as creation; CreatePool was at 486381679 / 486390776, where the rule fires). ARbT279E and ECAoGgrB: one
+attempt each, completion not seen, the rule never fires (miss, no loss). crewreplay winners check: B4pbkQGz replay
++102.8% vs live +102.5%, DRxutXhk +68.8% vs +64.4%, tokens exact (our own buy found in the pool history).
+
+Built:
+- grad_arm `_crew_wait_check`: watched + not complete + completing buy not seen at or before this attempt's slot ->
+  wait (no crew_done; garm_crew_wait row once per coin; log 'CREW WAIT'); fire on the first attempt at or after the
+  completion slot. Completion seen = `_crew_comp_note` (forwarded curve buy that covers the WS remainder, or chained
+  buys since the WS push leaving <= 0.02 SOL; a newer WS push that still shows the curve open cancels it) or the WS
+  push showing complete (on_curve queues crew_ws_complete for a waiting coin). `_crew_comp_seen` fires a waiting attempt
+  of the same slot whose shred arrived before the buy's. Unwatched / already complete curves fire at once, as before.
+  Gates (rts / top10 / top1, balance read before the REAL attempt, age limit 45 s) run only at the real fire. Row
+  garm_crew waited {attempts, first_slot, slots, s, comp_slot, comp_how}. Forget after GRAD_CREW_WAIT_S 600. 3012
+  re-arm kept as the backup (GRAD_CREW_REARM 3). One bundle bag at a time (crew_busy) and one decision per coin
+  unchanged. GRAD_CREW_WAIT=0 = old rule. The 4f07557b re-fire stays dropped.
+- grad_watch: every repeat migrate attempt in the window is forwarded (r 1). In grad_arm a repeat on a coin nobody
+  waits on only updates the newest migration (no rows), so the flood stays cheap. GRAD_FWD_REPEATS=0 = old.
+  Ride side effect (ride on measure): repeats now reach `migs` sooner; `_ride_wait` still ignores attempts seen before
+  our buy landed.
+- crewreplay: MISSED group (--missed = 4eDi7sD9, FktyArJz, 4hKBAWqB, AiXr5eWV, BARfMJoE, 68WnYsWX), own file
+  crewreplay/missed.jsonl (`fetch --missed-only --go`), report block priced from the real pool creation.
+
+Tested: test_crew_wait_rule_crewrule_cases = the 10 box cases (attempt slots, first-forward vs repeat, watched,
+completing buy before / after the attempt shred) through on_shred_msg -> queue -> handle; new code fires once in the
+completion slot on 8, waits on 2; old code fails 8 of 10. test_crew_wait_rule_ws_complete_and_off (router completion
+via WS push; switch off). grad_watch repeat forward test. test_grad_arm 124 passed. Not tested: a live run (the shred
+timing of the completing buy vs the attempt, real repeat volume), the chained-buys path on real data, the armed path
+after a wait beyond the dry/armed fakes.
+
 ## 2027-01-01 ~02:30 UTC: bundle rule replay (crewrule.py) + crewreplay winner check fix
 
 - crewfail read (Jerome 01:52 UTC): all 8 3012 no-bags fired on a migrate attempt while the curve still had 7.7-13.7 SOL left and the slot's buys did not cover it (bots 6p7xenM7 / GG5ATPW7 send MigrateV2 early and repeatedly). In 6 of 8, later shred migs arrived (every ~6 slots) and 'decisions after ours' was 0: crew_done blocked the real migration. The last forwarded attempt sat 1-5 slots before the real creation: grad_watch forwards only the first attempt of each 5-slot window, so the one that worked is usually hidden. e7b71f7b (3 re-arms on 3012) would use its tries on failed attempts: catches ~0-1 of 6.

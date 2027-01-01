@@ -294,3 +294,26 @@ def test_cpi_touch_forward(monkeypatch, tmp_path):
     # unwatched keys: nothing
     w._on_tx(101, ["PAYER", "ROUTER", "OTHER"], [("ROUTER", [0, 2], b"")], "PAYER")
     assert sent == []
+
+
+def test_repeat_attempts_are_forwarded_marked(monkeypatch):
+    """01-01: every repeat migrate attempt inside the window is forwarded too (r 1), so grad_arm's wait rule can fire
+    on the one after the completing buy; the first stays unmarked; GRAD_FWD_REPEATS=0 = old (first only)."""
+    sent = []
+
+    class Sock:
+        def sendto(self, d, addr):
+            sent.append(json.loads(d))
+    w = gw.GradWatch(lambda r: None, log=lambda s: None)
+    w._fwd = Sock()
+    w.slot_first = {10: 0.0, 11: 0.4, 12: 0.8}
+    w.slot_n[11] = 3
+    for s_, t_, p_ in ((10, 0.0, "A"), (11, 0.5, "B"), (12, 0.9, "C")):
+        w._migration({"pool": "P", "mint": "M"}, s_, t_, p_)
+    assert [(m["s"], m.get("r"), m["p"]) for m in sent] == [(10, None, "A"), (11, 1, "B"), (12, 1, "C")]
+    assert sent[1]["pool"] == "P" and sent[1]["mint"] == "M" and sent[1]["n"] == 3 and sent[1]["ms"] == 100.0
+    assert w.n["migrate_repeats"] == 2 and w.n["migrate_repeats_fwd"] == 2
+    monkeypatch.setattr(gw, "FWD_REPEATS", False)
+    sent.clear()
+    w._migration({"pool": "P", "mint": "M"}, 12, 1.0, "D")
+    assert sent == []

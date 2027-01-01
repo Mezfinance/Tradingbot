@@ -910,6 +910,8 @@ def slot_position(rpc, curve, mig_sig, mig_slot):
     return out
 
 
+CREW_WAIT_S = 600.0  # 01-01 wait rule: forget a waiting curve whose completion was not seen this long after its first attempt
+CREW_COMP_SOL = 0.02  # chained shred buys leave <= this much SOL to complete = completion seen
 CREW_SWAP_IX = 6     # crew buy tx: [cu limit, cu price, wsol ata, token ata, wrap, sync, SWAP, close, tip]
 
 
@@ -1084,6 +1086,12 @@ class Arm(gp.GradProbe):
         self.crew_done: set = set()
         self.crew_rearms: dict = {}
         self.crew_rearm = 3
+        # 01-01 wait rule: curve -> completion seen {slot, how, t}; curve -> waiting attempts {first, last, n, t0}
+        self.crew_comp: dict = {}
+        self.crew_wait: dict = {}
+        self.crew_pred: dict = {}
+        self.crew_wait_on = True
+        self.crew_wait_s = CREW_WAIT_S
         return self
 
     # websocket thread: queue only (+ remember the curve's state for the shred trigger, queue a prep-ahead)
@@ -1096,6 +1104,9 @@ class Arm(gp.GradProbe):
             if old is None or slot >= old[0]:   # an out-of-order (older) push never replaces a newer one
                 self.cstate[curve] = (slot, c, t, raw)
                 Arm._count_buys(self, curve, c)
+                if c["complete"] and curve in getattr(self, "crew_wait", {}):
+                    # 01-01 wait rule: a bundle attempt is waiting on this curve; the main loop decides
+                    self.q.put((t, {"shred": {"k": "crew_ws_complete", "curve": curve, "s": slot}}))
             rem = gc.complete_cost(c, CURVE_FEE_BPS)["with_fee"] / 1e9 if not c["complete"] else 0.0
             if (self.rts is not None and not c["complete"] and rem <= self.rts_start_sol
                     and c["real_quote"] / 1e9 + rem >= self.min_curve_sol):
@@ -1423,7 +1434,12 @@ class Arm(gp.GradProbe):
     def _on_shred(self, m, t_q):
         t0 = self.clock()
         curve = m["curve"]
+        if m["k"] == "crew_ws_complete":
+            return self._crew_comp_seen(curve, m.get("s"), "ws push complete", t_q or t0)
         if m["k"] == "mig":
+            # 01-01: grad_watch now forwards every repeat attempt inside its window too (r 1); a repeat on a curve
+            # nobody waits on only updates the newest migration (no row), so the flood stays cheap
+            quiet = bool(m.get("r")) and curve not in self.crew_wait
             if curve in self.cstate:
                 # 12-26 (Ax5DHMF6: a failed migrate attempt at 22:16, curve still 3.485 SOL from complete at 22:20):
                 # shreds forward FAILED attempts too, and grad_watch forwards again once its 5-slot window closes, so
@@ -1435,18 +1451,20 @@ class Arm(gp.GradProbe):
                 if old_m is None or (new_m["slot"] or 0) > (old_m.get("slot") or 0) or (
                         not new_m["slot"] and new_m["t"] > old_m["t"]):
                     self.migs[curve] = new_m
-                sf = self.shred_fired.get(curve)
-                self.write({"kind": "garm_shred_mig", "curve": curve, "mint": m.get("mint"), "pool": m.get("pool"),
-                            "slot": m.get("s"), "pos": m.get("n"), "ms": m.get("ms"), "payer": m.get("p"),
-                            "t": round(t_q or t0, 3), "we_fired": bool(sf),
-                            "slots_after_our_trigger": (m.get("s") - sf["shred_slot"]) if sf and m.get("s") else None,
-                            "ms_after_our_trigger": round(1000 * ((t_q or t0) - sf["t"]), 1) if sf else None})
             if self.crew_on:
                 try:
                     self._crew_check(m, t_q or t0)
                 except Exception as e:  # noqa: BLE001
                     self.write({"kind": "garm_crew", "mode": "crew", "curve": curve, "mint": m.get("mint"),
                                 "slot": m.get("s"), "error": repr(e)[:300]})
+            if curve in self.cstate and not quiet:
+                sf = self.shred_fired.get(curve)
+                self.write({"kind": "garm_shred_mig", "curve": curve, "mint": m.get("mint"), "pool": m.get("pool"),
+                            "slot": m.get("s"), "pos": m.get("n"), "ms": m.get("ms"), "payer": m.get("p"),
+                            "t": round(t_q or t0, 3), "we_fired": bool(sf),
+                            "slots_after_our_trigger": (m.get("s") - sf["shred_slot"]) if sf and m.get("s") else None,
+                            "ms_after_our_trigger": round(1000 * ((t_q or t0) - sf["t"]), 1) if sf else None,
+                            "repeat": bool(m.get("r"))})
             return
         st = self.cstate.get(curve)
         if st is None:
@@ -1455,6 +1473,11 @@ class Arm(gp.GradProbe):
             return self._on_touch(m, st, t0, t_q)
         self.shred_buys[curve] = self.shred_buys.get(curve, 0) + 1
         c = st[1]
+        if self.crew_on and m["k"] == "cb" and self.crew_wait_on:
+            try:
+                self._crew_comp_note(curve, st, m, t_q or t0)
+            except Exception as e:  # noqa: BLE001
+                self.write({"kind": "garm_crew_wait", "curve": curve, "slot": m.get("s"), "error": repr(e)[:300]})
         if c["complete"]:
             return
         base, chained = c, False
@@ -3237,11 +3260,18 @@ class Arm(gp.GradProbe):
         curve, slot = m["curve"], m.get("s")
         if curve in self.crew_done:
             # 01-01: a later migration message for a curve already decided (log only, so a blocked real migration
-            # shows in the rows)
+            # shows in the rows; repeats inside grad_watch's window are only counted)
             self.sn["crew_mig_repeat"] = self.sn.get("crew_mig_repeat", 0) + 1
+            if m.get("r"):
+                return
             self.write({"kind": "garm_crew_repeat", "curve": curve, "mint": m.get("mint"), "pool": m.get("pool"),
                         "slot": slot, "t": round(t, 3), "payer": (m.get("p") or "")[:8]})
             return
+        waited = None
+        if self.crew_wait_on:
+            waited = self._crew_wait_check(curve, m, t)
+            if waited is False:
+                return
         self.crew_done.add(curve)
         t0 = self.clock()
         rec = {"kind": "garm_crew", "mode": "crew", "curve": curve, "mint": m.get("mint"), "pool": m.get("pool"),
@@ -3267,6 +3297,8 @@ class Arm(gp.GradProbe):
             rec["slot_buys_cover_rem"] = (rec.get("buy_sol_in_slot") or 0) >= 0.98 * rec["ws_rem_sol"]
         if self.crew_rearms.get(curve):
             rec["after_rearm"] = self.crew_rearms[curve]
+        if waited:
+            rec["waited"] = waited
         self.sn["crew_mig"] = self.sn.get("crew_mig", 0) + 1
         if not rec["match"]:
             rec["skip"] = "not bundled (no curve buy in the migration slot)" if self.crew_rule == "bundled" \
@@ -3343,6 +3375,109 @@ class Arm(gp.GradProbe):
             return
         rec["armed"] = True
         threading.Thread(target=self._trade_crew, args=(info, rec, v), daemon=True).start()
+
+    def _crew_wait_check(self, curve, m, t):
+        """01-01 wait rule (crewfail: all 8 bundle no-bags fired on a FAILED early migrate attempt with the curve
+        7.7-13.7 SOL from complete; crewrule replay: OLD 2 of 10, NEW 8 of 10, every recovered one in the real pool
+        creation slot). A watched curve that is NOT complete and whose completing buy has not been seen in a slot at
+        or before this attempt: don't decide (no crew_done), keep the attempt, fire on the first attempt at or after
+        the completion. Unwatched or already complete curves: None (fire at once, as before). Returns False = wait,
+        None = not a waited coin, dict = fire now after waiting."""
+        slot = m.get("s")
+        cs = self.cstate.get(curve)
+        w = self.crew_wait.get(curve)
+        if w is not None and t - w["t0"] > self.crew_wait_s:
+            self.write({"kind": "garm_crew_wait", "curve": curve, "mint": m.get("mint"), "end": "timeout",
+                        "first_slot": w["first"].get("s"), "attempts": w["n"], "t": round(t, 3)})
+            self.crew_wait.pop(curve, None)
+            w = None
+        if cs is None or cs[1].get("complete"):
+            if w is None:
+                return None
+        comp = self.crew_comp.get(curve)
+        ok = comp is not None and isinstance(slot, int) and slot >= comp["slot"]
+        if ok and cs is not None and not cs[1].get("complete") and comp["slot"] < (cs[0] or 0):
+            ok = False           # a WS push newer than that completion still shows the curve open
+        if not ok and cs is not None and cs[1].get("complete") and isinstance(slot, int) and slot >= (cs[0] or 0):
+            ok = True            # WS says complete at or before this attempt
+        if not ok:
+            if w is None:
+                w = {"first": m, "last": m, "n": 1, "t0": t, "t_last": t}
+                self.crew_wait[curve] = w
+                rec = {"kind": "garm_crew_wait", "curve": curve, "mint": m.get("mint"), "pool": m.get("pool"),
+                       "slot": slot, "t": round(t, 3), "payer": (m.get("p") or "")[:8], "repeat": bool(m.get("r")),
+                       "ws_slot": cs[0] if cs else None}
+                if cs is not None and not cs[1].get("complete"):
+                    rec["ws_rem_sol"] = round(gc.complete_cost(cs[1], CURVE_FEE_BPS)["with_fee"] / 1e9, 4)
+                rec["why"] = "curve not complete, completing buy not seen yet: wait for the attempt after it"
+                self.write(rec)
+                self.log("[garm] CREW WAIT %s slot %s: curve %s SOL from complete, no completing buy seen: waiting "
+                         "for the migration after it" % ((m.get("mint") or "")[:8], slot, rec.get("ws_rem_sol")))
+            else:
+                w["last"], w["t_last"] = m, t
+                w["n"] += 1
+            self.sn["crew_wait"] = self.sn.get("crew_wait", 0) + 1
+            return False
+        self.crew_wait.pop(curve, None)
+        if w is None:
+            return {"attempts": 0, "comp_slot": comp["slot"] if comp else (cs[0] if cs else None),
+                    "comp_how": comp["how"] if comp else "ws push complete"}
+        return {"attempts": w["n"], "first_slot": w["first"].get("s"), "slots": (slot - w["first"].get("s"))
+                if isinstance(slot, int) and isinstance(w["first"].get("s"), int) else None,
+                "s": round(t - w["t0"], 2), "comp_slot": comp["slot"] if comp else (cs[0] if cs else None),
+                "comp_how": comp["how"] if comp else "ws push complete"}
+
+    def _crew_comp_note(self, curve, st, m, t):
+        """01-01: a forwarded top-level curve buy on a watched curve: does it (alone, or chained on the other
+        forwarded buys since the last WS push) complete the curve? Chained buys may include failed ones, so this can
+        fire early: the 3012 re-arm is the backup."""
+        slot = m.get("s")
+        ws_slot, c = st[0], st[1]
+        old = self.crew_comp.get(curve)
+        if old is not None and not c.get("complete") and (ws_slot or 0) > old["slot"]:
+            self.crew_comp.pop(curve, None)      # a newer WS push still shows it open: that buy did not complete it
+            old = None
+        if not isinstance(slot, int) or old is not None:
+            return
+        if c.get("complete"):
+            return self._crew_comp_seen(curve, ws_slot, "ws push complete", t)
+        if isinstance(ws_slot, int) and slot <= ws_slot:
+            return               # already inside the WS state (post-slot), which still shows the curve open
+        cost = gc.complete_cost(c, CURVE_FEE_BPS)
+        if m.get("kind") == "tok":
+            covers = (m.get("a0") or 0) >= c["real_token"] and (m.get("a1") or 0) >= cost["lamports"]
+        else:
+            covers = (m.get("a0") or 0) >= cost["with_fee"]
+        if covers:
+            return self._crew_comp_seen(curve, slot, "shred buy covers the WS remainder", t)
+        pr = self.crew_pred.get(curve)
+        base = pr[1] if pr and pr[0] == ws_slot else c
+        nxt = predict_after_buy(base, m.get("kind"), m.get("a0") or 0)
+        self.crew_pred[curve] = (ws_slot, nxt)
+        if len(self.crew_pred) > 2000:
+            self.crew_pred = {k: v for k, v in self.crew_pred.items() if k in self.cstate}
+        if nxt.get("complete") or gc.complete_cost(nxt, CURVE_FEE_BPS)["with_fee"] <= CREW_COMP_SOL * 1e9:
+            return self._crew_comp_seen(curve, slot, "shred buys since the WS push add up to the remainder", t)
+
+    def _crew_comp_seen(self, curve, slot, how, t):
+        """Completion visible at this slot. A waiting attempt in the same slot or later (its shred came before the
+        completing buy's) fires now."""
+        if not isinstance(slot, int):
+            return
+        old = self.crew_comp.get(curve)
+        if old is None or slot < old["slot"]:
+            self.crew_comp[curve] = {"slot": slot, "how": how, "t": round(t, 3)}
+            if len(self.crew_comp) > 5000:
+                for k in sorted(self.crew_comp, key=lambda k: self.crew_comp[k]["t"])[:1000]:
+                    self.crew_comp.pop(k, None)
+        w = self.crew_wait.get(curve)
+        if w is None or curve in self.crew_done:
+            return
+        last = w["last"]
+        if isinstance(last.get("s"), int) and last["s"] >= self.crew_comp[curve]["slot"]:
+            self.log("[garm] CREW %s completion seen in slot %s (%s): the waiting attempt of that slot fires" % (
+                (last.get("mint") or "")[:8], slot, how))
+            self._crew_check(dict(last, r=0), w["t_last"])
 
     def _crew_rearm(self, rec, landed):
         """01-01 (Jerome's no-bags: all 8 bundle 3012s name account 'pool', and the pool was created 12-482 slots
@@ -4414,6 +4549,8 @@ class Arm(gp.GradProbe):
         p.crew_read_step_s = _env("GRAD_CREW_READ_STEP_S", 0.05, float)
         p.crew_shred_fire = _env("GRAD_CREW_SHRED_FIRE", 0, int) == 1
         p.crew_rearm = _env("GRAD_CREW_REARM", 3, int)
+        p.crew_wait_on = _env("GRAD_CREW_WAIT", 1, int) == 1
+        p.crew_wait_s = _env("GRAD_CREW_WAIT_S", CREW_WAIT_S, float)
         p.crew_ride_reserve = _env("GRAD_CREW_RIDE_RESERVE", 1, int) == 1
         p.crew_min_buyers = _env("GRAD_CREW_MIN_BUYERS", 3, int)
         p.crew_min_buy_sol = _env("GRAD_CREW_MIN_BUY_SOL", 2.0, float)
@@ -4558,6 +4695,11 @@ class Arm(gp.GradProbe):
         if p.crew_on:
             log("[garm] CREW LATE-FILL GUARD: buy resends stop past migration + %d slots, a later landing is sold at "
                 "once (exit late_fill), older pools refused, no-land watched %.0f s" % (p.crew_max_lag, CREW_LATE_WATCH_S))
+            log("[garm] CREW WAIT RULE: %s" % (
+                ("a watched curve that is not complete waits: no decision until its completing buy is seen (shred "
+                 "buy or WS push), then the first migrate attempt in that slot or later fires; unwatched / complete "
+                 "curves fire at once; forget after %.0f s" % p.crew_wait_s) if p.crew_wait_on else
+                "OFF (GRAD_CREW_WAIT=0): first attempt decides, as before"))
             log("[garm] CREW RE-ARM: a buy that lands 3012 (pool not created = that migrate attempt failed) frees the "
                 "curve for its next shred migration, up to %d per curve%s" % (
                     p.crew_rearm, "" if p.crew_rearm > 0 else " (OFF: GRAD_CREW_REARM=0)"))

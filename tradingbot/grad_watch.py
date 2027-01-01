@@ -69,6 +69,7 @@ TIP_ACCOUNTS = frozenset([
     "2nyhqdwKcJZR2vcqCyrYsaPVdAnFoJjiksCXJ7hfEYgD", "2q5pghRs6arqVjRvT5gfgWfWcHWmw1ZuCzphgd5KfWGJ",
     "wyvPkWjVZz1M8fHQnMMCDTQDbkManefNNhweYk5WkcF", "3KCKozbAaF75qEU33jtzozcJ29yJuaLJTy2jFdzUY8bT",
     "4vieeGHPYPG2MmyPRcYjdiDmmhN3ww7hsFNap8pVN3Ey", "4TQLFNWK8AovT1gFvda5jfw2oJeRMKEmw7aH6MGBJ3or"])
+FWD_REPEATS = os.environ.get("GRAD_FWD_REPEATS", "1") != "0"   # 01-01: forward repeat migrate attempts (r 1)
 FOLLOW_SLOTS = 5               # follow the queue through C+5 (hold 4 sells at the end of C+3 / front of C+4)
 VERIFY_DELAY_S = 20.0
 SUMMARY_S = 60.0
@@ -315,6 +316,14 @@ class GradWatch:
             self.n["migrate_repeats"] += 1
             ev0.setdefault("attempts", []).append([slot - ev0["slot"], self.slot_n[slot], payer,
                                                    round(1000 * (now - ev0["seen_ts"]), 1)])
+            if self._fwd is not None and FWD_REPEATS:
+                # 01-01 (Jerome's 8 bundle no-bags: grad_arm traded a FAILED early attempt and this window hid the
+                # real migration a few slots later): every repeat attempt is forwarded too, marked r 1; grad_arm's
+                # wait rule fires on the first one after the completing buy. One sendto, same as a curve buy.
+                self.n["migrate_repeats_fwd"] += 1
+                self._send({"k": "mig", "s": slot, "w": round(now, 4), "n": self.slot_n[slot],
+                            "ms": round(1000 * (now - self.slot_first[slot]), 1), "pool": m["pool"],
+                            "mint": m["mint"], "p": payer, "r": 1})
             return
         self.n["migrations"] += 1
         ev = dict(m, kind="migration", slot=slot, seen_ts=now, pos_in_slot=self.slot_n[slot], fees=fees,

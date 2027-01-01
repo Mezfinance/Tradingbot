@@ -79,7 +79,24 @@ def load(a):
             cands.append(r)
     want = [w.strip() for w in a.check.split(",") if w.strip()]
     checks = [r for r in live if any((r.get("mint") or "").startswith(w) for w in want)]
+    a._missed = missed_rows(a)
     return cands, checks, other
+
+
+def missed_rows(a):
+    """01-01: the 12-26/27 bundle no-bags the wait rule recovers (crewrule: it fires in the real pool creation slot),
+    outside the 66 (they were live buys that landed 3012). One garm_trade crew row per mint prefix in --missed."""
+    want = [w.strip() for w in (a.missed or "").split(",") if w.strip()]
+    out, seen = [], set()
+    for p in a.rows:
+        for r in gf.read_jsonl(p):
+            if r.get("kind") != "garm_trade" or not r.get("crew") or (r.get("tokens") or 0) > 0:
+                continue
+            m = r.get("mint") or ""
+            if any(m.startswith(w) for w in want) and r.get("pool") and r["pool"] not in seen:
+                seen.add(r["pool"])
+                out.append(r)
+    return sorted(out, key=lambda x: x.get("t") or 0)
 
 
 def job(r, live=False):
@@ -196,6 +213,10 @@ def fetch_pool(rpc, j, a):
 def cmd_fetch(a):
     cands, checks, _ = load(a)
     jobs = [job(r, True) for r in checks] + ([] if a.check_only else [job(r) for r in cands])
+    if a.missed_only:
+        # own file, so a fetch of the 66 running at the same time never shares crewreplay/paths.jsonl
+        jobs, a.paths = [job(r) for r in a._missed], a.missed_paths
+        print("missed group: %d pools -> %s" % (len(jobs), a.paths))
     have = {r.get("pool") for r in gf.read_jsonl(a.paths) if r.get("states") is not None}
     todo = [j for j in jobs if j["pool"] and j["mint"] and j["mig_slot"] and j["pool"] not in have]
     cap = a.max_credits if a.max_credits and a.max_credits > 0 else 10 ** 12
@@ -380,6 +401,33 @@ def cmd_report(a):
                 r2["pct"], r2["net"], r2.get("exit"), r2.get("t_exit") or 0, r2["tok"], r2["entry_slot"]))
             if r2 else w2))
 
+    msaved = {r["pool"]: r for r in gf.read_jsonl(a.missed_paths) if r.get("states") is not None} \
+        if os.path.exists(a.missed_paths) else {}
+    mrows = []
+    print("\n== MISSED 12-26/27 NO-BAGS the wait rule recovers (%d; outside the 66): entry from the real pool creation "
+          "(the new rule fires on the attempt in that slot)" % len(a._missed))
+    for r in a._missed:
+        j = job(r)
+        rec = msaved.get(j["pool"]) or saved.get(j["pool"])
+        if not rec:
+            print("   %s %-8s path not fetched (fetch --missed-only --go)" % (ts(j["t"]), (j["mint"] or "")[:8]))
+            continue
+        res, why = replay(j, rec, a)
+        if res is None:
+            print("   %s %-8s %s" % (ts(j["t"]), (j["mint"] or "")[:8], why))
+            continue
+        mrows.append(dict(j, **res))
+        if res["nobag"]:
+            print("   %s %-8s NO BAG (entry below the big-buy guard) %+.4f SOL" % (ts(j["t"]), (j["mint"] or "")[:8],
+                                                                                 res["net"]))
+        else:
+            print("   %s %-8s creation slot %s (%s slots after our old fire) %+7.1f%% %+.4f SOL exit %-5s at %4.0f s "
+                  "best %+6.0f%% top10 %s rts %s" % (ts(j["t"]), (j["mint"] or "")[:8], res.get("mig"), res.get("gap"),
+                                                     res["pct"], res["net"], res["exit"][:5], res["t_exit"],
+                                                     res["best_pct"], j.get("top10"), j.get("rts")))
+    if mrows:
+        stats("MISSED group", mrows, a)
+
     rows, miss = [], []
     for r in cands:
         j = job(r)
@@ -455,6 +503,10 @@ def main(argv=None):
     ap.add_argument("--secs", type=int, default=930)
     ap.add_argument("--go", action="store_true")
     ap.add_argument("--check-only", action="store_true")
+    ap.add_argument("--missed", default="4eDi7sD9,FktyArJz,4hKBAWqB,AiXr5eWV,BARfMJoE,68WnYsWX",
+                    help="01-01: mint prefixes of the 12-26/27 no-bags the wait rule recovers")
+    ap.add_argument("--missed-paths", default="crewreplay/missed.jsonl")
+    ap.add_argument("--missed-only", action="store_true", help="fetch only the missed group (own file)")
     ap.add_argument("--max-credits", type=int, default=0, help="0 = no cap (default, Jerome 01-01)")
     ap.add_argument("--max-pages", type=int, default=100000)
     ap.add_argument("--full", dest="stop_at_exit", action="store_false",
