@@ -9,6 +9,22 @@ Full dated status history of this repo, moved verbatim out of CLAUDE.md on 2026-
 
 
 
+## 2027-01-01 ~04:55 UTC: bundle settings sweep crewbest.py (md5 f93a9053)
+
+Jerome after the 66 replay (61 replayed, 119,550 credits; live settings +1.87 SOL, of which the top two +1.86): 'give me
+the absolute best settings for these trades'. The coordinator wrote `research/gradfilter/crewbest.py` (e3c6a4b5); reviewed
+and committed here. FREE, reads crewreplay/paths.jsonl only. Sweeps hold 30-900 x SL off/10-50 (from +2 s) x TP off/20-175
+x trail off / 10-35% armed +10..+110% on every replayed trade with crewreplay's entry, pricing, 2-slot sell lag and costs;
+first line checks the live cell against replay(); prints only-one-setting-changed tables, top by total and by worse half,
+best per hold, a half-pick luck check, rts / top10 cuts and one bag at a time.
+Review changes: (1) the SL delay is checked per state like replay (a state with no block time reads t 0; the draft took
+every state after the first one past 2 s); (2) on a path the fetch cut at the live exit, a cell whose fill state (trip
+slot + 2) is not saved returns None (the draft clamped to the last saved state = a guessed fill). Cells that need prices
+past any cut path are left out whole, so SL off and very wide SL/trail cells will mostly be left out: the 14 big losers
+were fetched only to their live SL fill (refetch with crewreplay fetch --full to price them).
+Tests: tests/test_crewbest.py, run() = replay() on 25 random paths at 4 holds x 4 SLs x 7 trails (sl / trail / hold exits
+all hit), cut-path refusal; the draft fails both. Smoke run on a synthetic rows + paths file. Not run on the box yet.
+
 ## 2027-01-01 ~02:45 UTC: bundle trader wait rule (grad_arm 19e09358, grad_watch 39a59c4d, crewreplay 9e4ba083)
 
 Cause (proven 01-01 ~02:05, crewfail): all 8 bundle no-bags since 12-26 fired on a FAILED early migrate attempt (curve
