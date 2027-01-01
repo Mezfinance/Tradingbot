@@ -2585,3 +2585,47 @@ def test_ride_wait_ignores_migration_seen_before_our_buy(tmp_path, monkeypatch):
     p._on_shred({"k": "mig", "curve": curve, "s": 160, "n": 2, "p": "B", "ms": 4}, 2010.0)  # the real one
     seen = p._ride_wait(info, 2000.0, 60.0, after_slot=150, after_t=1999.0)
     assert seen and seen["slot"] == 160 and seen["by"] == "shred"
+
+
+def test_crew_refire_after_3012_pool_not_created(tmp_path, monkeypatch):
+    """01-01: a crew buy that lands before the migration tx fails 3012 at the swap (ix 6): a fresh buy (new
+    signature) is re-fired within MAX_LAG and its bag is traded; the failed buy's fee goes in the ledger."""
+    assert ga.crew_pool_missing({"InstructionError": [6, {"Custom": 3012}]})
+    assert not ga.crew_pool_missing({"InstructionError": [6, {"Custom": 6040}]})
+    assert not ga.crew_pool_missing({"InstructionError": [3, {"Custom": 3012}]}) and not ga.crew_pool_missing(None)
+    p, http, routes, mint, curve, info = _crew_setup(tmp_path, monkeypatch, fire=True, confirm="1")
+    p.crew_fire, p.crew_max_lag = True, 2
+    p.start_bal = p._last_bal = 10 * 10 ** 9
+    bal = {"tok": 0}
+    lands = []
+
+    def await_land(variants, poll=0.05):
+        lands.append(variants[0]["sig"])
+        if len(lands) == 1:
+            return {"route": "fanout", "sig": variants[0]["sig"], "slot": 50, "err":
+                    {"InstructionError": [6, {"Custom": 3012}]}, "seen": 0.0}
+        bal["tok"] = 5_000_000
+        return {"route": "fanout", "sig": variants[0]["sig"], "slot": 51, "err": None, "seen": 0.0}
+    p._await_land = await_land
+    p._token_balance = lambda acct: bal["tok"]
+    p.latest_blockhash = lambda: str(Keypair().pubkey())
+    p._close_token = lambda acct, prog: {"sig": "close"}
+
+    def statuses(sigs):
+        bal["tok"] = 0
+        return [{"slot": 60, "err": None}] + [None] * (len(sigs) - 1)
+    p._statuses = statuses
+    p.crew_hold_s = 0.0
+    p.sleep = lambda s: None
+    p._crew_tx_delta = lambda sig, wait_s=None: -500_000 if sig == lands[0] else -502_000_000
+    p._rent_of = lambda acct: 2_039_280
+    _crew_bundle(p, curve, mint, info["acc"]["pool"])
+    for _ in range(300):
+        if _rows(tmp_path, "garm_trade"):
+            break
+        time.sleep(0.01)
+    t = _rows(tmp_path, "garm_trade")[-1]
+    assert len(lands) == 2 and lands[0] != lands[1], t.get("error")
+    assert t["refires"][0]["sig"] == lands[0] and t["landed_sig"] == lands[1] and t["tokens"] == 5_000_000
+    assert t["variants"][1]["refire"] == 1
+    assert any(x["what"].startswith("buy (3012") and x["lam"] == -500_000 for x in t["crew_ledger"])
