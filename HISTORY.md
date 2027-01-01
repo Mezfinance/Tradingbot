@@ -9,6 +9,18 @@ Full dated status history of this repo, moved verbatim out of CLAUDE.md on 2026-
 
 
 
+## 2027-01-01 ~23:00 UTC: bundle trader up to 2 open bags (grad_arm md5 e0da8035)
+
+Jerome 22:39-22:40 UTC: 'turn on 5x TP right now', 'change it to 60 minute hold with 5x tp and max 2 open trades'.
+
+- Hold and TP need no code: GRAD_CREW_HOLD_S=3600 and GRAD_CREW_TP_PCT=400 (5x = value 400% over cost, pool fee and impact included). The hold watch polls every GRAD_CREW_POLL_S 0.5 s (~7,200 reads per bag per hour, 1 credit each), path thinned past 2,000 rows. SL and trail keep running for the whole hour if set (live: SL 25 from 2 s, trail 25 armed at +110%, which exits before 5x on most runners).
+- GRAD_CREW_MAX_OPEN (default 1): `CrewSlots` replaces the one tester lock. `_crew_block` (under `_crew_cnt`): same coin -> 'tester already holds a bag on this coin'; all slots used -> 'tester busy (n of N tester bags open)'; trade cap counts slots being opened; loss stop counts each open bag at GRAD_CREW_SOL (worst case) before another opens; wallet check subtracts tester buys not booked in _last_bal yet. Counters (crew_trades, crew_net_sol) under the lock. 3012 re-arm frees the coin at once so the real migration can take a slot.
+- Per-bag P&L was already independent: each bag books only its own txs (getTransaction lamport deltas) into the crew ledger; the ride settles with the crew flow taken out; transfer watcher idles while any tester bag is open.
+- Land-wait swaps (`self.land_wait_s` save / restore) replaced by `_lw_push` / `_lw_pop` so overlapping threads can't leave it at 90 s.
+- grad-trade-open.json adds crew_open; mainswitch still refuses a restart while open is true (either bag).
+- Not changed: ride path, shred trigger path, the global GRAD_MAX_LOSS_SOL (wallet vs start: open bags' cost counts).
+- Tests: test_crew_max_open_slots_coin_loss_and_wallet, test_crew_two_bags_at_once_each_own_ledger (two threaded bags held together, third coin busy, ledgers, counters, _last_bal, slots freed). Not live-tested.
+
 ## 2027-01-01 ~20:35 UTC: crewtp guard report fixes (md5 9160d045)
 
 Jerome's guard run: 4 of 8 refused coins priced. Causes from the code: (1) the 4 'not priced' have a saved path that crewreplay.replay refuses (reason now printed per coin); live no-bags were all treated as guard refusals, but 3012 no-bags (pool not created) are not the guard, so the report now reads each live row's landed_err and only 6040 / replay min_out feed the guard table. (2) 9D1vMKCH / JSBXcWWt / GFF3YnAK: ~0 SOL ahead, tokens = seed tokens (ratio 1.000), yet crewreplay booked them no-bag because the decision row's min_out was above what 0.5 SOL gets at the seed state (row built for another size or seed state; row fields crew_sol / exp_tokens / min_out now printed). Live would have bought them: REPLAY CORRECTION line (live-rule result ~-26/-27/-48%). (3) every guard row was identical because DUCK's ratio 0.651 sits below the 3000 bps slip floor 0.700: guard off alone would still refuse it; `--slip-bps 3500/4000` rescore. (4) n/a cells sum fewer coins: live exits on the same coins printed beside them. No live change.

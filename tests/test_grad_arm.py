@@ -2759,3 +2759,118 @@ def test_crew_wait_rule_ws_complete_and_off(tmp_path, monkeypatch):
     for t_q, ev in _drain(p2):
         p2.handle(ev, t_q)
     assert curve2 in p2.crew_done
+
+
+def test_crew_max_open_slots_coin_loss_and_wallet(tmp_path, monkeypatch):
+    """01-01 Jerome 'max 2 open trades': GRAD_CREW_MAX_OPEN slots, one bag per coin, the loss stop counts open bags at
+    full cost, the trade cap counts slots being opened, the wallet check counts a tester buy not booked yet."""
+    p, http, routes, mint, curve, info = _crew_setup(tmp_path, monkeypatch, fire=True, confirm="1")
+    assert p.crew_max_open == 1 and p.crew_busy.n == 1
+    p.set_crew_max_open(2)
+    p.start_bal = p._last_bal = 10 * 10 ** 9
+    p.crew_ride_reserve = False
+    p.crew_sol, p.crew_max_loss_sol, p.crew_max_trades = 0.5, 1.0, 10
+    ra, rb, rc = {"mint": "A"}, {"mint": "B"}, {"mint": "C"}
+    assert p._crew_block(ra, 0.505) is None and p.crew_busy.open == 1 and "A" in p.crew_bags
+    assert p._crew_block({"mint": "A"}, 0.505) == "tester already holds a bag on this coin"
+    p.max_loss_sol = 100.0
+    p._last_bal = int(0.9e9)      # A's buy (0.505) is not in _last_bal yet: B must not pass on 0.9 SOL
+    why = p._crew_block(dict(rb), 0.505)
+    assert why.startswith("wallet 0.9000 SOL - 0.5050 in a tester buy not booked yet"), why
+    p._last_bal = 10 * 10 ** 9
+    assert p._crew_block(rb, 0.505) is None and p.crew_busy.open == 2
+    assert p._crew_block(rc, 0.505) == "tester busy (2 of 2 tester bags open)" and "C" not in p.crew_bags
+    p._crew_release(rb, counted=False)
+    assert p.crew_busy.open == 1 and "B" not in p.crew_bags and p._crew_reserved == 1
+    p.crew_net_sol = -0.6         # realised -0.6 and A open (0.5 at risk): a second bag could take it past -1.0
+    assert p._crew_block({"mint": "D"}, 0.505).startswith("crew max loss 1.000 SOL with 1 bag(s) open")
+    p.crew_net_sol = -0.4
+    p.crew_trades = 9             # 9 counted + A being opened = 10 = the cap
+    assert p._crew_block({"mint": "D"}, 0.505).startswith("crew max trades 10 reached")
+    p._crew_release(ra, counted=False)
+    assert p.crew_busy.open == 0 and not p.crew_bags and p._crew_reserved == 0 and p._crew_pend_lam == 0
+    # default 1 slot behaves as before
+    p.set_crew_max_open(1)
+    p.crew_trades, p.crew_net_sol = 0, 0.0
+    assert p._crew_block({"mint": "E"}, 0.505) is None
+    assert p._crew_block({"mint": "F"}, 0.505) == "tester busy (1 of 1 tester bags open)"
+
+
+def test_crew_two_bags_at_once_each_own_ledger(tmp_path, monkeypatch):
+    """Two tester bags open together (GRAD_CREW_MAX_OPEN 2): a third coin is skipped busy, each bag books only its
+    own txs, the counters and _last_bal add up, every slot and coin is freed at the end."""
+    p, http, routes, mint, curve, info = _crew_setup(tmp_path, monkeypatch, fire=True, confirm="1")
+    p.crew_fire = True
+    p.set_crew_max_open(2)
+    p.max_loss_sol = 100.0
+    p.start_bal = p._last_bal = 20 * 10 ** 9
+    p.crew_ride_reserve = False
+    gate = threading.Event()
+    toks, buys = {}, {}
+    land_slot = {"n": 0}
+
+    def await_land(variants, poll=0.05):
+        land_slot["n"] += 1
+        return {"route": "fanout", "sig": variants[0]["sig"], "slot": 51, "err": None, "seen": 0.0}
+    p._await_land = await_land
+    p._token_balance = lambda acct: toks.setdefault(acct, 5_000_000)
+    p.latest_blockhash = lambda: str(Keypair().pubkey())
+    p._close_token = lambda acct, prog: {"sig": "close-" + acct[:6]}
+
+    tl = threading.local()
+
+    def statuses(sigs):                          # only this thread's bag is sold by its sell
+        if getattr(tl, "acct", None):
+            toks[tl.acct] = 0
+        return [{"slot": 60, "err": None}] + [None] * (len(sigs) - 1)
+    p._statuses = statuses
+    orig_sell = p._ride_sell
+
+    def ride_sell(info_, tok_acct, **k):
+        tl.acct = tok_acct
+        return orig_sell(info_, tok_acct, **k)
+    p._ride_sell = ride_sell
+    p.crew_hold_s = 300.0
+    p.sleep = lambda s: gate.wait(120) if s >= 100 else None
+    orig_variant = p._crew_variant
+
+    def variant(info_):
+        v, meta = orig_variant(info_)
+        buys[v["sig"]] = info_["mint"]
+        return v, meta
+    p._crew_variant = variant
+    p._crew_tx_delta = lambda sig, wait_s=None: (-502_000_000 if sig in buys else 2_039_280
+                                                 if str(sig).startswith("close") else 600_000_000)
+    p._rent_of = lambda acct: 2_039_280
+    curves = [(curve, mint, info)]
+    for _ in range(2):
+        c = http.new_curve()
+        raw = _curve_raw(4 * 10 ** 13, 70 * 10 ** 9)
+        p.on_curve(9, c, raw)
+        i_ = p._prep(c, raw)
+        _drain(p)
+        curves.append((c, http.mints[c], i_))
+    for n, (c, m, i_) in enumerate(curves):
+        _crew_bundle(p, c, m, i_["acc"]["pool"], slot=50 + 10 * n)
+    for _ in range(300):
+        if p.crew_busy.open == 2 and len(buys) == 2:
+            break
+        time.sleep(0.01)
+    rc = [x for x in _rows(tmp_path, "garm_crew") if x["curve"] == curves[2][0]][-1]
+    assert rc["skip"] == "tester busy (2 of 2 tester bags open)", rc.get("skip")
+    assert p.crew_busy.open == 2 and len(p.crew_bags) == 2 and p.trade_open(), [
+        (t.get("exit"), t.get("error"), t.get("late_fill")) for t in _rows(tmp_path, "garm_trade")]
+    gate.set()
+    for _ in range(500):
+        if len(_rows(tmp_path, "garm_trade")) >= 2 and not p._crew_open():
+            break
+        time.sleep(0.01)
+    tr = _rows(tmp_path, "garm_trade")
+    assert len(tr) == 2 and {t["mint"] for t in tr} == {curves[0][1], curves[1][1]}
+    for t in tr:
+        assert [x["what"] for x in t["crew_ledger"]] == ["buy", "sell", "close"], t.get("error")
+        assert sum(1 for x in t["crew_ledger"] if x["sig"] in buys) == 1
+        assert abs(t["true_net_sol"] - (-0.502 + 0.6 + 0.00203928)) < 1e-9
+    assert p.crew_trades == 2 and abs(p.crew_net_sol - 2 * (-0.502 + 0.6 + 0.00203928)) < 1e-9
+    assert p._last_bal == 20 * 10 ** 9 + 2 * (-502_000_000 + 600_000_000 + 2_039_280)
+    assert p.crew_busy.open == 0 and not p.crew_bags and p._crew_reserved == 0 and p._crew_pend_lam == 0
