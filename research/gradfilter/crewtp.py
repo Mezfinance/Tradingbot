@@ -49,7 +49,7 @@ DEAD_N = 20
 def base_args(o):
     return argparse.Namespace(rows=[o.rows], since=o.since, check=o.check, missed="", size=0.5, hold=900.0, sl=25.0,
                               sl_delay=2.0, trail=25.0, arm=110.0, lag=1, entry_pos="front", sell_lag=2,
-                              fee_bps=125.0, boost=17.6, decimals=6, fixed=0.0015, nobag_fee=0.0005, max_trades=0, slip_bps=3000,
+                              fee_bps=125.0, boost=17.6, decimals=6, fixed=0.0015, nobag_fee=0.0005, max_trades=0, slip_bps=getattr(o, "slip_bps", 3000),
                               max_loss=0.0)
 
 
@@ -227,10 +227,25 @@ def load_all(o):
             r0 = cr.replay(j, base, a)[0]
             nob = bool(r0 and r0.get("nobag"))
         if nob:
+            # 01-01 ~20:30: why it had no bag. live: the landing error (6040 = the min_out guard, 3012 = pool not
+            # created yet: no guard setting changes that one); replay: crewreplay's min_out check on the row
+            err = nobag_err(j["row"]) if j.get("force_nobag") else "replay min_out"
             g = dict(j, kind="guard", of=j["kind"], min_out=None, live=False, tokens_live=None, landed_slot=None,
-                     force_nobag=False)
+                     force_nobag=False, nobag_err=err, guard_cause=(err in ("6040", "replay min_out")))
             items.append((g, base, ext))
     return a, items
+
+
+def nobag_err(r):
+    """Landing error of a live no-bag row as the pump code ('6040', '3012', ...) or a short text."""
+    e = r.get("landed_err")
+    if not e:
+        return "none logged"
+    try:
+        i, c = e.get("InstructionError")
+        return str(c.get("Custom", c)) if isinstance(c, dict) else str(c)
+    except Exception:  # noqa: BLE001
+        return str(e)[:30]
 
 
 def group_of(j, t0):
@@ -593,7 +608,32 @@ def cmd_report(o):
             if ok(c, livet):
                 print(line("live-traded: " + cname(c), net(c, livet), S))
     gd = sorted([t for t in tr if t["kind"] == "guard"], key=lambda x: x.get("t") or 0)
-    gl = [j for j, why in left if j["kind"] == "guard"]
+    gl = [(j, why) for j, why in left if j["kind"] == "guard"]
+    print("\n== NO-BAG CAUSES (01-01 ~20:30): what made each no-bag, and the order's min_out vs the tokens the rule "
+          "entry gives. crewreplay used the row's min_out for candidates; a min_out above what 0.5 SOL gets at the "
+          "seed state means the row was built for another size or seed, not a real guard refusal")
+    for t in gd + [j for j, why in gl]:
+        r = t.get("row") or {}
+        mo, ex, cs = r.get("min_out"), r.get("exp_tokens"), r.get("crew_sol")
+        tk = (t.get("res") or {}).get("tok")
+        why = next((w for j, w in gl if j is t), None)
+        print("   %s %-8s (%s) cause %-14s row crew_sol %s exp %s min_out %s (min/exp %s) big_guard %s | 0.5 SOL at rule "
+              "entry %s tokens -> min_out / ours %s | ratio vs seed %s%s" % (
+                  ts(t.get("t")), (t.get("mint") or "")[:8], t.get("of"), t.get("nobag_err"), cs,
+                  "%.4g" % ex if ex else "-", "%.4g" % float(mo) if mo else "-",
+                  ("%.3f" % (float(mo) / ex)) if mo and ex else "-", r.get("big_guard"),
+                  ("%.4g" % (tk * 10 ** a.decimals)) if tk else "-",
+                  ("%.3f" % (float(mo) / (tk * 10 ** a.decimals))) if mo and tk else "-",
+                  ("%.3f" % t["fill_ratio"]) if t.get("fill_ratio") else "-",
+                  (" | NOT PRICED: " + why) if why else ""))
+    fake = [t for t in gd if t.get("of") == "cand" and (t.get("fill_ratio") or 0) >= guard_ratio(5, a)]
+    if fake:
+        print("   REPLAY CORRECTION: %d candidate no-bag(s) the live 5 SOL guard would have LET THROUGH at the rule entry "
+              "(ratio >= %.3f): crewreplay booked them at the fee, live would have bought them. Live-rule result on "
+              "them %+.3f SOL vs %+.4f booked (%s)" % (
+                  len(fake), guard_ratio(5, a), sum(t["R"][LIVE][0] for t in fake if t["R"][LIVE]),
+                  -a.nobag_fee * len(fake), ", ".join((t["mint"] or "")[:8] for t in fake)))
+    gl = [j for j, why in gl]
     print("\n== MIN_OUT GUARD: the buys it refused (no bag; live 6040 = pumpswap BuySlippageBelowMinBaseAmountOut, "
           "min_out = tokens after %.0f SOL went in ahead on the seed state), priced as if the guard were off at the "
           "rule entry (front of migration + 1) | %d priced, %d not priced (%s)" % (
@@ -614,37 +654,42 @@ def cmd_report(o):
             print("   guard off, %s: n/a (prices not fetched that far for %d)" % (lab, sum(t["R"][c] is None for t in gd)))
     # 01-01 20:00 coordinator: looser guard limits x exits, over every candidate + live trade
     allt = [t for t in cand + livet]
-    gby = {t["pool"]: t for t in gd}
+    gby = {t["pool"]: t for t in gd if t.get("guard_cause")}
     print("\n== GUARD LIMIT x EXIT over all %d candidates + live trades (refused = no bag, %.4f SOL; a buy is refused "
           "when its tokens / seed-state tokens < the limit's min_out ratio; GRAD_CREW_SLIP_BPS %d floors it at %.3f)" % (
               len(allt), a.nobag_fee, a.slip_bps, 1 - a.slip_bps / 1e4))
     shows = [(lab, c) for lab, c in (("live exits", LIVE), ("3x / 15 min", (3, 15, True, True)),
                                      ("3x / 30 min", (3, 30, True, True)), ("3x / 60 min", (3, 60, True, True)),
                                      ("3x / 60 trail off", (3, 60, True, False)))]
-    print("   %-24s " % "GRAD_CREW_BIG_SOL" + "".join("%-22s" % lab for lab, c in shows) + "refused")
+    print("   %-24s " % "GRAD_CREW_BIG_SOL" + "".join("%-30s" % lab for lab, c in shows) + "refused")
     for L in GUARD_LIMITS:
         r = guard_ratio(L, a)
         row, nref = [], 0
         for lab, c in shows:
-            tot, miss = 0.0, 0
+            tot, miss, tot_live = 0.0, 0, 0.0
             nref = 0
             for t in allt:
                 g = gby.get(t["pool"])
                 if g is None:                       # the guard let it through live / in the replay
-                    v = t["R"][c]
+                    v, vl = t["R"][c], t["R"][LIVE]
                 elif (g.get("fill_ratio") or 0) < r:
                     nref += 1
-                    v = (-a.nobag_fee,)
+                    v = vl = (-a.nobag_fee,)
                 else:
-                    v = g["R"][c]
+                    v, vl = g["R"][c], g["R"][LIVE]
                 if v is None:
                     miss += 1
                 else:
                     tot += v[0]
-            row.append("%-22s" % (("%+7.2f" % tot) + (" (%d n/a)" % miss if miss else "")))
+                    tot_live += vl[0] if vl else 0.0
+            # 01-01 ~20:30 coordinator: a column with n/a sums fewer coins: show live exits on the SAME coins beside it
+            row.append("%-30s" % (("%+7.2f" % tot) + (" (live %+.2f, %d n/a)" % (tot_live, miss) if miss else "")))
         print("   %-24s " % ("%s (ratio %.3f)" % (L or "0 = off", r)) + "".join(row) + str(nref))
-    print("   guard coins: " + "  ".join("%s ahead %.1f SOL ratio %.3f" % ((t["mint"] or "")[:8], t.get("ahead") or 0,
-                                                                          t.get("fill_ratio") or 0) for t in gd))
+    print("   guard coins: " + "  ".join("%s ahead %.1f SOL ratio %.3f%s" % (
+        (t["mint"] or "")[:8], t.get("ahead") or 0, t.get("fill_ratio") or 0,
+        "" if t.get("guard_cause") else " (cause %s: not the guard, kept as live)" % t.get("nobag_err")) for t in gd))
+    print("   slip floor: a guard-off buy still fails below ratio %.3f (GRAD_CREW_SLIP_BPS %d); a coin below it needs a "
+          "wider slip, e.g. ratio 0.651 needs GRAD_CREW_SLIP_BPS >= 3500" % (1 - a.slip_bps / 1e4, a.slip_bps))
     print("   note: live 5 SOL ahead = ratio ~0.893. Above ~17 SOL the 3000 bps slip floor binds: GRAD_CREW_BIG_SOL 20 also "
           "needs GRAD_CREW_SLIP_BPS ~3500. A live buy the guard let through is also let through by every looser limit.")
     print("\nNotes: SL / trail / TP trips fill at the first pool state >= 2 slots later (as crewreplay). 'dead' = the "
@@ -669,6 +714,7 @@ def main(argv=None):
     ap.add_argument("--only", default="", help="fetch only these groups, e.g. guard (the coins the min_out guard refused)")
     ap.add_argument("--upto-min", type=float, default=60.0, help="fetch prices up to this many minutes after entry")
     ap.add_argument("--rps", type=float, default=4.0)
+    ap.add_argument("--slip-bps", type=int, default=3000, help="GRAD_CREW_SLIP_BPS for the guard table (live 3000)")
     ap.add_argument("--max-credits", type=int, default=0, help="0 = no cap")
     o = ap.parse_args(argv)
     {"fetch": cmd_fetch, "report": cmd_report}[o.cmd](o)

@@ -107,3 +107,4 @@ def test_fetch_resume_and_report(tmp_path, monkeypatch, capsys):
         assert s in out, s
     assert "n/a" not in out.split("== TOP 8")[0], out   # every rule priced once the paths are fetched
     assert "M03" in out.split("MIN_OUT GUARD")[1]        # the guard-refused candidate is priced guard-off
+    assert "NO-BAG CAUSES" in out and "REPLAY CORRECTION: 1 candidate" in out   # M03: min_out 1e15 is no real guard
