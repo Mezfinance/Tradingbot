@@ -9,6 +9,10 @@ Full dated status history of this repo, moved verbatim out of CLAUDE.md on 2026-
 
 
 
+## 2027-01-01 ~20:10 UTC: guard + TP x backstop check crewtp.py (md5 520936fa)
+
+Overnight live bundle trades (wait rule on): Gpq7dpxJ -0.4818, HouJuQNB -0.4814, GJK5PQrm Quake +0.5262 (peaked ~10x), Fr6tZWDh DUCK no bag 6040 at 19:53 UTC (waited 17 attempts / 44 s, fired on the completion slot, landed +1; 11.56 SOL of buys in the slot, 8LCF6uL8 7.77) then ran ~3x in 8 min. 6040 = pump_amm BuySlippageBelowMinBaseAmountOut: our min_out 0.8924 x expected = grad_arm crew_big_guard (tokens after GRAD_CREW_BIG_SOL 5 SOL in ahead on the seed state), set because GRAD_CREW_SHRED_FIRE=1; with shred fire the pool-read big-buy skip is not run, so GRAD_CREW_BIG_SOL only acts through the guard. Ratios: 5 SOL 0.894, 10 0.803, 15 0.726, 17 0.698 (slip floor 0.70 binds from ~17 SOL; 20 needs GRAD_CREW_SLIP_BPS ~3500), 0 = guard off (floor 0.70). crewtp.py prices every candidate / live trade on paths extended to 60 min, TP x backstop x SL-after-900 x trail, and the guard-refused coins at a 5/10/15/20/off limit. crewfail.py reads wait-rule trades right (bag / error / slots) but does not print the waited block or garm_crew_wait rows. Results pending; no live change.
+
 ## 2027-01-01 ~05:05 UTC: longer holds first look crewlong.py (md5 2a68868d)
 
 Jerome (04:40 UTC): 'considering an even longer hold to capture the 5x+ coins too'; (04:41) 'one of my winners hit 10x
