@@ -9,6 +9,21 @@ Full dated status history of this repo, moved verbatim out of CLAUDE.md on 2026-
 
 
 
+## 2027-01-01 ~05:05 UTC: longer holds first look crewlong.py (md5 2a68868d)
+
+Jerome (04:40 UTC): 'considering an even longer hold to capture the 5x+ coins too'; (04:41) 'one of my winners hit 10x
+or 200k'. crewreplay paths stop ~930 s after entry; 13 of 61 replayed trades were still held at 900 s under the live
+settings. `research/gradfilter/crewlong.py`: one point read (gradfilter.pool_point, newest successful pool tx at or
+before the mark) at 15/20/30/45/60/90/120/180/240/360 min after entry, priced exactly as crewreplay.replay (same entry,
+our buy left in the reserves, own buy found in the history for the live check trades, hold ends at the first state past
+900 s). Pools in order: the 2 live winners, held at 900 s, trail exits; `--groups ...,sl` adds the stopped-out ones.
+Report: per coin, peak multiple + when, 2/3/5/10x counts, down >= 90%, total SOL per hold (plain / live rules then
+hold) with and without the best 2, split exit, BY RTS bands (coordinator: rts <= 0.05 made +2.93 SOL on 25 with live
+exits vs > 0.12 +0.38 on 30), one bag at a time. Caveat printed: SL / trail and peaks between marks are not seen.
+tests/test_crewlong.py (estimate spends nothing, resume makes no new reads, report sections, path at the hold = replay
+net). crewbest box read (04:44): CHECK 61/61 identical; best cell (hold 900 SL 10 TP 90 trail 15 from +30, +4.84 SOL)
+failed the half-pick luck check both ways (other half +0.80 / -0.26 SOL); no live change.
+
 ## 2027-01-01 ~04:55 UTC: bundle settings sweep crewbest.py (md5 f93a9053)
 
 Jerome after the 66 replay (61 replayed, 119,550 credits; live settings +1.87 SOL, of which the top two +1.86): 'give me
