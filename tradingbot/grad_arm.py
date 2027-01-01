@@ -197,16 +197,6 @@ RIDE_SHRED = 1                 # 12-20 Jerome ('firing earlier should be enough'
 # one of their pools we missed pumped. Buy GRAD_CREW_SOL on the new pool right after the migration shred, ride exit.
 CREW_WALLETS = "81miJpcp,AoYJAEAr,DnbG8GxY"    # prefixes (8 chars) of the crew's completing-buy wallets
 CREW_SOL = 0.5
-CREW_SWAP_IX = 6                # crew buy tx: [cu limit, cu price, wsol ata, token ata, wrap, sync, SWAP, close, tip]
-def crew_pool_missing(err):
-    """True when the crew buy failed at the swap with Anchor 3012 AccountNotInitialized (pool not created yet)."""
-    try:
-        i, e = (err or {}).get("InstructionError") or (None, None)
-        return int(i) == CREW_SWAP_IX and isinstance(e, dict) and e.get("Custom") == 3012
-    except Exception:  # noqa: BLE001
-        return False
-
-
 def crew_big_guard(st, lam, big_sol):
     """Tokens our buy gets AFTER a pool buy of big_sol SOL landed ahead on the seed state: min_out at this value
     makes our buy fail (pumpswap slippage, fee only) whenever >= big_sol went in ahead of us."""
@@ -920,6 +910,18 @@ def slot_position(rpc, curve, mig_sig, mig_slot):
     return out
 
 
+CREW_SWAP_IX = 6     # crew buy tx: [cu limit, cu price, wsol ata, token ata, wrap, sync, SWAP, close, tip]
+
+
+def crew_pool_missing(err):
+    """Landing error = Anchor 3012 AccountNotInitialized at the pumpswap swap (the pool account doesn't exist)."""
+    try:
+        i, e = (err or {}).get("InstructionError") or (None, None)
+        return int(i) == CREW_SWAP_IX and isinstance(e, dict) and e.get("Custom") == 3012
+    except Exception:  # noqa: BLE001
+        return False
+
+
 class Arm(gp.GradProbe):
     """GradProbe's wallet / nonce / routes / sell, driven by curve pushes instead of the shred stream."""
 
@@ -1061,7 +1063,6 @@ class Arm(gp.GradProbe):
         self.crew_shred_fire = False
         self.crew_wallets = tuple(w for w in CREW_WALLETS.split(",") if w)
         self.crew_slip_bps = 3000
-        self.crew_refire = 2            # 01-01: re-fires after a 3012 (pool not created yet), within MAX_LAG slots
         self.crew_hold_s, self.crew_sl_pct, self.crew_trail_pct, self.crew_tp_pct = 300.0, 0.0, 0.0, 0.0
         self.crew_sl_delay_s = 2.0
         self.crew_max_top1 = 0.0          # GRAD_CREW_MAX_TOP1 (12-26): 0 = off; 0.10 = skip when the top wallet holds > 10%
@@ -1081,6 +1082,8 @@ class Arm(gp.GradProbe):
         self.crew_trades, self.crew_net_sol = 0, 0.0
         self.slot_cb: dict[int, list] = {}
         self.crew_done: set = set()
+        self.crew_rearms: dict = {}
+        self.crew_rearm = 3
         return self
 
     # websocket thread: queue only (+ remember the curve's state for the shred trigger, queue a prep-ahead)
@@ -3233,6 +3236,11 @@ class Arm(gp.GradProbe):
         new pool (armed: --fire + GRAD_CREW_FIRE=1, own trade / loss caps) or paper-trade it (GRAD_CREW_PAPER)."""
         curve, slot = m["curve"], m.get("s")
         if curve in self.crew_done:
+            # 01-01: a later migration message for a curve already decided (log only, so a blocked real migration
+            # shows in the rows)
+            self.sn["crew_mig_repeat"] = self.sn.get("crew_mig_repeat", 0) + 1
+            self.write({"kind": "garm_crew_repeat", "curve": curve, "mint": m.get("mint"), "pool": m.get("pool"),
+                        "slot": slot, "t": round(t, 3), "payer": (m.get("p") or "")[:8]})
             return
         self.crew_done.add(curve)
         t0 = self.clock()
@@ -3253,6 +3261,12 @@ class Arm(gp.GradProbe):
             if not cs[1].get("complete"):
                 rec["ws_rem_sol"] = round(gc.complete_cost(cs[1], CURVE_FEE_BPS)["with_fee"] / 1e9, 4)
         rec["mig_payer_bought"] = (m.get("p") or "") in users
+        # 01-01 log only: can the curve buys forwarded in this slot complete the curve? (a failed early migrate attempt
+        # comes with no completing buy; shred buys may fail too, so True does not prove success)
+        if rec.get("ws_rem_sol") is not None:
+            rec["slot_buys_cover_rem"] = (rec.get("buy_sol_in_slot") or 0) >= 0.98 * rec["ws_rem_sol"]
+        if self.crew_rearms.get(curve):
+            rec["after_rearm"] = self.crew_rearms[curve]
         self.sn["crew_mig"] = self.sn.get("crew_mig", 0) + 1
         if not rec["match"]:
             rec["skip"] = "not bundled (no curve buy in the migration slot)" if self.crew_rule == "bundled" \
@@ -3329,6 +3343,26 @@ class Arm(gp.GradProbe):
             return
         rec["armed"] = True
         threading.Thread(target=self._trade_crew, args=(info, rec, v), daemon=True).start()
+
+    def _crew_rearm(self, rec, landed):
+        """01-01 (Jerome's no-bags: all 8 bundle 3012s name account 'pool', and the pool was created 12-482 slots
+        AFTER our buy): the shred stream carries no execution result, so a migrate attempt that FAILED (sent before the
+        curve could migrate) looks like the migration; _crew_check decides once per curve, so the real migration that
+        grad_watch forwards later (after its FOLLOW_SLOTS 5 window) was never traded. A buy that lands with 3012 on
+        the pool now frees the curve for the next forwarded migration (up to GRAD_CREW_REARM per curve; 0 = off)."""
+        curve = rec.get("curve")
+        if not curve or self.crew_rearm <= 0 or not crew_pool_missing((landed or {}).get("err")):
+            return False
+        n = self.crew_rearms.get(curve, 0)
+        if n >= self.crew_rearm:
+            rec["rearm"] = "limit %d reached" % self.crew_rearm
+            return False
+        self.crew_rearms[curve] = n + 1
+        self.crew_done.discard(curve)
+        rec["rearm"] = n + 1
+        self.log("[garm] CREW %s buy hit 3012 (pool not created: that migrate attempt failed): re-armed for the next "
+                 "migration of this curve (%d/%d)" % ((rec.get("mint") or "")[:8], n + 1, self.crew_rearm))
+        return True
 
     def _crew_fill_view(self, info, rec, landed, tokens):
         """12-23 live crew fill: entry lag (landing slot - migration slot), pool SOL in (quote + boost - 85.005)
@@ -3481,9 +3515,8 @@ class Arm(gp.GradProbe):
         return {"tp": self.crew_tp_pct, "sl": self.crew_sl_pct, "trail": self.crew_trail_pct,
                 "sl_delay": self.crew_sl_delay_s, "poll": getattr(self, "crew_poll_s", CREW_POLL_S)}
 
-    def _crew_variant(self, info, bump=0):
-        """Pool buy of GRAD_CREW_SOL (min_out = seed-price tokens - GRAD_CREW_SLIP_BPS) + Sender tip, one tx.
-        bump (01-01 re-fire): added to the CU price so a rebuilt buy gets a new signature (same blockhash)."""
+    def _crew_variant(self, info):
+        """Pool buy of GRAD_CREW_SOL (min_out = seed-price tokens - GRAD_CREW_SLIP_BPS) + Sender tip, one tx."""
         lam = int(self.crew_sol * 1e9)
         st = info["st"]
         exp = cp.expected_tokens(st, lam)
@@ -3495,10 +3528,10 @@ class Arm(gp.GradProbe):
         saved = self.b.nonce_pub
         self.b.nonce_pub = saved or self.b.me     # buy_ixs starts with a nonce advance: dropped below
         try:
-            buy = self.b.buy_ixs(st, lam, min_out, self.micro + int(bump))
+            buy = self.b.buy_ixs(st, lam, min_out, self.micro)
         finally:
             self.b.nonce_pub = saved
-        ixs = self.b.budget(self.micro + int(bump), self.cu_buy) + buy[3:]
+        ixs = self.b.budget(self.micro, self.cu_buy) + buy[3:]
         tip_sol = 0.0
         if self.sender_swqos_url:
             ixs.append(self.b.tip_ix(cp._pick(cp.SENDER_TIPS, info["curve"] + "crew"), RIDE_SENDER_TIP))
@@ -3532,31 +3565,6 @@ class Arm(gp.GradProbe):
                 rec.pop("skip", None)
                 landed = self._await_land([v])
                 ev.set()
-                # 01-01: shred fire signs on the migration shred with no pool read, so the buy can execute BEFORE
-                # the migration tx in the same slot (or after a failed migrate attempt): pool not created yet ->
-                # pumpswap 3012 AccountNotInitialized at the swap (8 of 10 live buys since 12-26). Re-fire a fresh
-                # buy (new signature, same min_out guard) while the shred slot is within migration + MAX_LAG.
-                refires = []
-                while (landed is not None and crew_pool_missing(landed.get("err"))
-                       and len(refires) < self.crew_refire
-                       and not (until and (getattr(self, "shred_slot_hi", 0) or 0) > until)):
-                    d0 = self._crew_tx_delta(landed["sig"])
-                    led.append({"what": "buy (3012, pool not created)", "sig": landed["sig"], "lam": d0})
-                    self._crew_end(d0)
-                    self._crew_begin()
-                    refires.append({"sig": landed["sig"], "slot": landed.get("slot"),
-                                    "shred_slot": getattr(self, "shred_slot_hi", None)})
-                    self.log("[garm] CREW %s buy hit 3012 (pool not created yet, slot %s, migration %s): re-firing" % (
-                        (info.get("mint") or "")[:8], landed.get("slot"), rec.get("slot")))
-                    v, _m = self._crew_variant(info, bump=len(refires))
-                    rec["variants"].append({"route": v["route"], "sig": v["sig"], "tip_sol": v["tip_sol"],
-                                            "refire": len(refires)})
-                    ev = threading.Event()
-                    self._ride_buy_send(v, sent.append, ev, until_slot=until)
-                    landed = self._await_land([v])
-                    ev.set()
-                if refires:
-                    rec["refires"] = refires
                 if landed is None:
                     # 12-23: a buy already sent stays valid ~150 slots (recent blockhash): keep watching its status
                     # so a late landing is never left as an unmanaged bag
@@ -3567,6 +3575,8 @@ class Arm(gp.GradProbe):
                         self.land_wait_s = saved
                     rec["late_watch"] = True
                 rec["send_results"] = list(sent)
+                # 01-01: re-arm at once on 3012 (before the ledger read), so the real migration's shred is not dropped
+                self._crew_rearm(rec, landed)
                 buy_d = self._crew_tx_delta(landed["sig"]) if landed is not None else 0
                 led.append({"what": "buy", "sig": landed and landed["sig"], "lam": buy_d})
             finally:
@@ -4400,10 +4410,10 @@ class Arm(gp.GradProbe):
         p.crew_max_top10 = _env("GRAD_CREW_MAX_TOP10", 0.5, float)
         p.crew_big_sol = _env("GRAD_CREW_BIG_SOL", 5.0, float)
         p.crew_max_lag = _env("GRAD_CREW_MAX_LAG_SLOTS", 2, int)
-        p.crew_refire = _env("GRAD_CREW_REFIRE", 2, int)
         p.crew_read_wait_s = _env("GRAD_CREW_READ_WAIT_S", 2.0, float)
         p.crew_read_step_s = _env("GRAD_CREW_READ_STEP_S", 0.05, float)
         p.crew_shred_fire = _env("GRAD_CREW_SHRED_FIRE", 0, int) == 1
+        p.crew_rearm = _env("GRAD_CREW_REARM", 3, int)
         p.crew_ride_reserve = _env("GRAD_CREW_RIDE_RESERVE", 1, int) == 1
         p.crew_min_buyers = _env("GRAD_CREW_MIN_BUYERS", 3, int)
         p.crew_min_buy_sol = _env("GRAD_CREW_MIN_BUY_SOL", 2.0, float)
@@ -4547,8 +4557,10 @@ class Arm(gp.GradProbe):
                     "uses a stale rts as before, row rts_fresh false (GRAD_CREW_RTS_FRESH 0)"))
         if p.crew_on:
             log("[garm] CREW LATE-FILL GUARD: buy resends stop past migration + %d slots, a later landing is sold at "
-                "once (exit late_fill), older pools refused, no-land watched %.0f s | 3012 (pool not created yet) -> re-fire up "
-                "to %d x within those slots (GRAD_CREW_REFIRE)" % (p.crew_max_lag, CREW_LATE_WATCH_S, p.crew_refire))
+                "once (exit late_fill), older pools refused, no-land watched %.0f s" % (p.crew_max_lag, CREW_LATE_WATCH_S))
+            log("[garm] CREW RE-ARM: a buy that lands 3012 (pool not created = that migrate attempt failed) frees the "
+                "curve for its next shred migration, up to %d per curve%s" % (
+                    p.crew_rearm, "" if p.crew_rearm > 0 else " (OFF: GRAD_CREW_REARM=0)"))
             log("[garm] CREW GATES: rts <= %s (history) | top10 < %s, top1 <= %s from %s | SL / trail poll %.2f s "
                 "(ride %.2f s, shared GRAD_RPC_RPS) | dashboard Close ends the hold | bag rescued after a trade error" % (
                     p.crew_max_rts or "off", p.crew_max_top10 or "off", p.crew_max_top1 or "off",

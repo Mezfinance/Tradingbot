@@ -11,7 +11,10 @@ winners' settings. First reproduce the two live winners (B4pbkQGz +102.3%, DRxut
     fetch   PAID, Helius main key from env. Nothing spent without --go. --check-only = the live check trades only.
             Pool states from the migration to entry + --secs (930) via getTransactionsForAddress (100 txs / 10
             credits per page). One row per pool in --paths, written as each pool finishes; a rerun skips saved pools.
-            --max-credits caps the run (the pool in progress is dropped, the rest kept).
+            01-01: no credit cap by default (--max-credits N sets one), the running credit count is printed, the
+            pool in progress is checkpointed after every page (part-<pool>.json; a rerun resumes there), and a pool
+            stops as soon as its SL / trail exit and fill state are in the path (--full = always to +--secs; a
+            report at other settings that needs past the cut says 'refetch').
     report  FREE. Entry = pool state at the end of slot migration + --lag - 1 (lag 1 = the state our buy meets at the
             front of slot +1, where both winners landed; --entry-pos end = behind every tx of slot +lag). Tokens =
             constant product on vault quote + boost (boost = 85.005 - vault SOL after the migration tx) at --fee-bps
@@ -107,43 +110,133 @@ def cmd_plan(a):
           "cost per pool before the rest." % (n, n * 100, n * 1000, len(checks)))
 
 
+def _part_path(a, pool):
+    return os.path.join(os.path.dirname(os.path.abspath(a.paths)) or ".", "part-%s.json" % pool)
+
+
+def _save_atomic(path, obj):
+    tmp = path + ".tmp"
+    with open(tmp, "w") as fh:
+        json.dump(obj, fh, separators=(",", ":"))
+        fh.flush()
+        os.fsync(fh.fileno())
+    os.replace(tmp, path)
+
+
+def exit_seen(j, states, a):
+    """01-01: True once the replay on the states so far has tripped SL / trail AND holds the fill state (>= sell lag
+    slots after the trip), or shows no bag: later pool txs can't change the result at these settings."""
+    res, why = replay(j, {"states": states}, a)
+    if res is None:
+        return False
+    if res.get("nobag"):
+        return True
+    return bool(res.get("trip_slot")) and states[-1][1] >= res["trip_slot"] + a.sell_lag
+
+
+def fetch_pool(rpc, j, a):
+    """Pool states [bt, slot, quote SOL, base tokens] from the decision time to entry + --secs, same filters and rows
+    as crewexit.fetch_path (saved format unchanged). 01-01 (Jerome: no cap, don't pay twice): the page cursor + states
+    so far go to part-<pool>.json after EVERY page (a stop or crash resumes there); with --stop-at-exit (default on)
+    the pool stops once SL / trail has tripped and its fill state is in (row 'cut' = those settings: a report at
+    other settings that runs past the cut says so)."""
+    pool, mint, entry_slot, t_dec = j["pool"], j["mint"], int(j["mig_slot"]) + 1, j["t"]
+    pp = _part_path(a, pool)
+    part = {}
+    if os.path.exists(pp):
+        try:
+            part = json.load(open(pp))
+        except Exception:  # noqa: BLE001
+            part = {}
+    states, tok = part.get("states") or [], part.get("tok")
+    pages, t0, spent = part.get("pages") or 0, part.get("t0"), part.get("credits") or 0
+    if part:
+        print("  %s resuming at page %d (%d states, %d credits already spent)" % (pool[:8], pages, len(states), spent))
+    cut, done = None, bool(part.get("done"))
+    while not done and pages < a.max_pages:
+        flt = {"status": "succeeded"}
+        if t_dec:
+            flt["blockTime"] = {"gte": int(t_dec) - 10}
+        else:
+            flt["slot"] = {"gte": int(entry_slot) - 4}
+        opts = {"sortOrder": "asc", "filters": flt}
+        if tok:
+            opts["paginationToken"] = tok
+        c0 = rpc.credits
+        res = rpc.gtfa(pool, opts)
+        if res is None:
+            raise RuntimeError("pool history call failed")
+        spent += rpc.credits - c0
+        pages += 1
+        data = res.get("data") or []
+        for tx in data:
+            st = gf.pool_state(tx, pool, mint)
+            bt, sl = tx.get("blockTime"), tx.get("slot")
+            if st and sl is not None and sl >= entry_slot - 4:
+                states.append([bt, sl, round(st[0], 9), round(st[1], 6)])
+            if t0 is None and sl is not None and sl >= entry_slot and bt:
+                t0 = bt
+            if t0 is not None and bt and bt > t0 + a.secs:
+                done = True
+                break
+        tok = res.get("paginationToken")
+        if not data or not tok:
+            done = True
+        if not done and a.stop_at_exit and pages % 5 == 0 and exit_seen(j, states, a):
+            cut = {"sl": a.sl, "sl_delay": a.sl_delay, "trail": a.trail, "arm": a.arm, "size": a.size,
+                   "lag": a.lag, "entry_pos": a.entry_pos, "sell_lag": a.sell_lag}
+            done = True
+        _save_atomic(pp, {"pool": pool, "tok": tok, "states": states, "pages": pages, "t0": t0, "credits": spent,
+                          "done": done, "cut": cut})
+        if pages % 50 == 0:
+            print("    %s page %d, %d states, %d credits so far" % (pool[:8], pages, len(states), spent), flush=True)
+    return states, pages, t0, spent, cut, pp
+
+
 def cmd_fetch(a):
     cands, checks, _ = load(a)
     jobs = [job(r, True) for r in checks] + ([] if a.check_only else [job(r) for r in cands])
     have = {r.get("pool") for r in gf.read_jsonl(a.paths) if r.get("states") is not None}
     todo = [j for j in jobs if j["pool"] and j["mint"] and j["mig_slot"] and j["pool"] not in have]
-    print("pools %d, saved %d, to fetch %d (cap %d credits)" % (len(jobs), len(jobs) - len(todo), len(todo),
-                                                                a.max_credits))
+    cap = a.max_credits if a.max_credits and a.max_credits > 0 else 10 ** 12
+    print("pools %d, saved %d, to fetch %d (%s); credits counted at 10 per 100-tx page%s" % (
+        len(jobs), len(jobs) - len(todo), len(todo), ("cap %d credits" % cap) if cap < 10 ** 12 else "no credit cap",
+        ", each pool stops once its exit is in the path (--full = always to +%d s)" % a.secs if a.stop_at_exit else ""))
     if not a.go:
         print("nothing spent: add --go")
         return
     os.makedirs(os.path.dirname(os.path.abspath(a.paths)) or ".", exist_ok=True)
-    rpc = gf.RPC(a.rps, a.max_credits)
+    rpc = gf.RPC(a.rps, cap)
     done = []
     with open(a.paths, "a") as fh:
         for j in todo:
-            c0 = rpc.credits
             try:
-                states, pages, t0 = crewexit.fetch_path(rpc, j["pool"], j["mint"], int(j["mig_slot"]) + 1, a.secs,
-                                                        j["t"])
+                states, pages, t0, spent, cut, pp = fetch_pool(rpc, j, a)
             except gf.CapReached:
-                print("credit cap reached; rerun with a higher --max-credits to continue (saved pools are kept)")
+                print("credit cap reached; rerun the same command to continue (the pool in progress resumes from its "
+                      "part file, saved pools are kept)")
                 break
             except Exception as e:  # noqa: BLE001
-                print("  ERR %s %s" % (j["pool"][:8], str(e)[:120]))
+                print("  ERR %s %s (part file kept, rerun resumes)" % (j["pool"][:8], str(e)[:120]))
                 continue
-            fh.write(json.dumps({"pool": j["pool"], "mint": j["mint"], "mig_slot": j["mig_slot"], "t0": t0,
-                                 "states": states, "pages": pages, "credits": rpc.credits - c0},
-                                separators=(",", ":")) + "\n")
+            row = {"pool": j["pool"], "mint": j["mint"], "mig_slot": j["mig_slot"], "t0": t0, "states": states,
+                   "pages": pages, "credits": spent}
+            if cut:
+                row["cut"] = cut
+            fh.write(json.dumps(row, separators=(",", ":")) + "\n")
             fh.flush()
             os.fsync(fh.fileno())
-            done.append(rpc.credits - c0)
-            print("  %s %s states %d pages %d credits %d (total %d)%s" % (
-                (j["mint"] or "")[:8], j["pool"][:8], len(states), pages, rpc.credits - c0, rpc.credits,
-                "  [CHECK]" if j["live"] else ""), flush=True)
+            try:
+                os.remove(pp)
+            except OSError:
+                pass
+            done.append(spent)
+            print("  %s %s states %d pages %d credits %d (run total %d)%s%s" % (
+                (j["mint"] or "")[:8], j["pool"][:8], len(states), pages, spent, rpc.credits,
+                "  stopped at exit" if cut else "", "  [CHECK]" if j["live"] else ""), flush=True)
     if done:
-        left = len(jobs) - len(have) - len(done)
-        print("done, %d credits, %.0f per pool; %d pools left ~%d credits at that rate" % (
+        left = len(todo) - len(done)
+        print("done, %d credits this run, %.0f per pool; %d pools left ~%d credits at that rate" % (
             rpc.credits, stx.mean(done), left, left * stx.mean(done)))
 
 
@@ -151,12 +244,19 @@ def cmd_fetch(a):
 def replay(j, rec, a):
     """-> dict(res) or (None, why). States [bt, slot, quote SOL, base tokens (ui)]."""
     st = [s for s in rec.get("states") or [] if s[1] is not None and s[2] and s[3]]
-    mig = int(j["mig_slot"])
-    st = [s for s in st if s[1] >= mig]
+    dec = int(j["mig_slot"])           # the shred migration we reacted to (may be a FAILED attempt)
     if not st:
-        return None, "no pool state from the migration slot"
+        return None, "no pool state after the decision (pool never created in the window)"
     first = st[0]
-    boost = POOL_OPEN_SOL - first[2] if first[1] == mig and 0 <= POOL_OPEN_SOL - first[2] <= 40 else a.boost
+    if first[1] < dec:
+        return None, "pool older than the decision slot (state at %s < %s)" % (first[1], dec)
+    if not 50 <= first[2] <= 100:
+        return None, "first pool state %.1f SOL in the vault: not a fresh migration" % first[2]
+    # 01-01: entry is measured from the SUCCESSFUL migration = the first pool state (the tx that created the pool),
+    # not from the shred slot we reacted to; gap = real migration slot - decision slot (> 0 = we reacted to a failed
+    # attempt first, live needs a wait for the pool to get this trade)
+    mig = first[1]
+    boost = POOL_OPEN_SOL - first[2] if 0 <= POOL_OPEN_SOL - first[2] <= 40 else a.boost
     cut = mig + a.lag - (1 if a.entry_pos == "front" else 0)
     pre = [s for s in st if s[1] <= cut]
     if not pre:
@@ -167,7 +267,7 @@ def replay(j, rec, a):
     tok = e[3] * x / (e[2] + boost + x)
     if j.get("min_out") and tok * 10 ** a.decimals < float(j["min_out"]):
         return {"nobag": True, "pct": -a.nobag_fee / a.size * 100, "net": -a.nobag_fee, "tok": tok, "boost": boost,
-                "entry_slot": e[1]}, None
+                "entry_slot": e[1], "gap": mig - dec}, None
     # our buy moves the pool: later states carry the market's flow on top of the reserves after our buy
     dq, db = a.size * (1 - f), tok
     val = lambda s: (s[2] + dq + boost) * tok * (1 - f) / (max(s[3] - db, 1e-9) + tok * (1 - f))
@@ -197,14 +297,19 @@ def replay(j, rec, a):
         tsl = path[i][1] + a.sell_lag
         k = next((m for m in range(i, len(path)) if path[m][1] >= tsl), len(path) - 1)
         v_fill, v_trip, t_exit = path[k][2], path[i][2], path[i][0]
+        trip_slot = path[i][1]
     else:
+        trip_slot = None
+        if rec.get("cut") and cover < a.hold:
+            return None, ("path was fetched only to the exit at other settings (%s): refetch this pool with "
+                          "fetch --full" % ", ".join("%s %s" % kv for kv in sorted(rec["cut"].items())))
         kind = "hold" if cover >= a.hold else "hold (pool quiet, last state)"
         v_fill = v_trip = path[last][2]
         t_exit = path[last][0]
     net = v_fill - S - a.fixed
     return {"nobag": False, "pct": net / S * 100, "net": net, "pct_trip": (v_trip - S - a.fixed) / S * 100,
             "exit": kind, "t_exit": t_exit, "best_pct": (best - S) / S * 100, "tok": tok, "boost": boost,
-            "entry_slot": e[1], "cover": cover, "armed": armed}, None
+            "entry_slot": e[1], "cover": cover, "armed": armed, "gap": mig - dec, "trip_slot": trip_slot}, None
 
 
 def stats(lab, rs, a):
@@ -244,10 +349,10 @@ def cmd_report(a):
             continue
         live_pct = (j["net_live"] or 0) / a.size * 100
         tl = (j["tokens_live"] or 0) / 10 ** a.decimals
-        print("   %s live %+.1f%% (%+.4f SOL, landed slot %s = mig+%s)  replay %+.1f%% (%+.4f SOL) exit %s at %.0f s, "
+        print("   %s live %+.1f%% (%+.4f SOL, landed slot %s = shred mig+%s, real mig gap %s)  replay %+.1f%% (%+.4f SOL) exit %s at %.0f s, "
               "best %+.0f%% | tokens replay %.0f vs live %.0f (%+.1f%%), entry state slot %s, boost %.2f" % (
                   (j["mint"] or "")[:8], live_pct, j["net_live"] or 0, j["landed_slot"],
-                  (j["landed_slot"] or 0) - (j["mig_slot"] or 0), res["pct"], res["net"], res.get("exit"),
+                  (j["landed_slot"] or 0) - (j["mig_slot"] or 0), res.get("gap"), res["pct"], res["net"], res.get("exit"),
                   res.get("t_exit") or 0, res.get("best_pct") or 0, res["tok"], tl,
                   100 * (res["tok"] / tl - 1) if tl else 0, res["entry_slot"], res["boost"]))
 
@@ -269,6 +374,11 @@ def cmd_report(a):
     if len(miss) > 20:
         print("   ... %d more left out" % (len(miss) - 20))
     stats("ALL (each trade on its own)", rows, a)
+    stats("  real migration = the shred one (gap 0)", [r for r in rows if r["gap"] == 0], a)
+    stats("  real migration 1-2 slots later", [r for r in rows if 1 <= r["gap"] <= 2], a)
+    stats("  real migration > 2 slots later", [r for r in rows if r["gap"] > 2], a)
+    print("   gap = slot of the pool's creating tx - slot of the shred migration we reacted to; > 0 = the first attempt "
+          "failed (live shred fire would 3012 on those unless it waits for the pool)")
     # as live: one bag at a time, in time order, optional caps
     busy_until, live_rows, skipped, n_tr, loss = 0.0, [], 0, 0, 0.0
     for r in rows:
@@ -306,8 +416,8 @@ def cmd_report(a):
             print("   %s %-8s NO BAG (entry below the big-buy guard) %+.4f SOL" % (ts(r["t"]), (r["mint"] or "")[:8],
                                                                                  r["net"]))
             continue
-        print("   %s %-8s %+7.1f%% %+.4f SOL  exit %-5s at %4.0f s  best %+6.0f%%  at-trip %+6.1f%%  covered %4.0f s  "
-              "top10 %s rts %s" % (ts(r["t"]), (r["mint"] or "")[:8], r["pct"], r["net"], r["exit"][:5], r["t_exit"],
+        print("   %s %-8s gap %3s %+7.1f%% %+.4f SOL  exit %-5s at %4.0f s  best %+6.0f%%  at-trip %+6.1f%%  covered %4.0f s  "
+              "top10 %s rts %s" % (ts(r["t"]), (r["mint"] or "")[:8], r["gap"], r["pct"], r["net"], r["exit"][:5], r["t_exit"],
                                    r["best_pct"], r["pct_trip"], r["cover"], r.get("top10"), r.get("rts")))
 
 
@@ -321,7 +431,10 @@ def main(argv=None):
     ap.add_argument("--secs", type=int, default=930)
     ap.add_argument("--go", action="store_true")
     ap.add_argument("--check-only", action="store_true")
-    ap.add_argument("--max-credits", type=int, default=3000)
+    ap.add_argument("--max-credits", type=int, default=0, help="0 = no cap (default, Jerome 01-01)")
+    ap.add_argument("--max-pages", type=int, default=100000)
+    ap.add_argument("--full", dest="stop_at_exit", action="store_false",
+                    help="fetch every pool to entry + --secs (default: stop once the exit is in the path)")
     ap.add_argument("--rps", type=float, default=4.0)
     ap.add_argument("--size", type=float, default=0.5)
     ap.add_argument("--hold", type=float, default=900.0)

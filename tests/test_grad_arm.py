@@ -1571,6 +1571,10 @@ def test_crew_armed_buys_and_sells_with_ride_exit(tmp_path, monkeypatch):
     assert t["crew"] and t["mode"] == "crew" and not t["ride"], t.get("error")
     assert abs(t["true_net_sol"] - (-0.502 + 0.55 + 0.00203928)) < 1e-9 and t["pnl_basis"].startswith("crew ledger")
     assert t["cost_lam"] == 502_000_000 - 2_039_280 and [x["what"] for x in t["crew_ledger"]] == ["buy", "sell", "close"]
+    for _ in range(200):                       # the trade thread writes its row, then frees crew_busy
+        if not p._crew_open():
+            break
+        time.sleep(0.005)
     assert p._last_bal == 10 * 10 ** 9 + int((-0.502 + 0.55) * 1e9) + 2_039_280 and not p._crew_open()
     assert t["land_slots_after_mig"] == 2 and t["tokens"] == 5_000_000 and t["exit"] == "hold_end"
     assert t["sell"]["sold_by"] == "fanout" and p.crew_trades == 1 and "crew_net_sol" in t
@@ -2587,25 +2591,26 @@ def test_ride_wait_ignores_migration_seen_before_our_buy(tmp_path, monkeypatch):
     assert seen and seen["slot"] == 160 and seen["by"] == "shred"
 
 
-def test_crew_refire_after_3012_pool_not_created(tmp_path, monkeypatch):
-    """01-01: a crew buy that lands before the migration tx fails 3012 at the swap (ix 6): a fresh buy (new
-    signature) is re-fired within MAX_LAG and its bag is traded; the failed buy's fee goes in the ledger."""
+def test_crew_rearms_after_3012_and_trades_the_real_migration(tmp_path, monkeypatch):
+    """01-01: Jerome's 8 bundle no-bags = buys on a FAILED early migrate attempt (3012 on 'pool', pool created
+    12-482 slots later). A 3012 landing frees the curve, so the next forwarded migration (the real one) is traded;
+    other errors never re-arm, and the re-arm count is capped."""
     assert ga.crew_pool_missing({"InstructionError": [6, {"Custom": 3012}]})
     assert not ga.crew_pool_missing({"InstructionError": [6, {"Custom": 6040}]})
     assert not ga.crew_pool_missing({"InstructionError": [3, {"Custom": 3012}]}) and not ga.crew_pool_missing(None)
     p, http, routes, mint, curve, info = _crew_setup(tmp_path, monkeypatch, fire=True, confirm="1")
-    p.crew_fire, p.crew_max_lag = True, 2
+    p.crew_fire, p.max_loss_sol = True, 100.0
     p.start_bal = p._last_bal = 10 * 10 ** 9
     bal = {"tok": 0}
     lands = []
 
     def await_land(variants, poll=0.05):
         lands.append(variants[0]["sig"])
-        if len(lands) == 1:
-            return {"route": "fanout", "sig": variants[0]["sig"], "slot": 50, "err":
+        if len(lands) == 1:      # fired on the failed attempt: pool not there
+            return {"route": "fanout", "sig": variants[0]["sig"], "slot": 51, "err":
                     {"InstructionError": [6, {"Custom": 3012}]}, "seen": 0.0}
         bal["tok"] = 5_000_000
-        return {"route": "fanout", "sig": variants[0]["sig"], "slot": 51, "err": None, "seen": 0.0}
+        return {"route": "fanout", "sig": variants[0]["sig"], "slot": 121, "err": None, "seen": 0.0}
     p._await_land = await_land
     p._token_balance = lambda acct: bal["tok"]
     p.latest_blockhash = lambda: str(Keypair().pubkey())
@@ -2613,19 +2618,33 @@ def test_crew_refire_after_3012_pool_not_created(tmp_path, monkeypatch):
 
     def statuses(sigs):
         bal["tok"] = 0
-        return [{"slot": 60, "err": None}] + [None] * (len(sigs) - 1)
+        return [{"slot": 130, "err": None}] + [None] * (len(sigs) - 1)
     p._statuses = statuses
     p.crew_hold_s = 0.0
     p.sleep = lambda s: None
     p._crew_tx_delta = lambda sig, wait_s=None: -500_000 if sig == lands[0] else -502_000_000
     p._rent_of = lambda acct: 2_039_280
-    _crew_bundle(p, curve, mint, info["acc"]["pool"])
-    for _ in range(300):
-        if _rows(tmp_path, "garm_trade"):
-            break
-        time.sleep(0.01)
-    t = _rows(tmp_path, "garm_trade")[-1]
-    assert len(lands) == 2 and lands[0] != lands[1], t.get("error")
-    assert t["refires"][0]["sig"] == lands[0] and t["landed_sig"] == lands[1] and t["tokens"] == 5_000_000
-    assert t["variants"][1]["refire"] == 1
-    assert any(x["what"].startswith("buy (3012") and x["lam"] == -500_000 for x in t["crew_ledger"])
+
+    def wait_rows(n):
+        for _ in range(300):
+            if len(_rows(tmp_path, "garm_trade")) >= n:
+                return _rows(tmp_path, "garm_trade")
+            time.sleep(0.01)
+        return _rows(tmp_path, "garm_trade")
+    _crew_bundle(p, curve, mint, info["acc"]["pool"], slot=50)
+    t1 = wait_rows(1)[-1]
+    assert t1["tokens"] == 0 and t1["rearm"] == 1 and curve not in p.crew_done and p.crew_trades == 0, t1
+    _crew_bundle(p, curve, mint, info["acc"]["pool"], slot=120)          # the real migration, later
+    rows = wait_rows(2)
+    t2 = rows[-1]
+    assert len(lands) == 2 and t2["tokens"] == 5_000_000 and t2["slot"] == 120 and t2["after_rearm"] == 1, \
+        [(r.get("slot"), r.get("skip")) for r in _rows(tmp_path, "garm_crew")]
+    assert curve in p.crew_done and p.crew_trades == 1
+    # cap: a curve re-arms at most GRAD_CREW_REARM times; a non-3012 error never re-arms
+    rec = {"curve": "X", "mint": "M"}
+    p.crew_rearm = 1
+    assert p._crew_rearm(rec, {"err": {"InstructionError": [6, {"Custom": 3012}]}}) and rec["rearm"] == 1
+    assert not p._crew_rearm(rec, {"err": {"InstructionError": [6, {"Custom": 3012}]}}) and "limit" in rec["rearm"]
+    assert not p._crew_rearm({"curve": "Y"}, {"err": {"InstructionError": [6, {"Custom": 6040}]}})
+    p.crew_rearm = 0
+    assert not p._crew_rearm({"curve": "Z"}, {"err": {"InstructionError": [6, {"Custom": 3012}]}})
