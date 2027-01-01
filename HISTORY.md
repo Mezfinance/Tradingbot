@@ -7,6 +7,10 @@ Full dated status history of this repo, moved verbatim out of CLAUDE.md on 2026-
 
 
 
+## 2027-01-01 ~01:05 UTC: TP x SL together on every landed live ride trade (ridetpsl.py)
+
+After two SL 25 losses in a row under TP 30 (2JLPCdCA peak +13.2% at 17.5 s, -0.44 SOL; Gjg4Qcf4 peak +4.4% at 1.4 s, -0.53 SOL) Jerome asked which SL would have hit before the peak and said he wants a tighter SL. `deploy/box-patches/ridetpsl.py` (md5 f1ce3451, read-only, no RPC) replays TP 3/5/8/10/13/15/20/25/30/40/50/none x SL 5/8/10/12/15/20/25/30 on garm_trade tp.path: stop from +2 s, TP any time, no trail or hold limit, fill = price at the median decision -> landing lag of our own sells (next read and 2 reads later beside it), a trigger on our real exit read = the booked net. Trades whose log ended before either level are counted apart and added in a second count at what they really made. Synthetic runs showed why finished trades alone can't rank wide stops (live stopped at 25, so SL 30 'finishes' only its winners): rules under 85% finished are marked * and ranked only with the rest as booked. Luck check = riderules.luck over the whole grid, all sizes and >= 0.5 SOL. Tests tests/test_ridetpsl.py. Not run on real rows yet; no setting or restart.
+
 ## 2026-12-31 ~23:55 UTC: grad sniper loading-skip fix (grad_arm 66b21851, grad_rts 79c3f3eb)
 
 Jerome's gradloadmiss read (12-30 07:45 -> 12-31 23:37 UTC, 255 ride curves): CAPPED 168, OVER CUT 36, OTHER 5, LOADING MISS 46, 16 that waited on loading then got a verdict (12 over the rts cut, 4 capped). Of the 46 misses: 31 'rts unknown (history tail, chunks N/N)' = history fully loaded, the tail had not caught up (unread 7-19 SOL, mostly 14-19); 5 'history new 0/0' + 5 'history hist 0/N' = curve entered the 20.7 SOL WS window 0.4-4.5 s before the cap (jump-ins, not fixed); F7ZMmoVd 'balances stale 1845s' (300 balance reads used up over 4.6 h). Most completed 0.1-1.5 s after the first trigger, so a retry on the next push was too late. By rts_stale, 19 of 46 were <= 0.35.
