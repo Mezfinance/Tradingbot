@@ -8,6 +8,14 @@ Full dated status history of this repo, moved verbatim out of CLAUDE.md on 2026-
 
 
 
+
+## 2027-01-01 ~02:30 UTC: bundle rule replay (crewrule.py) + crewreplay winner check fix
+
+- crewfail read (Jerome 01:52 UTC): all 8 3012 no-bags fired on a migrate attempt while the curve still had 7.7-13.7 SOL left and the slot's buys did not cover it (bots 6p7xenM7 / GG5ATPW7 send MigrateV2 early and repeatedly). In 6 of 8, later shred migs arrived (every ~6 slots) and 'decisions after ours' was 0: crew_done blocked the real migration. The last forwarded attempt sat 1-5 slots before the real creation: grad_watch forwards only the first attempt of each 5-slot window, so the one that worked is usually hidden. e7b71f7b (3 re-arms on 3012) would use its tries on failed attempts: catches ~0-1 of 6.
+- Proposed rule (not built): watched curve + SOL left known + not covered -> no fire, coin not marked done; grad_watch forwards every attempt for watched curves; fire on the first attempt at/after the completing buy is visible (top-level pump buy: same slot; router: + WS push lag); unwatched curves fire at once as now (all 6 bags were unwatched); 3012 re-arm stays as backup.
+- `deploy/box-patches/crewrule.py` (md5 6f87f842): offline replay of OLD vs NEW on every live bundle buy since --since (default 12-26): attempts from grad-events.jsonl (first + listed repeats) and garm_shred_mig, creation from verify tx_slot (else pool's first tx with --rpc), completing tx via getTransactionsForAddress on the curve (curve token balance -> 0; `--rpc --go`, paid, ~10 credits per 100 curve txs). Caveat: an attempt that fell outside every logged window isn't in the data, so NEW can read 'miss' where the live rule would have caught it.
+- crewreplay md5 c2362e3e: the winners' first saved state is the pool creation one slot after the shred mig we fired on (gap 1), and our buy landed inside that slot. Check trades now price at our own buy found in the saved history (token delta within 0.5% of our tokens in the landing slot); later states already include it. Also prints the same pool at the rule entry (what candidates get) and the real migration slot. No refetch needed.
+
 ## 2027-01-01 ~02:05 UTC: bundle trader no-bag CAUSE, re-arm fix, crewreplay correction
 
 - Jerome's box reads: 9 bundle buys failed 3012; 8 name account `pool` (the 12-20 one names user_base_token_account = old ride bug). CreatePool (the pool's creating tx) came AFTER our buy in 7 of 8: 8gWhbuhV +482 slots, FZMjN2Ut +35, H5Dk3ZPk +39, 5gS9RpDk +20, 57d6GPnF +23, 5y1wtFw6 +61, 82gkftnA +12; 5Pu8J3Cw no CreatePool in its first 25 OK txs (older pool / odd flow).

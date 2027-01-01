@@ -257,21 +257,38 @@ def replay(j, rec, a):
     # attempt first, live needs a wait for the pool to get this trade)
     mig = first[1]
     boost = POOL_OPEN_SOL - first[2] if 0 <= POOL_OPEN_SOL - first[2] <= 40 else a.boost
-    cut = mig + a.lag - (1 if a.entry_pos == "front" else 0)
-    pre = [s for s in st if s[1] <= cut]
-    if not pre:
-        return None, "no state at entry"
-    e = pre[-1]
     f = a.fee_bps / 1e4
-    x = a.size * (1 - f)
-    tok = e[3] * x / (e[2] + boost + x)
-    if j.get("min_out") and tok * 10 ** a.decimals < float(j["min_out"]):
-        return {"nobag": True, "pct": -a.nobag_fee / a.size * 100, "net": -a.nobag_fee, "tok": tok, "boost": boost,
-                "entry_slot": e[1], "gap": mig - dec}, None
-    # our buy moves the pool: later states carry the market's flow on top of the reserves after our buy
-    dq, db = a.size * (1 - f), tok
+    own = None
+    if j.get("live") and j.get("tokens_live") and j.get("landed_slot"):
+        # 01-01: a live check trade's own buy IS in the saved states (the pool's history): find it by its token
+        # delta in the landing slot and price at that exact position; later states already hold our buy
+        want = float(j["tokens_live"]) / 10 ** a.decimals
+        for i in range(1, len(st)):
+            if st[i][1] == int(j["landed_slot"]) and abs((st[i - 1][3] - st[i][3]) - want) <= 0.005 * want:
+                own = i
+                break
+    if own is not None:
+        e = st[own - 1]
+        tok = float(j["tokens_live"]) / 10 ** a.decimals
+        dq = db = 0.0
+        post = st[own:]
+        entry_how = "our own buy found in the pool's history (slot %s, %d txs into the pool's life)" % (st[own][1], own)
+    else:
+        cut = mig + a.lag - (1 if a.entry_pos == "front" else 0)
+        pre = [s for s in st if s[1] <= cut]
+        if not pre:
+            return None, "no state at entry"
+        e = pre[-1]
+        x = a.size * (1 - f)
+        tok = e[3] * x / (e[2] + boost + x)
+        if j.get("min_out") and tok * 10 ** a.decimals < float(j["min_out"]):
+            return {"nobag": True, "pct": -a.nobag_fee / a.size * 100, "net": -a.nobag_fee, "tok": tok,
+                    "boost": boost, "entry_slot": e[1], "gap": mig - dec, "mig": mig}, None
+        # our buy moves the pool: later states carry the market's flow on top of the reserves after our buy
+        dq, db = a.size * (1 - f), tok
+        post = [s for s in st if s[1] > e[1]]
+        entry_how = "rule entry (end of slot %s)" % e[1] if j.get("live") else None
     val = lambda s: (s[2] + dq + boost) * tok * (1 - f) / (max(s[3] - db, 1e-9) + tok * (1 - f))
-    post = [s for s in st if s[1] > e[1]]
     bt0 = e[0] or (post[0][0] if post else None)
     path = [(0.0, e[1], val(e))] + [((s[0] or bt0) - bt0, s[1], val(s)) for s in post]
     cover = path[-1][0]
@@ -309,7 +326,8 @@ def replay(j, rec, a):
     net = v_fill - S - a.fixed
     return {"nobag": False, "pct": net / S * 100, "net": net, "pct_trip": (v_trip - S - a.fixed) / S * 100,
             "exit": kind, "t_exit": t_exit, "best_pct": (best - S) / S * 100, "tok": tok, "boost": boost,
-            "entry_slot": e[1], "cover": cover, "armed": armed, "gap": mig - dec, "trip_slot": trip_slot}, None
+            "entry_slot": e[1], "cover": cover, "armed": armed, "gap": mig - dec, "trip_slot": trip_slot, "mig": mig,
+            "entry_how": entry_how}, None
 
 
 def stats(lab, rs, a):
@@ -350,11 +368,17 @@ def cmd_report(a):
         live_pct = (j["net_live"] or 0) / a.size * 100
         tl = (j["tokens_live"] or 0) / 10 ** a.decimals
         print("   %s live %+.1f%% (%+.4f SOL, landed slot %s = shred mig+%s, real mig gap %s)  replay %+.1f%% (%+.4f SOL) exit %s at %.0f s, "
-              "best %+.0f%% | tokens replay %.0f vs live %.0f (%+.1f%%), entry state slot %s, boost %.2f" % (
+              "best %+.0f%% | tokens replay %.0f vs live %.0f (%+.1f%%), entry state slot %s, boost %.2f | real migration (pool's first state) slot %s | %s" % (
                   (j["mint"] or "")[:8], live_pct, j["net_live"] or 0, j["landed_slot"],
                   (j["landed_slot"] or 0) - (j["mig_slot"] or 0), res.get("gap"), res["pct"], res["net"], res.get("exit"),
                   res.get("t_exit") or 0, res.get("best_pct") or 0, res["tok"], tl,
-                  100 * (res["tok"] / tl - 1) if tl else 0, res["entry_slot"], res["boost"]))
+                  100 * (res["tok"] / tl - 1) if tl else 0, res["entry_slot"], res["boost"], res.get("mig"),
+                  res.get("entry_how")))
+        r2, w2 = replay(dict(j, live=False), rec, a)
+        print("      same pool at the RULE entry (what the candidates get): %s" % (
+            ("%+.1f%% (%+.4f SOL) exit %s at %.0f s, tokens %.0f, entry state slot %s" % (
+                r2["pct"], r2["net"], r2.get("exit"), r2.get("t_exit") or 0, r2["tok"], r2["entry_slot"]))
+            if r2 else w2))
 
     rows, miss = [], []
     for r in cands:
