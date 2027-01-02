@@ -9,6 +9,10 @@ Full dated status history of this repo, moved verbatim out of CLAUDE.md on 2026-
 
 
 
+## 2027-01-02 ~02:50 UTC: grad dashboard no-bag reasons
+
+Jerome: bundle trader no-bag zhzfrVWy (01-02 00:56:33 UTC) showed '[object Object]' in Notes; 'the dashboard should explain the no bag result, whether it's a slippage rejection etc.'. Cause: landed_err is the chain error object, printed with String(). Box check by Jerome: landed_err {'InstructionError': [6, {'Custom': 3012}]}, pool CV9eVPqV does not exist (6 txs, 0 ok), fired on the shred migration at slot 488800846, landed +1 = failed migration attempt. boxgrad md5 22d5ac7d `err_parts` / `nobag_why` -> trade view field `why` (pump curve codes for ride buys, pump_amm codes for bundle trader buys, Anchor 3012 / 3007, never landed, landed with 0 tokens, else error code + instruction). Dashboard: bundle trader Notes column and ride Exit column show it. CREW_TRADE_KEYS adds min_out_vs_exp. Stored trades.jsonl rows are whole, so old no-bags read the same. Supermeme deploy only.
+
 ## 2027-01-01 ~23:00 UTC: bundle trader up to 2 open bags (grad_arm md5 e0da8035)
 
 Jerome 22:39-22:40 UTC: 'turn on 5x TP right now', 'change it to 60 minute hold with 5x tp and max 2 open trades'.

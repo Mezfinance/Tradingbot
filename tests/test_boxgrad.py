@@ -477,3 +477,17 @@ def test_ride_misses_reasons_over_every_completed_curve(tmp_path, monkeypatch):
     assert 'id="bg-miss"' in dash.PAGE and 'id="bg-missrows"' in dash.PAGE
     with open(os.path.join(d, "migs.jsonl")) as fh:
         assert "follow" not in fh.read()
+
+
+def test_nobag_why_plain_words_for_stored_error_objects():
+    from tradingbot import boxgrad as b
+    r = {"crew": True, "tokens": 0, "landed_slot": "488800847",
+         "landed_err": {"InstructionError": [6, {"Custom": 3012}]}}
+    assert b.nobag_why(r).startswith("no pool:") and "3012" in b.nobag_why(r)
+    r2 = {"crew": True, "tokens": 0, "landed_slot": 5, "landed_err": "{'InstructionError': [4, {'Custom': 6040}]}"}
+    assert b.nobag_why(r2).startswith("price guard")
+    r3 = {"tokens": 0, "landed_slot": 5, "landed_err": {"InstructionError": [3, {"Custom": 6005}]}}
+    assert "already complete" in b.nobag_why(r3)
+    assert b.nobag_why({"tokens": 0, "landed": None}).startswith("buy never landed")
+    assert b.nobag_why({"tokens": 10}) is None
+    assert b._trade_view(r, None, None)["why"].startswith("no pool:")

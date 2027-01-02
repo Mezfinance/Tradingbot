@@ -516,6 +516,75 @@ def _ts(r: dict) -> float | None:
     return float(t) if isinstance(t, (int, float)) and t > 1e9 else r.get("_rx")
 
 
+# 01-02 (Jerome on zhzfrVWy: the Notes column printed "[object Object]" for a no-bag; "the dashboard should explain
+# the no bag result, whether it's a slippage rejection etc."): landed_err is the chain's error object
+# {'InstructionError': [ix, {'Custom': code}]}; turned into plain words here, so stored rows are covered too.
+# Ride buys are pump curve buys (pump program codes), bundle trader buys are pumpswap pool buys (pump_amm codes).
+_PUMP_CODES = {6002: "curve needed more SOL than our max (price moved up before we landed)",
+               6003: "curve paid less SOL than our minimum",
+               6005: "curve already complete: someone else completed it first",
+               6006: "curve not complete yet"}
+_AMM_CODES = {6040: "price guard: buys landed ahead of ours and the price got worse than our minimum tokens",
+              6013: "wrong protocol fee recipient"}
+_ANCHOR_CODES = {3012: "no pool: the pool account didn't exist when our buy landed, so the migration we fired on "
+                       "failed or hadn't landed yet",
+                 3007: "account owned by the wrong program", 3001: "account discriminator mismatch",
+                 2006: "seeds constraint (wrong account)"}
+
+
+def err_parts(err) -> tuple[int | None, int | None, str]:
+    """Chain error (dict, or its str() from older rows) -> (instruction index, custom code, raw text)."""
+    if not err:
+        return None, None, ""
+    raw = err if isinstance(err, str) else str(err)
+    if isinstance(err, dict):
+        ie = err.get("InstructionError")
+        if isinstance(ie, (list, tuple)) and len(ie) == 2:
+            c = ie[1].get("Custom") if isinstance(ie[1], dict) else None
+            return ie[0], c if isinstance(c, int) else None, raw
+        return None, None, raw
+    m = re.search(r"InstructionError['\"]?:\s*\[(\d+),\s*\{['\"]Custom['\"]:\s*(\d+)", raw)
+    if m:
+        return int(m.group(1)), int(m.group(2)), raw
+    return None, None, raw
+
+
+def nobag_why(r: dict) -> str | None:
+    """Plain-words reason a trade ended with no bag (None when it has one)."""
+    tokens = r.get("tokens")
+    bag = bool(tokens) if "tokens" in r else bool(r.get("landed_sig"))
+    if bag:
+        return None
+    crew = bool(r.get("crew"))
+    err = r.get("landed_err")
+    if err:
+        ix, code, raw = err_parts(err)
+        if code is None:
+            if "InsufficientFunds" in raw:
+                return "wallet too short of SOL for the buy"
+            return "buy landed with an error: %s" % raw[:80]
+        txt = _ANCHOR_CODES.get(code) or (_AMM_CODES if crew else _PUMP_CODES).get(code)
+        if code == 1:
+            txt = "insufficient funds (wallet or token account)"
+        extra = []
+        if code == 6040:
+            if r.get("pool_in_sol") is not None:
+                extra.append("%.2f SOL bought into the pool before our read" % r["pool_in_sol"])
+            if r.get("min_out_vs_exp") is not None:
+                extra.append("our minimum was %.0f%% of the expected tokens" % (100 * r["min_out_vs_exp"]))
+        if code == 6005 and r.get("landed_slot") and r.get("slot"):
+            try:
+                extra.append("we landed %d slots after firing" % (int(r["landed_slot"]) - int(r["slot"])))
+            except (TypeError, ValueError):
+                pass
+        head = txt or "program error"
+        return "%s (%s%s)%s" % (head, "error %d" % code, "" if ix is None else ", instruction %d" % ix,
+                                ("; " + "; ".join(extra)) if extra else "")
+    if r.get("landed", 1) is None or not r.get("landed_slot"):
+        return "buy never landed (no route confirmed it before the wait ran out)"
+    return "buy landed with no error but no tokens were read in the wallet"
+
+
 def _trade_view(r: dict, after: dict | None, hold: dict | None, marks: dict | None = None) -> dict:
     sell = r.get("sell") or {}
     mig = r.get("mig_seen") or {}
@@ -544,7 +613,8 @@ def _trade_view(r: dict, after: dict | None, hold: dict | None, marks: dict | No
          "sold_by": sell.get("sold_by"), "sell_slot": sell.get("sell_slot"), "sell_sig": sell.get("sell_sig"),
          "bag_left": r.get("bag_left"), "error": r.get("error"), "net_sol": net,
          "net_pct": round(100 * net / base, 2) if net is not None and base else None,
-         "crank_won": (r.get("crank") or {}).get("won"), "wallet_note": wallet_note, "crew": bool(r.get("crew"))}
+         "crank_won": (r.get("crank") or {}).get("won"), "wallet_note": wallet_note, "crew": bool(r.get("crew")),
+         "why": nobag_why(r)}
     if r.get("crew"):
         v.update({k: r.get(k) for k in CREW_TRADE_KEYS})
         v["ledger_unread"] = r.get("crew_ledger_unread") or []
@@ -667,7 +737,8 @@ def hold_total(bag: list, holds=HOLD_TOTAL_S, common=(60, 120, 300)) -> dict:
 
 
 CREW_TRADE_KEYS = ("slot", "landed_slot", "land_slots_after_mig", "pool_read_lag", "pool_in_sol", "rts", "top10",
-                   "buys_in_slot", "buy_sol_in_slot", "mig_payer", "crew_sol", "crew_net_sol", "landed_err")
+                   "buys_in_slot", "buy_sol_in_slot", "mig_payer", "crew_sol", "crew_net_sol", "landed_err",
+                   "min_out_vs_exp")
 CREW_DEC_KEYS = ("t", "curve", "mint", "pool", "slot", "skip", "armed", "error", "buys_in_slot", "buy_sol_in_slot",
                  "mig_payer", "mig_payer_bought", "watched", "rts", "top10", "rts_state", "pool_in_sol",
                  "pool_read_lag", "pool_match", "wallet_sol", "crew_sol", "need_sol", "fee_sol")
