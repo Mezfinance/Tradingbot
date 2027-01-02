@@ -10,6 +10,17 @@ Full dated status history of this repo, moved verbatim out of CLAUDE.md on 2026-
 
 
 
+
+## 2027-01-02 ~04:45 UTC: bundle trader coin flip on borderline coins (grad_arm md5 c9d4db42)
+
+Jerome: "On the ones that are borderline ... if the coin is within 10% of our filters, flip a coin to decide if we go." Answers he gave (coordinator questions): 1. flip on every new genuine attempt on the same coin; 2. 10% of each limit (rts up to 0.385, top10 up to 0.33, top1 up to 0.11); 3. borderline on several filters still flips as long as none is past borderline; 4. a 'no' on an attempt that turns out failed, real migration later: "absolutely, go again".
+
+- `_crew_gates`: gates evaluated in order; unknown value = skip as before; every miss within GRAD_CREW_FLIP_PCT % of its cut -> `rng.random() < GRAD_CREW_FLIP_ODDS` (0.5), fresh on every decision. Off (0) = identical reasons as e0da8035. Rows: `flip` {yes, band [[name, value, cut]], odds, margin_pct, n_on_coin}; skip "borderline (rts 0.384 > GRAD_CREW_MAX_RTS 0.350, within 10%), coin flip said no". A yes goes on to every other check (pool, caps, max open, loss stop) unchanged.
+- After a 'no': `_crew_flip_recheck` (thread, CREW_FLIP_CHECK_S 2 s): getSignaturesForAddress(pool, 1000). No ok tx = attempt failed -> crew_done freed (next attempt decides + flips again). Pool created in a later slot = freed and the attempt of the creation slot (or newest later one) seen meanwhile is queued back. Created on the skipped slot, or 1000+ txs = final. Row garm_crew_flip_check. Cap GRAD_CREW_FLIP_REARM 3 per coin: my default, not Jerome's (asked).
+- Limitation: 1 getSignaturesForAddress per 'no' (~10 credits?). Not tested live.
+- `deploy/box-patches/crewflip.py` (md5 cb229580, read-only, no RPC): past bundled matches split inside / borderline / past / unknown, borderline list with mint + pool.
+- Tests: test_crew_coin_flip_borderline / _rows / _no_then_real_migration; 136 passed (grad_arm, grad_blocks, crewtp, crewbest).
+
 ## 2027-01-02 ~03:20 UTC: grad dashboard, every bundle attempt per coin
 
 Jerome (8PWxjHVD): the trader waited at slot 488806129 (curve 7.82 SOL from complete), bought at 488806131 on a migrate attempt that failed (3012, pool not created, re-armed 1/3), and the real migration at 488806239 (+108 slots) was skipped on rts 0.384 > GRAD_CREW_MAX_RTS 0.35. The dashboard only showed the no-bag row. His ask: "just need the info on the trader for all the attempts, not just the first one".

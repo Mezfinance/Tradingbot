@@ -65,6 +65,7 @@ import json
 from collections import Counter
 import os
 import queue
+import random
 import socket
 import statistics
 import sys
@@ -217,6 +218,7 @@ CREW_LATE_WATCH_S = 90.0       # 12-23 crew buy never seen landing: watch its st
 CREW_HOLD_AGE_S = 45.0        # 12-26 crew top10 / top1 from balances: newest read taken BEFORE the migration, at most this old
 HOLDERS_MAX_AGE_FAR_S = 120.0  # 12-26 ~06:20 balance reads up to this old are used with tokens bought since added
 CREW_POLL_S = 0.5             # 12-26 crew SL / trail poll (the ride keeps GRAD_RIDE_TP_POLL_S: both share GRAD_RPC_RPS)
+CREW_FLIP_CHECK_S = 2.0       # 01-02 coin flip 'no': read the pool this long after that attempt (did it migrate?)
 CREW_POOL_AGE_WAIT_S = 0.08    # 12-23 shred-fire crew: wait at most this long (after signing) for the pool-age read
 RIDE_BUY_RESEND_S = 3.0        # ride curve buy resent to staked + Sender every 50 ms until it lands or this long
 # 12-21 Jerome (crewlat1: we sign ~2 ms after the migration shred but land ~145-545 ms later; bots ~90 ms ahead):
@@ -1093,6 +1095,17 @@ class Arm(gp.GradProbe):
         self.crew_hold_s, self.crew_sl_pct, self.crew_trail_pct, self.crew_tp_pct = 300.0, 0.0, 0.0, 0.0
         self.crew_sl_delay_s = 2.0
         self.crew_max_top1 = 0.0          # GRAD_CREW_MAX_TOP1 (12-26): 0 = off; 0.10 = skip when the top wallet holds > 10%
+        # 01-02 Jerome ('if the coin is within 10% of our filters, flip a coin to decide if we go'): GRAD_CREW_FLIP_PCT
+        # = margin in % of each cut (0 = off), GRAD_CREW_FLIP_ODDS = chance of yes (0.5); a flip on every decision
+        self.crew_flip_pct, self.crew_flip_odds = 0.0, 0.5
+        self.crew_flips: dict = {}
+        self.rng = random.Random()
+        # 01-02 Jerome ('absolutely, go again'): a flip 'no' on an attempt that did not create the pool frees the coin,
+        # so the real migration is checked again and flipped again (GRAD_CREW_FLIP_REARM per coin, 0 = off)
+        self.crew_flip_pend: dict = {}
+        self.crew_flip_rearms: dict = {}
+        self.crew_flip_rearm = 3
+        self.crew_flip_check_s = CREW_FLIP_CHECK_S
         self.crew_hold_age_s = CREW_HOLD_AGE_S   # GRAD_CREW_HOLD_AGE_S
         self.crew_hist_fallback = False   # GRAD_CREW_HIST_FALLBACK: no balance read before the migration -> history figures
         self.crew_poll_s = CREW_POLL_S    # GRAD_CREW_POLL_S
@@ -3294,6 +3307,10 @@ class Arm(gp.GradProbe):
             # 01-01: a later migration message for a curve already decided (log only, so a blocked real migration
             # shows in the rows; repeats inside grad_watch's window are only counted)
             self.sn["crew_mig_repeat"] = self.sn.get("crew_mig_repeat", 0) + 1
+            pend = self.crew_flip_pend.get(curve)
+            if pend is not None:          # 01-02: kept while a flip 'no' is checked (the real one may be among them)
+                pend["later"].append(dict(m))
+                del pend["later"][:-50]
             if m.get("r"):
                 return
             self.write({"kind": "garm_crew_repeat", "curve": curve, "mint": m.get("mint"), "pool": m.get("pool"),
@@ -3343,6 +3360,9 @@ class Arm(gp.GradProbe):
             rec["skip"] = why
             self.sn["crew_gate_skip"] = self.sn.get("crew_gate_skip", 0) + 1
             self.write(rec)
+            if (rec.get("flip") or {}).get("yes") is False and self.crew_flip_rearm > 0 and m.get("pool"):
+                self.crew_flip_pend[curve] = {"slot": slot, "later": [], "t": t}
+                threading.Thread(target=self._crew_flip_recheck, args=(curve, dict(m)), daemon=True).start()
             return
         info = self.curves.get(curve)
         if info is None or "st" not in info:
@@ -3553,6 +3573,49 @@ class Arm(gp.GradProbe):
             rec.get("fill_vs_lag0_pct")))
 
     @rpc_lo
+    def _crew_flip_recheck(self, curve, m):
+        """01-02 (Jerome: after a flip 'no', if that migration failed and the real one comes later, 'absolutely, go
+        again'): CREW_FLIP_CHECK_S after the attempt, read the pool's transactions. No successful tx = that attempt
+        failed -> free the coin (the next attempt decides again, with a new flip if still borderline). Pool created in
+        a LATER slot than the skipped attempt = the real migration already came while the coin was held -> free it
+        and hand the newest attempt seen at or after that slot back to the main loop. Created in the skipped
+        attempt's slot = that was the migration: final."""
+        slot, pool = m.get("s"), m.get("pool")
+        row = {"kind": "garm_crew_flip_check", "curve": curve, "mint": m.get("mint"), "pool": pool, "slot": slot}
+        try:
+            self.sleep(self.crew_flip_check_s)
+            sigs = self.rpc("getSignaturesForAddress", [pool, {"limit": 1000, "commitment": "confirmed"}]) or []
+            ok = [x.get("slot") for x in sigs if not x.get("err") and x.get("slot") is not None]
+            created = min(ok) if ok else None
+            row.update({"pool_txs": len(sigs), "pool_created_slot": created, "page_full": len(sigs) >= 1000})
+            if created is not None and (len(sigs) >= 1000 or not isinstance(slot, int) or created <= slot):
+                row["result"] = "migrated on the skipped attempt: final" if len(sigs) < 1000 else \
+                    "pool busy (1000+ txs): final"
+                return
+            n = self.crew_flip_rearms.get(curve, 0)
+            if n >= self.crew_flip_rearm:
+                row["result"] = "flip re-arm limit %d reached" % self.crew_flip_rearm
+                return
+            self.crew_flip_rearms[curve] = n + 1
+            pend = self.crew_flip_pend.get(curve) or {"later": []}
+            self.crew_done.discard(curve)
+            later = [x for x in pend["later"] if isinstance(x.get("s"), int) and isinstance(slot, int) and x["s"] > slot
+                     and (created is None or x["s"] >= created)]
+            k = "%d/%d" % (n + 1, self.crew_flip_rearm)
+            row["result"] = ("no pool yet: that attempt failed, coin freed (%s)" % k) if created is None else \
+                ("pool created later (slot %s): coin freed (%s), real attempt re-checked" % (created, k))
+            self.log("[garm] CREW %s flip 'no' on slot %s: %s" % ((m.get("mint") or "")[:8], slot, row["result"]))
+            if created is not None and later:
+                nxt = max(later, key=lambda x: x["s"]) if not [x for x in later if x["s"] == created] else \
+                    [x for x in later if x["s"] == created][0]
+                row["refire_slot"] = nxt["s"]
+                self.q.put((self.clock(), {"shred": dict(nxt, r=0)}))
+        except Exception as e:  # noqa: BLE001
+            row["error"] = repr(e)[:200]
+        finally:
+            self.crew_flip_pend.pop(curve, None)
+            self.write(row)
+
     def _crew_pool_age(self, pool, mig_slot, out):
         """12-23: the pool account at processed: present at a node slot BEFORE the migration slot = an older pool
         (older True). Absent, or present at >= the migration slot (created now, or unknown) = fire."""
@@ -3588,23 +3651,41 @@ class Arm(gp.GradProbe):
         rec["crew_top1_cut"] = cut1 or None
         if getattr(self, "holders", None) is not None and getattr(self, "holders_mode", "off") == "bal":
             Arm._crew_balances(self, curve, rec, t_mig)
+        gates = []
         if self.crew_max_rts > 0:
-            if rec.get("rts") is None:
-                return "rts unknown (history %s, chunks %s)" % (rec.get("rts_state"), rec.get("rts_chunks"))
-            if rec["rts"] > self.crew_max_rts:
-                return "rts %.3f > GRAD_CREW_MAX_RTS %.3f" % (rec["rts"], self.crew_max_rts)
+            gates.append(("rts", self.crew_max_rts, ">", "GRAD_CREW_MAX_RTS",
+                          "rts unknown (history %s, chunks %s)" % (rec.get("rts_state"), rec.get("rts_chunks"))))
         src = rec.get("top_src") or "history %s" % rec.get("rts_state")
         if self.crew_max_top10 > 0:
-            if rec.get("top10") is None:
-                return "top10 unknown (%s)" % src
-            if rec["top10"] >= self.crew_max_top10:
-                return "top10 %.3f >= GRAD_CREW_MAX_TOP10 %.3f" % (rec["top10"], self.crew_max_top10)
+            gates.append(("top10", self.crew_max_top10, ">=", "GRAD_CREW_MAX_TOP10", "top10 unknown (%s)" % src))
         if cut1 > 0:
-            if rec.get("top1") is None:
-                return "top1 unknown (%s)" % src
-            if rec["top1"] > cut1:
-                return "top1 %.3f > GRAD_CREW_MAX_TOP1 %.3f" % (rec["top1"], cut1)
-        return None
+            gates.append(("top1", cut1, ">", "GRAD_CREW_MAX_TOP1", "top1 unknown (%s)" % src))
+        misses = []
+        for name, cut, op, env, unknown in gates:
+            v = rec.get(name)
+            if v is None:
+                return misses[0][0] if misses else unknown
+            if (v > cut) if op == ">" else (v >= cut):
+                lim = cut * (1 + (getattr(self, "crew_flip_pct", 0) or 0) / 100.0)
+                misses.append(("%s %.3f %s %s %.3f" % (name, v, op, env, cut), name, v, cut, v <= lim + 1e-12))
+        if not misses:
+            return None
+        if not (getattr(self, "crew_flip_pct", 0) > 0) or not all(x[4] for x in misses):
+            return misses[0][0]
+        # 01-02 borderline coin (Jerome: every miss within 10% of its cut, several misses allowed as long as none is
+        # past its borderline range): a fresh flip on every decision, i.e. every new genuine attempt (a 3012 re-arm
+        # decides again and flips again)
+        band = [[x[1], round(x[2], 4), x[3]] for x in misses]
+        yes = self.rng.random() < self.crew_flip_odds
+        self.crew_flips[curve] = self.crew_flips.get(curve, 0) + 1
+        if len(self.crew_flips) > 20000:
+            self.crew_flips = {}
+        rec["flip"] = {"yes": yes, "band": band, "odds": self.crew_flip_odds, "margin_pct": self.crew_flip_pct,
+                       "n_on_coin": self.crew_flips[curve]}
+        self.sn["crew_flip_" + ("yes" if yes else "no")] = self.sn.get("crew_flip_" + ("yes" if yes else "no"), 0) + 1
+        if yes:
+            return None
+        return "borderline (%s, within %g%%), coin flip said no" % ("; ".join(x[0] for x in misses), self.crew_flip_pct)
 
     def _crew_balances(self, curve, rec, t_mig):
         """12-26 crew top10 / top1 from balances (GRAD_HOLDERS=bal): the newest balance read of this curve that
@@ -4670,6 +4751,9 @@ class Arm(gp.GradProbe):
         p.crew_tp_pct = _env("GRAD_CREW_TP_PCT", 0.0, float)
         p.crew_sl_delay_s = _env("GRAD_CREW_SL_DELAY_S", p.ride_sl_delay_s, float)
         p.crew_max_top1 = _env("GRAD_CREW_MAX_TOP1", 0.0, float)
+        p.crew_flip_pct = _env("GRAD_CREW_FLIP_PCT", 0.0, float)
+        p.crew_flip_odds = _env("GRAD_CREW_FLIP_ODDS", 0.5, float)
+        p.crew_flip_rearm = _env("GRAD_CREW_FLIP_REARM", 3, int)
         p.crew_hold_age_s = _env("GRAD_CREW_HOLD_AGE_S", CREW_HOLD_AGE_S, float)
         p.crew_hist_fallback = _env("GRAD_CREW_HIST_FALLBACK", 0, int) == 1
         p.crew_poll_s = _env("GRAD_CREW_POLL_S", CREW_POLL_S, float)
@@ -4820,6 +4904,14 @@ class Arm(gp.GradProbe):
                         p.crew_hold_age_s, "; else history" if p.crew_hist_fallback else "; else skip"))
                     if (p.holders is not None and p.holders_mode == "bal") else "HISTORY",
                     p.crew_poll_s, p.ride_tp_poll_s))
+            log("[garm] CREW COIN FLIP: %s" % (
+                ("coins whose every miss is within %g%% of its cut (rts / top1 up to cut x %.2f, top10 from cut to "
+                 "cut x %.2f) buy on a %.0f%% flip, a new flip on every decision incl. after a 3012 re-arm "
+                 "(GRAD_CREW_FLIP_PCT / GRAD_CREW_FLIP_ODDS); a 'no' on an attempt that made no pool frees the coin, up "
+                 "to %d per coin (GRAD_CREW_FLIP_REARM)" % (
+                     p.crew_flip_pct, 1 + p.crew_flip_pct / 100, 1 + p.crew_flip_pct / 100, 100 * p.crew_flip_odds,
+                     p.crew_flip_rearm))
+                if p.crew_flip_pct > 0 else "off (GRAD_CREW_FLIP_PCT=0)"))
             log("[garm] CREW tester: %s %.3f SOL on the pool after a migration (rule %s; gates rts <= %s, top10 < %s, "
                 "skip pool in >= %.1f SOL, read <= +%d slots%s), max %d trades / %.2f SOL loss, slip %d bps | exit: "
                 "hold %.0f s from landing, SL %s, trail %s, TP %s | paper on untraded matches %s | max %d tester bags open "

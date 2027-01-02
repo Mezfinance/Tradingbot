@@ -2874,3 +2874,137 @@ def test_crew_two_bags_at_once_each_own_ledger(tmp_path, monkeypatch):
     assert p.crew_trades == 2 and abs(p.crew_net_sol - 2 * (-0.502 + 0.6 + 0.00203928)) < 1e-9
     assert p._last_bal == 20 * 10 ** 9 + 2 * (-502_000_000 + 600_000_000 + 2_039_280)
     assert p.crew_busy.open == 0 and not p.crew_bags and p._crew_reserved == 0 and p._crew_pend_lam == 0
+
+
+def test_crew_coin_flip_borderline(tmp_path, monkeypatch):
+    """01-02 Jerome: 'if the coin is within 10% of our filters, flip a coin'; flip on every new genuine attempt;
+    10% of each limit; several borderline misses still flip, anything past borderline (or unknown) skips.
+    Off by default (reasons unchanged)."""
+    p, http, routes, mint, curve, info = _crew_setup(tmp_path, monkeypatch)
+    assert p.crew_flip_pct == 0.0 and p.crew_flip_odds == 0.5
+    hv = {"rts": 0.384, "top10": 0.137, "top1": 0.016, "rts_state": "ready", "rts_chunks": "3/3"}
+    p.rts = types.SimpleNamespace(watch=lambda c, r: None, value=lambda c: dict(hv))
+    p.holders = None
+    p.crew_max_rts, p.crew_max_top10, p.crew_max_top1 = 0.35, 0.30, 0.10
+    # off: exactly the old reasons
+    assert p._crew_gates("C1", {}) == "rts 0.384 > GRAD_CREW_MAX_RTS 0.350"
+    hv.update(rts=0.31, top10=0.31, top1=0.062)
+    assert p._crew_gates("C1", {}) == "top10 0.310 >= GRAD_CREW_MAX_TOP10 0.300"
+    hv.update(top10=0.2, top1=0.105)
+    assert p._crew_gates("C1", {}) == "top1 0.105 > GRAD_CREW_MAX_TOP1 0.100"
+    assert not p.crew_flips
+    p.crew_flip_pct = 10.0
+    draws = iter([0.2, 0.9, 0.7, 0.1])
+    p.rng = types.SimpleNamespace(random=lambda: next(draws))
+    # 85jVHF5L (rts 0.310 top10 0.310 top1 0.062): borderline on top10 -> flip yes (0.2)
+    hv.update(rts=0.31, top10=0.31, top1=0.062)
+    rec = {}
+    assert p._crew_gates("A", rec) is None and rec["flip"]["yes"] and rec["flip"]["band"] == [["top10", 0.31, 0.3]]
+    # the next attempt on the same coin flips again (0.9 -> no)
+    rec2 = {}
+    why = p._crew_gates("A", rec2)
+    assert why == "borderline (top10 0.310 >= GRAD_CREW_MAX_TOP10 0.300, within 10%), coin flip said no", why
+    assert rec2["flip"] == {"yes": False, "band": [["top10", 0.31, 0.3]], "odds": 0.5, "margin_pct": 10.0,
+                            "n_on_coin": 2}
+    # borderline on all three -> still a flip (0.7 -> no)
+    hv.update(rts=0.38, top10=0.32, top1=0.108)
+    assert p._crew_gates("D", {}).startswith("borderline (rts 0.380 > GRAD_CREW_MAX_RTS 0.350; top10 0.320 >= "
+                                             "GRAD_CREW_MAX_TOP10 0.300; top1 0.108 >")
+    # one miss past borderline -> plain skip, no draw
+    hv.update(rts=0.38, top10=0.34, top1=0.05)
+    assert p._crew_gates("E", {}) == "rts 0.380 > GRAD_CREW_MAX_RTS 0.350" and "E" not in p.crew_flips
+    hv.update(rts=0.39, top10=0.2)
+    assert p._crew_gates("E", {}) == "rts 0.390 > GRAD_CREW_MAX_RTS 0.350" and "E" not in p.crew_flips
+    hv.update(rts=0.2, top1=0.111)
+    assert p._crew_gates("E", {}) == "top1 0.111 > GRAD_CREW_MAX_TOP1 0.100"
+    # unknown stays a skip (before or after a borderline miss)
+    hv.update(rts=None, top10=0.2, top1=0.05)
+    assert p._crew_gates("F", {}).startswith("rts unknown")
+    hv.update(rts=0.36, top10=None)
+    assert p._crew_gates("F", {}) == "rts 0.360 > GRAD_CREW_MAX_RTS 0.350" and "F" not in p.crew_flips
+    # inside every cut: buys, no flip
+    hv.update(rts=0.2, top10=0.2, top1=0.05)
+    rec = {}
+    assert p._crew_gates("G", rec) is None and "flip" not in rec and "G" not in p.crew_flips
+    # edges: exactly cut x 1.1 is borderline (0.1 -> yes)
+    hv.update(rts=0.385)
+    assert p._crew_gates("H", {}) is None
+
+
+def test_crew_coin_flip_rows(tmp_path, monkeypatch):
+    """01-02: the flip reaches the decision row (band + result), a 'no' is a plain skip reason."""
+    p, http, routes, mint, curve, info = _crew_setup(tmp_path, monkeypatch)
+    hv = {"rts": 0.384, "top10": 0.137, "top1": 0.016, "rts_state": "ready", "rts_chunks": "3/3"}
+    p.rts = types.SimpleNamespace(watch=lambda c, r: None, value=lambda c: dict(hv))
+    p.holders = None
+    p.crew_max_rts, p.crew_max_top10, p.crew_max_top1 = 0.35, 0.30, 0.10
+    p.crew_flip_pct = 10.0
+    p.rng = types.SimpleNamespace(random=lambda: 0.9)
+    _crew_bundle(p, curve, mint, info["acc"]["pool"], slot=50)
+    dec = [x for x in _rows(tmp_path, "garm_crew") if x["curve"] == curve]
+    assert len(dec) == 1 and dec[0]["skip"].endswith("coin flip said no") and dec[0]["flip"]["yes"] is False, dec
+    # a yes goes on to the next checks (dry here)
+    p.crew_done.discard(curve)
+    p.rng = types.SimpleNamespace(random=lambda: 0.1)
+    _crew_bundle(p, curve, mint, info["acc"]["pool"], slot=80)
+    dec = [x for x in _rows(tmp_path, "garm_crew") if x["curve"] == curve]
+    assert dec[-1]["flip"]["yes"] and dec[-1]["skip"].startswith("dry") and dec[-1]["flip"]["n_on_coin"] == 2, dec[-1]
+
+
+def test_crew_coin_flip_no_then_real_migration(tmp_path, monkeypatch):
+    """01-02 Jerome ('absolutely, go again'): a flip 'no' on an attempt that made no pool frees the coin; the real
+    migration is checked again and flipped again. Pool created on the skipped attempt = final. A real attempt that
+    arrived while the 'no' was being checked is handed back."""
+    p, http, routes, mint, curve, info = _crew_setup(tmp_path, monkeypatch)
+    pool = info["acc"]["pool"]
+    hv = {"rts": 0.384, "top10": 0.137, "top1": 0.016, "rts_state": "ready", "rts_chunks": "3/3"}
+    p.rts = types.SimpleNamespace(watch=lambda c, r: None, value=lambda c: dict(hv))
+    p.holders = None
+    p.crew_max_rts, p.crew_max_top10, p.crew_max_top1 = 0.35, 0.30, 0.10
+    p.crew_flip_pct, p.crew_flip_check_s = 10.0, 0.0
+    sigs = {"v": []}
+    real_rpc = p.rpc
+    p.rpc = lambda method, params=None, *a, **k: sigs["v"] if method == "getSignaturesForAddress" else \
+        real_rpc(method, params, *a, **k)
+    draws = iter([0.9, 0.9, 0.1])
+    p.rng = types.SimpleNamespace(random=lambda: next(draws))
+
+    def wait_row(n):
+        for _ in range(300):
+            r = _rows(tmp_path, "garm_crew_flip_check")
+            if len(r) >= n:
+                return r
+            time.sleep(0.01)
+        return _rows(tmp_path, "garm_crew_flip_check")
+    # 1. no at slot 50, no pool -> freed
+    _crew_bundle(p, curve, mint, pool, slot=50)
+    fc = wait_row(1)
+    assert fc[-1]["result"].startswith("no pool yet") and curve not in p.crew_done, fc
+    # 2. next attempt (slot 90): still borderline -> new flip, 'no' again; pool created at 95 by a later attempt that
+    # arrives while the check runs -> handed back and flipped again (yes)
+    gate = threading.Event()
+    p.sleep = lambda sec: gate.wait(5)
+    _crew_bundle(p, curve, mint, pool, slot=90)
+    p.on_shred_msg(json.dumps({"k": "cb", "curve": curve, "kind": "tok", "a0": 10 ** 15, "a1": int(15e9), "s": 95,
+                               "n": 2, "user": "E1xCvr5j"}))
+    p.on_shred_msg(json.dumps({"k": "mig", "mint": mint, "pool": pool, "s": 95, "n": 3, "ms": 5.0, "p": "X", "r": 1}))
+    for t_q, ev in _drain(p):
+        p.handle(ev, t_q)
+    sigs["v"] = [{"slot": 95, "err": None}, {"slot": 96, "err": None}]
+    gate.set()
+    fc = wait_row(2)
+    assert fc[-1]["result"].startswith("pool created later (slot 95)") and fc[-1]["refire_slot"] == 95, fc[-1]
+    for t_q, ev in _drain(p):
+        p.handle(ev, t_q)
+    dec = [x for x in _rows(tmp_path, "garm_crew") if x["curve"] == curve]
+    assert [x["slot"] for x in dec] == [50, 90, 95] and dec[-1].get("flip", {}).get("yes") and dec[-1]["flip"]["n_on_coin"] == 3, \
+        [(x["slot"], x.get("skip")) for x in dec]
+    # 3. pool created ON the skipped attempt -> final
+    p2_curve = "ZZ"
+    p.crew_flip_check_s = 0.0
+    sigs["v"] = [{"slot": 200, "err": None}]
+    p.crew_done.add(p2_curve)
+    p.crew_flip_pend[p2_curve] = {"slot": 200, "later": [], "t": 0}
+    p._crew_flip_recheck(p2_curve, {"s": 200, "pool": "P", "mint": "M"})
+    assert _rows(tmp_path, "garm_crew_flip_check")[-1]["result"].startswith("migrated on the skipped attempt") \
+        and p2_curve in p.crew_done
