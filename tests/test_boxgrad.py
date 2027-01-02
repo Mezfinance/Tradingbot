@@ -491,3 +491,44 @@ def test_nobag_why_plain_words_for_stored_error_objects():
     assert b.nobag_why({"tokens": 0, "landed": None}).startswith("buy never landed")
     assert b.nobag_why({"tokens": 10}) is None
     assert b._trade_view(r, None, None)["why"].startswith("no pool:")
+
+
+def test_crew_coins_groups_every_attempt_per_coin(tmp_path):
+    # 01-02 8PWxjHVD: wait at 488806129, buy on the failed attempt at 488806131 (3012, re-armed 1), real migration
+    # at 488806239 skipped on rts; an old slim wait row from events.jsonl, and a not-bundled-only coin left out
+    d = str(tmp_path)
+    t0 = 1798852500.0
+    rows = [
+        {"kind": "garm_crew_wait", "curve": "CUR8P", "mint": "8PWxjHVDmint", "pool": "POOL8P", "slot": 488806129,
+         "t": t0, "ws_rem_sol": 7.8208},
+        {"kind": "garm_trade", "crew": True, "curve": "CUR8P", "mint": "8PWxjHVDmint", "pool": "POOL8P",
+         "slot": 488806131, "t": t0 + 1, "landed": 1, "landed_slot": 488806131, "crew_sol": 0.5,
+         "landed_err": {"InstructionError": [6, {"Custom": 3012}]}, "rts": 0.3429, "top10": 0.2809, "rearm": 1,
+         "waited": {"attempts": 2, "first_slot": 488806129, "slots": 2, "s": 0.28}, "true_net_sol": -0.0005},
+        {"kind": "garm_crew", "curve": "CUR8P", "mint": "8PWxjHVDmint", "pool": "POOL8P", "slot": 488806239,
+         "t": t0 + 45, "match": True, "skip": "rts 0.384 > GRAD_CREW_MAX_RTS 0.350", "rts": 0.384, "top10": 0.1368,
+         "top1": 0.0155, "after_rearm": 1},
+        {"kind": "garm_crew", "curve": "CURNB", "mint": "NBmint", "slot": 5, "t": t0,
+         "skip": "not bundled (no curve buy in the migration slot)"},
+    ]
+    boxgrad._append(d, "rows", "\n".join(json.dumps(r) for r in rows).encode(), "run1", t0 + 50)
+    # a pre-01-02 slim wait row (events.jsonl) for another coin
+    with open(os.path.join(d, "events.jsonl"), "a") as fh:
+        fh.write(json.dumps({"kind": "garm_crew_wait", "curve": "CUROLD", "mint": "OLDmint", "slot": 10,
+                             "t": t0 - 5000}) + "\n")
+    f = boxgrad.feed(d, now=t0 + 60)
+    coins = f["crew"]["coins"]
+    curves = [c["curve"] for c in coins]
+    assert "CURNB" not in curves and curves[0] == "CUR8P" and "CUROLD" in curves
+    c = coins[0]
+    assert [a["act"] for a in c["attempts"]] == ["wait", "buy", "skip"]
+    assert [a["slots_after_prev"] for a in c["attempts"]] == [None, 2, 108]
+    assert "7.82 SOL from complete" in c["attempts"][0]["res"]
+    assert c["attempts"][1]["res"].startswith("no bag: no pool") and "re-armed for the next migration (1)" \
+        in c["attempts"][1]["res"]
+    assert c["attempts"][1]["waited"].startswith("fired after 2 earlier attempts")
+    assert c["attempts"][2]["res"] == "skipped: rts 0.384 > GRAD_CREW_MAX_RTS 0.350"
+    assert c["attempts"][2]["rts"] == 0.384 and c["attempts"][2]["top1"] == 0.0155
+    assert c["final"] == "not bought: rts 0.384 > GRAD_CREW_MAX_RTS 0.350" and not c["bought"]
+    old = [x for x in coins if x["curve"] == "CUROLD"][0]
+    assert old["final"].startswith("never fired")

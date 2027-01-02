@@ -33,7 +33,7 @@ MAX_BODY = boxdip.MAX_BODY
 TRADE_KINDS = ("garm_trade", "garm_ride_after", "garm_ride_hold", "garm_ride_marks")
 # 12-21 bundle-migration tester (grad_arm GRAD_CREW*): decisions + paper rows kept whole in crew.jsonl (the slim
 # events file drops rts / top10 / pool reads); its trades are garm_trade rows with crew true, kept out of ride stats
-CREW_KINDS = ("garm_crew", "garm_crew_paper")
+CREW_KINDS = ("garm_crew", "garm_crew_paper", "garm_crew_wait", "garm_crew_repeat")   # 01-02: wait / repeat kept whole
 CREW_KEEP = 3_000_000
 CREW_DROP = ("buyers", "crew_ledger", "send_results", "variants", "tp", "sell", "close")
 CREW_OPEN_S = 1800      # a logged crew BUY with no TRADE line after it counts as open this long (no timestamps in the log)
@@ -738,7 +738,7 @@ def hold_total(bag: list, holds=HOLD_TOTAL_S, common=(60, 120, 300)) -> dict:
 
 CREW_TRADE_KEYS = ("slot", "landed_slot", "land_slots_after_mig", "pool_read_lag", "pool_in_sol", "rts", "top10",
                    "buys_in_slot", "buy_sol_in_slot", "mig_payer", "crew_sol", "crew_net_sol", "landed_err",
-                   "min_out_vs_exp")
+                   "min_out_vs_exp", "top1", "rearm", "waited", "after_rearm")
 CREW_DEC_KEYS = ("t", "curve", "mint", "pool", "slot", "skip", "armed", "error", "buys_in_slot", "buy_sol_in_slot",
                  "mig_payer", "mig_payer_bought", "watched", "rts", "top10", "rts_state", "pool_in_sol",
                  "pool_read_lag", "pool_match", "wallet_sol", "crew_sol", "need_sol", "fee_sol")
@@ -793,7 +793,119 @@ def crew_open_from_log(log: list[str]) -> list[dict]:
     return list(opened.values())
 
 
-def _crew_feed(d: str, trades: list[dict], log: list[str], status: dict, now: float, n_rows: int = 150) -> dict:
+# 01-02 (Jerome on 8PWxjHVD: bought on a failed migrate attempt (3012, re-armed), then the real migration 108 slots
+# later was skipped on rts 0.384 > 0.35; "just need the info on the trader for all the attempts, not just the first
+# one"): every bundle-trader row of a coin in slot order = one attempt line each, plus one plain result for the coin.
+#   garm_crew_wait    the curve wasn't complete yet: waiting for the migration after its completing buy
+#   garm_crew         a decision: skip (why) or error (the armed BUY itself is the garm_trade crew row)
+#   garm_trade crew   the buy: bag (net) or no bag (nobag_why), re-armed n/N after a 3012
+#   garm_crew_repeat  a later migration message for a coin already decided (ignored by the trader)
+# Wait / repeat rows went to the slim events file before 01-02 (kind, curve, mint, t, slot only).
+
+
+def _att_one(r: dict) -> dict:
+    k = r.get("kind")
+    a = {"ts": _ts(r), "slot": r.get("slot"), "rts": r.get("rts"), "top10": r.get("top10"), "top1": r.get("top1")}
+    if k == "garm_crew_wait":
+        if r.get("end") == "timeout":
+            a.update(act="wait", res="stopped waiting: no completing buy seen after %s attempts" % r.get("attempts"),
+                     slot=r.get("first_slot") or r.get("slot"))
+        elif r.get("error"):
+            a.update(act="error", res="wait check error: %s" % str(r["error"])[:100])
+        else:
+            rem = r.get("ws_rem_sol")
+            a.update(act="wait", res="migration attempt seen with the curve %s from complete: waiting for the one "
+                     "after the completing buy" % ("%.2f SOL" % rem if isinstance(rem, (int, float)) else "not yet"))
+        return a
+    if k == "garm_crew_repeat":
+        a.update(act="repeat", res="another migration seen after the coin was decided: ignored")
+        return a
+    if k == "garm_trade":
+        a.update(act="buy", net_sol=r.get("net_sol"), net_pct=r.get("net_pct"), bag=r.get("bag"), mint=r.get("mint"))
+        if r.get("bag"):
+            a["res"] = "bought %s SOL: %s, exit %s" % (
+                "%.3f" % r["cost_sol"] if r.get("cost_sol") else r.get("buy_sol"),
+                "net %+.4f SOL" % r["net_sol"] if r.get("net_sol") is not None else "net unread", r.get("exit") or "-")
+        else:
+            a["res"] = "no bag: %s" % (r.get("why") or "buy gave no tokens")
+        if isinstance(r.get("rearm"), int):
+            a["res"] += "; re-armed for the next migration (%d)" % r["rearm"]
+        elif r.get("rearm"):
+            a["res"] += "; not re-armed (%s)" % r["rearm"]
+    elif r.get("error"):
+        a.update(act="error", res="error: %s" % str(r["error"])[:100])
+    else:
+        a.update(act="skip", res="skipped: %s" % str(r.get("skip") or "no reason logged")[:140])
+    w = r.get("waited")
+    if isinstance(w, dict) and w.get("attempts"):
+        a["waited"] = "fired after %s earlier attempt%s (%s slots, %s s)" % (
+            w["attempts"], "" if w["attempts"] == 1 else "s", w.get("slots"), w.get("s"))
+    return a
+
+
+def crew_coins(crew_rows: list[dict], events: list[dict], trades: list[dict], now: float, n: int = 80) -> list[dict]:
+    """Every bundle-trader attempt per coin (curve), oldest first, with the slots since the attempt before it and a
+    final result. Coins whose only rows are 'not bundled' skips are left out (no attempt worth showing)."""
+    src = [r for r in crew_rows if r.get("kind") in ("garm_crew", "garm_crew_wait", "garm_crew_repeat")]
+    seen = {(r.get("kind"), r.get("curve"), r.get("slot"), r.get("end")) for r in src}
+    for e in events:                  # rows shipped before 01-02 (slim), unless the whole row is in crew.jsonl too
+        if e.get("kind") in ("garm_crew_wait", "garm_crew_repeat") and \
+                (e.get("kind"), e.get("curve"), e.get("slot"), e.get("end")) not in seen:
+            src.append(e)
+    by: dict = {}
+    mints: dict = {}
+    for r in src:
+        if r.get("curve"):
+            by.setdefault(r["curve"], []).append(_att_one(r))
+            if r.get("mint"):
+                mints[r["curve"]] = r["mint"]
+    pools: dict = {r["curve"]: r["pool"] for r in crew_rows if r.get("curve") and r.get("pool")}
+    for t in trades:
+        if t.get("curve"):
+            by.setdefault(t["curve"], []).append(_att_one(dict(t, kind="garm_trade")))
+            mints[t["curve"]] = t.get("mint") or mints.get(t["curve"])
+            if t.get("pool"):
+                pools[t["curve"]] = t["pool"]
+    out = []
+    for curve, att in by.items():
+        if all(a["act"] == "skip" and a["res"].startswith("skipped: not bundled") for a in att):
+            continue
+        att.sort(key=lambda a: (a.get("slot") or 0, a.get("ts") or 0))
+        prev = None
+        for a in att:
+            a["slots_after_prev"] = (a["slot"] - prev) if isinstance(a.get("slot"), int) and isinstance(prev, int) \
+                else None
+            if isinstance(a.get("slot"), int):
+                prev = a["slot"]
+        main = [a for a in att if a["act"] != "repeat"] or att
+        last, buys = main[-1], [a for a in att if a["act"] == "buy"]
+        bag = [a for a in buys if a.get("bag")]
+        if bag:
+            b = bag[-1]
+            final = "bought: %s" % ("net %+.4f SOL%s" % (b["net_sol"], " (%+.1f%%)" % b["net_pct"]
+                                    if b.get("net_pct") is not None else "") if b.get("net_sol") is not None
+                                    else "net unread")
+        elif last["act"] == "skip":
+            final = "not bought: " + last["res"][len("skipped: "):]
+        elif last["act"] == "buy":
+            final = "no bag" + (", waiting for the next migration" if "re-armed" in last["res"]
+                                and (now - (last.get("ts") or 0)) < 1800 else
+                                ", no later migration seen" if "re-armed" in last["res"] else "")
+        elif last["act"] == "wait":
+            final = "waiting for the completing buy" if not last["res"].startswith("stopped") and \
+                (now - (last.get("ts") or 0)) < 1800 else "never fired (" + last["res"] + ")"
+        else:
+            final = last["res"]
+        net = sum(a.get("net_sol") or 0 for a in buys if a.get("net_sol") is not None)
+        out.append({"curve": curve, "mint": mints.get(curve), "pool": pools.get(curve), "final": final,
+                    "net_sol": round(net, 6) if buys else None, "bought": bool(bag), "n": len(att),
+                    "ts": max((a.get("ts") or 0) for a in att) or None, "attempts": att})
+    out.sort(key=lambda c: c["ts"] or 0)
+    return out[-n:][::-1]
+
+
+def _crew_feed(d: str, trades: list[dict], log: list[str], status: dict, now: float, n_rows: int = 150,
+               events: list[dict] | None = None) -> dict:
     rows = boxdip._rows(os.path.join(d, "crew.jsonl"), max_bytes=CREW_KEEP)
     dec = [r for r in rows if r.get("kind") == "garm_crew"]
     paper = [r for r in rows if r.get("kind") == "garm_crew_paper"]
@@ -823,7 +935,7 @@ def _crew_feed(d: str, trades: list[dict], log: list[str], status: dict, now: fl
     env = {}
     for pr in (status.get("procs") or []):
         env.update({k: v for k, v in (pr.get("env") or {}).items() if k.startswith("GRAD_CREW")})
-    return {"settings": env, "open": opn,
+    return {"settings": env, "open": opn, "coins": crew_coins(rows, events or [], trades, now),
             "trades": trades[-200:], "n_trades": len(trades),
             "stats": {"all": _stats(trades), "last_24h": _stats([t for t in trades if (t["ts"] or 0) >= now - 86400])},
             "decisions": decs[-n_rows:], "n_decisions": len(decs), "decisions_24h": len(d24),
@@ -1179,4 +1291,4 @@ def feed(d: str, now: float | None = None, n_events: int = 150, log_lines: int =
             "by_curve": by_curve, "log": log,
             "completions": comps_list(d),                # 12-31 stored completed curves (survive restarts)
             "ride_misses": ride_misses(d, out, ev, now),
-            "crew": _crew_feed(d, crew_tr, crew_log, m.get("status") or {}, now)}
+            "crew": _crew_feed(d, crew_tr, crew_log, m.get("status") or {}, now, events=ev)}

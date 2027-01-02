@@ -9,6 +9,22 @@ Full dated status history of this repo, moved verbatim out of CLAUDE.md on 2026-
 
 
 
+
+## 2027-01-02 ~03:20 UTC: grad dashboard, every bundle attempt per coin
+
+Jerome (8PWxjHVD): the trader waited at slot 488806129 (curve 7.82 SOL from complete), bought at 488806131 on a migrate attempt that failed (3012, pool not created, re-armed 1/3), and the real migration at 488806239 (+108 slots) was skipped on rts 0.384 > GRAD_CREW_MAX_RTS 0.35. The dashboard only showed the no-bag row. His ask: "just need the info on the trader for all the attempts, not just the first one".
+
+- `boxgrad.crew_coins` (md5 9f9667c6) puts every bundle-trader row for a coin (curve) in slot order. Each row is one attempt line with the slots since the line before it, rts / top10 / top1 at that moment, and its outcome:
+  - wait: the curve was not complete yet;
+  - skipped, with the reason;
+  - bought, with net and exit;
+  - no bag, with nobag_why, re-armed n;
+  - a repeat migration that was ignored.
+  Each coin also gets one final result: bought net / not bought: reason / no bag, waiting for the next migration / never fired. Coins with only 'not bundled' skips are left out.
+- garm_crew_wait and garm_crew_repeat are now added to CREW_KINDS, so they are kept whole in crew.jsonl. Earlier rows are still read from the slim events.jsonl, but only while they remain in its 3 MB tail. Crew trade views carry top1 / rearm / waited / after_rearm.
+- The dashboard's Bundle trader section has a new card, 'Every attempt per coin': the 40 newest coins, one block each, with a checkbox for 2+ attempts only.
+- Test: tests/test_boxgrad.py::test_crew_coins_groups_every_attempt_per_coin (the 8PWxjHVD sequence). It needs a supermeme deploy only; grad_arm, gradship and the box are unchanged.
+
 ## 2027-01-02 ~02:50 UTC: grad dashboard no-bag reasons
 
 Jerome: bundle trader no-bag zhzfrVWy (01-02 00:56:33 UTC) showed '[object Object]' in Notes; 'the dashboard should explain the no bag result, whether it's a slippage rejection etc.'. Cause: landed_err is the chain error object, printed with String(). Box check by Jerome: landed_err {'InstructionError': [6, {'Custom': 3012}]}, pool CV9eVPqV does not exist (6 txs, 0 ok), fired on the shred migration at slot 488800846, landed +1 = failed migration attempt. boxgrad md5 22d5ac7d `err_parts` / `nobag_why` -> trade view field `why` (pump curve codes for ride buys, pump_amm codes for bundle trader buys, Anchor 3012 / 3007, never landed, landed with 0 tokens, else error code + instruction). Dashboard: bundle trader Notes column and ride Exit column show it. CREW_TRADE_KEYS adds min_out_vs_exp. Stored trades.jsonl rows are whole, so old no-bags read the same. Supermeme deploy only.
