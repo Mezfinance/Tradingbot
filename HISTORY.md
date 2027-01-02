@@ -11,6 +11,14 @@ Full dated status history of this repo, moved verbatim out of CLAUDE.md on 2026-
 
 
 
+## 2027-01-02 ~07:00 UTC: Fly bill $685, helper backup tool (deploy/fly_helpers.py md5 5bb4b645)
+
+Jerome: the Fly bill went from $60 to $685 because of study helpers that were never shut down; "Backup all of the data from all of the unused helpers so we can recover everything if we need to and cut everything except for what we're using".
+
+- Inventory (his Mac, 06:49 UTC): 16 helpers still started in app supermeme: washscan (performance-8x, 16 GB, iad, since 12-07), hx (syd) / hx2 (sin) / hx3 (nrt) performance-2x 8 GB, basisrev performance-2x 4 GB, and 11 shared ones: cexdex, cexarb, s1y, fundrift, s1x, flush, unlocks, cexwash, hmsurv, washhist, peekcopy. Only peekcopy has a volume (vol_4ql8n209nmjdojdr, 24 GB).
+- Fly list prices read 01-02 (Ashburn, a month): performance-8x 16 GB $264, performance-2x 4 GB $66, extra RAM $6 / GB, shared 1 GB $6.70-8.78 (two Fly pages disagree), volumes $0.15 / GB, egress $0.02-0.04 / GB; sin x1.269, nrt x1.308.
+- Tool: files chosen = volumes + /tmp /data /root /home /opt /srv /mnt /var/tmp /dev/shm + anything written since boot; ~400 MB parts, checkpointed in the bucket; every part is downloaded again and each file's sha256 compared; `destroy` re-checks the disk for changes right before deleting, and only knows the 16 helper ids. Tests: tests/test_fly_helpers.py (5 pass; fake bucket). Not yet run on Fly.
+
 ## 2027-01-02 ~04:45 UTC: bundle trader coin flip on borderline coins (grad_arm md5 c9d4db42)
 
 Jerome: "On the ones that are borderline ... if the coin is within 10% of our filters, flip a coin to decide if we go." Answers he gave (coordinator questions): 1. flip on every new genuine attempt on the same coin; 2. 10% of each limit (rts up to 0.385, top10 up to 0.33, top1 up to 0.11); 3. borderline on several filters still flips as long as none is past borderline; 4. a 'no' on an attempt that turns out failed, real migration later: "absolutely, go again".
