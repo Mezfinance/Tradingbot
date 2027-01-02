@@ -2,6 +2,8 @@
 
 On the Mac (stdlib, needs the `fly` CLI; run from the repo root, one step at a time):
   python3 deploy/fly_helpers.py scan    [names]         read only: how much data, where, what still runs, bucket reachable
+  python3 deploy/fly_helpers.py net                     read only: GB sent / received since boot and right now, per
+                                                        machine incl. the live ones, plus each live app's IPs
   python3 deploy/fly_helpers.py backup  [names] --go    stop the helper's own scripts, copy every file to the bucket, then
                                                         download each part again and compare every file (background)
   python3 deploy/fly_helpers.py status  [names]         progress; VERIFIED only when every file matched
@@ -35,6 +37,8 @@ HELPERS = {  # most expensive first
     "cexwash": "e820901c5e63d8", "cexdex": "815616f992e458", "unlocks": "8ed972ead65d58"}
 VOLUMES = {"peekcopy": "vol_4ql8n209nmjdojdr"}
 KEEP = {"863746ae7e73e8", "2867654bd97568", "e82de00b19e7e8", "2870e94c112de8"}  # supermeme, shortbook, drift, ipo
+LIVE = {"mzfq-drift": "e82de00b19e7e8", "shortbook-paper": "2867654bd97568", "supermeme": "863746ae7e73e8",
+        "mzfq-ipo": "2870e94c112de8"}  # app -> machine; `net` only reads two /proc files there
 PREFIX = "helper-backups/2027-01"
 WORK = "/tmp/.flybk"
 ROOTS = ["/tmp", "/data", "/root", "/home", "/opt", "/srv", "/mnt", "/var/tmp", "/dev/shm"]
@@ -383,6 +387,53 @@ def ex(mid, cmd, timeout=180):
     return r.returncode, (r.stdout + ("\n" + r.stderr if r.returncode else "")).strip()
 
 
+def parse_net(txt):
+    """(bytes sent, bytes received, seconds up) from `cat /proc/net/dev /proc/uptime`; lo and dummy left out."""
+    tx = rx = 0
+    up, seen = None, False
+    for line in txt.splitlines():
+        name, sep, rest = line.partition(":")
+        f = rest.split()
+        if sep and len(f) >= 16 and f[0].isdigit():
+            if not name.strip().startswith(("lo", "dummy")):
+                seen, rx, tx = True, rx + int(f[0]), tx + int(f[8])
+        elif len(line.split()) == 2 and line.replace(" ", "").replace(".", "").isdigit():
+            up = float(line.split()[0])
+    return (tx, rx, up) if seen and up else None
+
+
+def net(run=subprocess.run):
+    """Who sends the traffic: counters since boot, and a second read for the rate now. Changes nothing anywhere."""
+    todo = [(a + " (live)", a, m) for a, m in LIVE.items()] + [(n, APP, m) for n, m in HELPERS.items()]
+
+    def read(app, mid):
+        r = run(["fly", "machine", "exec", mid, "cat /proc/net/dev /proc/uptime", "-a", app, "--timeout", "30"],
+                capture_output=True, text=True)
+        return parse_net(r.stdout), (r.stderr or r.stdout).strip()[-120:]
+
+    first = {}
+    print("first read...", flush=True)
+    for n, app, mid in todo:
+        first[n] = read(app, mid)
+    rows = []
+    print("second read...", flush=True)
+    for n, app, mid in todo:
+        a, (b, err) = first[n][0], read(app, mid)
+        if not b:
+            print(f"{n}: no reading: {err}", flush=True)
+            continue
+        dt = b[2] - a[2] if a else 0
+        rows.append((b[0], n, b[1], b[2] / 86400, (b[0] - a[0]) / dt * 86400 if dt > 0 else None))
+    print(f"\n{'machine':24s} {'sent GB':>9s} {'received GB':>12s} {'days up':>8s} {'sent GB/day avg':>16s} {'GB/day now':>11s}")
+    for tx, n, rx, days, now in sorted(rows, reverse=True):
+        print(f"{n:24s} {tx / 1e9:9.1f} {rx / 1e9:12.1f} {days:8.1f} {tx / 1e9 / days:16.2f} "
+              f"{'?' if now is None else format(now / 1e9, '11.2f'):>11s}")
+    for app in LIVE:
+        r = run(["fly", "ips", "list", "-a", app], capture_output=True, text=True)
+        print(f"\nIPs of {app}:\n{(r.stdout or r.stderr).strip()}", flush=True)
+    print("\nDONE" if len(rows) == len(todo) else f"\n{len(todo) - len(rows)} machine(s) not read")
+
+
 def install(mid):
     raw = open(os.path.abspath(__file__), "rb").read()
     z, want = base64.b64encode(gzip.compress(raw)).decode(), hashlib.md5(raw).hexdigest()
@@ -498,6 +549,8 @@ def main(a):
     if a[0].startswith("r-"):
         return {"r-scan": r_scan, "r-backup": r_backup, "r-ready": r_ready, "r-restore": r_restore,
                 "r-link": r_link, "r-busy": r_busy}[a[0]](*a[1:])
+    if a[0] == "net":
+        return net()
     if a[0] not in ("scan", "backup", "status", "pull", "destroy"):
         sys.exit(__doc__)
     to = a[a.index("--to") + 1] if "--to" in a else "~/fly-helper-backups"

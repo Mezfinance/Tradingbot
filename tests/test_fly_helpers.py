@@ -121,3 +121,30 @@ def test_only_unused_helpers(monkeypatch):
     monkeypatch.setattr(fh, "ex", lambda mid, cmd, timeout=0: (0, "NOT READY: no verified backup"))
     monkeypatch.setattr(fh.subprocess, "run", lambda *a, **k: ran.append(a))
     assert fh.destroy("hx", fh.HELPERS["hx"], True)[0] == 1 and not ran
+
+
+def test_net_reads_counters_and_only_reads(capsys):
+    calls, t = [], [0]
+
+    class R:
+        returncode, stderr = 0, ""
+
+        def __init__(self, out):
+            self.stdout = out
+
+    def run(cmd, **k):
+        calls.append(cmd)
+        if cmd[1] == "ips":
+            return R("v4 209.0.0.1 egress")
+        t[0] += 10
+        return R("Inter-|   Receive  |  Transmit\n face |bytes packets\n"
+                 "    lo: 999 0 0 0 0 0 0 0 999 0 0 0 0 0 0 0\n"
+                 f"  eth0: 5000000000 1 0 0 0 0 0 0 {t[0] * 10**9} 1 0 0 0 0 0 0\n{86400 + t[0]}.50 99.1\n")
+
+    fh.net(run)
+    out = capsys.readouterr().out
+    assert "DONE" in out and "209.0.0.1" in out and "mzfq-drift (live)" in out
+    assert "86400.00" in out  # 1 GB per second between the two reads
+    for c in calls:
+        assert c[1:3] == ["ips", "list"] or (c[1:3] == ["machine", "exec"] and c[4] == "cat /proc/net/dev /proc/uptime")
+    assert fh.parse_net("garbage") is None

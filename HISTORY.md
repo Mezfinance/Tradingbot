@@ -11,6 +11,12 @@ Full dated status history of this repo, moved verbatim out of CLAUDE.md on 2026-
 
 
 
+## 2027-01-02 ~07:20 UTC: December Fly invoice read, Sydney transfer check (deploy/fly_helpers.py `net`, md5 56b61b8f)
+
+- Invoice $683.15 (Dec): washscan $211.43; hx + basisrev $132.55; hx3 $62.35; hx2 $60.51 (five performance helpers $466.84); supermeme main $67.94; shared machines ~$95; volumes $10.50, snapshots $8.33, static egress IPs $5.02, Tigris $0.89; transfer ~$27.
+- Sydney sent 447.4 GB out ($17.90) and the invoice also bills 447.5 GB of cross-region private traffic from Sydney ($6.71): nearly the same byte count, so probably the same traffic counted on both meters (not proven). The invoice names no machine and the code alone doesn't tell, so `fly_helpers.py net` reads /proc/net/dev + uptime twice on every helper and the live machines (reads only, no restart) and lists each live app's IPs.
+- Two static egress IPs in syd: billed 548 h and 455 h in December = allocated about 12-09 04:00 UTC and 12-13 01:00 UTC if held to month end. The first fits mzfq-drift (209.71.110.151, confirmed 12-09 04:40); the second fits the shortbook's move to the Bybit copy-trading master on 12-13, to be confirmed before anything is released.
+
 ## 2027-01-02 ~07:00 UTC: Fly bill $685, helper backup tool (deploy/fly_helpers.py md5 5bb4b645)
 
 Jerome: the Fly bill went from $60 to $685 because of study helpers that were never shut down; "Backup all of the data from all of the unused helpers so we can recover everything if we need to and cut everything except for what we're using".
